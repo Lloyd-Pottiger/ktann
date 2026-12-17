@@ -30,7 +30,7 @@ use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::search::rabitq;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
 use crate::storage::keys::TreeKey;
-use crate::storage::values::{BuildRequest, IndexManifest};
+use crate::storage::values::IndexManifest;
 
 use super::bulk_units::{
     ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitContext, UnitSink,
@@ -60,14 +60,14 @@ fn record_fixed_bytes(config: &IndexConfig) -> u64 {
 }
 
 /// Passes `records` through but fails with `InvalidArgument` on the first item beyond
-/// `expected_items` and ends there, so a source longer than its reservation stops at once
+/// `total_items` and ends there, so a source that grew past Pass 1's row count stops at once
 /// instead of being routed, buffered, or spilled in full. Callers still reject a shorter
 /// source after the pass.
 fn bounded_source(
     mut records: impl Iterator<Item = Result<Record>>,
-    expected_items: u64,
+    total_items: u64,
 ) -> impl Iterator<Item = Result<Record>> {
-    let mut remaining = Some(expected_items);
+    let mut remaining = Some(total_items);
     std::iter::from_fn(move || match remaining? {
         0 => {
             remaining = None;
@@ -114,7 +114,7 @@ impl ConcurrencyLimits {
     fn new(
         config: &IndexConfig,
         shard: &ShardPlan,
-        expected_items: u64,
+        total_items: u64,
         plan_footprint: usize,
         build_options: BulkBuildOptions,
         options: &BulkWorkerOptions,
@@ -140,7 +140,7 @@ impl ConcurrencyLimits {
             in_memory: false,
         };
         limits.in_memory = limits.fits_in_memory(
-            expected_items,
+            total_items,
             shard.total_shards,
             config.max_leaf_partition_entries(),
             plan_footprint,
@@ -149,17 +149,17 @@ impl ConcurrencyLimits {
         limits
     }
 
-    /// Whether the resident peak of Wave 0 or Wave 1 over `expected_items` records fits
+    /// Whether the resident peak of Wave 0 or Wave 1 over `total_items` records fits
     /// `effective_mem`.
     fn fits_in_memory(
         self,
-        expected_items: u64,
+        total_items: u64,
         total_shards: u32,
         max_leaf: u32,
         plan_footprint: usize,
         est_map_footprint: usize,
     ) -> bool {
-        if expected_items == 0 {
+        if total_items == 0 {
             return true;
         }
         let dim = self.dim as u64;
@@ -168,13 +168,13 @@ impl ConcurrencyLimits {
         let min_leaf = u64::from(self.min_leaf).max(1);
         let max_leaf = u64::from(max_leaf).max(min_leaf);
         let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
-        let est_total_leaves = expected_items.div_ceil(avg_leaf_rows).max(1);
+        let est_total_leaves = total_items.div_ceil(avg_leaf_rows).max(1);
         let shard_upper_bytes =
             est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
 
         let refine_bytes = if self.refinement_rounds > 0 {
             let conc_shards = (self.parallelism.clamp(1, 8) as u64).min(total_shards);
-            let est_shard_rows = expected_items.div_ceil(total_shards).max(1);
+            let est_shard_rows = total_items.div_ceil(total_shards).max(1);
             let est_shard_leaves = est_shard_rows.div_ceil(min_leaf).max(1);
             let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
                 est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
@@ -191,7 +191,7 @@ impl ConcurrencyLimits {
             .saturating_add(self.mean_meta_bytes)
             .saturating_add(self.mean_id_bytes)
             .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES);
-        let wave0_peak = expected_items
+        let wave0_peak = total_items
             .saturating_mul(wave0_per_row)
             .saturating_add(plan_footprint as u64)
             .saturating_add(est_map_footprint as u64)
@@ -205,7 +205,7 @@ impl ConcurrencyLimits {
             .saturating_add(self.mean_id_bytes)
             .saturating_add(LOCATION_ROW_BYTES)
             .saturating_add(self.record_fixed_bytes);
-        let wave1_peak = expected_items
+        let wave1_peak = total_items
             .saturating_mul(wave1_per_row)
             .saturating_add(shard_upper_bytes)
             .saturating_add(est_map_footprint as u64);
@@ -429,7 +429,7 @@ impl<B: Backend> PipelineContext<B> {
         self: &Arc<Self>,
         source: Arc<F>,
         shard: Arc<ShardPlan>,
-        expected_items: u64,
+        total_items: u64,
         scatter_conc: usize,
         chunk_rows: usize,
     ) -> Result<(Vec<u64>, Vec<u64>, u64)>
@@ -447,7 +447,7 @@ impl<B: Backend> PipelineContext<B> {
                     let mut shard_rows = vec![0_u64; total_shards];
                     let mut bucket_ids = vec![0_u64; id_buckets];
                     let mut total = 0_u64;
-                    let mut iter = bounded_source(source(), expected_items);
+                    let mut iter = bounded_source(source(), total_items);
                     loop {
                         check()?;
                         let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
@@ -548,7 +548,7 @@ impl<B: Backend> PipelineContext<B> {
 
         let producer = self
             .spawn_cpu(move |ctrl| {
-                let mut iter = bounded_source(source(), expected_items);
+                let mut iter = bounded_source(source(), total_items);
                 loop {
                     crate::runtime::check_control(ctrl)?;
                     let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
@@ -709,7 +709,7 @@ impl<B: Backend> EmitContext<B> {
         self: &Arc<Self>,
         env: &StageEnv<B>,
         source: Arc<F>,
-        expected_items: u64,
+        total_items: u64,
         records_conc: usize,
     ) -> Result<Vec<UnitReceipt>>
     where
@@ -733,12 +733,12 @@ impl<B: Backend> EmitContext<B> {
                 ctx_c.store.scatter_records_for_emit(
                     &ctx_c.manifest,
                     &map_c,
-                    bounded_source(source(), expected_items),
+                    bounded_source(source(), total_items),
                     &check,
                 )
             })
             .await?;
-        if seen != expected_items {
+        if seen != total_items {
             return Err(Error::invalid_argument());
         }
 
@@ -965,7 +965,6 @@ impl<B: Backend> EmitContext<B> {
 pub(crate) async fn run_pipeline<B, F, I>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    request: BuildRequest,
     source: Arc<F>,
     build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
@@ -981,9 +980,8 @@ where
         options.max_txn_bytes,
     )?;
 
-    let expected_items = request.expected_items();
     let plan_start = Instant::now();
-    let (plan, shard) = {
+    let (plan, shard, total_items) = {
         let manifest = index.clone();
         let source_c = Arc::clone(&source);
         let memory_bytes = options.memory_bytes;
@@ -992,27 +990,23 @@ where
             let check = || crate::runtime::check_control(control);
             let (shard, seen) = ShardPlan::build_from_sample(
                 source_c(),
-                expected_items,
+                None,
                 &manifest,
                 build_options.sample_items,
                 memory_bytes,
                 parallelism,
                 &check,
             )?;
-            if seen != expected_items {
-                return Err(Error::invalid_argument());
-            }
-            let scatter_units = u32::from(expected_items > 0);
+            let scatter_units = u32::from(seen > 0);
             let plan = BuildPlan::new(
                 &manifest,
-                expected_items,
                 build_options,
                 memory_bytes as u64,
                 scatter_units,
                 shard,
             )?;
-            let shard = plan.bind(&manifest, expected_items)?;
-            Ok((Arc::new(plan), shard))
+            let shard = plan.bind(&manifest)?;
+            Ok((Arc::new(plan), shard, seen))
         })
         .await?
     };
@@ -1022,7 +1016,7 @@ where
     let limits = ConcurrencyLimits::new(
         index.config(),
         &shard,
-        expected_items,
+        total_items,
         plan_footprint,
         build_options,
         options,
@@ -1050,7 +1044,7 @@ where
         bulk,
         ctx,
         index,
-        request,
+        total_items,
         source,
         options,
         plan,
@@ -1076,7 +1070,7 @@ async fn run_pipeline_body<B, F, I>(
     bulk: &mut BulkContext<'_, B>,
     ctx: Arc<PipelineContext<B>>,
     index: &IndexManifest,
-    request: BuildRequest,
+    total_items: u64,
     source: Arc<F>,
     options: &BulkWorkerOptions,
     plan: Arc<BuildPlan>,
@@ -1089,7 +1083,6 @@ where
     F: Fn() -> I + Send + Sync + 'static,
     I: Iterator<Item = Result<Record>>,
 {
-    let expected_items = request.expected_items();
     let mut report = BulkBuildReport {
         in_memory_mode: ctx.store.is_in_memory(),
         plan: plan_elapsed,
@@ -1097,7 +1090,7 @@ where
     };
 
     let ingest_start = Instant::now();
-    let (rows, ids) = if expected_items == 0 {
+    let (rows, ids) = if total_items == 0 {
         (Vec::new(), Vec::new())
     } else {
         let (scatter_conc, chunk_rows) = ctx.limits.scatter_chunking(plan_footprint);
@@ -1105,12 +1098,12 @@ where
             .run_scatter_stage(
                 Arc::clone(&source),
                 Arc::clone(&shard),
-                expected_items,
+                total_items,
                 scatter_conc,
                 chunk_rows,
             )
             .await?;
-        if total != expected_items {
+        if total != total_items {
             return Err(Error::invalid_argument());
         }
         (rows, ids)
@@ -1145,7 +1138,7 @@ where
         .emit_shards(max_shard_rows, non_empty_shards, map_footprint);
     let records_conc = ctx.limits.records_emit(max_bucket_ids, map_footprint);
 
-    let fence = claim_epoch(bulk, index, request, &map).await?;
+    let fence = claim_epoch(bulk, index, &map).await?;
     let env = StageEnv::new(bulk, index, fence, options)?;
     let emit = Arc::new(EmitContext {
         ctx: Arc::clone(&ctx),
@@ -1161,7 +1154,7 @@ where
     let emit_start = Instant::now();
     receipts.extend(emit.run_tree_tops(&env).await?);
     receipts.extend(
-        emit.run_records(&env, source, expected_items, records_conc)
+        emit.run_records(&env, source, total_items, records_conc)
             .await?,
     );
     ctx.store.finish_units();
@@ -1171,7 +1164,7 @@ where
 
     let publish_start = Instant::now();
     let (active, totals) =
-        super::super::bulk_publish::publish_receipts(bulk, index, request, receipts).await?;
+        super::super::bulk_publish::publish_receipts(bulk, index, receipts).await?;
     report.publish = publish_start.elapsed();
     report.records = totals.records;
     report.trees = totals.trees;
@@ -1229,8 +1222,8 @@ mod tests {
 
     use super::*;
 
-    /// A source longer than its reservation fails on the first surplus record without
-    /// being read further; a source of exactly `expected_items` passes through unchanged.
+    /// A source longer than Pass 1's item count fails on the first surplus record without
+    /// being read further; a source of exactly `total_items` passes through unchanged.
     #[test]
     fn bounded_source_stops_on_the_first_surplus_record() {
         let pulled = std::cell::Cell::new(0_u32);

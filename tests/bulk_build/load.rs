@@ -33,7 +33,7 @@ pub(crate) async fn reservation<B: Backend>(
 ) -> (BulkBuildJob<B>, Arc<Vec<Record>>) {
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(record).collect());
     let job = runtime
-        .start_bulk_build("bulk", config(Metric::L2, true), count, [3; 32])
+        .start_bulk_build("bulk", config(Metric::L2, true))
         .await
         .unwrap();
     (job, records)

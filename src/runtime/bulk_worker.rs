@@ -18,9 +18,7 @@ use crate::api::{
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
 use crate::storage::keys::LogicalKey;
-use crate::storage::values::{
-    BuildRequest, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
-};
+use crate::storage::values::{BuildState, IndexLifecycle, IndexManifest, PersistentValue};
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
@@ -321,7 +319,6 @@ pub(crate) enum BuildView {
 pub(crate) async fn read_build_view<B: Backend>(
     bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
-    request: BuildRequest,
 ) -> Result<BuildView> {
     let id = expected.logical_index_id();
     let backend = bulk.backend();
@@ -348,7 +345,7 @@ pub(crate) async fn read_build_view<B: Backend>(
         _ => return Err(corrupt()),
     }
     match state {
-        Some(PersistentValue::BuildState(s)) if s.request == request => Ok(BuildView::Building(*s)),
+        Some(PersistentValue::BuildState(s)) => Ok(BuildView::Building(*s)),
         _ => Err(corrupt()),
     }
 }
@@ -356,7 +353,6 @@ pub(crate) async fn read_build_view<B: Backend>(
 async fn complete_attempt<B, F, I>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    request: BuildRequest,
     source: Arc<F>,
     build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
@@ -367,11 +363,11 @@ where
     F: Fn() -> I + Send + Sync + 'static,
     I: Iterator<Item = Result<Record>>,
 {
-    if let BuildView::Active(m) = read_build_view(bulk, index, request).await? {
+    if let BuildView::Active(m) = read_build_view(bulk, index).await? {
         return Ok(m);
     }
     let (active, attempt) =
-        bulk_pipeline::run_pipeline(bulk, index, request, source, build_options, options).await?;
+        bulk_pipeline::run_pipeline(bulk, index, source, build_options, options).await?;
     *report = attempt;
     Ok(active)
 }
@@ -385,7 +381,6 @@ where
 pub(crate) async fn complete<B, F, I>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
-    request: BuildRequest,
     source: Arc<F>,
     build_options: BulkBuildOptions,
     options: BulkWorkerOptions,
@@ -406,7 +401,6 @@ where
         let result = complete_attempt(
             &mut bulk,
             &index,
-            request,
             Arc::clone(&source),
             build_options,
             &options,
@@ -451,21 +445,18 @@ where
 pub(crate) async fn claim_epoch<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    request: BuildRequest,
     shard_map: &crate::bulk::ShardMap,
 ) -> Result<WriteFence> {
-    if shard_map.total_rows() != request.expected_items() {
-        return Err(Error::invalid_argument());
-    }
     let (map_c, index_c) = (shard_map.clone(), index.clone());
     bulk.blocking(move || map_c.bind(&index_c).map(|_| ()))
         .await?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
     let id = index.logical_index_id();
-    let (digest, units) = (
+    let (digest, units, total_items) = (
         shard_map.digest(),
         u32::try_from(shard_map.units().len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
+        shard_map.total_rows(),
     );
     let serving_range = LogicalRange::serving_data(index);
     let attempts_range = LogicalRange::unit_attempts(index);
@@ -482,7 +473,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 .await?;
             building_in_flight(&mut txn, index).await?;
             let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.request == request => *s,
+                Some(PersistentValue::BuildState(s)) => *s,
                 _ => return Err(corrupt()),
             };
             let next_epoch = existing
@@ -490,7 +481,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
             let same_map = existing.epoch > 0 && existing.shard_map == digest;
-            if same_map && existing.units != units {
+            if same_map && (existing.units != units || existing.total_items != total_items) {
                 return Err(corrupt());
             }
             let map_epoch = if same_map {
@@ -508,11 +499,11 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 shard_map: digest,
             };
             let state = BuildState {
-                request: existing.request,
                 epoch: next_epoch,
                 map_epoch,
                 shard_map: digest,
                 units,
+                total_items,
             };
             txn.put(
                 LogicalKey::BuildState(id),

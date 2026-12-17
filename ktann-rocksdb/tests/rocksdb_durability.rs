@@ -188,7 +188,7 @@ async fn bulk_build_crash_child() {
         .and_then(|config| config.with_leaf_partition_entries(4, 16))
         .expect("index config");
     let job = runtime
-        .start_bulk_build(CRASH_INDEX, config, CRASH_RECORDS, [9; 32])
+        .start_bulk_build(CRASH_INDEX, config)
         .await
         .expect("start bulk build");
     let receipts = bulk_driver::load(

@@ -1,12 +1,12 @@
 //! Canonical framing and primitive wire encoding shared by persistent KV values
-//! and Bulk Build stage artifacts and spill scratch.
+//! and Bulk Build boundary tokens, plain row shuffles, and spill scratch.
 //!
 //! Integers and canonical `f64` values use big-endian bytes; canonical `f32`
 //! vectors use little-endian bytes (`-0.0` normalized to `+0.0` on encode and
 //! rejected on decode, non-finite values rejected). Persistent value entry
 //! points ([`Encoder::finish`], [`Decoder::framed`], [`Decoder::raw`]) enforce
 //! [`MAX_VALUE_BYTES`]; unbounded entry points ([`Encoder::into_bytes`],
-//! [`Decoder::unbounded`]) serve multi-MiB Bulk Build artifacts and spill frames.
+//! [`Decoder::unbounded`]) serve multi-MiB Bulk Build tokens, row shuffles, and spill frames.
 
 use bytes::Bytes;
 
@@ -204,6 +204,11 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         Ok(&self.bytes.as_ref()[start..end])
     }
 
+    pub(super) fn sized_u8_bytes(&mut self) -> Result<&[u8]> {
+        let length = usize::from(self.u8()?);
+        self.take(length)
+    }
+
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| corrupt())
     }
@@ -357,11 +362,6 @@ impl Decoder<Bytes> {
         if length < minimum || length > maximum {
             return Err(corrupt());
         }
-        self.take_bytes(length)
-    }
-
-    pub(super) fn sized_u8_bytes(&mut self) -> Result<Bytes> {
-        let length = usize::from(self.u8()?);
         self.take_bytes(length)
     }
 

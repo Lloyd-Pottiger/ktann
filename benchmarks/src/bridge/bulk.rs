@@ -118,13 +118,6 @@ enum CapturedSource {
 }
 
 impl CapturedSource {
-    fn count(&self) -> u64 {
-        match self {
-            Self::Memory(v) => v.len() as u64,
-            Self::Disk { count, .. } => *count,
-        }
-    }
-
     fn iter(self: &Arc<Self>) -> CapturedIter {
         match self.as_ref() {
             Self::Memory(_) => CapturedIter::Memory {
@@ -421,7 +414,7 @@ impl<B: Backend> Build<B> {
         if self.job.is_none() {
             self.job = Some(
                 runtime
-                    .start_bulk_build("vdbbench", self.config.clone(), source.count(), [0; 32])
+                    .start_bulk_build("vdbbench", self.config.clone())
                     .await?,
             );
         }

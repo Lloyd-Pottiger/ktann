@@ -1,10 +1,11 @@
 //! Reference external-engine driver for the source-agnostic Bulk Build stage primitives.
 //!
-//! Simulates an engine with several workers — each its own `Runtime` and job handle over one
-//! shared backend — that exchange only artifact bytes, writer grants, and receipt bytes, the
-//! way Spark or Ray tasks would over Parquet/S3/Iceberg splits without any POSIX snapshot
-//! directory. Pure stages and Build Units run concurrently as tokio tasks; [`Faults`] injects
-//! speculative duplicates and interrupted (cancelled, then retried) units.
+//! Simulates an engine whose stateless map/reduce workers execute all four pure stages
+//! synchronously over serialized [`BuildSpec`] bytes (zero `Runtime` or backend dependency),
+//! shuffle plain concatenable `ScatterRows` and `ShardLocations` bytes plus compact
+//! [`ShardUpper`] frames, and run Build Units on separate backend-connected `Runtime`
+//! workers exchanging only serialized tokens and grants. [`Faults`] injects speculative
+//! duplicates and interrupted (cancelled, then retried) units.
 #![allow(
     dead_code,
     reason = "each suite drives a different subset of the engine"
@@ -17,55 +18,94 @@ use std::time::Duration;
 use bytes::Bytes;
 use ktann::api::{BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, ErrorKind, Record, Result};
 use ktann::bulk::{
-    ArtifactKey, BuildPlan, ShardMap, StageArtifact, UnitKind, UnitReceipt, WriterGrant,
+    BuildPlan, BuildSpec, ScatterSummary, ShardMap, ShardUpper, UnitKind, UnitReceipt, WriterGrant,
 };
 use ktann::storage::backend::Backend;
 use tokio::task::JoinSet;
 
-/// Uniform unit output returned by [`Engine::run_unit`] across both `run_unit` and `emit_records`.
+/// Uniform unit output returned by [`Engine::run_unit`] across `emit_shard`, `emit_tree_top`,
+/// and `emit_records`.
 #[derive(Debug)]
 pub struct DriverUnitOutput {
     pub receipt: UnitReceipt,
-    pub artifacts: Vec<StageArtifact>,
+    pub locations: Vec<(u32, Bytes)>,
+    pub upper: Option<ShardUpper>,
 }
 
-/// Engine-side object store: artifacts addressed by routing key, plus scatter summaries.
+/// Engine-side shuffle store: plain concatenable row/location buffers plus compact
+/// `ShardUpper` and `ScatterSummary` frames.
 #[derive(Default)]
 pub struct Store {
-    pub artifacts: BTreeMap<ArtifactKey, Bytes>,
+    /// Concatenated plain `ScatterRows` bytes keyed by `source_shard`.
+    pub scatter_rows: BTreeMap<u32, Bytes>,
+    /// Plain `ShardLocations` bytes keyed by `(dst_shard, bucket)`.
+    pub shard_locations: BTreeMap<(u32, u32), Bytes>,
+    /// Serialized [`ShardUpper`] frames keyed by `(tree, dst_shard)`.
+    pub shard_uppers: BTreeMap<(u32, u32), Bytes>,
     scatter_summaries: Vec<Bytes>,
 }
 
 impl Store {
-    /// Stores artifact bytes; a second, different value for one key is an engine bug.
-    fn put(&mut self, artifact: StageArtifact) {
-        let bytes = artifact.as_bytes().clone();
-        match artifact.key() {
-            ArtifactKey::ScatterSummary => self.scatter_summaries.push(bytes),
-            key => {
-                if let Some(prev) = self.artifacts.insert(key, bytes.clone()) {
-                    assert_eq!(prev, bytes, "nondeterministic artifact {key:?}");
-                }
+    /// Records one `EmitShard` unit's derived location slices and optional `ShardUpper`.
+    pub fn put_shard_output(&mut self, shard: u32, out: &DriverUnitOutput) {
+        for (bucket, bytes) in &out.locations {
+            if let Some(prev) = self.shard_locations.insert((shard, *bucket), bytes.clone()) {
+                assert_eq!(
+                    prev, *bytes,
+                    "nondeterministic ShardLocations ({shard}, {bucket})"
+                );
+            }
+        }
+        if let Some(upper) = &out.upper {
+            let bytes = upper.to_bytes();
+            let key = (upper.tree(), upper.shard());
+            if let Some(prev) = self.shard_uppers.insert(key, bytes.clone()) {
+                assert_eq!(prev, bytes, "nondeterministic ShardUpper {key:?}");
             }
         }
     }
 
-    fn select(&self, keep: impl Fn(&ArtifactKey) -> bool) -> Vec<StageArtifact> {
-        self.artifacts
+    /// Returns plain row chunks routed to Wave 0 `EmitShard` `unit`.
+    pub fn shard_rows_for(&self, map: &ShardMap, unit: u32) -> Vec<Bytes> {
+        self.scatter_rows
             .iter()
-            .filter(|(k, _)| keep(k))
-            .map(|(_, b)| ship(b))
+            .filter(|&(&src_shard, _)| map.shard_unit(src_shard) == Some(unit))
+            .map(|(_, bytes)| Bytes::copy_from_slice(bytes))
             .collect()
+    }
+
+    /// Returns [`ShardUpper`] inputs routed to Wave 1 `EmitTreeTop` `unit`.
+    pub fn uppers_for(&self, map: &ShardMap, unit: u32) -> Vec<ShardUpper> {
+        self.shard_uppers
+            .iter()
+            .filter(|&(&(tree, _), _)| map.tree_top_unit(tree) == Some(unit))
+            .map(|(_, bytes)| ShardUpper::from_bytes(Bytes::copy_from_slice(bytes)).unwrap())
+            .collect()
+    }
+
+    /// Returns concatenated plain location bytes routed to Wave 1 `EmitRecords` `unit`.
+    pub fn locations_for(&self, map: &ShardMap, unit: u32) -> Vec<Bytes> {
+        let mut concat = Vec::new();
+        for (&(_, bucket), bytes) in &self.shard_locations {
+            if map.records_unit(bucket) == Some(unit) {
+                concat.extend_from_slice(bytes);
+            }
+        }
+        if concat.is_empty() {
+            Vec::new()
+        } else {
+            vec![Bytes::from(concat)]
+        }
     }
 }
 
-/// Simulates a network hop: only bytes cross, and the receiver re-validates them.
-fn ship(bytes: &Bytes) -> StageArtifact {
-    StageArtifact::from_bytes(Bytes::copy_from_slice(bytes)).unwrap()
+fn ship_summary(bytes: &Bytes) -> ScatterSummary {
+    ScatterSummary::from_bytes(Bytes::copy_from_slice(bytes)).unwrap()
 }
 
-/// Barrier artifacts and the object store after the pure stages (`Plan -> Scatter -> ShardMap`).
+/// Barrier tokens and shuffle store after the pure stages (`Plan -> Scatter -> ShardMap`).
 pub struct Prepared {
+    pub spec: BuildSpec,
     pub plan: BuildPlan,
     pub map: ShardMap,
     pub store: Store,
@@ -126,74 +166,117 @@ impl<B: Backend> Engine<B> {
         out
     }
 
-    /// Tree-reduces scatter summaries pairwise on workers, as an engine would before the driver.
-    async fn reduce(&self, plan: &BuildPlan, mut parts: Vec<Bytes>) -> Result<StageArtifact> {
+    /// Tree-reduces scatter summaries pairwise on stateless workers using only serialized
+    /// [`BuildSpec`] and [`BuildPlan`] bytes.
+    fn reduce(
+        spec_bytes: &[u8],
+        plan_bytes: &Bytes,
+        mut parts: Vec<Bytes>,
+    ) -> Result<ScatterSummary> {
         while parts.len() > 1 {
             let mut next = Vec::new();
-            for (i, pair) in parts.chunks(2).enumerate() {
+            for pair in parts.chunks(2) {
                 if pair.len() == 1 {
                     next.push(pair[0].clone());
                     continue;
                 }
-                let (job, _) = self.worker(i);
-                let merged = job
-                    .merge_summaries(plan, pair.iter().map(ship).collect())
-                    .await?;
-                next.push(merged.as_bytes().clone());
+                let spec = BuildSpec::from_bytes(spec_bytes)?;
+                let plan = BuildPlan::from_bytes(Bytes::copy_from_slice(plan_bytes))?;
+                let summaries: Vec<ScatterSummary> = pair.iter().map(ship_summary).collect();
+                let merged = spec.merge_summaries(&plan, &summaries)?;
+                next.push(merged.to_bytes());
             }
             parts = next;
         }
-        Ok(ship(&parts[0]))
+        Ok(ship_summary(&parts[0]))
     }
 
-    /// Runs Plan, Scatter, and Shard Map across the workers using the full dataset as sample.
+    /// Runs Plan, Scatter, and Shard Map on stateless workers using the full dataset as sample
+    /// (`estimated_items = None`, exercising unknown-`N` threshold sampling parity).
     pub async fn prepare(&self) -> Result<Prepared> {
-        self.prepare_with_sample(&self.records).await
+        self.prepare_with_sample_and_estimate(&self.records, None)
+            .await
     }
 
-    /// Runs Plan (from `sample`), Scatter (over all `self.records`), and Shard Map across
-    /// the workers.
+    /// Runs Plan (from `sample`, scaled by `self.records.len()`), Scatter (over all
+    /// `self.records`), and Shard Map on stateless workers.
     pub async fn prepare_with_sample(&self, sample: &[Record]) -> Result<Prepared> {
+        self.prepare_with_sample_and_estimate(sample, Some(self.records.len() as u64))
+            .await
+    }
+
+    async fn prepare_with_sample_and_estimate(
+        &self,
+        sample: &[Record],
+        estimated_items: Option<u64>,
+    ) -> Result<Prepared> {
         let (driver, options) = self.worker(0);
+        // Pure stages run exclusively through serialized `BuildSpec` bytes with zero Runtime.
+        let spec_bytes = driver.build_spec().to_bytes()?;
+        let spec = BuildSpec::from_bytes(&spec_bytes)?;
         let splits = self.scatter_units();
-        let sample: Vec<Result<Record>> = sample.iter().cloned().map(Ok).collect();
-        let plan = driver
-            .plan_from_sample(sample, splits, self.build_options, &options)
-            .await?;
-        // Workers receive the plan as bytes.
-        let plan = BuildPlan::from_artifact(ship(plan.to_artifact().as_bytes())).unwrap();
+        let plan = spec.plan_from_sample(
+            sample.iter().cloned().map(Ok),
+            estimated_items,
+            splits,
+            self.build_options,
+            &options,
+        )?;
+        let plan_bytes = plan.to_bytes();
+        let plan = BuildPlan::from_bytes(Bytes::copy_from_slice(&plan_bytes))?;
         let mut store = Store::default();
 
         let mut tasks = JoinSet::new();
         for unit in 0..plan.scatter_units() {
-            let (job, _) = self.worker(unit as usize);
-            let plan = plan.clone();
+            let spec_bytes = spec_bytes.clone();
+            let plan_bytes = plan_bytes.clone();
             let batch: Vec<Result<Record>> = self
                 .split_records(unit, splits)
                 .into_iter()
                 .map(Ok)
                 .collect();
-            tasks.spawn(async move { job.scatter_records(&plan, unit, batch).await });
+            tasks.spawn_blocking(
+                move || -> Result<(ScatterSummary, BTreeMap<u32, Vec<u8>>)> {
+                    let spec = BuildSpec::from_bytes(&spec_bytes)?;
+                    let plan = BuildPlan::from_bytes(Bytes::copy_from_slice(&plan_bytes))?;
+                    let mut by_shard: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+                    let summary = spec.scatter_records(&plan, unit, batch, |shard, row| {
+                        by_shard.entry(shard).or_default().extend_from_slice(row);
+                        Ok(())
+                    })?;
+                    Ok((summary, by_shard))
+                },
+            );
         }
-        for artifacts in tasks.join_all().await {
-            for artifact in artifacts? {
-                store.put(artifact);
+        let mut merged_rows: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        for joined in tasks.join_all().await {
+            let (summary, by_shard) = joined?;
+            store.scatter_summaries.push(summary.to_bytes());
+            for (shard, buf) in by_shard {
+                merged_rows
+                    .entry(shard)
+                    .or_default()
+                    .extend_from_slice(&buf);
             }
         }
+        for (shard, buf) in merged_rows {
+            store.scatter_rows.insert(shard, Bytes::from(buf));
+        }
+
         let summaries = std::mem::take(&mut store.scatter_summaries);
         let summary = if summaries.is_empty() {
             Vec::new()
         } else {
-            vec![self.reduce(&plan, summaries).await?]
+            vec![Self::reduce(&spec_bytes, &plan_bytes, summaries)?]
         };
-        let map = driver.shard_map(&plan, summary).await?;
-        let map = ShardMap::from_artifact(ship(map.to_artifact().as_bytes())).unwrap();
-        Ok(Prepared { plan, map, store })
-    }
-
-    /// Inputs of `unit`: every stored artifact the Shard Map routes to it.
-    pub fn inputs(p: &Prepared, unit: u32) -> Vec<StageArtifact> {
-        p.store.select(|k| p.map.consumers(k).contains(&unit))
+        let map = spec.shard_map(&plan, &summary)?;
+        let map = ShardMap::from_bytes(Bytes::copy_from_slice(&map.to_bytes()))?;
+        Ok(Prepared {
+            spec,
+            plan,
+            map,
+            store,
+        })
     }
 
     /// Runs one unit on worker `w`, shipping the grant, Shard Map, and receipt as bytes so
@@ -207,10 +290,33 @@ impl<B: Backend> Engine<B> {
     ) -> Result<DriverUnitOutput> {
         let (job, options) = self.worker(w);
         let grant = WriterGrant::from_bytes(&grant.to_bytes()).unwrap();
-        let map = ShardMap::from_artifact(ship(p.map.to_artifact().as_bytes())).unwrap();
+        let map = ShardMap::from_bytes(Bytes::copy_from_slice(&p.map.to_bytes())).unwrap();
         let spec = map.units()[unit as usize];
         let mut out = match spec.kind {
+            UnitKind::EmitShard { .. } => {
+                let rows = p.store.shard_rows_for(&map, unit);
+                let out = job
+                    .emit_shard(&grant, &map, unit, rows.into_iter().map(Ok), &options)
+                    .await?;
+                DriverUnitOutput {
+                    receipt: out.receipt,
+                    locations: out.locations,
+                    upper: out.upper,
+                }
+            }
+            UnitKind::EmitTreeTop { .. } => {
+                let uppers = p.store.uppers_for(&map, unit);
+                let receipt = job
+                    .emit_tree_top(&grant, &map, unit, uppers, &options)
+                    .await?;
+                DriverUnitOutput {
+                    receipt,
+                    locations: Vec::new(),
+                    upper: None,
+                }
+            }
             UnitKind::EmitRecords { bucket } => {
+                let locs = p.store.locations_for(&map, unit);
                 let bucket_recs: Vec<Result<Record>> =
                     Self::bucket_records(&self.records, &map, bucket)
                         .into_iter()
@@ -221,25 +327,18 @@ impl<B: Backend> Engine<B> {
                         &grant,
                         &map,
                         unit,
-                        Self::inputs(p, unit),
+                        locs.into_iter().map(Ok),
                         bucket_recs,
                         &options,
                     )
                     .await?;
                 DriverUnitOutput {
                     receipt,
-                    artifacts: Vec::new(),
+                    locations: Vec::new(),
+                    upper: None,
                 }
             }
-            _ => {
-                let out = job
-                    .run_unit(&grant, &map, unit, Self::inputs(p, unit), &options)
-                    .await?;
-                DriverUnitOutput {
-                    receipt: out.receipt,
-                    artifacts: out.artifacts,
-                }
-            }
+            _ => unreachable!("unknown UnitKind"),
         };
         out.receipt = UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap();
         Ok(out)
@@ -269,14 +368,72 @@ impl<B: Backend> Engine<B> {
                     let (job, options) = self.worker(i + attempt);
                     let grant = *grant;
                     let map =
-                        ShardMap::from_artifact(ship(p.map.to_artifact().as_bytes())).unwrap();
-                    let inputs = Self::inputs(p, spec.id);
+                        ShardMap::from_bytes(Bytes::copy_from_slice(&p.map.to_bytes())).unwrap();
+                    let rows = matches!(spec.kind, UnitKind::EmitShard { .. })
+                        .then(|| p.store.shard_rows_for(&map, spec.id));
+                    let uppers = matches!(spec.kind, UnitKind::EmitTreeTop { .. })
+                        .then(|| p.store.uppers_for(&map, spec.id));
+                    let locs = matches!(spec.kind, UnitKind::EmitRecords { .. })
+                        .then(|| p.store.locations_for(&map, spec.id));
                     let records = Arc::clone(&self.records);
                     let interrupt = faults.interrupt;
                     let spec = *spec;
                     tasks.spawn(async move {
                         let res: Result<DriverUnitOutput> = match spec.kind {
+                            UnitKind::EmitShard { .. } => {
+                                let rows = rows.unwrap_or_default();
+                                if interrupt {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(2),
+                                        job.emit_shard(
+                                            &grant,
+                                            &map,
+                                            spec.id,
+                                            rows.iter().cloned().map(Ok).collect::<Vec<_>>(),
+                                            &options,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                job.emit_shard(
+                                    &grant,
+                                    &map,
+                                    spec.id,
+                                    rows.into_iter().map(Ok),
+                                    &options,
+                                )
+                                .await
+                                .map(|out| DriverUnitOutput {
+                                    receipt: out.receipt,
+                                    locations: out.locations,
+                                    upper: out.upper,
+                                })
+                            }
+                            UnitKind::EmitTreeTop { .. } => {
+                                let uppers = uppers.unwrap_or_default();
+                                if interrupt {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(2),
+                                        job.emit_tree_top(
+                                            &grant,
+                                            &map,
+                                            spec.id,
+                                            uppers.clone(),
+                                            &options,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                job.emit_tree_top(&grant, &map, spec.id, uppers, &options)
+                                    .await
+                                    .map(|receipt| DriverUnitOutput {
+                                        receipt,
+                                        locations: Vec::new(),
+                                        upper: None,
+                                    })
+                            }
                             UnitKind::EmitRecords { bucket } => {
+                                let locs = locs.unwrap_or_default();
                                 let bucket_recs = Self::bucket_records(&records, &map, bucket);
                                 if interrupt {
                                     let _ = tokio::time::timeout(
@@ -285,7 +442,7 @@ impl<B: Backend> Engine<B> {
                                             &grant,
                                             &map,
                                             spec.id,
-                                            inputs.clone(),
+                                            locs.iter().cloned().map(Ok).collect::<Vec<_>>(),
                                             bucket_recs.iter().cloned().map(Ok).collect::<Vec<_>>(),
                                             &options,
                                         ),
@@ -296,52 +453,33 @@ impl<B: Backend> Engine<B> {
                                     &grant,
                                     &map,
                                     spec.id,
-                                    inputs,
-                                    bucket_recs.into_iter().map(Ok).collect::<Vec<_>>(),
+                                    locs.into_iter().map(Ok),
+                                    bucket_recs.into_iter().map(Ok),
                                     &options,
                                 )
                                 .await
                                 .map(|receipt| DriverUnitOutput {
                                     receipt,
-                                    artifacts: Vec::new(),
+                                    locations: Vec::new(),
+                                    upper: None,
                                 })
                             }
-                            _ => {
-                                if interrupt {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(2),
-                                        job.run_unit(
-                                            &grant,
-                                            &map,
-                                            spec.id,
-                                            inputs.clone(),
-                                            &options,
-                                        ),
-                                    )
-                                    .await;
-                                }
-                                job.run_unit(&grant, &map, spec.id, inputs, &options)
-                                    .await
-                                    .map(|out| DriverUnitOutput {
-                                        receipt: out.receipt,
-                                        artifacts: out.artifacts,
-                                    })
-                            }
+                            _ => unreachable!("unknown UnitKind"),
                         };
-                        (spec.id, res)
+                        (spec, res)
                     });
                 }
             }
             let mut succeeded = BTreeSet::new();
-            for (unit_id, out) in tasks.join_all().await {
+            for (spec, out) in tasks.join_all().await {
                 match out {
                     Ok(out) => {
-                        succeeded.insert(unit_id);
+                        succeeded.insert(spec.id);
                         receipts.push(
                             UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap(),
                         );
-                        for artifact in out.artifacts {
-                            p.store.put(ship(artifact.as_bytes()));
+                        if let UnitKind::EmitShard { shard } = spec.kind {
+                            p.store.put_shard_output(shard, &out);
                         }
                     }
                     // Speculative duplicates race on `UnitAttempt(unit_id)`, so the losing
@@ -353,9 +491,9 @@ impl<B: Backend> Engine<B> {
             for spec in &specs {
                 if !succeeded.contains(&spec.id) {
                     let out = self.run_unit(p, grant, spec.id, spec.id as usize).await?;
-                    receipts.push(out.receipt);
-                    for artifact in out.artifacts {
-                        p.store.put(ship(artifact.as_bytes()));
+                    receipts.push(out.receipt.clone());
+                    if let UnitKind::EmitShard { shard } = spec.kind {
+                        p.store.put_shard_output(shard, &out);
                     }
                 }
             }
@@ -366,7 +504,10 @@ impl<B: Backend> Engine<B> {
     /// Runs the pure stages, claims an epoch, and runs every unit, stopping before
     /// publication; returns the receipts and the grant.
     pub async fn load(&self, faults: Faults) -> Result<(Prepared, WriterGrant, Vec<UnitReceipt>)> {
-        self.load_with_sample(&self.records, faults).await
+        let mut prepared = self.prepare().await?;
+        let grant = self.workers[0].claim(&prepared.map).await?;
+        let receipts = self.run_units(&mut prepared, &grant, faults).await?;
+        Ok((prepared, grant, receipts))
     }
 
     /// Runs the pure stages (planning from `sample`), claims an epoch, and runs every unit,

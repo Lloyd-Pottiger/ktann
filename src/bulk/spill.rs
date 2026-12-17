@@ -1454,7 +1454,7 @@ impl VecShuffleBatch {
             }
             (VecShuffleBatchKind::Spilled(batch), ShuffleBackend::Spilled { quota, .. }) => {
                 batch.consume_frames(shard, quota, check, |raw| {
-                    decode_shard_slice(raw, manifest, &mut rows)
+                    decode_shard_slice(raw, manifest, &mut rows, None, check)
                 })?;
                 Ok(rows)
             }
@@ -1529,7 +1529,7 @@ impl RecordShuffleBatch {
             }
             (RecordShuffleBatchKind::Spilled(_, loc), ShuffleBackend::Spilled { quota, .. }) => loc
                 .consume_frames(bucket, quota, check, |raw| {
-                    decode_shard_locations(raw, manifest, out)
+                    decode_shard_locations(raw, manifest, out, None, check)
                 }),
             _ => Err(corrupt()),
         }

@@ -147,9 +147,10 @@ database without it (`InvalidArgument`). `Runtime::shutdown` awaits
 A Backend Namespace contains name mappings and never-reused Logical Index IDs.
 Create reserves an ID and atomically inserts the name mapping and Active
 Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
-`BuildState` (`0x06`) embedding the immutable source identity and construction
-options; [publication](bulk-build.md#35-unit-receipts-and-publication)
-transitions it to Active after exact conservation checks. ID gaps are valid.
+unclaimed `BuildState` (`0x06`); claiming a Shard Map binds the active epoch,
+Shard Map generation, unit count, and authoritative `total_items`, and
+[publication](bulk-build.md#35-unit-receipts-and-publication) transitions it to
+Active after exact conservation checks. ID gaps are valid.
 Drop executes as a single atomic transaction that range-clears the index's
 complete owned keyspace (including its Manifest) via `clear_range` and deletes
 the Index Name mapping. Each drop binds the first resolved Logical Index ID
@@ -192,7 +193,7 @@ without a second escaping pass.
 | `0x01 / 0x05` `Partition` | `0x04` `LeafEntry` | `[tree_id: u64 BE][pk: u64 BE][0x04][raw id: terminal, 1..=MAX_RECORD_ID_BYTES]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x05` `Partition` | `0x05` `ChildEntry` | `[tree_id: u64 BE][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
 | `0x01 / 0x05` `Partition` | `0x0A` `ChildDelta` | `[tree_id: u64 BE][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (inline added `ChildEntry` projections up to `64 KiB` or key-only fallback, rolling window `1,024`) |
-| `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build request identity, writer-fencing `epoch`, Shard Map generation `map_epoch`, Shard Map binding, and unit count |
+| `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build writer-fencing `epoch`, Shard Map generation `map_epoch`, Shard Map binding, unit count, and authoritative `total_items` |
 | `0x01 / 0x07` `KeyAllocator` | — | `—` | Index-wide monotonic `u64` allocator high-water mark shared by never-reused `TreeId`s and `PartitionKey`s (reserved in chunks of `65,536`) |
 | `0x01 / 0x08` `MaintenanceHint` | — | `[bucket: u16 BE][tree_id: u64 BE][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_id_be \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
 | `0x01 / 0x09` `UnitAttempt` | — | `[unit: u32 BE]` | Per-unit monotonic Bulk Build attempt fence (14B fixed, outside `serving_data_range [0x01..0x06)`; cleared atomically on map switch or activation) |
@@ -243,7 +244,7 @@ encodings return `Corruption`.
 | `0x09` | `ChildEntry` | `[u8; 8 + code_bytes]` level- and dimension-adaptive routing centroid code (`u4` with `ceil(dim / 2)` bytes for `level == 2 && dim > 256`; `i8` with `dim` bytes for `dim <= 256` and `level >= 3`; [Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; cross-level format mismatches fail closed as `Corruption`) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Fixed 92B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), `u64 BE` `map_epoch` (`0` = unclaimed; `1 <= map_epoch <= epoch` when claimed), 32B Shard Map digest, `u32 BE` unit count (`map_epoch`, digest, and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
+| `0x0d` | `BuildState` | Fixed 60B body: `u64 BE` `epoch` (`0` = unclaimed), `u64 BE` `map_epoch` (`0` = unclaimed; `1 <= map_epoch <= epoch` when claimed), 32B Shard Map digest, `u32 BE` unit count, `u64 BE` `total_items` (`map_epoch`, digest, count, and `total_items` are zero when `epoch == 0`; when `epoch >= 1`, digest is non-zero and either `total_items == 0 && units == 0` or `total_items > 0 && units >= 2`) |
 | `0x15` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added `i8`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`; `0x02` inline-added `u4`, rejected at `dim <= 256`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + ceil(dim / 2)] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; inline format must match parent level) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
@@ -332,19 +333,25 @@ hashing is not permitted.
 
 ### 6.3 Build metadata and bulk artifact formats
 
-Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
+Bulk Build boundary tokens use `storage::FORMAT_VERSION = 1`:
 
-- **Stage Artifacts**: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte
-  (`1..=6`, one per `ArtifactKey` variant), the 32-byte SHA-256 Build Plan
-  digest (the Build Plan's own artifact carries zeros), the routing key's
-  big-endian `u32` fields, an opaque body, and a trailing 8-byte big-endian
-  `xxh3_64` over everything before it. Bodies are internal and change with
-  `FORMAT_VERSION`; decoding follows the
-  [artifact rules](bulk-build.md#31-stage-artifacts). The local driver's
-  process-private spill files under `ktann-bulk-*` reuse the internal payload
-  codecs without redundant per-frame or per-file checksumming.
-- **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
-  `16` and canonical big-endian bodies. A `WriterGrant` carries `(epoch,
+- **Framed boundary tokens (`KTANNBF`)**: `BuildSpec` (kind `1`: `Building`
+  `IndexManifest` + `HardLimits`), `BuildPlan` (kind `2`), `ScatterSummary`
+  (kind `3`, carrying 32B `BuildPlan` digest), `ShardMap` (kind `4`, carrying
+  32B `BuildPlan` digest), `ShardUpper` (kind `5`, carrying 32B `BuildPlan`
+  digest + `(tree, shard)`), `WriterGrant` (kind `6`), and `UnitReceipt` (kind
+  `7`) share one frame: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte,
+  canonical body, and trailing 8-byte big-endian `xxh3_64` over everything
+  before it. Bodies are internal and change with `FORMAT_VERSION`; decoding
+  follows the [token rules](bulk-build.md#31-boundary-tokens-and-plain-row-shuffles).
+- **Plain row shuffles**: `ScatterRows` (emitted by `BuildSpec::scatter_records`,
+  consumed by `emit_shard`) and `ShardLocations` (emitted by `emit_shard`,
+  consumed by `emit_records`) carry no per-chunk frame header, count prefix, or
+  checksum: each row is self-delimiting so chunks concatenate arbitrarily across
+  splits and shards. The local driver's process-private spill files under
+  `ktann-bulk-*` reuse the exact same self-delimiting row codecs.
+- **Writer Grant and Unit Receipt**: kind bytes `6` and `7` with canonical
+  big-endian bodies. A `WriterGrant` carries `(epoch,
   map_epoch, shard_map)` (rejecting `epoch == 0`, `map_epoch == 0`,
   `map_epoch > epoch`, or zero `shard_map`). Each Unit Receipt is O(1) in size
   and binds `(map_epoch, shard_map, unit, attempt)` plus a role-tagged body

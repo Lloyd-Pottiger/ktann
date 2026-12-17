@@ -607,21 +607,15 @@ fn bulk_options() -> ktann::api::BulkBuildOptions {
         .unwrap()
 }
 
-const REQUEST_ID: [u8; 32] = [0x42; 32];
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
     use ktann::api::BulkBuildStatus;
     {
         let shared = backend(durable_config());
         let runtime = make_runtime(shared.clone());
-        let job = runtime
-            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
-            .await
-            .unwrap();
+        let job = runtime.start_bulk_build("bulk", config()).await.unwrap();
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
-        assert_eq!(job.expected_items(), 0);
-        assert_eq!(job.request_id(), REQUEST_ID);
+        assert_eq!(job.build_spec().logical_index_id(), job.logical_index_id());
         assert_eq!(
             runtime.open_index("bulk").await.unwrap_err().kind(),
             ErrorKind::IndexBuilding
@@ -634,22 +628,12 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
                 .kind(),
             ErrorKind::IndexBuilding
         );
-        let repeated = runtime
-            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
-            .await
-            .unwrap();
+        let repeated = runtime.start_bulk_build("bulk", config()).await.unwrap();
         assert_eq!(job.logical_index_id(), repeated.logical_index_id());
+        let different_config = IndexConfig::new(8, Metric::L2).unwrap();
         assert_eq!(
             runtime
-                .start_bulk_build("bulk", config(), 0, [0x99; 32])
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::IndexAlreadyExists
-        );
-        assert_eq!(
-            runtime
-                .start_bulk_build("bulk", config(), 1, REQUEST_ID)
+                .start_bulk_build("bulk", different_config)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -659,8 +643,7 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
         let reopened_runtime = make_runtime(shared.clone());
         let reopened = reopened_runtime.open_bulk_build("bulk").await.unwrap();
         assert_eq!(job.logical_index_id(), reopened.logical_index_id());
-        assert_eq!(reopened.request_id(), REQUEST_ID);
-        assert_eq!(reopened.expected_items(), 0);
+        assert_eq!(reopened.config(), job.config());
         reopened.abort().await.unwrap();
         assert_drop_complete(&shared, &name("bulk")).await;
         assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Aborted);
@@ -669,6 +652,15 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
             .await
             .unwrap();
         assert_ne!(replacement.logical_index_id(), reopened.logical_index_id());
+        // Bulk Build never replaces an existing Active index, even with an identical config.
+        assert_eq!(
+            reopened_runtime
+                .start_bulk_build("bulk", config())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::IndexAlreadyExists
+        );
         reopened.abort().await.unwrap();
         assert_eq!(
             reopened_runtime
@@ -703,9 +695,7 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
         );
         assert_eq!(read_allocator(&shared).await, 0);
         shared.set_fault_plan(vec![fault]).unwrap();
-        let started = runtime
-            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
-            .await;
+        let started = runtime.start_bulk_build("bulk", config()).await;
         if matches!(fault, CommitFault::UnknownNotApplied) {
             assert_eq!(started.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
             assert_eq!(read_allocator(&shared).await, 0);
@@ -717,8 +707,8 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
             let job = started.unwrap();
             assert_eq!(job.logical_index_id(), id(1));
             let opened = runtime.open_bulk_build("bulk").await.unwrap();
-            assert_eq!(opened.request_id(), job.request_id());
-            assert_eq!(opened.expected_items(), job.expected_items());
+            assert_eq!(opened.logical_index_id(), job.logical_index_id());
+            assert_eq!(opened.config(), job.config());
             shared
                 .set_fault_plan(vec![CommitFault::UnknownApplied])
                 .unwrap();
@@ -738,17 +728,14 @@ async fn bulk_controls_cancel_before_lifecycle_changes() {
     assert_eq!(
         runtime
             .with_operation(control.clone())
-            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
+            .start_bulk_build("bulk", config())
             .await
             .unwrap_err()
             .kind(),
         ErrorKind::Cancelled
     );
     assert_eq!(read_allocator(&shared).await, 0);
-    let job = runtime
-        .start_bulk_build("bulk", config(), 0, REQUEST_ID)
-        .await
-        .unwrap();
+    let job = runtime.start_bulk_build("bulk", config()).await.unwrap();
     assert_eq!(
         job.with_operation(control)
             .abort()
@@ -923,7 +910,7 @@ async fn index_retains_helper_local_runtime() {
 async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
     let runtime = make_runtime(backend(durable_config()));
     let job = runtime
-        .start_bulk_build("retained-bulk", config(), 0, REQUEST_ID)
+        .start_bulk_build("retained-bulk", config())
         .await
         .unwrap();
     let reopened = runtime.open_bulk_build("retained-bulk").await.unwrap();
@@ -934,6 +921,8 @@ async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
     let shutdown = runtime.clone();
     drop(runtime);
     shutdown.shutdown().await.unwrap();
+    // Exporting the pure `BuildSpec` remains synchronous and available even after shutdown.
+    assert_eq!(job.build_spec().logical_index_id(), job.logical_index_id());
     assert_eq!(
         job.status().await.unwrap_err().kind(),
         ErrorKind::RuntimeClosed
@@ -953,7 +942,7 @@ async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
 
     let runtime = make_runtime(backend(durable_config()));
     let job = runtime
-        .start_bulk_build("retained-bulk", config(), 0, REQUEST_ID)
+        .start_bulk_build("retained-bulk", config())
         .await
         .unwrap();
     let reopened = runtime.open_bulk_build("retained-bulk").await.unwrap();

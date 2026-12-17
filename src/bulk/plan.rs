@@ -462,9 +462,16 @@ impl ShardPlan {
     /// Keeps the `sample_cap` records with smallest `(xxh3_128(id, SAMPLE_SEED), id)`, so
     /// feeding either a pre-drawn sample or the full dataset is deterministic and bounded by
     /// `worker_memory_bytes / 2`.
+    ///
+    /// When `estimated_items` is `Some(est)`, sizing uses `est.max(seen)` (allowing a
+    /// bounded sample of a much larger dataset to scale shard and bucket counts properly,
+    /// while never failing if `seen > est`). When `None`, the streaming reservoir retains
+    /// every row below the `2 * SHARD_PLAN_SAMPLES_PER_SHARD / base_target_shard_rows`
+    /// hash threshold (plus at least `max(sample_items, 2 * SHARD_PLAN_SAMPLES_PER_SHARD)`
+    /// smallest hashes), then trims to exact `sample_cap(seen)` once `seen` is known.
     pub(crate) fn build_from_sample(
         sample: impl IntoIterator<Item = Result<Record>>,
-        total_items: u64,
+        estimated_items: Option<u64>,
         manifest: &IndexManifest,
         sample_items: usize,
         worker_memory_bytes: usize,
@@ -478,52 +485,58 @@ impl ShardPlan {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
 
-        if total_items == 0 {
-            if let Some(first) = sample.into_iter().next() {
-                first?;
-                return Err(Error::invalid_argument());
-            }
-            return Ok((Self::default(), 0));
-        }
-
         let kernel = manifest.vector_kernel()?;
 
         let min_shard_rows = (config.max_leaf_partition_entries() as usize)
             .saturating_mul(4)
             .max(64);
-        let scale_floor = total_items.div_ceil(MAX_TOTAL_SHARDS as u64) as usize;
         let mem_shard_rows = (worker_memory_bytes / 4 / row_bytes.max(1)).max(min_shard_rows);
-        let target_shard_rows = mem_shard_rows
+        let base_target_shard_rows = mem_shard_rows
             .min(DEFAULT_SHARD_TARGET_ROWS as usize)
-            .max(scale_floor)
             .max(min_shard_rows);
-        let three_level_threshold = super::stage::three_level_row_threshold(config);
-        let l2_floor = (config.min_internal_partition_entries() as usize)
-            .saturating_mul(config.max_leaf_partition_entries() as usize);
-        // Three-level heavy trees emit shard-local level-2 nodes in Wave 0, so each shard
-        // needs at least `l2_floor` rows (`>= min_internal` leaves) and targets `4 * l2_floor`
-        // for healthy L2 fanout without exceeding working memory.
-        let mem_3l_cap = mem_shard_rows.max(l2_floor);
-        let heavy_3l_target = l2_floor
-            .saturating_mul(4)
-            .max(target_shard_rows)
-            .min(mem_3l_cap)
-            .max(scale_floor);
-
-        // Sample `128` rows per desired coarse center, bounded only by working memory: fewer
-        // samples per center leave coarse shards unbalanced and lower recall at large `N`.
+        let target_for = |items: u64| -> usize {
+            let scale_floor = items.div_ceil(MAX_TOTAL_SHARDS as u64) as usize;
+            base_target_shard_rows.max(scale_floor)
+        };
         let mem_sample_cap = (worker_memory_bytes / 2 / row_bytes.max(1)).max(2);
-        let desired_shards = total_items
-            .div_ceil(target_shard_rows as u64)
-            .clamp(1, MAX_TOTAL_SHARDS as u64) as usize;
-        let sample_cap = sample_items
-            .max(desired_shards.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
-            .min(mem_sample_cap);
+        let sample_cap_for = |items: u64| -> usize {
+            let target = target_for(items);
+            let desired_shards = items
+                .div_ceil(target as u64)
+                .clamp(1, MAX_TOTAL_SHARDS as u64) as usize;
+            sample_items
+                .max(desired_shards.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
+                .min(mem_sample_cap)
+        };
+
+        // Admit at least `floor_cap` smallest hashes and grow up to `max_sample_cap` for
+        // every hash `<= 2 * 128 / base_target_shard_rows`, keeping the exact
+        // `max(floor_cap, min(below_threshold, max_sample_cap))` smallest hashes without
+        // rotating the entire stream; trim to `sample_cap_for(est.max(seen))` at EOF.
+        // Applying threshold admission unconditionally also lets underestimated `Some(est)`
+        // hints grow seamlessly to `sample_cap_for(seen)` instead of starving coarse centers.
+        let max_sample_cap = sample_cap_for(u64::MAX);
+        let floor_cap = match estimated_items {
+            Some(est) => sample_cap_for(est.max(1)),
+            None => sample_items
+                .max(SHARD_PLAN_SAMPLES_PER_SHARD.saturating_mul(2))
+                .min(max_sample_cap),
+        };
+        let admit_threshold: u128 = {
+            let numer = (SHARD_PLAN_SAMPLES_PER_SHARD as u128).saturating_mul(2);
+            let denom = (base_target_shard_rows as u128).max(1);
+            if numer >= denom {
+                u128::MAX
+            } else {
+                (u128::MAX / denom).saturating_mul(numer)
+            }
+        };
 
         type SamplePayload = (TreeKey, Box<[f32]>, u64, u64);
         let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
         let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
         let mut payloads: Vec<Option<SamplePayload>> = Vec::new();
+        let mut below_threshold = 0_usize;
         let mut seen = 0_u64;
 
         for item in sample {
@@ -535,16 +548,32 @@ impl ShardPlan {
             seen = seen
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            if seen > total_items {
-                return Err(Error::invalid_argument());
-            }
             let id = record.id();
             let hash = xxh3_128_with_seed(id, SAMPLE_SEED);
-            if heap.len() == sample_cap
-                && heap.peek().is_some_and(|max| (hash, id) >= (max.0, &max.1))
+
+            let under_threshold = hash <= admit_threshold;
+            let evict_for_insert = if heap.len() < floor_cap {
+                false
+            } else if under_threshold {
+                if below_threshold < floor_cap {
+                    // At least one heap entry has `hash > threshold`, so `peek()` is strictly
+                    // larger than this sub-threshold record; replace it in place.
+                    true
+                } else if heap.len() < max_sample_cap {
+                    false
+                } else if heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1)) {
+                    true
+                } else {
+                    continue;
+                }
+            } else if below_threshold < floor_cap
+                && heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1))
             {
+                true
+            } else {
                 continue;
-            }
+            };
+
             let tree_key = source::project_tree_key(manifest, record.fields())?;
             let leaf_fields_len = if has_leaf_fields {
                 source::encoded_leaf_row_fields_len(manifest, record.fields())? as u64
@@ -557,20 +586,45 @@ impl ShardPlan {
             let rec_len = source::estimated_record_bytes(config, &record)? as u64;
             let rot_vec = kernel.preprocess(record.vector())?;
             let id_owned = id.clone();
-            let slot = if heap.len() < sample_cap {
-                payloads.push(Some((tree_key, rot_vec, meta_len, rec_len)));
-                payloads.len() - 1
-            } else {
+            let slot = if evict_for_insert {
                 let evicted = heap.pop().expect("non-empty heap").2;
                 payloads[evicted] = Some((tree_key, rot_vec, meta_len, rec_len));
                 evicted
+            } else {
+                payloads.push(Some((tree_key, rot_vec, meta_len, rec_len)));
+                payloads.len() - 1
             };
+            if under_threshold {
+                below_threshold = below_threshold.saturating_add(1);
+            }
             heap.push(SampleKey(hash, id_owned, slot));
         }
 
         if seen == 0 {
-            return Err(Error::invalid_argument());
+            return Ok((Self::default(), 0));
         }
+
+        let total_items = estimated_items.map_or(seen, |est| est.max(seen));
+        let final_cap = sample_cap_for(total_items);
+        while heap.len() > final_cap {
+            let evicted = heap.pop().expect("non-empty heap").2;
+            payloads[evicted] = None;
+        }
+
+        let scale_floor = total_items.div_ceil(MAX_TOTAL_SHARDS as u64) as usize;
+        let target_shard_rows = base_target_shard_rows.max(scale_floor);
+        let three_level_threshold = super::stage::three_level_row_threshold(config);
+        let l2_floor = (config.min_internal_partition_entries() as usize)
+            .saturating_mul(config.max_leaf_partition_entries() as usize);
+        // Three-level heavy trees emit shard-local level-2 nodes in Wave 0, so each shard
+        // needs at least `l2_floor` rows (`>= min_internal` leaves) and targets `4 * l2_floor`
+        // for healthy L2 fanout without exceeding working memory.
+        let mem_3l_cap = mem_shard_rows.max(l2_floor);
+        let heavy_3l_target = l2_floor
+            .saturating_mul(4)
+            .max(target_shard_rows)
+            .min(mem_3l_cap)
+            .max(scale_floor);
 
         let mut sample_meta_bytes = 0_u64;
         let mut sample_record_bytes = 0_u64;
@@ -2215,9 +2269,16 @@ mod tests {
             let y = (i.wrapping_mul(40_503) % 9_973) as f32;
             Record::new(Bytes::copy_from_slice(&i.to_be_bytes()), vec![x, y], vec![])
         });
-        let (plan, seen) =
-            ShardPlan::build_from_sample(sample, total, &manifest, 1_024, 64 << 20, 2, &|| Ok(()))
-                .unwrap();
+        let (plan, seen) = ShardPlan::build_from_sample(
+            sample,
+            Some(total),
+            &manifest,
+            1_024,
+            64 << 20,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
         assert_eq!(seen, 16_384);
         assert_eq!(plan.heavy_trees.len(), 1);
         let shards = u64::from(plan.heavy_trees[0].shard_count);
@@ -3070,7 +3131,7 @@ mod tests {
         // shards and one heavy tree.
         let (plan, seen) = ShardPlan::build_from_sample(
             records.into_iter().map(Ok),
-            next_id as u64,
+            Some(next_id as u64),
             &manifest,
             1_024,
             24 * 1024,
@@ -3361,5 +3422,86 @@ mod tests {
         let mut merged = Vec::new();
         merge_sorted_dedup(&[0, 2, 5, 8], &[1, 2, 5, 9], &mut merged);
         assert_eq!(merged, vec![0, 1, 2, 5, 8, 9]);
+    }
+
+    /// `estimated_items = None` must match `Some(N)` byte-for-byte on full datasets across
+    /// both default `sample_items` and small `sample_items` across the `div_ceil` shard-jump
+    /// boundary (`N = 16,385`), and underestimated `Some(est < seen)` must match `Some(N)` via
+    /// threshold admission.
+    #[test]
+    fn build_from_sample_unknown_estimate_matches_exact_estimate_and_tolerates_underestimate() {
+        use crate::storage::test_support::test_manifest;
+
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(4, 16)
+            .unwrap();
+        let manifest = test_manifest(1, config, [5; 32]);
+        let n = 16_385_u32;
+        let records: Vec<Record> = (0..n)
+            .map(|i| {
+                let x = (i.wrapping_mul(2_654_435_761) % 10_007) as f32;
+                let y = (i.wrapping_mul(40_503) % 9_973) as f32;
+                Record::new(Bytes::copy_from_slice(&i.to_be_bytes()), vec![x, y], vec![]).unwrap()
+            })
+            .collect();
+
+        // Small `sample_items = 16` at `N = 16,385` exercises the `ceil(N / 16,384) = 2`
+        // jump (`final_cap = 256`), where `floor_cap = max(16, 256)` guarantees exact parity.
+        let (plan_none, seen_none) = ShardPlan::build_from_sample(
+            records.iter().cloned().map(Ok),
+            None,
+            &manifest,
+            16,
+            64 << 20,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let (plan_exact, seen_exact) = ShardPlan::build_from_sample(
+            records.iter().cloned().map(Ok),
+            Some(u64::from(n)),
+            &manifest,
+            16,
+            64 << 20,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(seen_none, u64::from(n));
+        assert_eq!(seen_exact, u64::from(n));
+        assert_eq!(plan_none.total_shards, plan_exact.total_shards);
+        assert_eq!(plan_none.id_bounds, plan_exact.id_bounds);
+        assert_eq!(plan_none.heavy_trees.len(), plan_exact.heavy_trees.len());
+        for (a, b) in plan_none.heavy_trees.iter().zip(&plan_exact.heavy_trees) {
+            assert_eq!(a.shard_count, b.shard_count);
+            assert_eq!(a.centers.scales, b.centers.scales);
+            assert_eq!(a.centers.code_norms, b.centers.code_norms);
+            assert_eq!(a.centers.codes, b.centers.codes);
+        }
+
+        // Underestimated `Some(est < seen)` (including `Some(0)`) grows seamlessly via
+        // threshold admission and matches `Some(N)` / `None` byte-identically on the full stream.
+        for est in [0_u64, 5, 100] {
+            let (plan_under, seen_under) = ShardPlan::build_from_sample(
+                records.iter().cloned().map(Ok),
+                Some(est),
+                &manifest,
+                16,
+                64 << 20,
+                2,
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(seen_under, u64::from(n));
+            assert_eq!(plan_under.total_shards, plan_exact.total_shards);
+            assert_eq!(plan_under.id_bounds, plan_exact.id_bounds);
+            for (a, b) in plan_under.heavy_trees.iter().zip(&plan_exact.heavy_trees) {
+                assert_eq!(a.shard_count, b.shard_count);
+                assert_eq!(a.centers.scales, b.centers.scales);
+                assert_eq!(a.centers.code_norms, b.centers.code_norms);
+                assert_eq!(a.centers.codes, b.centers.codes);
+            }
+        }
     }
 }

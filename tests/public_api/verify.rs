@@ -3014,7 +3014,7 @@ async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
                 .collect(),
         );
         let job = runtime
-            .start_bulk_build("large-tree", cfg, u64::from(total), [0x11; 32])
+            .start_bulk_build("large-tree", cfg)
             .await
             .expect("start bulk build");
         let records_src = Arc::clone(&records);
@@ -3668,7 +3668,7 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
     let backend = MemoryBackend::new();
     let runtime = Runtime::new(backend.clone(), RuntimeConfig::default()).unwrap();
     let job = runtime
-        .start_bulk_build("bulk_hi_dim", cfg.clone(), records.len() as u64, [1; 32])
+        .start_bulk_build("bulk_hi_dim", cfg.clone())
         .await
         .expect("start bulk build");
     let stream_records = Arc::clone(&records);

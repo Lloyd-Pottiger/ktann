@@ -27,16 +27,26 @@ index does not account for.
    (`<= 4,096` local partitions, `<= 64` open FDs) when spilling. Serving KVs
    stream directly into the hidden `Building` index across fenced pipelined
    writer lanes without whole-index serving files.
-2. **Expose the pipeline as stage primitives, not a scheduler.** Pure stages
-   (`plan_from_sample`, `scatter_records`, `merge_summaries`, `shard_map`)
-   exchange opaque Stage Artifacts that carry a format version, plan binding,
-   and checksum and are rejected on mismatch; their layouts are not a public
-   contract. `BuildPlan` stores coarse centers and optional super-centers as
-   canonical `i8` centroid codes (~4x smaller than `f32`) and routes scatter
-   batches with the shared exact-integer SIMD centroid dot kernel. External
-   engines (Spark, Ray, Kubernetes jobs) schedule and shuffle Stage Artifacts
-   and repartition/sort source records natively by `ShardMap::id_bucket`.
-   KTANN keeps no scheduler, lease protocol, or shared-filesystem workspace.
+2. **Expose the pipeline as backend-free pure stages plus typed Build Unit
+   primitives, not a scheduler.** A driver exports a compact, serializable
+   `BuildSpec` (`IndexManifest` + `HardLimits`) so stateless external workers
+   (Spark, Ray, Kubernetes jobs) run all four pure stages (`plan_from_sample`,
+   `scatter_records`, `merge_summaries`, `shard_map`) synchronously with zero
+   `Runtime` or storage-adapter dependency. `BuildPlan` stores coarse centers
+   and optional super-centers as canonical `i8` centroid codes (~4x smaller than
+   `f32`) and routes scatter batches with the shared exact-integer SIMD centroid
+   dot kernel. `scatter_records` streams plain self-delimiting, concatenable
+   rows in O(1) scratch memory, and `emit_shard` returns plain concatenable
+   per-bucket location slices plus an optional `ShardUpper`, eliminating
+   hundreds of millions of per-`(shard, bucket)` / per-`(split, shard)` framed
+   artifacts at 10B scale while compact barrier and upper-centroid tokens
+   (`BuildSpec`, `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`,
+   `WriterGrant`, `UnitReceipt`) share one versioned, checksummed
+   `to_bytes`/`from_bytes` frame whose layout is not a public contract. External
+   engines schedule and shuffle rows by `ShardMap`'s typed routing accessors
+   (`remap_shard`, `shard_unit`, `tree_top_unit`, `records_unit`) and
+   repartition/sort source records natively by `ShardMap::id_bucket`. KTANN
+   keeps no scheduler, lease protocol, or shared-filesystem workspace.
 3. **Fix work with a deterministic Shard Map and bit-partitioned keys.**
    Record-ID buckets, Coarse Shards, `BulkBuildOptions`, contiguous quantile
    light Tree Key intervals, per-shard `Light` `TreeId` slices
@@ -88,9 +98,11 @@ index does not account for.
   ([§3.2](../design/bulk-build.md#32-deterministic-shard-map-and-bit-partitioned-keys))
   guarantee disjoint serving key ownership across shards while leaving valid
   gaps below the `KeyAllocator` high-water mark.
-- External engines shuffle `ScatterRows` and `ShardLocations` artifacts by
-  `ShardMap::consumers` and partition/sort their native records by
-  `ShardMap::id_bucket` without any POSIX mount or random `pread`.
+- External engines execute pure stages on stateless workers via `BuildSpec`,
+  shuffle plain concatenable `ScatterRows` and `ShardLocations` bytes plus
+  `<= 65,536` `ShardUpper` frames via `ShardMap`'s routing accessors, and
+  partition/sort their native records by `ShardMap::id_bucket` without any
+  POSIX mount or random `pread`.
 
 See [Bulk Build](../design/bulk-build.md) and
 [Storage](../design/storage.md#63-build-metadata-and-bulk-artifact-formats).

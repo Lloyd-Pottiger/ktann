@@ -184,7 +184,7 @@ async fn leaf_layout_fingerprint_supports_sparse_bit_partitioned_keys_and_single
             .collect(),
     );
     let single_job = runtime
-        .start_bulk_build("single", single_cfg, single_records.len() as u64, [1; 32])
+        .start_bulk_build("single", single_cfg)
         .await
         .unwrap();
     let single_recs = Arc::clone(&single_records);
@@ -228,10 +228,7 @@ async fn leaf_layout_fingerprint_supports_sparse_bit_partitioned_keys_and_single
             })
             .collect(),
     );
-    let multi_job = runtime
-        .start_bulk_build("multi", multi_cfg, multi_records.len() as u64, [2; 32])
-        .await
-        .unwrap();
+    let multi_job = runtime.start_bulk_build("multi", multi_cfg).await.unwrap();
     let multi_recs = Arc::clone(&multi_records);
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();

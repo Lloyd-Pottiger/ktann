@@ -11,7 +11,7 @@ scan of every serving key before activation costs as much as the load itself
   `fsync`, or redundant per-frame/per-file checksumming guards it; only a
   process crash leaves a directory for the caller to delete. Caller-owned
   workspace roots are never removed. External drivers own the storage of their
-  Stage Artifacts and source splits.
+  barrier tokens, plain row shuffles, and source splits.
 - **Publication trusts committed serving writes and verifies receipts against
   per-unit attempts.** Like online mutations, Bulk Build trusts the
   transactional durability of the KVs its fenced units committed. Unit-local

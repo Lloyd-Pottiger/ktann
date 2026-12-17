@@ -87,10 +87,7 @@ async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
             })
             .collect(),
     );
-    let job = rt
-        .start_bulk_build("escaped", cfg, records.len() as u64, [1; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("escaped", cfg).await.unwrap();
     let index = job
         .complete(
             super::common::record_stream(records),
@@ -151,10 +148,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         let records: Arc<Vec<Record>> = Arc::new((0..73).rev().map(record).collect());
 
         // Build 1: zero-disk in-memory mode with workspace supplied (still zero disk I/O).
-        let job_mem = rt
-            .start_bulk_build("bulk-mem", cfg.clone(), 73, [1; 32])
-            .await
-            .unwrap();
+        let job_mem = rt.start_bulk_build("bulk-mem", cfg.clone()).await.unwrap();
         let work_mem = directory.path().join("work-mem");
         fs::create_dir(&work_mem).unwrap();
         let recs_mem = Arc::clone(&records);
@@ -176,10 +170,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         );
 
         // Build 2: constrained spill mode (`memory_bytes` forces disk spill).
-        let job_disk = rt
-            .start_bulk_build("bulk-disk", cfg.clone(), 73, [2; 32])
-            .await
-            .unwrap();
+        let job_disk = rt.start_bulk_build("bulk-disk", cfg.clone()).await.unwrap();
         let work_disk = directory.path().join("work-disk");
         fs::create_dir(&work_disk).unwrap();
         let disk_opts = BulkWorkerOptions::new()
@@ -201,7 +192,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
 
         // Build 3: spill mode with multi-round refinement (heavy + light shards).
         let job_disk_ref = rt
-            .start_bulk_build("bulk-disk-ref", cfg.clone(), 73, [3; 32])
+            .start_bulk_build("bulk-disk-ref", cfg.clone())
             .await
             .unwrap();
         let work_disk_ref = directory.path().join("work-disk-ref");
@@ -345,10 +336,7 @@ async fn duplicate_ids_fail_with_record_already_exists() {
         .with_memory_bytes(1 << 20)
         .unwrap();
     for (name, opts) in [("dup", BulkWorkerOptions::new()), ("dup-spill", spill)] {
-        let job = rt
-            .start_bulk_build(name, cfg.clone(), 17_000, [1; 32])
-            .await
-            .unwrap();
+        let job = rt.start_bulk_build(name, cfg.clone()).await.unwrap();
         let r1 = Arc::clone(&records);
         assert_eq!(
             job.complete(
@@ -390,10 +378,7 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
     let rt = runtime(MemoryBackend::new());
     let cfg = config(Metric::L2, false);
     let records: Arc<Vec<Record>> = Arc::new((0..40).map(record).collect());
-    let job = rt
-        .start_bulk_build("no-ws", cfg, 40, [1; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("no-ws", cfg).await.unwrap();
 
     // Constrained memory requiring spill without a workspace fails cleanly before claiming.
     let spill_no_ws = BulkWorkerOptions::new()
@@ -468,10 +453,7 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
     );
     let work = dir.path().join("wide-work");
     fs::create_dir(&work).unwrap();
-    let wide_job = rt
-        .start_bulk_build("wide-strings", wide_cfg, 2_000, [1; 32])
-        .await
-        .unwrap();
+    let wide_job = rt.start_bulk_build("wide-strings", wide_cfg).await.unwrap();
     let (wide_idx, wide_rep) = wide_job
         .complete_with_report(
             super::common::record_stream(wide_records),
@@ -515,7 +497,7 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
     let pay_work = dir.path().join("payload-work");
     fs::create_dir(&pay_work).unwrap();
     let payload_job = rt
-        .start_bulk_build("spilled-payload", payload_cfg.clone(), 1_000, [2; 32])
+        .start_bulk_build("spilled-payload", payload_cfg.clone())
         .await
         .unwrap();
     let recs_spill = Arc::clone(&payload_records);
@@ -546,7 +528,7 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
     assert_eq!(sample.payload(), &PayloadProjection::Present(big_payload));
 
     let res_job = rt
-        .start_bulk_build("resident-payload", payload_cfg, 1_000, [3; 32])
+        .start_bulk_build("resident-payload", payload_cfg)
         .await
         .unwrap();
     let (_, res_rep) = res_job
@@ -590,10 +572,7 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
     );
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
-    let job = rt
-        .start_bulk_build("multi-level-spill", cfg, 4_400, [1; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("multi-level-spill", cfg).await.unwrap();
     let (index, report) = job
         .complete_with_report(
             super::common::record_stream(records),
@@ -787,10 +766,7 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
             .unwrap(),
         );
     }
-    let job = rt
-        .start_bulk_build("wide-bulk", cfg.clone(), bulk_records.len() as u64, [7; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("wide-bulk", cfg.clone()).await.unwrap();
     let bulk_idx = job
         .complete(
             super::common::record_stream(Arc::new(bulk_records)),
@@ -822,7 +798,7 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
     ));
     let tight_rt = Runtime::new(tight_backend.clone(), RuntimeConfig::read_only()).unwrap();
     let tight_job = tight_rt
-        .start_bulk_build("wide-too-big", cfg, 2, [8; 32])
+        .start_bulk_build("wide-too-big", cfg)
         .await
         .unwrap();
     let too_big = Arc::new(vec![

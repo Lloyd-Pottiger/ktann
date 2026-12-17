@@ -180,16 +180,18 @@ pub(crate) struct ScatterIngest {
     pub record_count: u64,
 }
 
-/// Validates and scatters one stream of source [`Record`]s into Coarse Shards and
-/// Record-ID bucket counts.
-pub(crate) fn ingest_records(
+/// Validates and routes one stream of source [`Record`]s in 64-row batches, invoking
+/// `on_routed(shard, meta, rot_vec)` for every routed row and returning
+/// `(shard_counts, bucket_counts, record_count)`.
+fn route_records_stream(
     records: impl IntoIterator<Item = Result<Record>>,
     manifest: &IndexManifest,
     kernel: &VectorKernel,
     plan: &ShardPlan,
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<ScatterIngest> {
+    mut on_routed: impl FnMut(usize, CompactMeta, &[f32]) -> Result<()>,
+) -> Result<(Vec<u64>, Vec<u64>, u64)> {
     let config = manifest.config();
     let dim = config.dimension();
     let num_shards = plan.total_shards as usize;
@@ -204,7 +206,7 @@ pub(crate) fn ingest_records(
         .and_then(|tk| plan.heavy_tree_index(tk));
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
 
-    let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
+    let mut shard_counts = vec![0_u64; num_shards];
     let mut bucket_counts = vec![0_u64; num_buckets];
     let mut record_count = 0_u64;
 
@@ -216,14 +218,14 @@ pub(crate) fn ingest_records(
     let mut sub_shards: Vec<u32> = Vec::new();
     let mut route_scratch = RouteScratch::new(dim)?;
 
-    let flush_batch = |batch_meta: &mut Vec<(CompactMeta, Option<usize>)>,
-                       batch_vecs: &mut Vec<f32>,
-                       batch_shards: &mut [u32; ROUTE_BATCH_ROWS],
-                       sub_vecs: &mut Vec<f32>,
-                       sub_pos: &mut Vec<usize>,
-                       sub_shards: &mut Vec<u32>,
-                       route_scratch: &mut RouteScratch,
-                       rows_by_shard: &mut [ShardRows]|
+    let mut flush_batch = |batch_meta: &mut Vec<(CompactMeta, Option<usize>)>,
+                           batch_vecs: &mut Vec<f32>,
+                           batch_shards: &mut [u32; ROUTE_BATCH_ROWS],
+                           sub_vecs: &mut Vec<f32>,
+                           sub_pos: &mut Vec<usize>,
+                           sub_shards: &mut Vec<u32>,
+                           route_scratch: &mut RouteScratch,
+                           shard_counts: &mut [u64]|
      -> Result<()> {
         let n = batch_meta.len();
         if n == 0 {
@@ -277,8 +279,11 @@ pub(crate) fn ingest_records(
         }
         for (i, (meta, _)) in batch_meta.drain(..).enumerate() {
             let shard = batch_shards[i] as usize;
-            let dst = rows_by_shard.get_mut(shard).ok_or_else(corrupt)?;
-            dst.push_packed(meta, &batch_vecs[i * dim..(i + 1) * dim]);
+            let count = shard_counts.get_mut(shard).ok_or_else(corrupt)?;
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            on_routed(shard, meta, &batch_vecs[i * dim..(i + 1) * dim])?;
         }
         batch_vecs.clear();
         Ok(())
@@ -335,7 +340,7 @@ pub(crate) fn ingest_records(
                 &mut sub_pos,
                 &mut sub_shards,
                 &mut route_scratch,
-                &mut rows_by_shard,
+                &mut shard_counts,
             )?;
         }
         record_count = record_count
@@ -350,13 +355,71 @@ pub(crate) fn ingest_records(
         &mut sub_pos,
         &mut sub_shards,
         &mut route_scratch,
-        &mut rows_by_shard,
+        &mut shard_counts,
+    )?;
+    Ok((shard_counts, bucket_counts, record_count))
+}
+
+/// Validates and scatters one stream of source [`Record`]s into resident per-shard
+/// [`ShardRows`] and Record-ID bucket counts for the local driver.
+pub(crate) fn ingest_records(
+    records: impl IntoIterator<Item = Result<Record>>,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    plan: &ShardPlan,
+    hard_limits: HardLimits,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<ScatterIngest> {
+    let dim = manifest.config().dimension();
+    let num_shards = plan.total_shards as usize;
+    let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
+    let (_, bucket_counts, record_count) = route_records_stream(
+        records,
+        manifest,
+        kernel,
+        plan,
+        hard_limits,
+        check,
+        |shard, meta, rot_vec| {
+            rows_by_shard[shard].push_packed(meta, rot_vec);
+            Ok(())
+        },
     )?;
     Ok(ScatterIngest {
         rows_by_shard,
         bucket_counts,
         record_count,
     })
+}
+
+/// Streams validated, self-delimiting routed row bytes to `emit_row(source_shard, bytes)`
+/// in O(1) scratch memory, returning `(shard_counts, bucket_counts)`.
+pub(crate) fn scatter_records_stream(
+    records: impl IntoIterator<Item = Result<Record>>,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    plan: &ShardPlan,
+    hard_limits: HardLimits,
+    check: &(dyn Fn() -> Result<()> + Sync),
+    mut emit_row: impl FnMut(u32, &[u8]) -> Result<()>,
+) -> Result<(Vec<u64>, Vec<u64>)> {
+    let dim = manifest.config().dimension();
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
+    let mut row_buf = Encoder::with_capacity(dim.saturating_mul(4).saturating_add(128));
+    let (shard_counts, bucket_counts, _) = route_records_stream(
+        records,
+        manifest,
+        kernel,
+        plan,
+        hard_limits,
+        check,
+        |shard, meta, rot_vec| {
+            row_buf.clear();
+            write_compact_row(&mut row_buf, has_leaf_fields, &meta, rot_vec)?;
+            emit_row(shard as u32, row_buf.as_bytes())
+        },
+    )?;
+    Ok((shard_counts, bucket_counts))
 }
 
 /// Validates and sorts a bucket's `ShardLocations` in strict ascending Record-ID order,
@@ -2110,7 +2173,7 @@ pub(crate) fn encode_upper_tree_nodes(
 }
 
 // ============================================================================
-// Shared Stage Artifact & Spill Codecs
+// Shared Plain Shuffle & Spill Codecs
 // ============================================================================
 
 fn write_compact_row(
@@ -2172,7 +2235,7 @@ fn read_compact_row(
     })
 }
 
-/// Writes one shard's rows as a `vec` slice body (nothing for an empty shard).
+/// Writes one shard's rows as concatenable self-delimiting compact rows (nothing for empty).
 pub(crate) fn write_shard_rows(
     w: &mut Encoder,
     manifest: &IndexManifest,
@@ -2182,18 +2245,28 @@ pub(crate) fn write_shard_rows(
         return Ok(());
     }
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-    w.len_u32(shard.rows.len())?;
     for (row_idx, row) in shard.rows.iter().enumerate() {
         write_compact_row(w, has_leaf_fields, row, shard.vector(row_idx))?;
     }
     Ok(())
 }
 
+/// Decodes zero or more concatenated self-delimiting compact rows into `dst`.
+///
+/// When `max_rows` is `Some(limit)`, returns `InvalidArgument` immediately before decoding
+/// any row past `limit` (bounding memory on misrouted or runaway external streams). Checks
+/// `check()` every 256 decoded rows so large concatenated chunks remain cooperatively
+/// cancellable.
 pub(crate) fn decode_shard_slice(
     raw: &[u8],
     manifest: &IndexManifest,
     dst: &mut ShardRows,
+    max_rows: Option<u64>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
     let mut r = Decoder::unbounded(raw);
     let dim = manifest.config().dimension();
     // Three `u32` length prefixes, at least 1 Record ID byte, `u64` fingerprint, and `dim` floats.
@@ -2201,23 +2274,33 @@ pub(crate) fn decode_shard_slice(
         .checked_mul(4)
         .and_then(|b| b.checked_add(21))
         .ok_or_else(corrupt)?;
-    let rows = r.count(min_row_bytes)?;
-    if rows > 0 {
-        let (types, type_count) = manifest.tree_key_types();
-        dst.rows.reserve(rows.min(65_536));
-        dst.vectors.reserve(rows.min(65_536).saturating_mul(dim));
-        for _ in 0..rows {
-            let meta = read_compact_row(
-                &mut r,
-                manifest,
-                &types[..type_count],
-                dim,
-                &mut dst.vectors,
-            )?;
-            dst.rows.push(meta);
-        }
+    let mut est_rows = (raw.len() / min_row_bytes).min(65_536);
+    if let Some(limit) = max_rows {
+        let rem = limit.saturating_sub(dst.rows.len() as u64);
+        est_rows = est_rows.min(usize::try_from(rem).unwrap_or(usize::MAX));
     }
-    r.finish()
+    let (types, type_count) = manifest.tree_key_types();
+    dst.rows.reserve(est_rows);
+    dst.vectors.reserve(est_rows.saturating_mul(dim));
+    let mut decoded_here = 0_usize;
+    while r.remaining() > 0 {
+        if decoded_here.is_multiple_of(256) {
+            check()?;
+        }
+        if max_rows.is_some_and(|limit| dst.rows.len() as u64 >= limit) {
+            return Err(Error::invalid_argument());
+        }
+        let meta = read_compact_row(
+            &mut r,
+            manifest,
+            &types[..type_count],
+            dim,
+            &mut dst.vectors,
+        )?;
+        dst.rows.push(meta);
+        decoded_here += 1;
+    }
+    Ok(())
 }
 
 /// Writes one heavy shard's `ShardUpper` entries: `(PartitionKey, TrainedCentroid)` pairs
@@ -2286,9 +2369,9 @@ pub(crate) fn shard_locations_by_bucket(
     Ok(by_bucket)
 }
 
-/// Writes one bucket's shard locations (`id`, `tree_id`, `partition_key`, `record_fp`).
+/// Writes one bucket's shard locations as concatenable self-delimiting
+/// `(id, tree_id, partition_key, record_fp)` rows.
 pub(crate) fn write_shard_locations(w: &mut Encoder, batch: &BucketLocations) -> Result<()> {
-    w.len_u32(batch.len())?;
     for (id, tree_id, pk, record_fp) in batch {
         w.sized_u32_bytes(id)?;
         w.u64(tree_id.get());
@@ -2298,19 +2381,75 @@ pub(crate) fn write_shard_locations(w: &mut Encoder, batch: &BucketLocations) ->
     Ok(())
 }
 
-/// Decodes one `ShardLocations` body written by [`write_shard_locations`], appending its
-/// locations into `out`.
+/// Encodes all non-empty per-bucket location slices into one contiguous [`Bytes`] buffer
+/// and returns zero-copy `(bucket, raw_locations)` slices sorted ascending by bucket.
+pub(crate) fn encode_shard_locations_by_bucket(
+    by_bucket: &[BucketLocations],
+) -> Result<Vec<(u32, Bytes)>> {
+    let mut total_bytes = 0_usize;
+    let mut non_empty = 0_usize;
+    for locs in by_bucket {
+        if !locs.is_empty() {
+            non_empty += 1;
+            for (id, ..) in locs {
+                total_bytes = total_bytes
+                    .checked_add(id.len())
+                    .and_then(|n| n.checked_add(28))
+                    .ok_or_else(corrupt)?;
+            }
+        }
+    }
+    if non_empty == 0 {
+        return Ok(Vec::new());
+    }
+    let mut w = Encoder::with_capacity(total_bytes);
+    let mut spans = Vec::with_capacity(non_empty);
+    for (bucket, locs) in by_bucket.iter().enumerate() {
+        if !locs.is_empty() {
+            let start = w.len();
+            write_shard_locations(&mut w, locs)?;
+            spans.push((bucket as u32, start, w.len()));
+        }
+    }
+    let buf = Bytes::from(w.into_bytes());
+    Ok(spans
+        .into_iter()
+        .map(|(bucket, start, end)| (bucket, buf.slice(start..end)))
+        .collect())
+}
+
+/// Decodes zero or more concatenated self-delimiting location rows written by
+/// [`write_shard_locations`], appending into `out`.
+///
+/// When `max_locs` is `Some(limit)`, returns `InvalidArgument` immediately before decoding
+/// any location past `limit`. Checks `check()` every 256 decoded rows.
 pub(crate) fn decode_shard_locations(
     raw: &[u8],
     manifest: &IndexManifest,
     out: &mut BucketLocations,
+    max_locs: Option<u64>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
     let mut r = Decoder::unbounded(raw);
     // Per location entry: id length (4) + at least 1 id byte + tree_id (8) + partition key (8)
     // + record fingerprint (8).
-    let n = r.count(29)?;
-    out.reserve(n);
-    for _ in 0..n {
+    let mut est = (raw.len() / 29).min(65_536);
+    if let Some(limit) = max_locs {
+        let rem = limit.saturating_sub(out.len() as u64);
+        est = est.min(usize::try_from(rem).unwrap_or(usize::MAX));
+    }
+    out.reserve(est);
+    let mut decoded_here = 0_usize;
+    while r.remaining() > 0 {
+        if decoded_here.is_multiple_of(256) {
+            check()?;
+        }
+        if max_locs.is_some_and(|limit| out.len() as u64 >= limit) {
+            return Err(Error::invalid_argument());
+        }
         let id = r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?;
         let tree_id = r.tree_id()?;
         if !manifest.allows_tree_id(tree_id) {
@@ -2318,8 +2457,9 @@ pub(crate) fn decode_shard_locations(
         }
         let pk = r.partition_key()?;
         out.push((id, tree_id, pk, r.u64()?));
+        decoded_here += 1;
     }
-    r.finish()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2500,7 +2640,7 @@ mod tests {
         let mut slice = Encoder::raw();
         write_shard_rows(&mut slice, &manifest, &seq.rows).unwrap();
         let mut decoded = ShardRows::new(8);
-        decode_shard_slice(slice.as_bytes(), &manifest, &mut decoded).unwrap();
+        decode_shard_slice(slice.as_bytes(), &manifest, &mut decoded, None, &|| Ok(())).unwrap();
         assert_eq!(decoded.rows.len(), n);
         // Truncated, mistyped, mistagged, and trailing-byte leaf fields.
         for bad_fields in [
@@ -2514,9 +2654,15 @@ mod tests {
             let mut w = Encoder::raw();
             write_shard_rows(&mut w, &manifest, &bad).unwrap();
             assert_eq!(
-                decode_shard_slice(w.as_bytes(), &manifest, &mut ShardRows::new(8))
-                    .unwrap_err()
-                    .kind(),
+                decode_shard_slice(
+                    w.as_bytes(),
+                    &manifest,
+                    &mut ShardRows::new(8),
+                    None,
+                    &|| Ok(()),
+                )
+                .unwrap_err()
+                .kind(),
                 ErrorKind::Corruption
             );
         }
@@ -2587,7 +2733,7 @@ mod tests {
         let mut lw = Encoder::raw();
         write_shard_locations(&mut lw, &batch).unwrap();
         let mut decoded = BucketLocations::default();
-        decode_shard_locations(lw.as_bytes(), &m2, &mut decoded).unwrap();
+        decode_shard_locations(lw.as_bytes(), &m2, &mut decoded, None, &|| Ok(())).unwrap();
         assert_eq!(decoded, batch);
     }
 
@@ -2780,5 +2926,111 @@ mod tests {
         };
         assert_eq!((ke64, kb64), (FLAT_LLOYD_K_NBR, FLAT_LLOYD_K_NBR));
         assert_eq!(fb64, fe64);
+    }
+
+    #[test]
+    fn plain_row_and_location_codecs_concatenate_arbitrarily_and_reject_truncation() {
+        let cfg = IndexConfig::new(2, Metric::L2).unwrap();
+        let manifest = test_manifest(cfg, 9);
+        let tk = TreeKey::encode(&[], &[]).unwrap();
+        let mut r1 = ShardRows::new(2);
+        r1.push_packed(row_meta(&tk, 1), &[1.0, 2.0]);
+        let mut r2 = ShardRows::new(2);
+        r2.push_packed(row_meta(&tk, 2), &[3.0, 4.0]);
+        r2.push_packed(row_meta(&tk, 3), &[5.0, 6.0]);
+
+        let mut w1 = Encoder::raw();
+        write_shard_rows(&mut w1, &manifest, &r1).unwrap();
+        let mut w2 = Encoder::raw();
+        write_shard_rows(&mut w2, &manifest, &r2).unwrap();
+        let mut concat = w1.into_bytes();
+        concat.extend_from_slice(w2.as_bytes());
+
+        let mut decoded = ShardRows::new(2);
+        decode_shard_slice(&[], &manifest, &mut decoded, None, &|| Ok(())).unwrap();
+        decode_shard_slice(&concat, &manifest, &mut decoded, Some(3), &|| Ok(())).unwrap();
+        assert_eq!(decoded.rows.len(), 3);
+        assert_eq!(decoded.vectors, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        // Exceeding `max_rows` fails fast with `InvalidArgument` without decoding past limit.
+        let mut bounded = ShardRows::new(2);
+        assert_eq!(
+            decode_shard_slice(&concat, &manifest, &mut bounded, Some(2), &|| Ok(()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(bounded.rows.len(), 2);
+        assert_eq!(
+            decode_shard_slice(
+                &concat[..concat.len() - 1],
+                &manifest,
+                &mut ShardRows::new(2),
+                None,
+                &|| Ok(()),
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
+
+        let b0 = vec![(
+            Bytes::from_static(b"a"),
+            TreeId::INITIAL,
+            PartitionKey::new(2).unwrap(),
+            11,
+        )];
+        let b2 = vec![
+            (
+                Bytes::from_static(b"b"),
+                TreeId::INITIAL,
+                PartitionKey::new(3).unwrap(),
+                22,
+            ),
+            (
+                Bytes::from_static(b"c"),
+                TreeId::INITIAL,
+                PartitionKey::new(4).unwrap(),
+                33,
+            ),
+        ];
+        let encoded =
+            encode_shard_locations_by_bucket(&[b0.clone(), Vec::new(), b2.clone()]).unwrap();
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(encoded[0].0, 0);
+        assert_eq!(encoded[1].0, 2);
+
+        let mut concat_locs = encoded[0].1.to_vec();
+        concat_locs.extend_from_slice(&encoded[1].1);
+        let mut decoded_locs = BucketLocations::default();
+        decode_shard_locations(&[], &manifest, &mut decoded_locs, None, &|| Ok(())).unwrap();
+        decode_shard_locations(&concat_locs, &manifest, &mut decoded_locs, Some(3), &|| {
+            Ok(())
+        })
+        .unwrap();
+        let mut expected_locs = b0;
+        expected_locs.extend(b2);
+        assert_eq!(decoded_locs, expected_locs);
+        let mut bounded_locs = BucketLocations::default();
+        assert_eq!(
+            decode_shard_locations(&concat_locs, &manifest, &mut bounded_locs, Some(2), &|| Ok(
+                ()
+            ),)
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(bounded_locs.len(), 2);
+        assert_eq!(
+            decode_shard_locations(
+                &concat_locs[..concat_locs.len() - 1],
+                &manifest,
+                &mut BucketLocations::default(),
+                None,
+                &|| Ok(()),
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
     }
 }

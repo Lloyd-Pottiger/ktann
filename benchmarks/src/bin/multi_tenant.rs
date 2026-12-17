@@ -287,9 +287,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (lo, hi) = bounds.split_once(':').ok_or("INTERNAL must be MIN:MAX")?;
             config = config.with_internal_partition_entries(lo.parse()?, hi.parse()?)?;
         }
-        let job = runtime
-            .start_bulk_build(INDEX_NAME, config, data.base.len() as u64, [0; 32])
-            .await?;
+        let job = runtime.start_bulk_build(INDEX_NAME, config).await?;
         let ids = Arc::new(data.ids.clone());
         let base = Arc::new(data.base.clone());
         let fields = Arc::new(rows.clone());

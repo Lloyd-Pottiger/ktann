@@ -41,7 +41,7 @@ use crate::api::{
 use crate::observe::labels::{Operation, OperationOutcome};
 use crate::observe::{metrics, trace};
 use crate::search::cache::PartitionCache;
-use crate::storage::backend::{Backend, CommitCancellation, CommitStart};
+use crate::storage::backend::{Backend, CommitCancellation, CommitStart, HardLimits};
 
 use self::fixup::FixupMaintenance;
 
@@ -76,23 +76,20 @@ pub struct Runtime<B: Backend> {
 }
 
 impl<B: Backend> Runtime<B> {
-    /// Reserves a new, hidden Logical Index bound to `expected_items` and an
-    /// idempotent caller-supplied `request_id`.
+    /// Reserves a new, hidden `Building` Logical Index idempotently for `(name, config)`.
     ///
-    /// Repeating an identical `(name, config, expected_items, request_id)` request
-    /// recovers the existing `Building` reservation. This API does not launch
-    /// workers or perform source I/O.
+    /// Repeating an identical `(name, config)` call recovers the existing `Building`
+    /// reservation. A different configuration or an already-`Active` index returns
+    /// [`ErrorKind::IndexAlreadyExists`]. This API launches no workers and performs no
+    /// source I/O.
     pub async fn start_bulk_build(
         &self,
         name: &str,
         config: IndexConfig,
-        expected_items: u64,
-        request_id: [u8; 32],
     ) -> Result<crate::api::BulkBuildJob<B>> {
         let control = self.operation.clone();
         let name = IndexName::new(name)?;
         config.validate()?;
-        let request = crate::storage::values::BuildRequest::new(request_id, expected_items);
         let request_name = name.clone();
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let created = self
@@ -105,7 +102,7 @@ impl<B: Backend> Runtime<B> {
                         &mut context,
                         request_name,
                         config,
-                        Some(request),
+                        crate::storage::values::IndexLifecycle::Building,
                         retry,
                     )
                     .await
@@ -116,7 +113,6 @@ impl<B: Backend> Runtime<B> {
             Arc::clone(&self.handle),
             name,
             created.manifest,
-            request,
         ))
     }
 
@@ -125,7 +121,7 @@ impl<B: Backend> Runtime<B> {
         let options = self.operation.clone();
         let name = IndexName::new(name)?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
-        let (manifest, request) = self
+        let manifest = self
             .handle
             .inner
             .run_borrowed_read_inline(
@@ -139,7 +135,6 @@ impl<B: Backend> Runtime<B> {
             Arc::clone(&self.handle),
             name,
             manifest,
-            request,
         ))
     }
 
@@ -170,10 +165,12 @@ impl<B: Backend> Runtime<B> {
                 config.background_hint_sweep(),
             )
         });
+        let hard_limits = backend.hard_limits();
         let runtime = Self {
             handle: Arc::new(RuntimeHandle {
                 inner: Arc::new(RuntimeInner {
                     executor,
+                    hard_limits,
                     partition_cache,
                     foreground: Semaphore::new(foreground_limit),
                     foreground_waiting: Semaphore::new(foreground_limit),
@@ -734,6 +731,10 @@ const fn phase_from_bits(bits: usize) -> Phase {
 pub(crate) struct RuntimeInner<B: Backend> {
     executor: Handle,
     config: RuntimeConfig,
+    /// Stable storage-engine key/value ceilings cached at construction so pure
+    /// descriptors such as [`BuildSpec`](crate::bulk::BuildSpec) stay synchronous
+    /// and available even after [`Runtime::shutdown`].
+    hard_limits: HardLimits,
     partition_cache: Arc<PartitionCache>,
     foreground: Semaphore,
     foreground_waiting: Semaphore,
@@ -753,6 +754,11 @@ pub(crate) struct RuntimeInner<B: Backend> {
 }
 
 impl<B: Backend> RuntimeInner<B> {
+    /// Returns the backend's stable hard key/value size ceilings.
+    pub(crate) const fn hard_limits(&self) -> HardLimits {
+        self.hard_limits
+    }
+
     /// Reserves never-reused Partition Keys for a split (`3` for a root split,
     /// `2` for a non-root split) from this Runtime's index-wide pool (ADR 0013).
     ///

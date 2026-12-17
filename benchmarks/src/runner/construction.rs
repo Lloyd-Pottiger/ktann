@@ -477,7 +477,7 @@ async fn prepare_bulk_index<B: Backend>(
     let capture_seconds = started.elapsed().as_secs_f64();
     let bulk_options = experiment.bulk_options(spec.refinement_rounds.map(|rounds| rounds as u8));
     let job = runtime
-        .start_bulk_build("benchmark", config, records.len() as u64, [0; 32])
+        .start_bulk_build("benchmark", config)
         .await
         .map_err(|e| error_at("reserve bulk index", e))?;
     let workspace = root.path().join("workspace");
