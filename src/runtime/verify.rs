@@ -1410,8 +1410,9 @@ impl Ledgers<'_> {
             (LogicalKey::MaintenanceHint { .. }, PersistentValue::MaintenanceHint) => {}
             // The Manifest was validated before the scan; namespace keys cannot
             // sort inside the index-owned range, and a successful typed decode
-            // always yields the key's value family. `BuildState` is deleted
-            // atomically on activation, so any leftover key is reported below.
+            // always yields the key's value family. `BuildState` (`0x06`) and
+            // `UnitAttempt` (`0x09`) are deleted atomically on activation, so
+            // any leftover key is reported below.
             (LogicalKey::Manifest(_), _)
             | (LogicalKey::KeyAllocator(_), PersistentValue::KeyAllocator(_))
             | (LogicalKey::IndexIdAllocator, _)

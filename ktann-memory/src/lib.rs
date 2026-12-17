@@ -146,6 +146,7 @@ impl Backend for MemoryBackend {
                 lease,
             },
             protected: BTreeSet::new(),
+            protected_ranges: Vec::new(),
             writes: BTreeMap::new(),
             adds: BTreeMap::new(),
             size: TransactionSize::default(),
@@ -299,6 +300,7 @@ pub struct MemoryWriteTxn<'a> {
     revision: u64,
     view: MemoryReadTxn,
     protected: BTreeSet<Bytes>,
+    protected_ranges: Vec<KeyRange>,
     /// Pending puts (`Some`) and deletes (`None`); an add to one of these keys
     /// folds into the pending put.
     writes: BTreeMap<Bytes, Option<Bytes>>,
@@ -409,7 +411,13 @@ impl MemoryWriteTxn<'_> {
     fn protect_keys(&mut self, keys: &[Bytes]) -> Result<()> {
         #[cfg(feature = "test-support")]
         {
-            let remaining = self.backend.control.config.max_read_set - self.protected.len();
+            let used = self.protected.len() + self.protected_ranges.len();
+            let remaining = self
+                .backend
+                .control
+                .config
+                .max_read_set
+                .saturating_sub(used);
             if keys.len() > remaining
                 && keys
                     .iter()
@@ -452,6 +460,26 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             self.view.validate_key(key)?;
         }
         self.protect_keys(keys)
+    }
+
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        {
+            self.backend.control.count(|c| c.protect += 1);
+            self.backend.check_write_fault(WriteFaultPoint::Protect)?;
+        }
+        if range.start() >= range.end() {
+            return Ok(());
+        }
+        self.view.validate_key(range.start())?;
+        self.view.validate_key(range.end())?;
+        let merged = coalesce_range(&self.protected_ranges, range);
+        #[cfg(feature = "test-support")]
+        if self.protected.len() + merged.len() > self.backend.control.config.max_read_set {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
+        self.protected_ranges = merged;
+        Ok(())
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
@@ -526,7 +554,10 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             }
             _ => {}
         }
-        let conflict = state.conflicts.has_conflict(self.revision, &self.protected);
+        let conflict =
+            state
+                .conflicts
+                .has_conflict(self.revision, &self.protected, &self.protected_ranges);
         if conflict {
             #[cfg(feature = "test-support")]
             self.record(&mut state, CommitOutcome::Aborted);

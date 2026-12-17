@@ -42,7 +42,7 @@ pub use authority::{
     TreeManifest, TreeReverse, child_entry_digest,
 };
 #[doc(inline)]
-pub use build::{BuildRequest, BuildState};
+pub use build::{BuildRequest, BuildState, UnitAttempt};
 pub(crate) use data::TypedScalarRef;
 #[cfg(test)]
 pub(crate) use data::canonical_f64;
@@ -95,6 +95,7 @@ const TAG_CHILD_DELTA: u8 = 0x15;
 const TAG_LEAF_COUNTER: u8 = 0x16;
 const TAG_KEY_ALLOCATOR: u8 = 0x17;
 const TAG_TREE_REVERSE: u8 = 0x18;
+const TAG_UNIT_ATTEMPT: u8 = 0x19;
 
 /// The persistent value family expected at a logical key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,6 +135,8 @@ pub enum ValueKind {
     LeafCenter,
     /// An empty persistent Structure Maintenance hint marker.
     MaintenanceHint,
+    /// The monotonic current attempt counter of one Bulk Build Unit.
+    UnitAttempt,
 }
 
 impl ValueKind {
@@ -157,6 +160,7 @@ impl ValueKind {
             Self::LeafCenter => Some(TAG_LEAF_CENTER),
             // Maintenance hints encode as a 0-byte empty payload with no tag byte.
             Self::MaintenanceHint => None,
+            Self::UnitAttempt => Some(TAG_UNIT_ATTEMPT),
         }
     }
 }
@@ -199,6 +203,8 @@ pub enum PersistentValue {
     LeafCenter(LeafCenterValue),
     /// An empty persistent Structure Maintenance hint marker (0-byte wire value).
     MaintenanceHint,
+    /// The monotonic current attempt counter of one Bulk Build Unit.
+    UnitAttempt(UnitAttempt),
 }
 
 impl PersistentValue {
@@ -223,6 +229,7 @@ impl PersistentValue {
             Self::LeafEntry(_) => ValueKind::LeafEntry,
             Self::LeafCenter(_) => ValueKind::LeafCenter,
             Self::MaintenanceHint => ValueKind::MaintenanceHint,
+            Self::UnitAttempt(_) => ValueKind::UnitAttempt,
         }
     }
 }
@@ -252,6 +259,7 @@ expect_variant!(expect_stored_header, PartitionHeader, StoredHeader);
 expect_variant!(expect_leaf_counter, LeafCounter, LeafCounter);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
 expect_variant!(expect_leaf_center, LeafCenter, LeafCenterValue);
+expect_variant!(expect_unit_attempt, UnitAttempt, UnitAttempt);
 
 /// A canonical value codec, optionally bound to one supported Index Manifest.
 #[derive(Clone, Copy, Debug)]
@@ -341,6 +349,9 @@ impl<'a> ValueCodec<'a> {
             }
             PersistentValue::MaintenanceHint => {
                 unreachable!("MaintenanceHint returns early before constructing Encoder");
+            }
+            PersistentValue::UnitAttempt(value) => {
+                build::encode_unit_attempt(&mut encoder, *value);
             }
         }
         encoder.finish()
@@ -486,6 +497,9 @@ impl<'a> ValueCodec<'a> {
             )?),
             ValueKind::MaintenanceHint => {
                 unreachable!("MaintenanceHint returns early before constructing Decoder");
+            }
+            ValueKind::UnitAttempt => {
+                PersistentValue::UnitAttempt(build::decode_unit_attempt(&mut decoder)?)
             }
         };
         decoder.finish()?;
@@ -696,6 +710,7 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::ChildEntry { .. } => ValueKind::ChildEntry,
         LogicalKey::ChildDelta { .. } => ValueKind::ChildDelta,
         LogicalKey::MaintenanceHint { .. } => ValueKind::MaintenanceHint,
+        LogicalKey::UnitAttempt { .. } => ValueKind::UnitAttempt,
     }
 }
 

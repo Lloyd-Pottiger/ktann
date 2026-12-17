@@ -2398,6 +2398,10 @@ impl ktann::storage::backend::WriteTxn for StaleCleanupHookWriteTxn<'_> {
         self.inner.protect(keys)
     }
 
+    fn protect_range(&mut self, range: &KeyRange) -> ktann::api::Result<()> {
+        self.inner.protect_range(range)
+    }
+
     async fn batch_mutate(
         &mut self,
         mutations: Vec<ktann::storage::backend::Mutation>,

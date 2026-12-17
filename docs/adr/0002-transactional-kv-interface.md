@@ -3,7 +3,8 @@
 KTANN supports FoundationDB, RocksDB, and Memory through adapters that provide
 consistent snapshots, atomic multi-key transactions, ordered range scans,
 transactional range clears, conflicts established only by explicitly protected
-keys, commutative little-endian adds, transaction limits, and explicit
+keys and protected key ranges, commutative little-endian adds, transaction
+limits, and explicit
 commit-outcome classification (see
 [ADR 0024](0024-production-memory-adapter.md) and
 [ADR 0032](0032-protect-structure-add-aggregates.md)). This is a Rust behavioral
@@ -31,8 +32,9 @@ RocksDB uses plain `rocksdb::DB` with explicit immutable snapshots, WAL enabled,
 and WAL-synced commits (sorted-run-only Bulk Build commits are synced later by
 `Backend::sync_commits`) rather than `OptimisticTransactionDB` or private worker
 threads: write transactions stage changes in an in-memory read-your-writes
-overlay, validate protected keys (including cleared ranges) against the
-adapter's bounded in-process conflict history, and publish validated batches
+overlay, validate protected keys and protected key ranges (including cleared
+ranges) against the adapter's bounded in-process conflict history, and publish
+validated batches
 through an async leader-follower group commit via
 `DB::write_opt(WriteBatch, write_options)`. Because that single leader is the
 only writer of its namespace, it folds commutative adds into plain puts instead

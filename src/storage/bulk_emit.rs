@@ -49,7 +49,7 @@ fn check_raw_kv(limits: HardLimits, key: Vec<u8>, val: Bytes) -> Result<(Bytes, 
 }
 
 /// Baseline affected-data byte allowance reserved for a fenced Bulk Build transaction's
-/// conflict-protected `(Manifest, BuildState)` reads and metadata overhead.
+/// conflict-protected `(Manifest, BuildState, UnitAttempt)` reads and metadata overhead.
 const fn base_txn_affected_bytes(budget: AdmissionBudget) -> usize {
     5_usize
         .saturating_mul(32_usize.saturating_add(budget.mutation_key_overhead_bytes))

@@ -12,16 +12,19 @@ scan of every serving key before activation costs as much as the load itself
   process crash leaves a directory for the caller to delete. Caller-owned
   workspace roots are never removed. External drivers own the storage of their
   Stage Artifacts and source splits.
-- **Publication trusts committed serving writes and verifies receipts.** Like
-  online mutations, Bulk Build trusts the transactional durability of the KVs
-  its fenced epoch committed. Unit-local emitters verify root binding before
-  flushing final tails and self-contained units verify tree edge closure when
-  building their receipt tally, while publication checks the complete set of
-  O(1)-size Unit Receipts in O(units) memory — covering bounds, identifier
-  disjointness, heavy-tree pairing, counts, and cross-unit conservation
-  digests — then atomically initializes the index-wide `KeyAllocator`, deletes
-  `BuildState`, and flips the Index Manifest to `Active` without re-reading
-  serving data. Offline
+- **Publication trusts committed serving writes and verifies receipts against
+  per-unit attempts.** Like online mutations, Bulk Build trusts the
+  transactional durability of the KVs its fenced units committed. Unit-local
+  emitters verify root binding before flushing final tails and self-contained
+  units verify tree edge closure when building their receipt tally, while
+  publication checks the complete set of O(1)-size Unit Receipts in O(units)
+  memory — covering bounds, identifier disjointness, heavy-tree pairing, counts,
+  and cross-unit conservation digests — then in one atomic transaction
+  range-protects and scans the compact `0x09` `UnitAttempt` family to prove
+  exact `0..units` attempt agreement (preventing activation across a concurrent
+  retry or slice clear), initializes the index-wide `KeyAllocator`, deletes
+  `BuildState`, range-clears `UnitAttempt`, and flips the Index Manifest to
+  `Active` without re-reading serving data. Offline
   [`Index::verify`](0019-fail-closed-and-verify-offline.md) audits persistent
   invariants on demand.
 

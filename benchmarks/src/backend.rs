@@ -293,6 +293,10 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
         self.inner.protect(keys)
     }
 
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+        self.inner.protect_range(range)
+    }
+
     fn get_for_update(&mut self, key: Bytes) -> impl Future<Output = Result<Option<Bytes>>> + Send {
         let key_bytes = key.len();
         add(&self.counters.point_read_keys, 1);

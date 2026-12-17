@@ -371,6 +371,9 @@ pub struct RocksDbWriteTxn<'backend> {
     conflicts: &'backend ConflictTracker<CommitPayload>,
     /// Physical keys whose later concurrent writes or clears abort this commit.
     protected: BTreeSet<Bytes>,
+    /// Coalesced, sorted, disjoint physical ranges whose overlapping concurrent
+    /// writes or clears abort this commit.
+    protected_ranges: Vec<KeyRange>,
     /// Staged point mutations keyed by physical key.
     writes: BTreeMap<Bytes, StagedWrite>,
     /// Coalesced, sorted, disjoint physical cleared ranges.
@@ -446,6 +449,7 @@ impl Backend for RocksDbBackend {
             writer,
             conflicts: &self.conflicts,
             protected: BTreeSet::new(),
+            protected_ranges: Vec::new(),
             writes: BTreeMap::new(),
             clears: Vec::new(),
             runs: Vec::new(),
@@ -854,6 +858,16 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         Ok(())
     }
 
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+        if range.start() >= range.end() {
+            return Ok(());
+        }
+        let physical = self.view.prefix.encode_range(range)?;
+        let phys_range = KeyRange::new(physical.start.to_vec(), physical.end.to_vec());
+        self.protected_ranges = coalesce_range(&self.protected_ranges, &phys_range);
+        Ok(())
+    }
+
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
         if !mutations.is_empty() {
             self.stage_batch(mutations)?;
@@ -939,6 +953,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .commit(
                 self.writer,
                 self.protected,
+                self.protected_ranges,
                 written,
                 ranges,
                 self.size.bytes(),

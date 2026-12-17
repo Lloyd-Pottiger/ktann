@@ -13,18 +13,20 @@
 //! [`WriteTxn`] that additionally sees its own uncommitted writes
 //! (read-your-writes) and commits them atomically.
 //!
-//! Conflicts come only from a write transaction's *protected keys*: a commit
-//! fails with `ErrorKind::RetryableAbort` exactly when another transaction
-//! committed a write (put, delete, or add) to one of its protected keys after
-//! this transaction's snapshot. [`WriteTxn::protect`] marks keys without
-//! reading them; [`WriteTxn::get_for_update`] and
-//! [`WriteTxn::batch_get_for_update`] read and protect. Writes themselves never
-//! establish conflicts: two transactions that write the same key without
-//! protecting it both commit, the later commit's put or delete winning and adds
-//! accumulating. [`Mutation::Add`] is therefore the commutative update for
-//! counters shared by concurrent writers. The contract makes no promise about
-//! range conflict semantics, except that [`WriteTxn::put_sorted_run`] may
-//! widen a run's write evidence to its covering key range.
+//! Conflicts come only from a write transaction's *protected keys* and
+//! *protected ranges*: a commit fails with `ErrorKind::RetryableAbort`
+//! exactly when another transaction committed a write (put, delete, add,
+//! sorted run, or range clear) to a protected key or overlapping a protected
+//! range after this transaction's snapshot. [`WriteTxn::protect`] marks point
+//! keys without reading them, [`WriteTxn::protect_range`] marks a half-open
+//! `[start, end)` range without reading it, and [`WriteTxn::get_for_update`] /
+//! [`WriteTxn::batch_get_for_update`] read and protect point keys. Writes
+//! themselves never establish conflicts: two transactions that write the same
+//! key without protecting it both commit, the later commit's put or delete
+//! winning and adds accumulating. [`Mutation::Add`] is therefore the
+//! commutative update for counters shared by concurrent writers. Unprotected
+//! scans establish no conflicts; [`WriteTxn::put_sorted_run`] may widen a
+//! run's write evidence to its covering key range.
 //!
 //! A [`WriteTxn`]'s `commit` reports one of three distinguishable outcomes:
 //! definite success (`Ok`), definite failure (`ErrorKind::RetryableAbort`),
@@ -61,7 +63,7 @@ use crate::storage::keys::{self, KeyRange};
 mod conflict_history;
 
 pub use conflict_history::{
-    ConflictHistory, coalesce_range, ranges_cover_any, sorted_ranges_contain,
+    ConflictHistory, coalesce_range, ranges_cover_any, ranges_overlap_any, sorted_ranges_contain,
 };
 
 /// The maximum length of a [`BackendNamespace`] in bytes.
@@ -750,6 +752,17 @@ pub trait WriteTxn: ReadOps {
     /// its writes depend on. Protecting a key this transaction already read
     /// is equivalent to having read it with [`get_for_update`](Self::get_for_update).
     fn protect(&mut self, keys: &[Bytes]) -> Result<()>;
+
+    /// Protects every key in the half-open `[start, end)` range: this
+    /// transaction's commit reports `ErrorKind::RetryableAbort` if another
+    /// transaction committed a write (put, delete, add, sorted run, or range
+    /// clear) overlapping `[start, end)` after this transaction's snapshot.
+    ///
+    /// An empty or inverted range (`start >= end`) is a no-op. Protection
+    /// performs no I/O and validates non-empty range endpoints against
+    /// [`HardLimits::max_key_bytes`]. This method deliberately has no default
+    /// so wrapping backends must forward range protection explicitly.
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()>;
 
     /// Reads the value at `key` and [protects](Self::protect) it.
     fn get_for_update(&mut self, key: Bytes) -> impl Future<Output = Result<Option<Bytes>>> + Send {

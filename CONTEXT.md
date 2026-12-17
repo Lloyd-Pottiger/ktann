@@ -157,7 +157,7 @@ The process-local count of pending plus running actionable Fixups used to observ
 _Avoid_: Partition count, convergence state
 
 **Build State**:
-The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with the monotonic claimed epoch and bound Shard Map.
+The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with the monotonic claimed epoch, Shard Map generation, and bound Shard Map.
 _Avoid_: Active manifest, durable work queue
 
 **Stage Artifact**:
@@ -169,11 +169,11 @@ The deterministic shard remapping and two-wave Build Unit schedule of one Bulk B
 _Avoid_: Schedule, work queue
 
 **Build Unit**:
-One deterministic emission task of a Shard Map whose every attempt writes the same serving keys with the same bytes.
+One emission task of a Shard Map owning a disjoint serving key slice, fenced by a monotonic per-unit attempt counter so retries clear partial writes before emitting.
 _Avoid_: Lease, task attempt
 
 **Unit Receipt**:
-The O(1)-size plain record of what one Build Unit wrote under an epoch — Record-ID and Tree Key bounds, counts, identifier spans and high-water marks, and conservation digests — checked as a complete set before publication.
+The O(1)-size plain record of what one Build Unit attempt wrote under a Shard Map generation — Record-ID and Tree Key bounds, counts, identifier spans and high-water marks, attempt number, and conservation digests — checked as a complete set against stored unit attempt counters before publication.
 _Avoid_: Signed token, checkpoint
 
 ## Relationships

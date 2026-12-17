@@ -68,6 +68,10 @@ pub(super) const KIND_PARTITION: u8 = 0x05;
 const KIND_BUILD_STATE: u8 = 0x06;
 const KIND_KEY_ALLOCATOR: u8 = 0x07;
 const KIND_MAINTENANCE_HINT: u8 = 0x08;
+const KIND_UNIT_ATTEMPT: u8 = 0x09;
+
+/// The fixed encoded width of a Build Unit ID in bytes.
+const UNIT_ID_BYTES: usize = 4;
 
 /// Returns the logical family tag byte of an encoded index-scoped key, if present.
 pub(super) fn index_key_family(key: &[u8]) -> Option<u8> {
@@ -216,6 +220,13 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
+    /// The monotonic current attempt counter of one Bulk Build Unit (`0x09 / [unit]`).
+    UnitAttempt {
+        /// The owning Logical Index ID.
+        index: LogicalIndexId,
+        /// The dense Build Unit ID within the bound Shard Map.
+        unit: u32,
+    },
 }
 
 impl LogicalKey {
@@ -237,7 +248,8 @@ impl LogicalKey {
             | Self::LeafEntry { index, .. }
             | Self::ChildEntry { index, .. }
             | Self::ChildDelta { index, .. }
-            | Self::MaintenanceHint { index, .. } => Some(*index),
+            | Self::MaintenanceHint { index, .. }
+            | Self::UnitAttempt { index, .. } => Some(*index),
         }
     }
 
@@ -268,7 +280,8 @@ impl LogicalKey {
             | Self::Record { .. }
             | Self::Location { .. }
             | Self::Payload { .. }
-            | Self::TreeManifest { .. } => None,
+            | Self::TreeManifest { .. }
+            | Self::UnitAttempt { .. } => None,
         }
     }
 }
@@ -383,6 +396,11 @@ impl fmt::Debug for LogicalKey {
                 .field("index", index)
                 .field("tree_id", tree_id)
                 .field("partition", partition)
+                .finish(),
+            Self::UnitAttempt { index, unit } => formatter
+                .debug_struct("UnitAttempt")
+                .field("index", index)
+                .field("unit", unit)
                 .finish(),
         }
     }
@@ -577,9 +595,27 @@ pub fn key_allocator_key(index: LogicalIndexId) -> Vec<u8> {
     bytes
 }
 
+/// The exact encoded length of every `UnitAttempt` key (`14` bytes).
+pub(crate) const UNIT_ATTEMPT_KEY_LEN: usize = INDEX_PREFIX_BYTES + 1 + UNIT_ID_BYTES;
+
+/// The per-unit Bulk Build attempt key `[ index prefix ][ 0x09 ][ unit: u32 BE ]`.
+#[must_use]
+pub fn unit_attempt_key(index: LogicalIndexId, unit: u32) -> Vec<u8> {
+    let mut bytes = index_prefix_with_extra(index, UNIT_ATTEMPT_KEY_LEN - INDEX_PREFIX_BYTES);
+    bytes.push(KIND_UNIT_ATTEMPT);
+    bytes.extend_from_slice(&unit.to_be_bytes());
+    bytes
+}
+
+/// The contiguous range of every `UnitAttempt` (`0x09`) key owned by `index`.
+#[must_use]
+pub(crate) fn unit_attempts_range(index: LogicalIndexId) -> KeyRange {
+    KeyRange::for_prefix(index_family_prefix(index, KIND_UNIT_ATTEMPT))
+}
+
 /// Contiguous serving-data range (`RecordGroup`, `LeafCounter`, `TreeManifest`,
 /// `TreeReverse`, and `Partition` keys `[0x01..0x06)`) owned by `index`,
-/// excluding `Manifest` (`0x00`) and `BuildState` (`0x06`).
+/// excluding `Manifest` (`0x00`), `BuildState` (`0x06`), and `UnitAttempt` (`0x09`).
 #[must_use]
 pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix_with_extra(index, 1);
@@ -1075,6 +1111,7 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             tree_id,
             partition,
         } => Ok(maintenance_hint_key(*index, *tree_id, *partition)),
+        LogicalKey::UnitAttempt { index, unit } => Ok(unit_attempt_key(*index, *unit)),
     }
 }
 
@@ -1150,6 +1187,14 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
         }
         KIND_PARTITION => decode_partition_key(index, key, rest),
         KIND_MAINTENANCE_HINT => decode_maintenance_hint_key(index, key, rest),
+        KIND_UNIT_ATTEMPT => {
+            let tail = &key[rest..];
+            if tail.len() != UNIT_ID_BYTES {
+                return Err(corrupt());
+            }
+            let unit = u32::from_be_bytes(take_array::<4>(tail)?);
+            Ok(LogicalKey::UnitAttempt { index, unit })
+        }
         _ => Err(corrupt()),
     }
 }
@@ -1455,6 +1500,148 @@ pub(crate) fn tree_partition_range(index: LogicalIndexId, tree_id: TreeId) -> Ke
     KeyRange::for_prefix(start)
 }
 
+/// Half-open `[start_pk, end_pk)` slice inside one `(index, kind, tree_id)` family
+/// (`KIND_LEAF_COUNTER` or `KIND_PARTITION`); `end_pk == None` reaches the exact tree end.
+fn tree_pk_slice_range(
+    index: LogicalIndexId,
+    kind: u8,
+    tree_id: TreeId,
+    start_pk: u64,
+    end_pk: Option<u64>,
+) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1 + TREE_ID_BYTES + PARTITION_KEY_BYTES);
+    start.push(kind);
+    start.extend_from_slice(&tree_id.get().to_be_bytes());
+    start.extend_from_slice(&start_pk.to_be_bytes());
+    let end = match end_pk {
+        Some(end_pk) => {
+            let mut end = index_prefix_with_extra(index, 1 + TREE_ID_BYTES + PARTITION_KEY_BYTES);
+            end.push(kind);
+            end.extend_from_slice(&tree_id.get().to_be_bytes());
+            end.extend_from_slice(&end_pk.to_be_bytes());
+            end
+        }
+        None => {
+            let mut tree_prefix = index_prefix_with_extra(index, 1 + TREE_ID_BYTES);
+            tree_prefix.push(kind);
+            tree_prefix.extend_from_slice(&tree_id.get().to_be_bytes());
+            successor_in_place(tree_prefix)
+        }
+    };
+    KeyRange::new(start, end)
+}
+
+/// Half-open `[start_pk, end_pk)` `LeafCounter` (`0x02`) slice for one tree.
+pub(crate) fn leaf_counter_pk_slice_range(
+    index: LogicalIndexId,
+    tree_id: TreeId,
+    start_pk: u64,
+    end_pk: Option<u64>,
+) -> KeyRange {
+    tree_pk_slice_range(index, KIND_LEAF_COUNTER, tree_id, start_pk, end_pk)
+}
+
+/// Half-open `[start_pk, end_pk)` `Partition` (`0x05`) slice for one tree.
+pub(crate) fn partition_pk_slice_range(
+    index: LogicalIndexId,
+    tree_id: TreeId,
+    start_pk: u64,
+    end_pk: Option<u64>,
+) -> KeyRange {
+    tree_pk_slice_range(index, KIND_PARTITION, tree_id, start_pk, end_pk)
+}
+
+/// Half-open `[start_tid, end_tid)` slice over one `TreeId`-keyed family
+/// (`KIND_LEAF_COUNTER`, `KIND_TREE_REVERSE`, or `KIND_PARTITION`).
+fn tree_id_slice_range(index: LogicalIndexId, kind: u8, start_tid: u64, end_tid: u64) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1 + TREE_ID_BYTES);
+    start.push(kind);
+    start.extend_from_slice(&start_tid.to_be_bytes());
+    let mut end = index_prefix_with_extra(index, 1 + TREE_ID_BYTES);
+    end.push(kind);
+    end.extend_from_slice(&end_tid.to_be_bytes());
+    KeyRange::new(start, end)
+}
+
+/// Half-open `[start_tid, end_tid)` `LeafCounter` (`0x02`) slice across a range of `TreeId`s.
+pub(crate) fn tree_id_leaf_counter_range(
+    index: LogicalIndexId,
+    start_tid: u64,
+    end_tid: u64,
+) -> KeyRange {
+    tree_id_slice_range(index, KIND_LEAF_COUNTER, start_tid, end_tid)
+}
+
+/// Half-open `[start_tid, end_tid)` `TreeReverse` (`0x04`) slice across a range of `TreeId`s.
+pub(crate) fn tree_id_reverse_range(
+    index: LogicalIndexId,
+    start_tid: u64,
+    end_tid: u64,
+) -> KeyRange {
+    tree_id_slice_range(index, KIND_TREE_REVERSE, start_tid, end_tid)
+}
+
+/// Half-open `[start_tid, end_tid)` `Partition` (`0x05`) slice across a range of `TreeId`s.
+pub(crate) fn tree_id_partition_range(
+    index: LogicalIndexId,
+    start_tid: u64,
+    end_tid: u64,
+) -> KeyRange {
+    tree_id_slice_range(index, KIND_PARTITION, start_tid, end_tid)
+}
+
+/// Splits the `TreeManifest` (`0x03`) half-open byte interval `[lo, hi)` around
+/// strictly ascending canonical `excluded` Tree Keys, omitting any empty sub-ranges.
+///
+/// Canonical Tree Key encodings for one schema are prefix-free, so advancing past
+/// an excluded key `k` with `successor(tree_manifest_key(index, k))` excludes `k`
+/// without skipping any valid Tree Key strictly greater than `k` and never exceeds
+/// `k`'s encoded byte length.
+pub(crate) fn tree_manifest_excluded_ranges(
+    index: LogicalIndexId,
+    lo: Option<&[u8]>,
+    hi: Option<&[u8]>,
+    excluded: &[&[u8]],
+) -> Vec<KeyRange> {
+    let encode_bound = |tk: &[u8]| {
+        let mut bytes = index_prefix_with_extra(index, 1 + tk.len());
+        bytes.push(KIND_TREE_MANIFEST);
+        bytes.extend_from_slice(tk);
+        bytes
+    };
+    let mut start = match lo {
+        Some(lo) => encode_bound(lo),
+        None => index_family_prefix(index, KIND_TREE_MANIFEST),
+    };
+    let end = match hi {
+        Some(hi) => encode_bound(hi),
+        None => successor_in_place(index_family_prefix(index, KIND_TREE_MANIFEST)),
+    };
+    if start >= end {
+        return Vec::new();
+    }
+    let mut ranges = Vec::with_capacity(excluded.len().saturating_add(1));
+    for &ex in excluded {
+        let ex_key = encode_bound(ex);
+        if ex_key >= end {
+            break;
+        }
+        if start < ex_key {
+            ranges.push(KeyRange::new(start, ex_key.clone()));
+            start = successor_in_place(ex_key);
+        } else {
+            let next = successor_in_place(ex_key);
+            if next > start {
+                start = next;
+            }
+        }
+    }
+    if start < end {
+        ranges.push(KeyRange::new(start, end));
+    }
+    ranges
+}
+
 /// The contiguous range of every key owned by one partition.
 #[must_use]
 pub fn partition_range(
@@ -1587,6 +1774,7 @@ mod tests {
             MAINTENANCE_HINT_KEY_LEN
         );
         assert_eq!(tree_reverse_key(index, tree_id).len(), TREE_REVERSE_KEY_LEN);
+        assert_eq!(unit_attempt_key(index, 7).len(), UNIT_ATTEMPT_KEY_LEN);
     }
 
     #[test]
@@ -1794,5 +1982,52 @@ mod tests {
         assert!(!key_reaches_partition(&bare));
         assert!(!leaf_counter_precedes(&cnt1, &bare));
         assert!(!tree_reverse_precedes(&rev1, &bare));
+    }
+
+    #[test]
+    fn tree_manifest_excluded_ranges_preserve_excluded_keys_and_cover_all_neighbors() {
+        let index = LogicalIndexId::new(4).expect("nonzero");
+        let i64_tk = |v: i64| TreeKey::encode(&[DataType::I64], &[Value::I64(v)]).unwrap();
+        let in_ranges = |ranges: &[KeyRange], key: &[u8]| {
+            ranges.iter().any(|r| r.start() <= key && key < r.end())
+        };
+
+        // Adjacent integer Tree Keys (`1, 2, 3`, `i64::MAX`) with `2` and `i64::MAX` excluded:
+        // `successor(key(2)) == key(3)` covers `3` without touching `2`, and `successor(key(MAX))`
+        // reaches the exact `0x03` family end so no empty trailing range is emitted.
+        let k1 = i64_tk(1);
+        let k2 = i64_tk(2);
+        let k3 = i64_tk(3);
+        let k_prev_max = i64_tk(i64::MAX - 1);
+        let k_max = i64_tk(i64::MAX);
+        let ranges =
+            tree_manifest_excluded_ranges(index, None, None, &[k2.as_bytes(), k_max.as_bytes()]);
+        assert_eq!(ranges.len(), 2);
+        assert!(in_ranges(&ranges, &tree_manifest_key(index, &k1)));
+        assert!(!in_ranges(&ranges, &tree_manifest_key(index, &k2)));
+        assert!(in_ranges(&ranges, &tree_manifest_key(index, &k3)));
+        assert!(in_ranges(&ranges, &tree_manifest_key(index, &k_prev_max)));
+        assert!(!in_ranges(&ranges, &tree_manifest_key(index, &k_max)));
+
+        // String Tree Keys with embedded NULs inside `[lo, hi)`.
+        let str_tk =
+            |s: &str| TreeKey::encode(&[DataType::String], &[Value::string(s).unwrap()]).unwrap();
+        let lo = str_tk("a");
+        let heavy = str_tk("a\0");
+        let after_heavy = str_tk("a\0a");
+        let hi = str_tk("b");
+        let str_ranges = tree_manifest_excluded_ranges(
+            index,
+            Some(lo.as_bytes()),
+            Some(hi.as_bytes()),
+            &[heavy.as_bytes()],
+        );
+        assert!(in_ranges(&str_ranges, &tree_manifest_key(index, &lo)));
+        assert!(!in_ranges(&str_ranges, &tree_manifest_key(index, &heavy)));
+        assert!(in_ranges(
+            &str_ranges,
+            &tree_manifest_key(index, &after_heavy)
+        ));
+        assert!(!in_ranges(&str_ranges, &tree_manifest_key(index, &hi)));
     }
 }

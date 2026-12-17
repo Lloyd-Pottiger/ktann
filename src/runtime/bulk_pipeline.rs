@@ -18,7 +18,7 @@ use crate::api::{
 };
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
 use crate::bulk::sharded::{
-    BucketLocations, CompactMeta, ShardLocation, ShardRows, ingest_records,
+    BucketLocations, CompactMeta, ShardLocation, ShardRows, ingest_records, verify_bucket_locations,
 };
 use crate::bulk::spill::{
     BucketRecords, MAX_LOCAL_PARTITIONS, RecordShuffleBatch, ScratchDir, ShuffleStore,
@@ -34,7 +34,7 @@ use crate::storage::values::{BuildRequest, IndexManifest};
 
 use super::bulk_units::{
     ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitContext, UnitSink,
-    UnitSource, emit_records_body, run_unit_body,
+    UnitSource, emit_prepared_unit, emit_records_verified, prepare_unit_body,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
 use crate::bulk::receipt::UnitTally;
@@ -630,7 +630,7 @@ impl<B: Backend> EmitContext<B> {
         let eff_conc = shard_conc.min(shard_units).max(1);
         let intra_shard_parallelism = (self.ctx.limits.parallelism / eff_conc).max(1);
         let mut all_tallies = Vec::with_capacity(shard_units);
-        let body: Result<Vec<(u32, UnitTally)>> = async {
+        let body: Result<Vec<(u32, u64, UnitTally)>> = async {
             loop {
                 let (cursor_c, ctx_c) = (Arc::clone(&cursor), Arc::clone(&self.ctx));
                 let batch = self
@@ -653,6 +653,7 @@ impl<B: Backend> EmitContext<B> {
                 let batch = Arc::new(batch);
                 let tallies = self
                     .run_unit_batch(
+                        env,
                         batch_units,
                         eff_conc,
                         intra_shard_parallelism,
@@ -673,7 +674,7 @@ impl<B: Backend> EmitContext<B> {
             .await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, tally)| tally.into_receipt(env.fence.into(), unit))
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence.into(), unit, attempt))
             .collect())
     }
 
@@ -692,13 +693,13 @@ impl<B: Backend> EmitContext<B> {
         }
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let outputs = self
-            .run_unit_batch(ids, 1, self.ctx.limits.parallelism, &sender, None)
+            .run_unit_batch(env, ids, 1, self.ctx.limits.parallelism, &sender, None)
             .await;
         drop(sender);
         let outputs = pipeline.finish(outputs).await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, tally)| tally.into_receipt(env.fence.into(), unit))
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence.into(), unit, attempt))
             .collect())
     }
 
@@ -753,7 +754,7 @@ impl<B: Backend> EmitContext<B> {
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let eff_conc = records_conc.min(record_units).max(1);
         let mut all_tallies = Vec::with_capacity(record_units);
-        let body: Result<Vec<(u32, UnitTally)>> = async {
+        let body: Result<Vec<(u32, u64, UnitTally)>> = async {
             loop {
                 let cursor_c = Arc::clone(&cursor);
                 let batch = self
@@ -775,7 +776,7 @@ impl<B: Backend> EmitContext<B> {
                     .collect();
                 let batch = Arc::new(batch);
                 let tallies = self
-                    .run_record_batch(batch_units, eff_conc, &sender, batch)
+                    .run_record_batch(env, batch_units, eff_conc, &sender, batch)
                     .await?;
                 all_tallies.extend(tallies);
             }
@@ -786,35 +787,71 @@ impl<B: Backend> EmitContext<B> {
         let outputs = pipeline.finish(body).await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, tally)| tally.into_receipt(env.fence.into(), unit))
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence.into(), unit, attempt))
             .collect())
     }
 
     async fn run_unit_batch(
         self: &Arc<Self>,
+        env: &StageEnv<B>,
         ids: Vec<u32>,
         concurrency: usize,
         unit_parallelism: usize,
         sender: &ChunkCommitSender,
         vec_batch: Option<Arc<VecShuffleBatch>>,
-    ) -> Result<Vec<(u32, UnitTally)>> {
+    ) -> Result<Vec<(u32, u64, UnitTally)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let ids = Arc::new(ids);
         let emit = Arc::clone(self);
+        let env = env.clone();
         let sender = sender.clone();
         drive_local_stage(&self.ctx.control, ids.len() as u32, concurrency, move |i| {
             let emit = Arc::clone(&emit);
+            let env = env.clone();
             let sender = sender.clone();
             let vec_batch = vec_batch.clone();
             let unit = ids[i as usize];
             async move {
                 let emit_c = Arc::clone(&emit);
-                emit.ctx
+                let sender_check = sender.clone();
+                let vec_batch_c = vec_batch.clone();
+                let prepared = emit
+                    .ctx
+                    .spawn_cpu(move |ctrl| {
+                        let check = || {
+                            crate::runtime::check_control(ctrl)?;
+                            sender_check.ensure_open()
+                        };
+                        let spec = emit_c.map.unit(unit)?;
+                        let unit_ctx = UnitContext {
+                            manifest: &emit_c.ctx.manifest,
+                            kernel: &emit_c.ctx.kernel,
+                            map: &emit_c.map,
+                            heavy_trees: &emit_c.heavy_trees,
+                            hard_limits: emit_c.ctx.hard_limits,
+                            parallelism: unit_parallelism,
+                        };
+                        let local = LocalUnits {
+                            store: &emit_c.ctx.store,
+                            manifest: &emit_c.ctx.manifest,
+                            vec_batch: vec_batch_c.as_deref(),
+                            check: &check,
+                        };
+                        prepare_unit_body(&unit_ctx, spec.kind, &local, &check)
+                    })
+                    .await?;
+                sender.ensure_open()?;
+                let attempt = env
+                    .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
+                    .await?;
+                let unit_sender = sender.for_unit(unit, attempt);
+                let emit_c = Arc::clone(&emit);
+                let tally = emit
+                    .ctx
                     .spawn_cpu(move |ctrl| {
                         let check = || crate::runtime::check_control(ctrl);
-                        let spec = emit_c.map.unit(unit)?;
                         let unit_ctx = UnitContext {
                             manifest: &emit_c.ctx.manifest,
                             kernel: &emit_c.ctx.kernel,
@@ -829,11 +866,10 @@ impl<B: Backend> EmitContext<B> {
                             vec_batch: vec_batch.as_deref(),
                             check: &check,
                         };
-                        let tally =
-                            run_unit_body(&unit_ctx, spec.kind, &local, &local, &sender, &check)?;
-                        Ok((unit, tally))
+                        emit_prepared_unit(&unit_ctx, prepared, &local, &unit_sender, &check)
                     })
-                    .await
+                    .await?;
+                Ok((unit, attempt, tally))
             }
         })
         .await
@@ -841,16 +877,18 @@ impl<B: Backend> EmitContext<B> {
 
     async fn run_record_batch(
         self: &Arc<Self>,
+        env: &StageEnv<B>,
         items: Vec<(u32, u32)>,
         concurrency: usize,
         sender: &ChunkCommitSender,
         batch: Arc<RecordShuffleBatch>,
-    ) -> Result<Vec<(u32, UnitTally)>> {
+    ) -> Result<Vec<(u32, u64, UnitTally)>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
         let items = Arc::new(items);
         let emit = Arc::clone(self);
+        let env = env.clone();
         let sender = sender.clone();
         drive_local_stage(
             &self.ctx.control,
@@ -858,22 +896,43 @@ impl<B: Backend> EmitContext<B> {
             concurrency,
             move |i| {
                 let emit = Arc::clone(&emit);
+                let env = env.clone();
                 let sender = sender.clone();
                 let batch = Arc::clone(&batch);
                 let (bucket, unit) = items[i as usize];
                 async move {
                     let emit_c = Arc::clone(&emit);
-                    emit.ctx
+                    let batch_c = Arc::clone(&batch);
+                    let sender_check = sender.clone();
+                    let locs = emit
+                        .ctx
                         .spawn_cpu(move |ctrl| {
-                            let check = || crate::runtime::check_control(ctrl);
+                            let check = || {
+                                crate::runtime::check_control(ctrl)?;
+                                sender_check.ensure_open()
+                            };
                             let mut locs = BucketLocations::default();
-                            batch.take_locations(
+                            batch_c.take_locations(
                                 &emit_c.ctx.store,
                                 bucket,
                                 &emit_c.ctx.manifest,
                                 &mut locs,
                                 &check,
                             )?;
+                            verify_bucket_locations(bucket, &emit_c.map, &mut locs)?;
+                            Ok(locs)
+                        })
+                        .await?;
+                    sender.ensure_open()?;
+                    let attempt = env
+                        .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
+                        .await?;
+                    let unit_sender = sender.for_unit(unit, attempt);
+                    let emit_c = Arc::clone(&emit);
+                    let tally = emit
+                        .ctx
+                        .spawn_cpu(move |ctrl| {
+                            let check = || crate::runtime::check_control(ctrl);
                             let source =
                                 match batch.take_records(&emit_c.ctx.store, bucket, &check)? {
                                     BucketRecords::InMemory(recs) => SortedRecordSource::Records(
@@ -883,19 +942,17 @@ impl<B: Backend> EmitContext<B> {
                                         SortedRecordSource::Spilled(spilled)
                                     }
                                 };
-                            let tally = emit_records_body(
+                            emit_records_verified(
                                 &emit_c.ctx.manifest,
-                                &emit_c.map,
-                                bucket,
                                 emit_c.ctx.hard_limits,
                                 locs,
                                 source,
-                                &sender,
+                                &unit_sender,
                                 &check,
-                            )?;
-                            Ok((unit, tally))
+                            )
                         })
-                        .await
+                        .await?;
+                    Ok((unit, attempt, tally))
                 }
             },
         )

@@ -46,18 +46,26 @@ A build runs in three phases:
    Stage Artifacts and return Stage Artifacts. They never write the backend, do
    not depend on any epoch, and are byte-deterministic (§3.2), so their outputs
    stay reusable across epochs and drivers.
-2. **Epoch and emission** (§3.3, §3.4): `claim(shard_map)` installs a fresh
-   monotonic epoch bound to the Shard Map digest; two waves of Build Units
-   (`EmitShard` via `run_unit`, then `EmitTreeTop` via `run_unit` and
-   `EmitRecords` via `emit_records`) write serving KVs fenced by that epoch and
-   map digest and return opaque Unit Receipts.
+2. **Epoch, attempts, and emission** (§3.3, §3.4): `claim(shard_map)` installs
+   a fresh monotonic writer-fencing `epoch` bound to `(map_epoch, shard_map)`
+   (preserving `map_epoch` and completed units on same-map re-claims, or
+   bumping `map_epoch = epoch` and atomically clearing serving data and
+   `UnitAttempt` keys on a map switch); two waves of Build Units (`EmitShard`
+   via `run_unit`, then `EmitTreeTop` via `run_unit` and `EmitRecords` via
+   `emit_records`) each claim a monotonic per-unit `UnitAttempt` (`0x09`)
+   counter (clearing the unit's disjoint key slice on retries `attempt > 1`),
+   write serving KVs fenced by `(IndexManifest, BuildState, UnitAttempt(unit))`,
+   and return opaque Unit Receipts.
 3. **Publication** (§3.5): `publish(receipts)` verifies the receipt set against
-   the claimed epoch and `expected_items`, and atomically flips the index to
-   `Active`.
+   the active `map_epoch`, `shard_map`, and `expected_items`, range-protects
+   and scans `0x09` `UnitAttempt` rows to verify exact `0..units` attempt
+   agreement, deletes `BuildState` and clears `UnitAttempt`, and atomically
+   flips the index to `Active`.
 
 `BulkBuildStatus` stays `Building` while `BuildState` exists (whether `epoch = 0`
 unclaimed or `epoch >= 1` claimed); there is no sealed intermediate phase.
-Publication deletes `BuildState`, which permanently fences every late writer.
+Publication deletes `BuildState` and clears `UnitAttempt`, which permanently
+fences every late writer.
 
 ## 2. Sharded pipeline
 
@@ -239,18 +247,24 @@ Serving writes respect `BulkWorkerOptions` transaction limits, an `8 MiB`
 estimated FoundationDB affected-bytes cap, and the adapter's `AdmissionBudget`.
 Within one call, CPU encoding overlaps backend commit RTTs across
 `parallelism.clamp(1, 64)` pipelined commit lanes via
-`WriteLogicalTxn::apply_sorted_blind_puts`. Every write transaction validates
-and read-protects `(IndexManifest, BuildState)` against the grant's epoch and
-Shard Map digest. A unit always drains its commit lanes before returning,
-reporting the error of a lane that failed first (and so stopped the unit) ahead
-of the unit's own, and returns its receipt only after
-every chunk committed and `Backend::sync_commits` made the chunks durable
-(chunk commits are sorted-run-only, so RocksDB acknowledges them before its
-WAL sync). Chunk boundaries may differ between attempts; the unit's
-KV set and bytes may not (§3.2). An unknown commit outcome retries the same
-blind puts, which is idempotent. Blocking CPU/disk work runs off the async
-executor under cooperative cancellation and retains runtime admission until
-exit.
+`WriteLogicalTxn::apply_sorted_blind_puts`. Before emitting chunks, each unit
+claims a monotonic `UnitAttempt(unit)` counter (attempt `1` skips clears;
+retries `>= 2` clear the unit's disjoint serving slice, packing clear
+operations into the bump transaction and spilling any remainder into
+`UnitAttempt`-guarded follow-up transactions within the effective transaction
+budget). Every chunk commit validates and read-protects `(IndexManifest,
+BuildState, UnitAttempt(unit))` in one batched `warm_for_update` round trip
+against the grant's `(epoch, map_epoch, shard_map)` and the attempt number. A
+unit always drains its commit lanes before returning, reporting the error of a
+lane that failed first (and so stopped the unit) ahead of the unit's own, and
+returns its receipt only after every chunk committed and `Backend::sync_commits`
+made the chunks durable (chunk commits are sorted-run-only, so RocksDB
+acknowledges them before its WAL sync; `UnitAttempt` and clear transactions
+sync immediately). An unknown commit outcome on a chunk retries the same blind
+puts (idempotent under its fixed attempt), and an unknown outcome on
+`begin_unit_attempt` retries safely by bumping to the next attempt and clearing
+the unit's slice. Blocking CPU/disk work runs off the async executor under
+cooperative cancellation and retains runtime admission until exit.
 
 ## 3. Stage primitives
 
@@ -354,35 +368,80 @@ The Shard Map digest is SHA-256 of its bytes; claiming binds it (§3.4).
 
 A Wave 1 unit may run once every Wave 0 `EmitShard` unit producing one of its
 inputs has returned. Every unit returns a Unit Receipt, so completeness is one
-check over all unit IDs. A unit writes nothing outside its row of this table;
-with §3.2, any two attempts of the same unit write the same KV set with the same
-bytes.
+check over all unit IDs. A unit writes nothing outside its row of this table
+(its disjoint serving slice in §3.2); retries clear that exact slice before
+emitting under a fresh `UnitAttempt` (§3.4).
 
-### 3.4 Epochs and fencing
+### 3.4 Epochs, per-unit attempts, and fencing
 
 `claim(shard_map)` requires a Shard Map derived for this job's Logical Index
 whose planned row count equals `expected_items` (else `InvalidArgument`), then
-runs one transaction that requires a `Building`
-manifest and `BuildState` under `get_for_update` and sets `epoch + 1`, the Shard
-Map digest, and the unit count. Its commit outcome is not retried when unknown
-(a retry claims again). If `epoch > 1`, the claim then clears the serving range
-under the new epoch, because an earlier epoch may have committed units of a
-different map. The returned `WriterGrant` (epoch and Shard Map digest) is what
-an engine ships to workers.
+runs one atomic transaction that requires a `Building` manifest and
+`BuildState` under `get_for_update` and advances `epoch = existing.epoch + 1`:
+
+- **Initial claim (`existing.epoch == 0`)**: sets `epoch = 1`, `map_epoch = 1`,
+  `shard_map`, and `units` with no clear needed.
+- **Same-map re-claim (`existing.epoch > 0 && existing.shard_map == digest`)**:
+  advances `epoch` (fencing every older `WriterGrant`) while preserving
+  `map_epoch`, existing serving KVs, and `UnitAttempt` rows so already-completed
+  units remain publishable and a recovered driver only runs remaining units.
+- **Different-map re-claim (`existing.epoch > 0 && existing.shard_map != digest`)**:
+  sets `map_epoch = epoch` (strictly greater than every earlier `map_epoch`,
+  preventing `M -> M' -> M` ABA receipt reuse) and atomically range-clears both
+  `LogicalRange::serving_data` (`[0x01..0x06)`) and
+  `LogicalRange::unit_attempts` (`[0x09..0x0A)`) inside the same claim
+  transaction.
+
+`claim`'s commit outcome is not retried when unknown (a retry claims again; if
+a different-map claim had already applied, the retry sees the new map already
+cleared). The returned `WriterGrant` (`epoch`, `map_epoch`, and Shard Map
+digest) is what an engine ships to workers.
 
 `run_unit` and `emit_records` check the Shard Map against the grant, decode and
-validate their artifact inputs before writing, and run every write transaction
-under the fence of §2.3. A newer claim or publication makes every later
-transaction of the old grant fail with `BulkBuildSuperseded`, and an abort with
-`IndexNotFound`; nothing from it commits afterwards.
+validate their inputs (including `ShardTreeOwnership` + leaf/upper preparation
+for `run_unit` and global Record-ID uniqueness for `emit_records`) before
+touching `UnitAttempt`, then claim a monotonic per-unit attempt counter via
+`begin_unit_attempt`:
+
+- **Attempt `1` (`UnitAttempt(unit)` absent -> `1`)**: verifies the grant fence
+  and writes `UnitAttempt(unit) = 1` with zero clears.
+- **Retry (`UnitAttempt(unit) = k -> k + 1`)**: atomically bumps
+  `UnitAttempt(unit)` (fencing out any older concurrent attempt of the same
+  unit) and clears every serving key inside `unit`'s exact disjoint slice before
+  emitting any chunk:
+  - `MultiShardHeavy`: `clear_range` `[shard_key_base(d), +SHARD_KEY_STRIDE)` in
+    `LeafCounter` (`0x02`) and `Partition` (`0x05`).
+  - `HeavySingleShard`: `clear_range` `tree_leaf_counters` (`0x02`) and
+    `tree_partitions` (`0x05`) for `heavy_tree_id(h)` plus point `delete` of
+    `TreeManifest` (`0x03`) and `TreeReverse` (`0x04`).
+  - `Light` (zero-Tree-Key): same 4 ops on `TreeId::INITIAL` and empty `TreeKey`.
+  - `Light` (keyed): `clear_range` `[light_tree_id(d, 0), +LIGHT_TREE_ID_STRIDE)`
+    in `0x02`, `0x04`, and `0x05`, plus `0x03` `TreeManifest` `[lo(d), hi(d))`
+    split around interior `heavy_trees` via `successor(tree_manifest_key(h))`
+    (safe because canonical `TreeKey`s of one schema are prefix-free).
+  - `EmitTreeTop`: point `delete` of `TreeManifest` and `TreeReverse` plus
+    `clear_range` of `INITIAL_ROOT` (`PartitionKey(1)`) and
+    `[TREE_TOP_KEY_BASE, end)` in `0x05`.
+  - `EmitRecords`: `clear_range` of bucket `b`'s `RecordGroup` (`0x01`) slice on
+    escaped `id_bounds`.
+  Clear operations pack into the bump transaction up to the worker's effective
+  transaction budget and spill any remainder into follow-up transactions guarded
+  by `(IndexManifest, BuildState, UnitAttempt(unit) == attempt)`.
+
+Every chunk commit validates and read-protects `(IndexManifest, BuildState,
+UnitAttempt(unit))`. A newer claim, a newer attempt of the same unit, or
+publication makes every later transaction of an older writer fail with
+`BulkBuildSuperseded`, and an abort with `IndexNotFound`; nothing from it
+commits afterwards.
 
 ### 3.5 Unit Receipts and publication
 
 A **Unit Receipt** is an opaque, canonically encoded token (`to_bytes`/`from_bytes`
-plus read-only `epoch`, `shard_map`, `unit`, `records`, `leaf_entries`, `kvs`
-getters); it carries no MAC because any caller able to forge one can already
-write the backend. Every receipt carries `(epoch, shard_map, unit)` plus a
-role-tagged body so cross-role fields are unrepresentable:
+plus read-only `map_epoch`, `shard_map`, `unit`, `attempt`, `records`,
+`leaf_entries`, `kvs` getters); it carries no MAC because any caller able to
+forge one can already write the backend. Every receipt carries `(map_epoch,
+shard_map, unit, attempt)` plus a role-tagged body so cross-role fields are
+unrepresentable:
 
 | Variant | Unit role | O(1) fields carried |
 | --- | --- | --- |
@@ -407,10 +466,12 @@ rejecting an unclaimed build (`S.epoch == 0`) with `BulkBuildBusy` and an invali
 `N > 0` with `S.units < 2`) with `Corruption`. It then sorts the receipts and
 requires, before any write:
 
-1. **Binding**: every receipt has `epoch = S.epoch` and
+1. **Binding**: every receipt has `map_epoch = S.map_epoch` and
    `shard_map = S.shard_map`.
-2. **Completeness**: receipts with the same unit ID are byte-identical
-   (duplicates collapse in place), and the unit IDs are exactly `0..S.units`.
+2. **Completeness**: receipts for the same unit ID select the highest `attempt`
+   (identical duplicates collapse; two different receipts claiming the same
+   `(unit, attempt)` fail with `InvalidArgument`), every `attempt >= 1`, and the
+   resulting unit IDs are exactly `0..S.units`.
 3. **Records and membership**: sorted by `first_id`, every `Records` interval has
    `first_id <= last_id` (`first_id == last_id` iff `records == 1`, `first_id < last_id`
    iff `records > 1`) and ends strictly before the next begins, so no Record ID
@@ -440,26 +501,35 @@ requires, before any write:
 Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
 supply the right set); failures of 3–4 return `Corruption`. Neither is
 persisted, and the build stays `Building`. On success, one transaction
-update-protects the Manifest and `BuildState`, re-checks epoch and digest,
+update-protects the Manifest and `BuildState`, re-checks `map_epoch`,
+`shard_map`, and `units` (`BulkBuildSuperseded` on mismatch), calls
+`protect_range` over `0x09` `UnitAttempt`, and scans `0x09` in bounded pages to
+verify that the stored keys are strictly `0..S.units` with exact attempt
+equality against the verified receipts (`actual > expected` returns
+`BulkBuildSuperseded`; missing or `actual < expected` returns `InvalidArgument`;
+out-of-range or malformed rows return `Corruption`). It then atomically
 initializes `KeyAllocator` to the maximum allocated `TreeId` or `PartitionKey`
-across all receipts (or `1` for an empty build), flips the manifest to
-`Active`, and deletes `BuildState`. A repeated or concurrent publication returns
-the same `Active` identity. Publication never re-reads serving data;
+across all receipts (or `1` for an empty build), deletes `BuildState`,
+range-clears `0x09` `UnitAttempt`, and flips the manifest to `Active`. A
+repeated or concurrent publication returns the same `Active` identity.
+Publication never re-reads serving data;
 [`Index::verify`](runtime-operations.md#6-verification) audits persistent
 invariants offline.
 
 **No uncovered KV.** After publication the serving range holds exactly
-$\bigcup_u \text{Out}(u)$, the planned output of every unit: (a) the claim
-cleared older epochs' data, and older-epoch transactions conflict on
-`BuildState`; (b) every transaction committed in the epoch belongs to some unit
-of the bound Shard Map and, by §3.2, writes a subset of that unit's `Out(u)`;
-(c) every unit has a receipt, so some attempt committed all of `Out(u)`.
-Together with the unit-local emitter checks (`TreeBatchEmitter::finish`
-and `EmitShard` Tree Key ownership validation), equations 3–4 verify that the
-union is one consistent index. Byte
-determinism is the load-bearing invariant: a nondeterministic unit whose
-partial attempt wrote keys a later attempt did not would leave orphans the
-receipts cannot see, so determinism is tested directly (§6).
+$\bigcup_u \text{Out}(u, a_u)$, the output of each unit's verified winning
+attempt $a_u$: (a) switching Shard Maps atomically cleared older maps' serving
+data and `UnitAttempt` rows and bumped `map_epoch`, while older-grant writers
+conflict on `BuildState`; (b) every serving write in `map_epoch` belongs to one
+unit $u$'s disjoint slice (§3.2) under an explicit attempt $a$, conflict-protected
+on `UnitAttempt(u) == a`; (c) any retry $a' > a$ cleared $u$'s entire slice
+after bumping `UnitAttempt(u)` to $a'$ (fencing out any late write of $a$); and
+(d) publication range-protected `0x09` and verified every `UnitAttempt(u) == a_u`
+in the activation transaction, so no concurrent retry or partial slice clear
+could overlap activation. Together with the unit-local emitter checks
+(`TreeBatchEmitter::finish` and `EmitShard` Tree Key ownership validation),
+equations 3–4 verify that the union is one consistent index without requiring
+cross-attempt byte determinism to avoid partial-attempt orphans.
 
 ### 3.6 Fault model
 
@@ -468,14 +538,16 @@ receipts cannot see, so determinism is tested directly (§6).
 | Pure-stage worker crash or retry | Re-run the call; identical bytes, consumers keep one copy |
 | Speculative duplicate of a pure call | Identical artifacts collapse; different bytes for one key fail as `Corruption` |
 | Lost artifact | Consumer fails on its expected counts; re-run the producer |
-| Emit worker crash mid-unit | Committed chunks are a subset of `Out(u)`; re-run the unit in the same epoch |
-| Speculative duplicate of an emit unit | Same KV bytes; identical receipts collapse |
-| Lost receipt | `publish` fails completeness; re-run that unit in the same epoch |
-| Different receipts for one unit | `publish` fails (`InvalidArgument`) |
-| Old-epoch writer | Its transactions fail the fence; its receipts fail binding |
+| Emit worker crash mid-unit | Next attempt bumps `UnitAttempt(u)`, clears `u`'s disjoint slice, and re-emits cleanly |
+| Speculative duplicate of an emit unit | Higher `UnitAttempt(u)` fences the losing copy (`BulkBuildSuperseded`); if sequential, `publish` selects the highest attempt |
+| Concurrent unit retry during `publish` | `protect_range(0x09)` aborts activation; retry observes `actual > expected` and returns `BulkBuildSuperseded` while index stays `Building` |
+| Lost receipt | `publish` fails completeness (`InvalidArgument`); re-run that unit under the active grant |
+| Different receipts for one `(unit, attempt)` | `publish` fails (`InvalidArgument`) |
+| Old-grant writer | Its transactions fail the `BuildState.epoch` fence (`BulkBuildSuperseded`) |
+| Different-map re-claim | Atomically bumps `map_epoch` and wipes serving data and `UnitAttempt` keys; old receipts fail binding (`InvalidArgument`, preventing `M -> M' -> M` ABA) |
 | Shard Map not matching the grant | `run_unit` / `emit_records` fails before writing |
-| Driver crash | Re-run pure stages or reuse stored artifacts; either keep the stored grant and re-run units without receipts, or claim a new epoch and re-run all units |
-| Input/integrity unit failure (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Returned to the driver without a receipt (so `publish` cannot succeed); build stays `Building` until aborted |
+| Driver crash | Re-run pure stages or reuse stored artifacts; re-claim the same Shard Map to fence old writers while reusing completed units (`map_epoch` preserved) and run only missing units, or claim a different Shard Map to start fresh |
+| Input/integrity unit failure (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Returned to the driver without a receipt (and before bumping `UnitAttempt` for input-validation failures); build stays `Building` until aborted |
 | Worker resource or environment failure in a unit (`LimitExceeded` from that worker's transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
 | Failure in a pure stage | Returned to the driver, not persisted; the driver retries or aborts |
 
@@ -614,8 +686,14 @@ widen that spread.
   conflicting, tampered, and foreign-version artifacts rejected without failing
   the build; incomplete or stale-epoch receipts rejected before `Active`; and
   Tree Key, vector, and payload drift in `emit_records` streams failing with
-  `InvalidArgument` (`payload_drift_fails_and_leaves_no_stale_payload` also
-  shows a failed attempt leaves no stale `OpaquePayload`).
+  `payload_drift_fails_and_leaves_no_stale_payload` also shows a failed retry
+  bumps `UnitAttempt` and a clean retry wipes any stale `OpaquePayload`);
+  per-unit retry orphan cleanup across all six roles (`MultiShardHeavy`,
+  `HeavySingleShard`, keyed `Light` with an interior heavy tree, zero-Tree-Key
+  `Light`, `EmitTreeTop`, `EmitRecords`) without touching siblings; tight-budget
+  multi-transaction chunked clearing with mid-clear preemption; `publish`
+  `protect_range` write-skew abort against a concurrent unit retry; and
+  same-map re-claim reuse plus `M -> M' -> M` ABA rejection.
 - `tests/bulk_build/` (`parity.rs`, `complete.rs`, `load.rs`, `mips.rs`,
   `routing.rs`): direct activation, resident vs. 2-level spill layout parity,
   multi-level single-pass shard-local level-2 trees, writer fencing and

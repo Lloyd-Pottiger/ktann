@@ -513,9 +513,10 @@ pub enum UnitKind {
 }
 
 /// Fence for one claimed epoch.
-pub struct WriterGrant { /* epoch, shard_map digest */ }
+pub struct WriterGrant { /* epoch, map_epoch, shard_map digest */ }
 impl WriterGrant {
     pub fn epoch(&self) -> u64;
+    pub fn map_epoch(&self) -> u64;
     pub fn shard_map(&self) -> [u8; 32];
     pub fn to_bytes(&self) -> Bytes;
     pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
@@ -527,12 +528,13 @@ pub struct UnitOutput {
     pub artifacts: Vec<StageArtifact>,
 }
 
-/// Opaque canonical record of what one unit wrote; `to_bytes`/`from_bytes` are canonical.
+/// Opaque canonical record of what one unit attempt wrote; `to_bytes`/`from_bytes` are canonical.
 pub struct UnitReceipt { /* private */ }
 impl UnitReceipt {
-    pub fn epoch(&self) -> u64;
+    pub fn map_epoch(&self) -> u64;
     pub fn shard_map(&self) -> [u8; 32];
     pub fn unit(&self) -> u32;
+    pub fn attempt(&self) -> u64;
     pub fn records(&self) -> u64;
     pub fn leaf_entries(&self) -> u64;
     pub fn kvs(&self) -> u64;

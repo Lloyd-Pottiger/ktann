@@ -243,8 +243,9 @@ pub struct VerifyReport {
 #[non_exhaustive]
 pub enum VerifyShardRange {
     /// Audits namespace and index allocators, Manifest (`0x00`), Tree
-    /// Manifests (`0x03`), `TreeReverse` (`0x04`), `BuildState` (`0x06`)
-    /// absence, `MaintenanceHint`s (`0x08`), and unassigned key families.
+    /// Manifests (`0x03`), `TreeReverse` (`0x04`), `BuildState` (`0x06`) and
+    /// `UnitAttempt` (`0x09`) absence, `MaintenanceHint`s (`0x08`), and
+    /// unassigned key families.
     Metadata,
     /// Audits `RecordGroup` (`0x01`) for Record IDs in the half-open interval
     /// `[start, end)`.

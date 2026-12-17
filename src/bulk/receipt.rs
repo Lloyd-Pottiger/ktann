@@ -1,14 +1,17 @@
 //! Writer Grants, opaque Unit Receipts, and the publication-time receipt verifier.
 //!
-//! A Unit Receipt is an O(1)-size canonical record of what one Build Unit wrote under one
-//! epoch. Receipts carry no MAC: any caller able to forge one can already write the backend;
-//! the checks catch driver and builder errors. Each receipt carries a role-tagged [`UnitTally`]
-//! (`Records`, `HeavySlice`, `TreeTop`, or `CompleteTrees`) so cross-role fields are
-//! unrepresentable by construction. [`verify_receipts`] checks the complete receipt set of an
-//! epoch — binding, completeness, disjoint Record-ID intervals, `TreeId` spans, heavy
-//! `PartitionKey` spans, and schema-validated Tree Key bounds, `TreeTop <-> HeavySlice`
-//! pairing, exact counts, and 128-bit membership and per-heavy-tree closure digests — in
-//! O(units) memory before publication.
+//! A Unit Receipt is an O(1)-size canonical record of what one Build Unit attempt wrote
+//! under one Shard Map generation (`map_epoch`). Receipts carry no MAC: any caller able to
+//! forge one can already write the backend; the checks catch driver and builder errors.
+//! Each receipt carries a role-tagged [`UnitTally`] (`Records`, `HeavySlice`, `TreeTop`,
+//! or `CompleteTrees`) so cross-role fields are unrepresentable by construction.
+//! [`verify_receipts`] checks the complete receipt set of a `map_epoch` — binding,
+//! completeness (selecting the highest attempt per unit while rejecting conflicting
+//! receipts at the same `(unit, attempt)`), disjoint Record-ID intervals, `TreeId` spans,
+//! heavy `PartitionKey` spans, and schema-validated Tree Key bounds,
+//! `TreeTop <-> HeavySlice` pairing, exact counts, and 128-bit membership and
+//! per-heavy-tree closure digests — in O(units) memory before publication, returning the
+//! expected per-unit `UnitAttempt` vector verified inside the activation transaction.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -27,14 +30,22 @@ use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, fram
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct WriterGrant {
     pub(crate) epoch: u64,
+    pub(crate) map_epoch: u64,
     pub(crate) shard_map: [u8; 32],
 }
 
 impl WriterGrant {
-    /// The claimed epoch.
+    /// The claimed writer-fencing epoch.
     #[must_use]
     pub const fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The Shard Map generation (`1 <= map_epoch <= epoch`), preserved across same-map
+    /// re-claims and bumped whenever a claim switches Shard Maps.
+    #[must_use]
+    pub const fn map_epoch(&self) -> u64 {
+        self.map_epoch
     }
 
     /// Digest of the Shard Map the epoch is bound to.
@@ -48,6 +59,7 @@ impl WriterGrant {
     pub fn to_bytes(&self) -> Bytes {
         let mut w = frame_writer(KIND_GRANT);
         w.u64(self.epoch);
+        w.u64(self.map_epoch);
         w.bytes(&self.shard_map);
         finish_frame(w)
     }
@@ -64,10 +76,15 @@ impl WriterGrant {
         let mut r = Decoder::unbounded(body);
         let grant = Self {
             epoch: r.u64()?,
+            map_epoch: r.u64()?,
             shard_map: r.array()?,
         };
         r.finish()?;
-        if grant.epoch == 0 || grant.shard_map == [0; 32] {
+        if grant.epoch == 0
+            || grant.map_epoch == 0
+            || grant.map_epoch > grant.epoch
+            || grant.shard_map == [0; 32]
+        {
             return Err(corrupt());
         }
         Ok(grant)
@@ -78,6 +95,7 @@ impl fmt::Debug for WriterGrant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WriterGrant")
             .field("epoch", &self.epoch)
+            .field("map_epoch", &self.map_epoch)
             .finish_non_exhaustive()
     }
 }
@@ -328,13 +346,19 @@ impl UnitTally {
         Ok(tally)
     }
 
-    /// Seals the committed tally into a canonical O(1)-size [`UnitReceipt`].
+    /// Seals the committed tally of `(unit, attempt)` into a canonical O(1)-size [`UnitReceipt`].
     #[must_use]
-    pub(crate) const fn into_receipt(self, grant: WriterGrant, unit: u32) -> UnitReceipt {
+    pub(crate) const fn into_receipt(
+        self,
+        grant: WriterGrant,
+        unit: u32,
+        attempt: u64,
+    ) -> UnitReceipt {
         UnitReceipt {
-            epoch: grant.epoch,
+            map_epoch: grant.map_epoch,
             shard_map: grant.shard_map,
             unit,
+            attempt,
             tally: self,
         }
     }
@@ -486,20 +510,25 @@ impl UnitTally {
     }
 }
 
-/// Opaque canonical O(1)-size record of what one Build Unit wrote under one epoch.
+/// Opaque canonical O(1)-size record of what one Build Unit attempt wrote under one
+/// Shard Map generation (`map_epoch`).
 ///
-/// Every attempt of one unit under one epoch produces a byte-identical receipt.
+/// Receipts bind to `map_epoch` rather than the writer-fencing claim `epoch`, so
+/// completed units remain publishable across same-map re-claims, while `attempt` binds
+/// the receipt to the exact per-unit `UnitAttempt` counter verified at publication.
 /// External drivers ship receipts between workers and
 /// [`BulkBuildJob::publish`](crate::api::BulkBuildJob::publish) via [`Self::to_bytes`] and
 /// [`Self::from_bytes`].
 #[derive(Clone, Eq, PartialEq)]
 pub struct UnitReceipt {
-    /// Claimed epoch the unit wrote under.
-    pub(crate) epoch: u64,
-    /// Digest of the Shard Map bound to the epoch.
+    /// Shard Map generation the unit wrote under (`>= 1`).
+    pub(crate) map_epoch: u64,
+    /// Digest of the Shard Map bound to `map_epoch`.
     pub(crate) shard_map: [u8; 32],
     /// Unit ID within the Shard Map.
     pub(crate) unit: u32,
+    /// Per-unit monotonic attempt number (`>= 1`) verified against `UnitAttempt(unit)`.
+    pub(crate) attempt: u64,
     /// Role-tagged O(1)-size counts, bounds, identifier spans, and cross-unit digests.
     pub(crate) tally: UnitTally,
 }
@@ -507,8 +536,9 @@ pub struct UnitReceipt {
 impl fmt::Debug for UnitReceipt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnitReceipt")
-            .field("epoch", &self.epoch)
+            .field("map_epoch", &self.map_epoch)
             .field("unit", &self.unit)
+            .field("attempt", &self.attempt)
             .field("records", &self.tally.records())
             .field("leaf_entries", &self.tally.leaf_entries())
             .field("trees", &self.tally.trees())
@@ -519,13 +549,13 @@ impl fmt::Debug for UnitReceipt {
 }
 
 impl UnitReceipt {
-    /// Claimed epoch the unit wrote under.
+    /// Shard Map generation the unit wrote under.
     #[must_use]
-    pub const fn epoch(&self) -> u64 {
-        self.epoch
+    pub const fn map_epoch(&self) -> u64 {
+        self.map_epoch
     }
 
-    /// Digest of the Shard Map bound to the epoch.
+    /// Digest of the Shard Map bound to `map_epoch`.
     #[must_use]
     pub const fn shard_map(&self) -> [u8; 32] {
         self.shard_map
@@ -535,6 +565,12 @@ impl UnitReceipt {
     #[must_use]
     pub const fn unit(&self) -> u32 {
         self.unit
+    }
+
+    /// Per-unit monotonic attempt number (`>= 1`) that wrote this receipt's KVs.
+    #[must_use]
+    pub const fn attempt(&self) -> u64 {
+        self.attempt
     }
 
     /// Vector Records written by this unit.
@@ -561,9 +597,10 @@ impl UnitReceipt {
     /// `LimitExceeded` when a boundary key exceeds `u32::MAX` bytes.
     pub fn to_bytes(&self) -> Result<Bytes> {
         let mut w = frame_writer(KIND_RECEIPT);
-        w.u64(self.epoch);
+        w.u64(self.map_epoch);
         w.bytes(&self.shard_map);
         w.u32(self.unit);
+        w.u64(self.attempt);
         match &self.tally {
             UnitTally::Records {
                 first_id,
@@ -666,9 +703,10 @@ impl UnitReceipt {
             return Err(corrupt());
         }
         let mut r = Decoder::unbounded(body);
-        let epoch = r.u64()?;
+        let map_epoch = r.u64()?;
         let shard_map = r.array()?;
         let unit = r.u32()?;
+        let attempt = r.u64()?;
         let tally = match r.u8()? {
             0 => UnitTally::Records {
                 first_id: r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?,
@@ -722,14 +760,15 @@ impl UnitReceipt {
             _ => return Err(corrupt()),
         };
         r.finish()?;
-        if epoch == 0 || shard_map == [0; 32] {
+        if map_epoch == 0 || attempt == 0 || shard_map == [0; 32] {
             return Err(corrupt());
         }
         tally.validate()?;
         Ok(Self {
-            epoch,
+            map_epoch,
             shard_map,
             unit,
+            attempt,
             tally,
         })
     }
@@ -758,11 +797,11 @@ impl Default for ReceiptTotals {
     }
 }
 
-/// The claimed epoch and Tree Key schema a receipt set must match, read from `BuildState` and
-/// `IndexManifest`.
+/// The active Shard Map generation and Tree Key schema a receipt set must match, read
+/// from `BuildState` and `IndexManifest`.
 #[derive(Clone, Copy)]
 pub(crate) struct ReceiptBinding {
-    pub epoch: u64,
+    pub map_epoch: u64,
     pub shard_map: [u8; 32],
     pub units: u32,
     /// Input record count.
@@ -795,18 +834,21 @@ type HeavySliceEntry = (
     MultisetDigest,
 );
 
-/// Verifies one epoch's complete receipt set (the publication equations) in O(units) memory.
+/// Verifies one Shard Map generation's complete receipt set (the publication equations)
+/// in O(units) memory, returning the verified totals and the expected `UnitAttempt`
+/// counter per unit `0..binding.units`.
 ///
-/// Binding and completeness failures (another epoch or Shard Map, a missing unit, or two
-/// different receipts for one unit) are `InvalidArgument`; corrupted `ReceiptBinding`
-/// preconditions, overlapping Record-ID intervals, `TreeId` spans, heavy `PartitionKey`
-/// spans, or Tree Key bounds, malformed Tree Key bytes, unpaired heavy slices/tops, count
-/// mismatches, and digest inequalities are `Corruption`.
+/// Binding and completeness failures (another `map_epoch` or Shard Map, a missing unit,
+/// or two different receipts for one `(unit, attempt)`) are `InvalidArgument`; corrupted
+/// `ReceiptBinding` preconditions, zero `attempt`, overlapping Record-ID intervals,
+/// `TreeId` spans, heavy `PartitionKey` spans, or Tree Key bounds, malformed Tree Key
+/// bytes, unpaired heavy slices/tops, count mismatches, and digest inequalities are
+/// `Corruption`.
 pub(crate) fn verify_receipts(
     binding: ReceiptBinding,
     receipts: Vec<UnitReceipt>,
-) -> Result<ReceiptTotals> {
-    if binding.epoch == 0
+) -> Result<(ReceiptTotals, Vec<u64>)> {
+    if binding.map_epoch == 0
         || binding.shard_map == [0; 32]
         || binding.tree_key_types.1 > MAX_FIELDS
         || (binding.items == 0 && binding.units != 0)
@@ -829,6 +871,9 @@ pub(crate) fn verify_receipts(
     let (mut location_digest, mut entry_digest) = (MultisetDigest::ZERO, MultisetDigest::ZERO);
 
     for r in &unique {
+        if r.attempt == 0 {
+            return Err(corrupt());
+        }
         r.tally.validate()?;
         records = records.checked_add(r.tally.records()).ok_or_else(corrupt)?;
         leaf_entries = leaf_entries
@@ -932,33 +977,43 @@ pub(crate) fn verify_receipts(
     if max_key_id == u64::MAX {
         return Err(corrupt());
     }
-    Ok(ReceiptTotals {
-        records,
-        trees,
-        partitions,
-        entries,
-        max_key_id: NonZeroU64::new(max_key_id).ok_or_else(corrupt)?,
-    })
+    let expected_attempts = unique.iter().map(|r| r.attempt).collect();
+    Ok((
+        ReceiptTotals {
+            records,
+            trees,
+            partitions,
+            entries,
+            max_key_id: NonZeroU64::new(max_key_id).ok_or_else(corrupt)?,
+        },
+        expected_attempts,
+    ))
 }
 
-/// Checks epoch/Shard Map binding, collapses byte-identical duplicates in place, and requires
-/// dense unit IDs `0..binding.units`.
+/// Checks `map_epoch`/Shard Map binding, selects the highest `attempt` per unit (rejecting
+/// two different receipts claiming the same `(unit, attempt)`), and requires dense unit
+/// IDs `0..binding.units`.
 fn dedup_and_check_binding(
     binding: ReceiptBinding,
     mut receipts: Vec<UnitReceipt>,
 ) -> Result<Vec<UnitReceipt>> {
     if receipts
         .iter()
-        .any(|r| r.epoch != binding.epoch || r.shard_map != binding.shard_map)
+        .any(|r| r.map_epoch != binding.map_epoch || r.shard_map != binding.shard_map)
     {
         return Err(Error::invalid_argument());
     }
-    receipts.sort_unstable_by_key(|r| r.unit);
+    receipts.sort_unstable_by_key(|r| (r.unit, r.attempt));
     let mut write = 0_usize;
     for read in 0..receipts.len() {
         if write > 0 && receipts[write - 1].unit == receipts[read].unit {
-            if receipts[write - 1] != receipts[read] {
-                return Err(Error::invalid_argument());
+            if receipts[write - 1].attempt == receipts[read].attempt {
+                if receipts[write - 1] != receipts[read] {
+                    return Err(Error::invalid_argument());
+                }
+            } else {
+                // Sorted ascending by `attempt`, so `read` strictly supersedes `write - 1`.
+                receipts.swap(write - 1, read);
             }
             continue;
         }
@@ -1090,13 +1145,14 @@ mod tests {
 
     fn grant() -> WriterGrant {
         WriterGrant {
-            epoch: 3,
+            epoch: 5,
+            map_epoch: 3,
             shard_map: [7; 32],
         }
     }
 
     fn wrap(unit: u32, tally: UnitTally) -> UnitReceipt {
-        tally.into_receipt(grant(), unit)
+        tally.into_receipt(grant(), unit, 1)
     }
 
     fn rec(
@@ -1211,7 +1267,7 @@ mod tests {
             ),
         ];
         let binding = ReceiptBinding {
-            epoch: 3,
+            map_epoch: 3,
             shard_map: [7; 32],
             units: 6,
             items: 4,
@@ -1231,11 +1287,14 @@ mod tests {
     }
 
     #[test]
-    fn valid_set_verifies_and_tolerates_identical_duplicates() {
+    fn valid_set_verifies_and_selects_highest_attempt_per_unit() {
         let (binding, mut receipts) = valid();
         receipts.push(receipts[0].clone());
+        let mut newer = receipts[1].clone();
+        newer.attempt = 4;
+        receipts.push(newer);
         receipts.reverse();
-        let totals = verify_receipts(binding, receipts).unwrap();
+        let (totals, attempts) = verify_receipts(binding, receipts).unwrap();
         assert_eq!(
             totals,
             ReceiptTotals {
@@ -1246,10 +1305,11 @@ mod tests {
                 max_key_id: NonZeroU64::new(1001).unwrap(),
             }
         );
+        assert_eq!(attempts, vec![1, 4, 1, 1, 1, 1]);
 
-        let empty = verify_receipts(
+        let (empty, empty_attempts) = verify_receipts(
             ReceiptBinding {
-                epoch: 1,
+                map_epoch: 1,
                 shard_map: [7; 32],
                 units: 0,
                 items: 0,
@@ -1259,11 +1319,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty, ReceiptTotals::default());
+        assert!(empty_attempts.is_empty());
     }
 
     #[test]
     fn binding_and_completeness_failures_are_invalid_argument() {
-        assert_eq!(err_after(|r| r[0].epoch += 1), ErrorKind::InvalidArgument);
+        assert_eq!(
+            err_after(|r| r[0].map_epoch += 1),
+            ErrorKind::InvalidArgument
+        );
         assert_eq!(
             err_after(|r| r[0].shard_map[0] ^= 1),
             ErrorKind::InvalidArgument
@@ -1299,28 +1363,28 @@ mod tests {
         // Invalid `ReceiptBinding` preconditions fail upfront as `Corruption`.
         for bad in [
             ReceiptBinding {
-                epoch: 0,
+                map_epoch: 0,
                 shard_map: [7; 32],
                 units: 0,
                 items: 0,
                 tree_key_types: zero_key_types(),
             },
             ReceiptBinding {
-                epoch: 1,
+                map_epoch: 1,
                 shard_map: [0; 32],
                 units: 0,
                 items: 0,
                 tree_key_types: zero_key_types(),
             },
             ReceiptBinding {
-                epoch: 1,
+                map_epoch: 1,
                 shard_map: [7; 32],
                 units: 2,
                 items: 0,
                 tree_key_types: zero_key_types(),
             },
             ReceiptBinding {
-                epoch: 1,
+                map_epoch: 1,
                 shard_map: [7; 32],
                 units: 1,
                 items: 1,
@@ -1332,6 +1396,9 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
+
+        // Zero attempt fails closed as `Corruption`.
+        assert_eq!(err_after(|r| r[0].attempt = 0), ErrorKind::Corruption);
 
         // Overlapping Record-ID interval.
         assert_eq!(
@@ -1392,7 +1459,7 @@ mod tests {
         assert_eq!(
             verify_receipts(
                 ReceiptBinding {
-                    epoch: 3,
+                    map_epoch: 3,
                     shard_map: [7; 32],
                     units: 3,
                     items: 1,
@@ -1438,7 +1505,7 @@ mod tests {
 
         // Opposing edge-digest errors across two heavy trees cannot cancel out.
         let two_b = ReceiptBinding {
-            epoch: 3,
+            map_epoch: 3,
             shard_map: [7; 32],
             units: 7,
             items: 4,
@@ -1500,7 +1567,7 @@ mod tests {
             );
         }
         let light2_b = ReceiptBinding {
-            epoch: 3,
+            map_epoch: 3,
             shard_map: [7; 32],
             units: 3,
             items: 4,
@@ -1559,7 +1626,7 @@ mod tests {
             );
         }
         let z_b = ReceiptBinding {
-            epoch: 3,
+            map_epoch: 3,
             shard_map: [7; 32],
             units: 2,
             items: 1,
@@ -1669,12 +1736,15 @@ mod tests {
         assert!(!dbg.contains("secret-id") && !dbg.contains("secret-tk"));
 
         // Self-inconsistent receipts fail closed on decode.
-        let mut zero_epoch = receipts[0].clone();
-        zero_epoch.epoch = 0;
+        let mut zero_map_epoch = receipts[0].clone();
+        zero_map_epoch.map_epoch = 0;
+        let mut zero_attempt = receipts[0].clone();
+        zero_attempt.attempt = 0;
         let mut zero_map = receipts[0].clone();
         zero_map.shard_map = [0; 32];
         let bad_cases = [
-            zero_epoch,
+            zero_map_epoch,
+            zero_attempt,
             zero_map,
             rec(0, b"z", b"a", 2, d(1)),
             rec(0, b"a", b"a", 2, d(1)),
@@ -1733,28 +1803,28 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
-        let mut w = frame_writer(KIND_GRANT);
-        w.u64(0);
-        w.bytes(&[7; 32]);
-        assert_eq!(
-            WriterGrant::from_bytes(&finish_frame(w))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        let mut w = frame_writer(KIND_GRANT);
-        w.u64(1);
-        w.bytes(&[0; 32]);
-        assert_eq!(
-            WriterGrant::from_bytes(&finish_frame(w))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
+        for (epoch, map_epoch, shard_map) in [
+            (0_u64, 0_u64, [7; 32]),
+            (1, 0, [7; 32]),
+            (2, 3, [7; 32]),
+            (1, 1, [0; 32]),
+        ] {
+            let mut w = frame_writer(KIND_GRANT);
+            w.u64(epoch);
+            w.u64(map_epoch);
+            w.bytes(&shard_map);
+            assert_eq!(
+                WriterGrant::from_bytes(&finish_frame(w))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
         let mut w = frame_writer(KIND_RECEIPT);
         w.u64(3);
         w.bytes(&[7; 32]);
         w.u32(0);
+        w.u64(1);
         w.u8(99);
         assert_eq!(
             UnitReceipt::from_bytes(&finish_frame(w))

@@ -122,6 +122,7 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_aba_conflict(harness, "aba_conflict").await;
     case_blind_writes_never_conflict(harness, "blind_writes_never_conflict").await;
     case_protect_without_read(harness, "protect_without_read").await;
+    case_protect_range(harness, "protect_range").await;
     case_adds_commute(harness, "adds_commute").await;
     case_rollback_and_drop(harness, "rollback_and_drop").await;
     case_range_clear(harness, "range_clear").await;
@@ -1070,6 +1071,217 @@ async fn case_protect_without_read<H: BackendHarness>(harness: &H, ctx: &str) {
         ErrorKind::RetryableAbort,
         "case `{ctx}`: protected key conflict maps to RetryableAbort"
     );
+}
+
+/// `protect_range` aborts when a concurrent commit writes, deletes, adds,
+/// clears, or writes a sorted run overlapping `[start, end)`, while writes at
+/// the exclusive end or outside `[start, end)` and empty/inverted ranges do not
+/// conflict.
+async fn case_protect_range<H: BackendHarness>(harness: &H, ctx: &str) {
+    let backend = harness.backend();
+    let range = KeyRange::new(case_key(ctx, "r/b").to_vec(), case_key(ctx, "r/e").to_vec());
+    let marker = case_key(ctx, "marker");
+    // Seed a key inside `[r/b, r/e)` so point delete and add can target it.
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        seed.put(case_key(ctx, "r/c"), value(b"seed"))
+            .await
+            .expect("seed put");
+        seed.commit().await.expect("seed commit");
+    }
+
+    // 1. Point put inside range (including inclusive `start`) conflicts.
+    for key in [case_key(ctx, "r/b"), case_key(ctx, "r/d")] {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer.put(key, value(b"1")).await.expect("put");
+        writer.commit().await.expect("commit writer");
+        guarded.put(marker.clone(), value(b"g")).await.expect("put");
+        assert_eq!(
+            guarded.commit().await.expect_err("put conflicts").kind(),
+            ErrorKind::RetryableAbort,
+            "case `{ctx}`: point put inside protected range conflicts"
+        );
+    }
+
+    // 2. Point delete inside range conflicts.
+    {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer.delete(case_key(ctx, "r/c")).await.expect("delete");
+        writer.commit().await.expect("commit delete");
+        guarded.put(marker.clone(), value(b"g")).await.expect("put");
+        assert_eq!(
+            guarded.commit().await.expect_err("delete conflicts").kind(),
+            ErrorKind::RetryableAbort,
+            "case `{ctx}`: point delete inside protected range conflicts"
+        );
+    }
+
+    // 3. Commutative add inside range conflicts.
+    {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer
+            .batch_mutate(vec![Mutation::Add {
+                key: case_key(ctx, "r/c"),
+                operand: Bytes::copy_from_slice(&1_u64.to_le_bytes()),
+            }])
+            .await
+            .expect("add");
+        writer.commit().await.expect("commit add");
+        guarded.put(marker.clone(), value(b"g")).await.expect("put");
+        assert_eq!(
+            guarded.commit().await.expect_err("add conflicts").kind(),
+            ErrorKind::RetryableAbort,
+            "case `{ctx}`: add inside protected range conflicts"
+        );
+    }
+
+    // 4. Overlapping `clear_range` conflicts.
+    {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer
+            .clear_range(&KeyRange::new(
+                case_key(ctx, "r/d").to_vec(),
+                case_key(ctx, "r/z").to_vec(),
+            ))
+            .await
+            .expect("clear_range");
+        writer.commit().await.expect("commit clear");
+        guarded.put(marker.clone(), value(b"g")).await.expect("put");
+        assert_eq!(
+            guarded
+                .commit()
+                .await
+                .expect_err("clear_range conflicts")
+                .kind(),
+            ErrorKind::RetryableAbort,
+            "case `{ctx}`: overlapping clear_range conflicts with protected range"
+        );
+    }
+
+    // 5. Overlapping `put_sorted_run` conflicts.
+    {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer
+            .put_sorted_run(vec![
+                (case_key(ctx, "r/a"), value(b"1")),
+                (case_key(ctx, "r/c"), value(b"2")),
+            ])
+            .await
+            .expect("put_sorted_run");
+        writer.commit().await.expect("commit sorted run");
+        guarded.put(marker.clone(), value(b"g")).await.expect("put");
+        assert_eq!(
+            guarded
+                .commit()
+                .await
+                .expect_err("sorted run conflicts")
+                .kind(),
+            ErrorKind::RetryableAbort,
+            "case `{ctx}`: overlapping put_sorted_run conflicts with protected range"
+        );
+    }
+
+    // 6. ABA inside range conflicts.
+    {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let key = case_key(ctx, "r/c_aba");
+        let mut w1 = backend.begin_write().await.expect("begin w1");
+        w1.put(key.clone(), value(b"a")).await.expect("put");
+        w1.commit().await.expect("commit w1");
+        let mut w2 = backend.begin_write().await.expect("begin w2");
+        w2.delete(key).await.expect("delete");
+        w2.commit().await.expect("commit w2");
+        guarded.put(marker.clone(), value(b"g")).await.expect("put");
+        assert_eq!(
+            guarded.commit().await.expect_err("ABA conflicts").kind(),
+            ErrorKind::RetryableAbort,
+            "case `{ctx}`: ABA inside protected range conflicts"
+        );
+    }
+
+    // 7. Writes before `start`, at exclusive `end`, and touching clears do NOT conflict.
+    {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&range).expect("protect_range");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer
+            .put(case_key(ctx, "r/a"), value(b"before"))
+            .await
+            .expect("put before");
+        writer
+            .put(case_key(ctx, "r/e"), value(b"at-end"))
+            .await
+            .expect("put at exclusive end");
+        writer
+            .clear_range(&KeyRange::new(
+                case_key(ctx, "r/a").to_vec(),
+                case_key(ctx, "r/b").to_vec(),
+            ))
+            .await
+            .expect("clear left-touching");
+        writer
+            .clear_range(&KeyRange::new(
+                case_key(ctx, "r/e").to_vec(),
+                case_key(ctx, "r/f").to_vec(),
+            ))
+            .await
+            .expect("clear right-touching");
+        writer.commit().await.expect("commit non-overlapping");
+        guarded
+            .put(marker.clone(), value(b"ok"))
+            .await
+            .expect("put");
+        guarded
+            .commit()
+            .await
+            .expect("non-overlapping writes do not conflict");
+    }
+
+    // 8. Empty and inverted ranges are no-ops.
+    for noop in [
+        KeyRange::new(case_key(ctx, "r/c").to_vec(), case_key(ctx, "r/c").to_vec()),
+        KeyRange::new(case_key(ctx, "r/e").to_vec(), case_key(ctx, "r/b").to_vec()),
+    ] {
+        let mut guarded = backend.begin_write().await.expect("begin guarded");
+        guarded.protect_range(&noop).expect("empty/inverted noop");
+        let mut writer = backend.begin_write().await.expect("begin writer");
+        writer
+            .put(case_key(ctx, "r/c"), value(b"noop"))
+            .await
+            .expect("put");
+        writer.commit().await.expect("commit writer");
+        guarded.put(marker.clone(), value(b"n")).await.expect("put");
+        guarded
+            .commit()
+            .await
+            .expect("empty/inverted protect_range is a no-op");
+    }
+
+    // 9. Oversized endpoints fail with `LimitExceeded` when within testable size.
+    let max_key = backend.hard_limits().max_key_bytes;
+    if max_key <= (1 << 20) {
+        let mut txn = backend.begin_write().await.expect("begin limit");
+        let oversized = KeyRange::new(vec![0x01; max_key], vec![0x02; max_key + 1]);
+        assert_eq!(
+            txn.protect_range(&oversized)
+                .expect_err("oversized end rejected")
+                .kind(),
+            ErrorKind::LimitExceeded,
+            "case `{ctx}`: oversized protect_range endpoint returns LimitExceeded"
+        );
+        txn.rollback().await;
+    }
 }
 
 /// Concurrent adds to one key commit without conflict and accumulate, reads in

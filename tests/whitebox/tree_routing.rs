@@ -840,6 +840,10 @@ impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
         self.inner.protect(keys)
     }
 
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+        self.inner.protect_range(range)
+    }
+
     async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         self.read_keys
             .lock()

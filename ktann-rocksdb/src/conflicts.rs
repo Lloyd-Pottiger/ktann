@@ -43,7 +43,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use ktann::api::{Error, ErrorKind, Result};
-use ktann::storage::backend::{CommitStart, ConflictHistory, ranges_cover_any};
+use ktann::storage::backend::{
+    CommitStart, ConflictHistory, ranges_cover_any, ranges_overlap_any, sorted_ranges_contain,
+};
 use ktann::storage::keys::KeyRange;
 use tokio::sync::oneshot;
 
@@ -124,6 +126,7 @@ struct PendingCommit<P> {
     id: u64,
     revision: u64,
     protected: BTreeSet<Bytes>,
+    protected_ranges: Vec<KeyRange>,
     written: BTreeSet<Bytes>,
     /// Cleared ranges and sorted put runs, both conflicting with protected keys inside.
     ranges: Vec<KeyRange>,
@@ -342,6 +345,7 @@ impl<P> ConflictTracker<P> {
         &self,
         mut writer: WriterSnapshot<'_, P>,
         protected: BTreeSet<Bytes>,
+        protected_ranges: Vec<KeyRange>,
         written: BTreeSet<Bytes>,
         ranges: Vec<KeyRange>,
         charged_bytes: usize,
@@ -365,7 +369,7 @@ impl<P> ConflictTracker<P> {
                 writer.disarm();
                 return Err(Error::new(ErrorKind::Cancelled));
             }
-            if state.has_conflict(writer.revision, &protected) {
+            if state.has_conflict(writer.revision, &protected, &protected_ranges) {
                 state.release(writer.revision);
                 writer.disarm();
                 return Err(Error::new(ErrorKind::RetryableAbort));
@@ -397,6 +401,7 @@ impl<P> ConflictTracker<P> {
                 id: my_id,
                 revision,
                 protected,
+                protected_ranges,
                 written,
                 ranges,
                 charged_bytes,
@@ -460,7 +465,7 @@ impl<P> ConflictTracker<P> {
         // If the leader itself now conflicts or was cancelled while waiting,
         // hand leadership to the next waiter immediately instead of making the
         // aborted caller wait for other transactions' sync.
-        if state.has_conflict(first.revision, &first.protected) {
+        if state.has_conflict(first.revision, &first.protected, &first.protected_ranges) {
             state.release(first.revision);
             state.handoff_leadership();
             drop_guard.disarmed = true;
@@ -505,6 +510,7 @@ impl<P> ConflictTracker<P> {
                 if state.has_conflict_with_group(
                     candidate.revision,
                     &candidate.protected,
+                    &candidate.protected_ranges,
                     &group_written,
                     &group_ranges,
                 ) {
@@ -558,8 +564,14 @@ impl<P> ConflictTracker<P> {
 }
 
 impl<P> TrackerState<P> {
-    fn has_conflict(&self, revision: u64, protected: &BTreeSet<Bytes>) -> bool {
-        self.history.has_conflict(revision, protected)
+    fn has_conflict(
+        &self,
+        revision: u64,
+        protected: &BTreeSet<Bytes>,
+        protected_ranges: &[KeyRange],
+    ) -> bool {
+        self.history
+            .has_conflict(revision, protected, protected_ranges)
     }
 
     /// Also checks the writes and ranges of commits already accepted into the
@@ -568,12 +580,18 @@ impl<P> TrackerState<P> {
         &self,
         revision: u64,
         protected: &BTreeSet<Bytes>,
+        protected_ranges: &[KeyRange],
         group_written: &HashSet<Bytes>,
         group_ranges: &[KeyRange],
     ) -> bool {
-        self.has_conflict(revision, protected)
+        self.has_conflict(revision, protected, protected_ranges)
             || protected.iter().any(|key| group_written.contains(key))
-            || ranges_cover_any(group_ranges, protected)
+            || (!protected.is_empty() && ranges_cover_any(group_ranges, protected))
+            || (!protected_ranges.is_empty()
+                && (ranges_overlap_any(group_ranges, protected_ranges)
+                    || group_written
+                        .iter()
+                        .any(|key| sorted_ranges_contain(protected_ranges, key))))
     }
 
     fn handoff_leadership(&mut self) {
@@ -652,6 +670,7 @@ mod tests {
             .commit(
                 writer,
                 protected.clone(),
+                Vec::new(),
                 written,
                 cleared,
                 64,
@@ -788,6 +807,7 @@ mod tests {
                     .commit(
                         writer,
                         BTreeSet::new(),
+                        Vec::new(),
                         keys(&[b"k0"]),
                         vec![],
                         64,
@@ -820,15 +840,18 @@ mod tests {
         assert_eq!(concurrent_writer.revision, 0);
         drop(concurrent_writer);
 
-        // Queue five commits behind the in-flight leader:
+        // Queue seven commits behind the in-flight leader:
         // - #1 writes `k1` and clears `[r/, r0)` (admitted)
         // - #2 protects `k1` (conflicts with #1's point write in the same group)
         // - #3 protects `r/x` (conflicts with #1's range clear in the same group)
         // - #4 blind-writes `k1` and `k3` (admitted after #1, in order)
         // - #5 is cancelled at its start gate (excluded from publish)
+        // - #6 range-protects `[k0, k2)` (conflicts with #1's point write `k1`)
+        // - #7 range-protects `[r/a, r/z)` (conflicts with #1's range clear `[r/, r0)`)
         struct QueuedSpec {
             id: u32,
             protected: &'static [&'static [u8]],
+            protected_range: Option<(&'static [u8], &'static [u8])>,
             written: &'static [&'static [u8]],
             cleared: Option<(&'static [u8], &'static [u8])>,
             cancel: bool,
@@ -838,6 +861,7 @@ mod tests {
             QueuedSpec {
                 id: 1,
                 protected: &[],
+                protected_range: None,
                 written: &[b"k1"],
                 cleared: Some((b"r/", b"r0")),
                 cancel: false,
@@ -845,6 +869,7 @@ mod tests {
             QueuedSpec {
                 id: 2,
                 protected: &[b"k1"],
+                protected_range: None,
                 written: &[b"k2"],
                 cleared: None,
                 cancel: false,
@@ -852,6 +877,7 @@ mod tests {
             QueuedSpec {
                 id: 3,
                 protected: &[b"r/x"],
+                protected_range: None,
                 written: &[b"k9"],
                 cleared: None,
                 cancel: false,
@@ -859,6 +885,7 @@ mod tests {
             QueuedSpec {
                 id: 4,
                 protected: &[],
+                protected_range: None,
                 written: &[b"k1", b"k3"],
                 cleared: None,
                 cancel: false,
@@ -866,9 +893,26 @@ mod tests {
             QueuedSpec {
                 id: 5,
                 protected: &[],
+                protected_range: None,
                 written: &[b"k4"],
                 cleared: None,
                 cancel: true,
+            },
+            QueuedSpec {
+                id: 6,
+                protected: &[],
+                protected_range: Some((b"k0", b"k2")),
+                written: &[b"k5"],
+                cleared: None,
+                cancel: false,
+            },
+            QueuedSpec {
+                id: 7,
+                protected: &[],
+                protected_range: Some((b"r/a", b"r/z")),
+                written: &[b"k6"],
+                cleared: None,
+                cancel: false,
             },
         ];
 
@@ -884,11 +928,17 @@ mod tests {
                 } else {
                     ok_gate()
                 };
+                let protected_ranges = spec
+                    .protected_range
+                    .into_iter()
+                    .map(|(s, e)| range(s, e))
+                    .collect();
                 let cleared = spec.cleared.into_iter().map(|(s, e)| range(s, e)).collect();
                 worker_tracker
                     .commit(
                         writer,
                         keys(spec.protected),
+                        protected_ranges,
                         keys(spec.written),
                         cleared,
                         64,
@@ -941,6 +991,14 @@ mod tests {
             results[4].as_ref().unwrap_err().kind(),
             ErrorKind::Cancelled
         );
+        assert_eq!(
+            results[5].as_ref().unwrap_err().kind(),
+            ErrorKind::RetryableAbort
+        );
+        assert_eq!(
+            results[6].as_ref().unwrap_err().kind(),
+            ErrorKind::RetryableAbort
+        );
 
         // Only 2 permits acquired across 6 concurrent commits (one per batch leader).
         assert_eq!(permits_acquired.load(Ordering::SeqCst), 2);
@@ -966,6 +1024,7 @@ mod tests {
                     .commit(
                         writer,
                         BTreeSet::new(),
+                        Vec::new(),
                         keys(&[b"dropped"]),
                         vec![],
                         64,
@@ -993,6 +1052,7 @@ mod tests {
                     .commit(
                         writer,
                         BTreeSet::new(),
+                        Vec::new(),
                         keys(&[b"survived"]),
                         vec![],
                         64,

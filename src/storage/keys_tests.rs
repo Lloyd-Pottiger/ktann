@@ -13,7 +13,7 @@ use crate::storage::keys::{
     leaf_counter_range, leaf_entry_key, location_key, maintenance_hint_bucket,
     maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
     name_directory_key, partition_range, payload_key, record_key, tree_manifest_key,
-    tree_partition_range, tree_reverse_key,
+    tree_partition_range, tree_reverse_key, unit_attempt_key,
 };
 use bytes::Bytes;
 
@@ -1149,4 +1149,32 @@ fn key_allocator_and_removed_centroid_subkind() {
     let mut unassigned_subkind = header_key(index, TreeId::INITIAL, pk(2));
     *unassigned_subkind.last_mut().expect("subkind byte") = 0x08;
     assert!(is_corrupt(&[], &unassigned_subkind));
+}
+
+#[test]
+fn unit_attempt_key_golden_bytes_ordering_and_fail_closed_decode() {
+    let index = id(7);
+    let encoded = unit_attempt_key(index, 0x0102_0304);
+    assert_eq!(
+        encoded,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x09\x01\x02\x03\x04"
+    );
+    assert_eq!(
+        decode_key(&[], &Bytes::from(encoded.clone())).expect("decode unit attempt key"),
+        LogicalKey::UnitAttempt {
+            index,
+            unit: 0x0102_0304,
+        }
+    );
+    assert!(unit_attempt_key(index, 0) < unit_attempt_key(index, 1));
+    assert!(unit_attempt_key(index, 1) < unit_attempt_key(index, u32::MAX));
+    let idx_range = index_range(index);
+    assert!(encoded.as_slice() >= idx_range.start() && encoded.as_slice() < idx_range.end());
+    assert!(maintenance_hint_key(index, tid(1), pk(1)) < encoded);
+    for cut in 0..encoded.len() {
+        assert!(is_corrupt(&[], &encoded[..cut]));
+    }
+    let mut trailing = encoded;
+    trailing.push(0x00);
+    assert!(is_corrupt(&[], &trailing));
 }

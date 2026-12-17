@@ -11,15 +11,16 @@ same-order multi-range `batch_scan` — one independently paginated page per ran
 from one backend interaction — and pipelined `batch_get_and_scan`, which issues
 snapshot point reads and bounded multi-range scans in one backend interaction
 (concurrently in one network round trip on FoundationDB, and under at most
-one blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect`, the
-read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
-`put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
-little-endian `Add`s), `put_sorted_run` (strictly ascending blind puts),
-transactional `clear_range`, and consuming `commit`/`rollback`.
+one blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect` and
+`protect_range`, the read-and-protect conveniences `get_for_update` and
+`batch_get_for_update`, `put`, `delete`, bounded `batch_mutate` (puts, deletes,
+and commutative little-endian `Add`s), `put_sorted_run` (strictly ascending
+blind puts), transactional `clear_range`, and consuming `commit`/`rollback`.
 
-Conflicts come only from protected keys: a commit aborts with
-`RetryableAbort` exactly when another transaction committed a put, delete, add,
-or range clear over one of its protected keys after its snapshot. Writes never
+Conflicts come only from protected keys and protected key ranges: a commit
+aborts with `RetryableAbort` exactly when another transaction committed a put,
+delete, add, or range clear overlapping one of its protected keys or protected
+ranges after its snapshot. Writes never
 conflict with each other; concurrent puts resolve to the later commit and
 concurrent adds accumulate. An add treats its operand and the stored value as
 unsigned little-endian integers of the operand's width (an absent value reads
@@ -36,7 +37,7 @@ Every adapter provides:
 
 - one consistent read snapshot and atomic multi-key writes;
 - read-your-writes behavior, including adds;
-- protected keys as the only source of conflicts;
+- protected keys and protected key ranges as the only source of conflicts;
 - ordered, half-open forward scans with explicit item/byte bounds;
 - hard limits and conservative admission budgets;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
@@ -78,7 +79,8 @@ an idempotent persistent-state recovery rule.
 Memory (`ktann-memory`) uses an `imbl` structurally shared ordered map with
 immutable read snapshots and optimistic write transactions. Each
 `MemoryBackend::new()` creates an isolated Backend Namespace; clones share it.
-Commits validate protected point reads (including absent-key ABA changes), cap
+Commits validate protected point reads and protected key ranges (including
+absent-key ABA changes), cap
 conflict history at 100,000 key references / 8 MiB of key bytes, enforce 10,000-byte
 keys, 100,000-byte values, and 10,000 mutations / 9,000,000-byte mutation budgets, and
 support transactional `clear_range`. See the
@@ -87,8 +89,9 @@ support transactional `clear_range`. See the
 
 ### 3.2 FoundationDB
 
-FoundationDB (`ktann-foundationdb`) reads at the snapshot, maps `protect` to
-native point read-conflict ranges, maps `put_sorted_run` to one covering
+FoundationDB (`ktann-foundationdb`) reads at the snapshot, maps `protect` and
+`protect_range` to native read-conflict ranges, maps `put_sorted_run` to one
+covering
 write-conflict range `[first, keyAfter(last))` via
 `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE` and `add_conflict_range`, maps `Add` to
 the native `ADD` atomic operation, and supports transactional range clear. `ReadTxn`
@@ -123,8 +126,9 @@ batch) are read from the same snapshot under a short-lived `BlockingPermit`
 `get` for a single key, otherwise `MultiGet` calls of at most 1,024 keys each.
 Scans and the active group commit also hold a permit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
-protected keys (against committed writes, cleared ranges, and the covering
-ranges of sorted put runs) in the adapter's bounded in-process conflict
+protected keys and protected key ranges (against committed writes, cleared
+ranges, and the covering ranges of sorted put runs) in the adapter's bounded
+in-process conflict
 history and publishes validated batches through an async leader-follower
 group commit where only the active leader holds a blocking permit during WAL
 sync (merging queued commits into one ordered `WriteBatch` per sync while
@@ -188,9 +192,10 @@ without a second escaping pass.
 | `0x01 / 0x05` `Partition` | `0x04` `LeafEntry` | `[tree_id: u64 BE][pk: u64 BE][0x04][raw id: terminal, 1..=MAX_RECORD_ID_BYTES]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x05` `Partition` | `0x05` `ChildEntry` | `[tree_id: u64 BE][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
 | `0x01 / 0x05` `Partition` | `0x0A` `ChildDelta` | `[tree_id: u64 BE][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (inline added `ChildEntry` projections up to `64 KiB` or key-only fallback, rolling window `1,024`) |
-| `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
+| `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build request identity, writer-fencing `epoch`, Shard Map generation `map_epoch`, Shard Map binding, and unit count |
 | `0x01 / 0x07` `KeyAllocator` | — | `—` | Index-wide monotonic `u64` allocator high-water mark shared by never-reused `TreeId`s and `PartitionKey`s (reserved in chunks of `65,536`) |
 | `0x01 / 0x08` `MaintenanceHint` | — | `[bucket: u16 BE][tree_id: u64 BE][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_id_be \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
+| `0x01 / 0x09` `UnitAttempt` | — | `[unit: u32 BE]` | Per-unit monotonic Bulk Build attempt fence (14B fixed, outside `serving_data_range [0x01..0x06)`; cleared atomically on map switch or activation) |
 
 Only `TreeManifest` (`0x03`) embeds the variable-length canonical `TreeKey` in
 its key (and `TreeReverse` at `0x04 / [tree_id]` stores it in its value
@@ -238,11 +243,12 @@ encodings return `Corruption`.
 | `0x09` | `ChildEntry` | `[u8; 8 + code_bytes]` level- and dimension-adaptive routing centroid code (`u4` with `ceil(dim / 2)` bytes for `level == 2 && dim > 256`; `i8` with `dim` bytes for `dim <= 256` and `level >= 3`; [Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; cross-level format mismatches fail closed as `Corruption`) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
+| `0x0d` | `BuildState` | Fixed 92B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), `u64 BE` `map_epoch` (`0` = unclaimed; `1 <= map_epoch <= epoch` when claimed), 32B Shard Map digest, `u32 BE` unit count (`map_epoch`, digest, and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
 | `0x15` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added `i8`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`; `0x02` inline-added `u4`, rejected at `dim <= 256`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + ceil(dim / 2)] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; inline format must match parent level) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
 | `0x18` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` `TreeKeySchema`; immutable once installed) |
+| `0x19` | `UnitAttempt` | `u64 BE` nonzero monotonic attempt counter (`>= 1`, 9B total with tag) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
 
 Key structural invariants on serving values:
@@ -338,16 +344,19 @@ Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
   process-private spill files under `ktann-bulk-*` reuse the internal payload
   codecs without redundant per-frame or per-file checksumming.
 - **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
-  `16` and canonical big-endian bodies. Each Unit Receipt is O(1) in size and
-  role-tagged (`0 = Records`, `1 = HeavySlice`, `2 = TreeTop` with optional
-  non-root `upper_partitions` span, `3 = CompleteTrees` with `TreeKeyBounds`
-  tag `0 = Heavy(tree_key)` or `1 = LightRange(first, last)`), carrying only
-  that role's bounds, contiguous identifier spans, counts, and 1–3
+  `16` and canonical big-endian bodies. A `WriterGrant` carries `(epoch,
+  map_epoch, shard_map)` (rejecting `epoch == 0`, `map_epoch == 0`,
+  `map_epoch > epoch`, or zero `shard_map`). Each Unit Receipt is O(1) in size
+  and binds `(map_epoch, shard_map, unit, attempt)` plus a role-tagged body
+  (`0 = Records`, `1 = HeavySlice`, `2 = TreeTop` with optional non-root
+  `upper_partitions` span, `3 = CompleteTrees` with `TreeKeyBounds` tag
+  `0 = Heavy(tree_key)` or `1 = LightRange(first, last)`), carrying only that
+  role's bounds, contiguous identifier spans, counts, and 1–3
   `BulkMembership`/`BulkEdge` 128-bit multiset digests (`BulkRoot` is verified
   inside `TreeBatchEmitter` and never serialized), as specified in
   [Unit Receipts](bulk-build.md#35-unit-receipts-and-publication). Decoding
-  rejects zero epochs, zero `shard_map`, unknown role or bounds tags,
-  root-colliding or inverted spans/counts, and trailing bytes.
+  rejects zero `map_epoch`, zero `attempt`, zero `shard_map`, unknown role or
+  bounds tags, root-colliding or inverted spans/counts, and trailing bytes.
 - **Unit Receipt digests**: [multiset digests](#homomorphic-multiset-digest)
   carried inside opaque Unit Receipts and never persisted in the backend.
 - **Distributed verify frames (`KTANNVF`)**: `VerifyShardRange` (kind `1`) and
@@ -414,8 +423,9 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
   invalidation;
 - bounded deletion of one partition prefix or full index range.
 
-`WriteLogicalTxn::affected_bytes` accounts for protected point reads, mutation
-keys/values, range endpoints, and physical key overhead.
+`WriteLogicalTxn::affected_bytes` accounts for protected point reads, protected
+range endpoints, mutation keys/values, clear range endpoints, and physical key
+overhead.
 
 ## 8. Partition deletion
 
@@ -442,7 +452,8 @@ resource ceilings, and simulated restart; default adapter builds omit this
 instrumentation. Tests cover snapshot consistency, read-your-writes, conflicts,
 gap-free scan pagination across item and byte boundaries, empty ranges,
 oversized values, exact-boundary exhaustion, batched multi-range scans, limits,
-rollback, commit outcome, transactional `clear_range`, and durability.
+rollback, commit outcome, transactional `clear_range`, `protect_range`, and
+durability.
 
 Codec tests use golden bytes, ordering properties, malformed/noncanonical input,
 and cross-process deterministic vectors for rotation, Tree Key, values,

@@ -2036,6 +2036,40 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         kinds(&build_state_report),
         vec![VerifyIssueKind::InvalidEncoding]
     );
+
+    // Clean up BuildState and inject a leftover valid UnitAttempt key (0x09 / tag 0x19).
+    raw_delete(&backend, keys::build_state_key(index.logical_index_id())).await;
+    raw_put(
+        &backend,
+        keys::unit_attempt_key(index.logical_index_id(), 0),
+        Bytes::from_static(b"\x19\x00\x00\x00\x00\x00\x00\x00\x01"),
+    )
+    .await;
+    let unit_attempt_report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify unit attempt");
+    assert!(unit_attempt_report.complete);
+    assert_eq!(
+        kinds(&unit_attempt_report),
+        vec![VerifyIssueKind::InvalidEncoding]
+    );
+    let metadata_shard = index
+        .verify_shard(
+            ktann::api::VerifyShardRange::Metadata,
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("verify metadata shard");
+    assert!(metadata_shard.complete());
+    assert_eq!(
+        metadata_shard
+            .issues()
+            .iter()
+            .map(|issue| issue.kind)
+            .collect::<Vec<_>>(),
+        vec![VerifyIssueKind::InvalidEncoding]
+    );
     runtime.shutdown().await.expect("shutdown");
 }
 

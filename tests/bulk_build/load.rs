@@ -137,6 +137,10 @@ impl WriteTxn for GatedTxn<'_> {
         self.inner.protect(keys)
     }
 
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+        self.inner.protect_range(range)
+    }
+
     async fn get_for_update(&mut self, k: Bytes) -> Result<Option<Bytes>> {
         self.inner.get_for_update(k).await
     }
@@ -256,14 +260,17 @@ async fn every_unit_syncs_its_commits_before_returning_a_receipt() {
         build_options: construction_options(),
         options: vec![options],
     };
-    let (prepared, grant, receipts) = engine.load(Faults::default()).await.unwrap();
-    // Re-run each unit alone (idempotent within the epoch) so the barrier
-    // observed after it returns covers exactly its own commits.
+    let (prepared, grant, _initial_receipts) = engine.load(Faults::default()).await.unwrap();
+    // Re-run each unit alone (bumping `UnitAttempt` to 2) so the barrier observed after
+    // it returns covers exactly its own commits.
+    let mut receipts = Vec::with_capacity(prepared.map.units().len());
     for unit in 0..prepared.map.units().len() as u32 {
         let before = gate.commits.load(Ordering::SeqCst);
-        engine.run_unit(&prepared, &grant, unit, 0).await.unwrap();
+        let out = engine.run_unit(&prepared, &grant, unit, 0).await.unwrap();
+        assert_eq!(out.receipt.attempt(), 2);
         assert!(gate.commits.load(Ordering::SeqCst) > before, "unit {unit}");
         assert_eq!(gate.unsynced.load(Ordering::SeqCst), 0, "unit {unit}");
+        receipts.push(out.receipt);
     }
     assert_verified(&job.publish(receipts).await.unwrap(), Some(73)).await;
     rt.shutdown().await.unwrap();
