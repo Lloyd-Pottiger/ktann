@@ -338,10 +338,16 @@ Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
   process-private spill files under `ktann-bulk-*` reuse the internal payload
   codecs without redundant per-frame or per-file checksumming.
 - **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
-  `16` and canonical big-endian bodies; receipts sort partition spans by
-  `(TreeId, first)` and Tree Manifests by `TreeKey` (with each manifest carrying
-  its assigned `TreeId` and `root`), and decoding rejects unsorted or duplicate
-  entries.
+  `16` and canonical big-endian bodies. Each Unit Receipt is O(1) in size and
+  role-tagged (`0 = Records`, `1 = HeavySlice`, `2 = TreeTop` with optional
+  non-root `upper_partitions` span, `3 = CompleteTrees` with `TreeKeyBounds`
+  tag `0 = Heavy(tree_key)` or `1 = LightRange(first, last)`), carrying only
+  that role's bounds, contiguous identifier spans, counts, and 1–3
+  `BulkMembership`/`BulkEdge` 128-bit multiset digests (`BulkRoot` is verified
+  inside `TreeBatchEmitter` and never serialized), as specified in
+  [Unit Receipts](bulk-build.md#35-unit-receipts-and-publication). Decoding
+  rejects zero epochs, zero `shard_map`, unknown role or bounds tags,
+  root-colliding or inverted spans/counts, and trailing bytes.
 - **Unit Receipt digests**: [multiset digests](#homomorphic-multiset-digest)
   carried inside opaque Unit Receipts and never persisted in the backend.
 - **Distributed verify frames (`KTANNVF`)**: `VerifyShardRange` (kind `1`) and
@@ -371,6 +377,7 @@ width the index dimension fixes), and canonical `f64` bits (`-0.0` folded into
 | `7` | `VerifyTreeRoot` | `(tree_id, root_pk)` (`TreeManifest.root` <-> `is_root` `PartitionHeader`) |
 | `8` | `VerifyEdge` | `(tree_id, pk, level)` (non-root `PartitionHeader` <-> incoming `ChildEntry`) |
 | `9` | `VerifySplitPair` | `(tree_id, source_pk, target_pk, level)` (`DrainingSplit` <-> `ReceivingSplit`) |
+| `10` | `BulkRoot` | `(tree_id, root_pk)` (`+` on `TreeManifest`, `-` on emitted root `Header`, verified by `TreeBatchEmitter` before flushing tails) |
 
 Golden tests pin the `ChildEntry` and Bulk Build element hashes. Digests detect
 bugs and corruption, not adversarial writers.
@@ -378,8 +385,9 @@ bugs and corruption, not adversarial writers.
 Build metadata `Debug` output redacts workspace locators and worker options.
 Canonical codecs live in
 [`build.rs`](../../src/storage/values/build.rs),
-[`bulk_emit.rs`](../../src/storage/bulk_emit.rs), and
-[`artifact.rs`](../../src/bulk/artifact.rs).
+[`bulk_emit.rs`](../../src/storage/bulk_emit.rs),
+[`artifact.rs`](../../src/bulk/artifact.rs), and
+[`receipt.rs`](../../src/bulk/receipt.rs).
 
 ## 7. Typed atomic operations
 

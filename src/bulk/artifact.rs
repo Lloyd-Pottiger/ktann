@@ -187,6 +187,12 @@ impl StageArtifact {
     pub(crate) fn payload(&self) -> &[u8] {
         &self.bytes[self.payload_start..self.bytes.len() - CHECKSUM_BYTES]
     }
+
+    /// The internal payload after the routing key as a zero-copy [`Bytes`] slice.
+    pub(crate) fn payload_bytes(&self) -> Bytes {
+        self.bytes
+            .slice(self.payload_start..self.bytes.len() - CHECKSUM_BYTES)
+    }
 }
 
 impl fmt::Debug for StageArtifact {
@@ -211,6 +217,7 @@ pub(crate) fn frame_writer(kind: u8) -> Encoder {
 pub(crate) fn finish_frame(w: Encoder) -> Bytes {
     let mut buf = w.into_bytes();
     let sum = xxh3_64(&buf);
+    buf.reserve_exact(CHECKSUM_BYTES);
     buf.extend_from_slice(&sum.to_be_bytes());
     Bytes::from(buf)
 }

@@ -6,7 +6,8 @@ graph of deterministic **stage primitives**: pure stages (`plan_from_sample`,
 `scatter_records`, `merge_summaries`, `shard_map`) exchange opaque, versioned
 Stage Artifacts without backend writes; the deterministic **Shard Map**
 partitions serving emission into two waves of Build Units with disjoint
-bit-partitioned Partition Key ownership; a claimed epoch fences every unit's
+bit-partitioned Partition Key and `Light` `TreeId` slices plus contiguous
+quantile light Tree Key intervals; a claimed epoch fences every unit's
 writes; each unit returns an opaque Unit Receipt; and publication verifies the
 complete receipt set and transitions the hidden index atomically
 `Building -> Active`.
@@ -66,7 +67,9 @@ From a caller-provided sample stream (`max(sample_items, desired_shards * 128)`
 rows kept via a bounded `BinaryHeap` ordered by
 `(xxh3_128(id, SAMPLE_SEED), id)`, capped only by `memory_bytes / 2`),
 `ShardPlan` computes the following. Fewer samples per coarse center make Coarse
-Shards unbalanced and lower recall, so large builds should pin a `memory_bytes`
+Shards unbalanced and lower recall, and a skewed or narrow sample skews light
+Tree Key quantile splitters (multi-tree external callers should provide a
+representative multi-tenant sample), so large builds should pin a `memory_bytes`
 that holds the full sample.
 
 - **Quantile Record-ID buckets** (targeting `~16,384` rows/bucket up to `4,096`
@@ -109,8 +112,12 @@ that holds the full sample.
   - Scatter scores `k < 256` directly in 64-row batches; for `k >= 256`, a
     two-level `super_index` (`ceil(sqrt(k))` super-centers with 3-nearest
     candidate lists, probing top 2) keeps routing at $O(\sqrt{k} \cdot D)$.
-  - *Light Tree Keys* hash into shared light Coarse Shards so each light tree
-    resides in one shard without creating one file per tenant.
+  - *Light Tree Keys* partition across shared contiguous light Coarse Shards
+    via row-weighted quantile light Tree Key splitters over the sampled light
+    trees (including any heavy candidates demoted by shard-budget allocation),
+    so each light shard `d` owns `[lo(d), hi(d)) \ heavy_trees` with contiguous
+    `TreeManifest` key ranges instead of creating one file per tree or
+    hash-interleaving across light shards.
 
 ### 2.2 Stages
 
@@ -141,7 +148,10 @@ cut into primitives, artifacts, and units.
 4. **Emission** (two Build Unit waves, §3.3) streams strictly key-sorted
    serving KV batches:
    - *Wave 0 — `EmitShard(d)`* (one unit per non-empty destination Coarse
-     Shard): builds recursive multi-center leaves (order-independent of row
+     Shard): validates every input row's Tree Key against the Shard Map's
+     ownership (`heavy_trees[h]` for heavy roles, `[lo(d), hi(d)) \ heavy_trees`
+     for `Light`) before clustering, builds recursive multi-center leaves
+     (order-independent of row
      arrival order via ID-ordered sampling, tie-breaking, and leaf sorting;
      farthest-first seeding with fixed-order eight-chain `f32` Lloyd, revival of
      strictly empty clusters only so genuine small leaf clusters survive, and
@@ -161,12 +171,13 @@ cut into primitives, artifacts, and units.
        (`g_a + g_b > 0`), updates ownership and dirty `f64` centroids in place,
        skips clean leaves after round `0`, and stops early below `0.1%` moved
        rows.
-     - *Self-contained shards* (light shards or single-shard heavy trees) plan
-       each tree's complete internal levels (`level >= 2`) locally, stream
-       `TreeManifest`, `TreeReverse`, `LeafCounter`, and partition bodies
-       (`ROOT`, leaves with exact `parent_hint`, and non-root internal
-       partitions) through bounded per-family sorted chunk buffers, and emit no
-       `ShardUpper`.
+     - *Self-contained shards* (`Light` shards owning `[lo(d), hi(d)) \
+       heavy_trees`, or `HeavySingleShard` shards collapsed to one surviving
+       shard of a heavy tree) plan each tree's complete internal
+       levels (`level >= 2`) locally, stream `TreeManifest`, `TreeReverse`,
+       `LeafCounter`, and partition bodies (`ROOT`, leaves with exact
+       `parent_hint`, and non-root internal partitions) through bounded
+       per-family sorted chunk buffers, and emit no `ShardUpper`.
      - *2-level multi-shard heavy trees* emit leaves into shard `d`'s
        bit-partitioned slice `[shard_key_base(d), ...)` with
        `parent_hint = Some(INITIAL_ROOT)` and output leaf
@@ -207,7 +218,8 @@ cut into primitives, artifacts, and units.
      `TREE_TOP_KEY_BASE` and streams `TreeManifest` (pointing to
      `(heavy_tree_id(h), PartitionKey(1))`), `TreeReverse`, and upper internal
      partitions (encoded in child-bounded batches of at most `64` partitions
-     and `4,096` child entries) through one transaction-budget chunk buffer.
+     and `4,096` child entries) through the shared streaming batch emitter
+     (coalescing tails so small tree tops commit in one transaction).
    - *Wave 1 — `EmitRecords(b)`* (one unit per non-empty Record-ID bucket):
      gathers and sorts the bucket's `ShardLocations` by Record ID, rejecting any
      duplicate across splits or Tree Keys with `RecordAlreadyExists` before
@@ -216,11 +228,10 @@ cut into primitives, artifacts, and units.
      location's Record ID and record fingerprint, which covers its vector,
      fields (so its Tree Key and leaf fields), and payload, else
      `InvalidArgument` before its KVs are sent; since the locations strictly
-     ascend, so must the stream), bounding
-     buffered sub-batches by `memory_bytes / 2` (minimum `1` record, so a
-     memory share smaller than one record still progresses), and emits
-     `VectorRecord`, `RecordLocation`, and `OpaquePayload` in ascending
-     Record-ID order.
+     ascend, so must the stream) and streams `VectorRecord`, `RecordLocation`,
+     and `OpaquePayload` directly through a transaction-budget `ChunkBuffer`
+     (`<= min(max_mutation_bytes, 8 MiB)`) in ascending Record-ID order without
+     splitting partial tails across sub-batches.
 
 ### 2.3 Transaction sizing and fenced pipelining
 
@@ -259,7 +270,7 @@ with `InvalidArgument`.
 | `plan_from_sample` | `BuildPlan` | `ShardPlan`, `scatter_units`, `BulkBuildOptions`, `id_bounds`, pinned `memory_bytes` | `scatter_records`, `merge_summaries`, `shard_map` |
 | `scatter_records(i)` | `ScatterRows { scatter: i, shard }` | that shard's rows | `EmitShard(dst)` via `shard_map.consumers` |
 | `scatter_records(i)` | `ScatterSummary` | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
-| `shard_map` | `ShardMap` | remap, heavy-tree roles, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
+| `shard_map` | `ShardMap` | remap, heavy-tree roles, light Tree Key splitters, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
 | `EmitShard(d)` | `ShardUpper { tree: h, shard: d }` | `(PartitionKey, TrainedCentroid)` of shard `d`'s leaves (2-level) or local level-2 nodes (3+-level) | `EmitTreeTop(h)` |
 | `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | `(id, tree_id, leaf_pk, record fingerprint)` per record | `EmitRecords(bucket)` |
 
@@ -294,17 +305,26 @@ The rules that fix unit boundaries and disjoint key ownership:
 2. **Record-ID buckets** are the half-open raw-byte ranges between the
    `ShardPlan` splitters embedded in `BuildPlan` and `ShardMap`;
    `EmitRecords(b)` owns exactly the Record IDs in bucket `b`.
-3. **Coarse Shards**: `EmitShard(d)` owns every row `ShardMap::remap` routes to
-   `d`; leaf building and refinement are order-independent of row arrival order.
+3. **Coarse Shards and contiguous light Tree Key intervals**: `EmitShard(d)`
+   owns every row `ShardMap::remap` routes to `d`; leaf building and refinement
+   are order-independent of row arrival order. Multi-tree indexes place all
+   non-heavy trees into a contiguous **light pool** of `Light` shards after the
+   heavy shards, partitioned by strictly ascending row-weighted quantile Tree
+   Key splitters (excluding heavy Tree Keys and capped by `memory_bytes / 16`
+   splitter bytes) into disjoint half-open intervals `[lo, hi)`. Every `Light`
+   shard validates its rows fall inside `[lo, hi) \ heavy_trees` before
+   clustering, guaranteeing disjoint `TreeManifest` and `TreeReverse` ownership
+   across all shards.
 4. **Bit-partitioned `TreeId`s and Partition Keys**:
    - Deterministic `TreeId` assignment guarantees disjointness across shards
-     without coordination: multi-shard heavy tree `h` uses
-     `heavy_tree_id(h) = h + 1` (so zero-Tree-Key builds always use `TreeId(1)`
-     and all heavy trees live in `[1, 65,536]`); a `SelfContained` shard `d`
-     assigns its trees (in canonical `TreeKey` order, `local_index >= 0`) from
-     its disjoint `2^32`-wide slice
-     `1 + 65,536 + (d << 32) + local_index` (or `TreeId(1)` when zero-Tree-Key).
-   - In a `SelfContained` shard (light shard or single-shard heavy tree), each
+     without coordination: every heavy tree `h` (both multi-shard and
+     remap-collapsed `HeavySingleShard`) uses `heavy_tree_id(h) = h + 1` (so
+     zero-Tree-Key heavy builds always use `TreeId(1)` and all heavy trees live
+     in `[1, 65,536]`); each `Light` shard `d` assigns its trees (in canonical
+     `TreeKey` order, `local_index >= 0`) from its disjoint `2^32`-wide slice
+     `light_tree_id(d, local_index) = 1 + 65,536 + (d << 32) + local_index` (or
+     `TreeId(1)` when zero-Tree-Key).
+   - In a self-contained shard (`Light` shard or `HeavySingleShard`), each
      tree is owned exclusively by that shard: a single-leaf tree uses
      `PartitionKey(1)`, and a multi-leaf tree places leaves at `2..=1 + L`,
      non-root internal nodes from `2 + L`, and root at `PartitionKey(1)`.
@@ -341,7 +361,8 @@ bytes.
 ### 3.4 Epochs and fencing
 
 `claim(shard_map)` requires a Shard Map derived for this job's Logical Index
-(else `InvalidArgument`), then runs one transaction that requires a `Building`
+whose planned row count equals `expected_items` (else `InvalidArgument`), then
+runs one transaction that requires a `Building`
 manifest and `BuildState` under `get_for_update` and sets `epoch + 1`, the Shard
 Map digest, and the unit count. Its commit outcome is not retried when unknown
 (a retry claims again). If `epoch > 1`, the claim then clears the serving range
@@ -360,42 +381,64 @@ transaction of the old grant fail with `BulkBuildSuperseded`, and an abort with
 A **Unit Receipt** is an opaque, canonically encoded token (`to_bytes`/`from_bytes`
 plus read-only `epoch`, `shard_map`, `unit`, `records`, `leaf_entries`, `kvs`
 getters); it carries no MAC because any caller able to forge one can already
-write the backend. Internally each receipt carries:
+write the backend. Every receipt carries `(epoch, shard_map, unit)` plus a
+role-tagged body so cross-role fields are unrepresentable:
 
-| Field | Meaning |
-| --- | --- |
-| `epoch`, `shard_map`, `unit` | Claimed epoch, Shard Map digest, unit ID |
-| `record_ids` | Closed `[first, last]` Record-ID interval written (`EmitRecords` only) |
-| `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
-| `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
-| `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's vector, fields (so its Tree Key and leaf fields), and payload are bound to the routed row its Leaf Entry was coded from (a leaf holds rows of one Tree Key) by the per-location record fingerprint `EmitRecords` checks |
-| `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
+| Variant | Unit role | O(1) fields carried |
+| --- | --- | --- |
+| `Records` | Wave 1 `EmitRecords` | Closed `[first_id, last_id]`, `records`, `kvs`, `location_digest` |
+| `HeavySlice` | Wave 0 `MultiShardHeavy` `EmitShard` | Heavy `tree_id`, contiguous non-root `[min_partition_key, max_partition_key]` (`min >= 2`), `leaf_entries`, `kvs`, `entry_digest`, `partition_digest`, `child_digest` |
+| `TreeTop` | Wave 1 `EmitTreeTop` | Heavy `tree_key`, `tree_id`, optional non-root `upper_partitions` (`[min, max]`, `min >= 2`; `INITIAL_ROOT` is implicit), `kvs`, `partition_digest`, `child_digest` |
+| `CompleteTrees` | Wave 0 `HeavySingleShard` or `Light` `EmitShard` | `TreeKeyBounds` (`Heavy(tree_key)` or closed `LightRange [first, last]`), contiguous `[min_tree_id, max_tree_id]`, `partitions`, `max_partition_key`, `leaf_entries`, `kvs`, `entry_digest` |
 
 Digests are the shared 128-bit
-[multiset digest](storage.md#homomorphic-multiset-digest) and detect builder
-bugs, not adversarial writers.
+[multiset digest](storage.md#homomorphic-multiset-digest) (`BulkMembership` for
+`location_digest`/`entry_digest`, binding each record's vector, fields, and
+payload via the per-location record fingerprint `EmitRecords` checks; `BulkEdge`
+for `partition_digest`/`child_digest`). Unit-local `TreeManifest <-> root Header`
+binding (`BulkRoot`) is verified inside `TreeBatchEmitter::finish` before
+flushing final tails, and self-contained `CompleteTrees` edge closure is
+verified when building the unit tally, so receipts carry only cross-unit
+conservation digests. Digests detect builder bugs, not adversarial writers.
 
 `publish(receipts)` reads `BuildState` (`S`, with `N = S.request.expected_items`),
-sorts the receipts, and requires, before any write:
+rejecting an unclaimed build (`S.epoch == 0`) with `BulkBuildBusy` and an invalid
+`BuildState` binding (`S.shard_map == 0`, `N == 0` with `S.units != 0`, or
+`N > 0` with `S.units < 2`) with `Corruption`. It then sorts the receipts and
+requires, before any write:
 
 1. **Binding**: every receipt has `epoch = S.epoch` and
    `shard_map = S.shard_map`.
 2. **Completeness**: receipts with the same unit ID are byte-identical
-   (duplicates collapse), and the unit IDs are exactly `0..S.units`.
-3. **Records**: sorted by `first`, every interval has `first <= last` and ends
-   strictly before the next begins, so no Record ID is written by two units;
-   $\sum \text{records} = \sum \text{leaf\_entries} = N$.
-4. **Partitions**, per `TreeId`: spans are pairwise disjoint; `TreeId`s are
-   unique across all `tree_manifests`; exactly one receipt carries each tree's
-   `root`, and one span contains it; the `TreeId`s with spans equal those with
-   manifests.
-5. **Conservation**: $\sum \text{location\_digest} = \sum \text{entry\_digest}$
-   (exact leaf membership) and
-   $\sum \text{partition\_digest} = \sum \text{child\_digest}$ (tree closure).
+   (duplicates collapse in place), and the unit IDs are exactly `0..S.units`.
+3. **Records and membership**: sorted by `first_id`, every `Records` interval has
+   `first_id <= last_id` (`first_id == last_id` iff `records == 1`, `first_id < last_id`
+   iff `records > 1`) and ends strictly before the next begins, so no Record ID
+   is written by two units; $\sum \text{records} = \sum \text{leaf\_entries} = N$;
+   $\sum \text{location\_digest} = \sum \text{entry\_digest}$ (exact leaf
+   membership); and when $N > 0$, $1 \le \text{trees} \le N$.
+4. **Trees, identifiers, and heavy pairing**: per-role structural checks hold
+   (valid closed spans, non-root `PartitionKey >= 2`, contiguous `TreeId` spans,
+   bounded `CompleteTrees` `max_partition_key`, and `max_key_id < u64::MAX` for
+   `KeyAllocator` headroom). Across units:
+   - `[min_tree_id, max_tree_id]` spans of all `TreeTop` and `CompleteTrees`
+     units are pairwise disjoint.
+   - Every `HeavySlice` pairs with a `TreeTop` of the same `tree_id`, every
+     `TreeTop` has at least two `HeavySlice` units whose `[min_partition_key,
+     max_partition_key]` spans are pairwise disjoint from each other and from
+     any `TreeTop.upper_partitions`, and each multi-shard heavy tree
+     individually satisfies
+     $\sum \text{partition\_digest} = \sum \text{child\_digest}$ (per-tree
+     closure).
+   - `Heavy` Tree Keys are pairwise distinct, `LightRange` intervals are pairwise
+     disjoint (`w[0].last < w[1].first`), no `Heavy` key collides with any
+     `LightRange` endpoint (interior heavy keys are excluded by `EmitShard`
+     against `ShardMap`), every Tree Key bound decodes canonically under the
+     index's Tree Key schema, and zero-Tree-Key indexes emit exact
+     `trees == (N > 0)` with `max_tree_id <= 1`.
 
 Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
-supply the right set); failures of 3–5 return `Corruption`. Neither is
+supply the right set); failures of 3–4 return `Corruption`. Neither is
 persisted, and the build stays `Building`. On success, one transaction
 update-protects the Manifest and `BuildState`, re-checks epoch and digest,
 initializes `KeyAllocator` to the maximum allocated `TreeId` or `PartitionKey`
@@ -411,7 +454,9 @@ cleared older epochs' data, and older-epoch transactions conflict on
 `BuildState`; (b) every transaction committed in the epoch belongs to some unit
 of the bound Shard Map and, by §3.2, writes a subset of that unit's `Out(u)`;
 (c) every unit has a receipt, so some attempt committed all of `Out(u)`.
-Equations 3–5 then check that the union is one consistent index. Byte
+Together with the unit-local emitter checks (`TreeBatchEmitter::finish`
+and `EmitShard` Tree Key ownership validation), equations 3–4 verify that the
+union is one consistent index. Byte
 determinism is the load-bearing invariant: a nondeterministic unit whose
 partial attempt wrote keys a later attempt did not would leave orphans the
 receipts cannot see, so determinism is tested directly (§6).
@@ -450,7 +495,7 @@ Record ID (including one repeated only in Pass 3), Tree Key, vector, field,
 or payload that disagrees with Wave 0's `ShardLocations`, with `InvalidArgument`
 before or during Wave 1b and before the changed record is written; a Record ID
 repeated in Pass 2 fails as `RecordAlreadyExists`. Publication conservation
-(§3.5, equation 5) is then only a check against builder bugs. External engines
+(§3.5, equations 3–4) is then only a check against builder bugs. External engines
 have the same contract: the records streamed to `emit_records` must equal,
 payloads included, those streamed to `scatter_records`. Because `EmitRecords`
 writes blind puts and never deletes, this is what keeps a failed attempt from
@@ -469,9 +514,10 @@ plan footprint and sampled row metadata and raw record footprints (including
 non-Tree-Key filter fields and `OpaquePayload`):
 
 - **Resident** (`in_memory_mode = true`): selected when the larger of Wave 0
-  (`vec + loc + upper + refinement scratch`) and Wave 1 (`rec + loc + upper`,
-  after `vec` is freed) fits `memory_bytes`. All shuffles stay in memory as
-  typed collections with zero filesystem I/O.
+  (`vec + loc + upper + refinement scratch + BuildPlan/ShardPlan + ShardMap`)
+  and Wave 1 (`rec + loc + upper + ShardMap`, after `vec` and `BuildPlan` are
+  freed) fits `memory_bytes`. All shuffles stay in memory as typed collections
+  with zero filesystem I/O.
 - **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
   process-private `ktann-bulk-{id}-{random}` directory under `workspace`
   (`LimitExceeded` without one, or when local shards/ID buckets exceed
@@ -489,8 +535,9 @@ non-Tree-Key filter fields and `OpaquePayload`):
   `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 64` direct
   per-partition files, `65..=4,096` one split pass, strictly `<= 64`
   simultaneous open FDs across every phase); `rec` is
-  indexed by Record ID and streamed in sorted sub-batches bounded by
-  `memory_bytes / 2`; compact `upper-*` files unlink when `EmitTreeTop` consumes
+  indexed by Record ID and streamed directly through a transaction-budget
+  `ChunkBuffer` (`<= min(max_mutation_bytes, 8 MiB)`); compact `upper-*` files
+  unlink when `EmitTreeTop` consumes
   them; and `ScratchDir` removes the directory when the attempt ends, including
   on error or cancellation (only a process crash leaves one behind).
 
@@ -518,13 +565,13 @@ metadata:
 
 | Call | Working set |
 | --- | --- |
-| `plan_from_sample` | Sample of `128` rows per Coarse Shard (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and the ID-bucket splitters |
+| `plan_from_sample` | Sample of `128` rows per Coarse Shard (`<= memory_bytes / 2`); up to `65,536` Coarse Shards, ID-bucket splitters, and light Tree Key splitters |
 | `scatter_records` | One engine split's rows |
-| `shard_map` | Per-shard row counts, per-bucket ID counts, heavy-tree metadata, and ID-bucket splitters (`< 1 MiB` even at `10^10`) |
+| `shard_map` | Per-shard row counts, per-bucket ID counts, heavy-tree metadata, ID-bucket splitters, and light Tree Key splitters (`<= 65,536` shards) |
 | `EmitShard` | One shard's rows, leaves, refinement scratch (`~12 MiB` per `~152k`-row shard), local level-2 nodes, and bounded transaction-sized KV chunk buffers |
 | `EmitTreeTop` | One heavy tree's `ShardUpper` centroids (at most `<= 16,384` leaves for 2-level, or `~65,536` level-2 centroids at `10^10`) |
-| `EmitRecords` | One Record-ID bucket's `ShardLocations` (`<= memory_bytes / 4` in expectation) plus one streamed record sub-batch (`<= memory_bytes / 2`) |
-| `publish` | One receipt per unit plus one span per (unit, tree) |
+| `EmitRecords` | One Record-ID bucket's `ShardLocations` (`<= memory_bytes / 4` in expectation) plus one transaction-budget streaming KV chunk buffer (`<= min(max_mutation_bytes, 8 MiB)`) |
+| `publish` | One O(1)-size receipt per unit (`O(units)` RAM, independent of tree count) |
 
 The Build Plan holds up to `65,536` coarse centers (up to `192 MiB` at `768`
 dimensions) and is broadcast to scatter workers, then dropped before Wave 0. At

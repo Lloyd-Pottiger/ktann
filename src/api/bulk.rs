@@ -568,6 +568,9 @@ impl<B: Backend> BulkBuildJob<B> {
     /// writes nothing.
     ///
     /// `scatter_units` must be `0` when `expected_items == 0`, and `1..=1_000_000` otherwise.
+    /// On multi-tree indexes, the sample should represent the light Tree Key distribution as
+    /// well as heavy trees so the contiguous light shard pool splits evenly across shards
+    /// (a sample missing light Tree Keys collapses the light pool to one shard).
     pub async fn plan_from_sample<I>(
         &self,
         sample: I,
@@ -669,8 +672,10 @@ impl<B: Backend> BulkBuildJob<B> {
     /// serving data an earlier epoch may have committed.
     ///
     /// # Errors
-    /// `CommitOutcomeUnknown` is returned, not retried; claiming again fences the uncertain
-    /// claim.
+    /// `InvalidArgument` if `shard_map` belongs to another Logical Index or its planned row
+    /// count disagrees with `expected_items`; `Corruption` for malformed `shard_map` keys;
+    /// `CommitOutcomeUnknown` is returned, not retried (claiming again fences the uncertain
+    /// claim).
     pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request, retry, shard_map) = (
@@ -780,8 +785,8 @@ impl<B: Backend> BulkBuildJob<B> {
     /// # Errors
     /// `InvalidArgument` for receipts of another epoch or Shard Map, a missing unit, or two
     /// different receipts for one unit; `Corruption` for overlapping Record-ID intervals or
-    /// Partition Key spans, a missing or duplicate root or Tree Manifest, or a count or
-    /// digest mismatch. Neither is persisted; the build stays `Building`.
+    /// Tree Key bounds, invalid identifier bounds, or a count or conservation digest mismatch.
+    /// Neither is persisted; the build stays `Building`.
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<super::Index<B>> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());

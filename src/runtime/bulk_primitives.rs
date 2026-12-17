@@ -76,7 +76,7 @@ pub(crate) fn plan_from_sample(
         check,
     )?;
     BuildPlan::new(
-        manifest.logical_index_id().get(),
+        manifest,
         expected_items,
         build_options,
         memory_bytes as u64,
@@ -329,13 +329,15 @@ pub(crate) async fn run_unit<B: Backend>(
     if matches!(spec.kind, UnitKind::EmitRecords { .. }) {
         return Err(invalid());
     }
-    let heavy_trees = map.bind(index)?;
     let hard_limits = bulk.backend().hard_limits();
     let (manifest, map_c) = (index.clone(), map.clone());
-    let inputs = Arc::new(
-        bulk.compute(move |_| ArtifactInputs::decode(&manifest, &map_c, unit, spec.kind, inputs))
-            .await?,
-    );
+    let (heavy_trees, inputs) = bulk
+        .compute(move |_| {
+            let heavy_trees = map_c.bind(&manifest)?;
+            let inputs = ArtifactInputs::decode(&manifest, &map_c, unit, spec.kind, inputs)?;
+            Ok((heavy_trees, Arc::new(inputs)))
+        })
+        .await?;
 
     let fence = WriteFence::from(grant);
     let env = StageEnv::new(bulk, index, fence, options)?;
@@ -377,7 +379,7 @@ pub(crate) async fn run_unit<B: Backend>(
         .await;
     let tally = pipeline.finish(body).await?;
     let artifacts = std::mem::take(&mut *lock_mutex(&outputs.out));
-    Ok((tally.into_receipt(fence, unit), artifacts))
+    Ok((tally.into_receipt(grant, unit), artifacts))
 }
 
 /// Runs one Wave 1 `EmitRecords` Build Unit under `grant`, joining `locations`
@@ -407,11 +409,13 @@ where
     let UnitKind::EmitRecords { bucket } = map.unit(unit)?.kind else {
         return Err(invalid());
     };
-    map.bind(index)?;
     let hard_limits = bulk.backend().hard_limits();
     let (manifest, map_c) = (index.clone(), map.clone());
     let locs = bulk
-        .compute(move |_| decode_record_locations(&manifest, &map_c, unit, bucket, locations))
+        .compute(move |_| {
+            map_c.bind(&manifest)?;
+            decode_record_locations(&manifest, &map_c, unit, bucket, locations)
+        })
         .await?;
 
     let fence = WriteFence::from(grant);
@@ -419,7 +423,7 @@ where
     env.check_fence().await?;
 
     let (pipeline, sender) = ChunkCommitPipeline::new(&env);
-    let (manifest, map_c, memory_share) = (index.clone(), map.clone(), options.memory_bytes);
+    let (manifest, map_c) = (index.clone(), map.clone());
     let body = env
         .spawn_cpu(move |ctrl| {
             let check = || crate::runtime::check_control(ctrl);
@@ -428,7 +432,6 @@ where
                 &map_c,
                 bucket,
                 hard_limits,
-                memory_share,
                 locs,
                 SortedRecordSource::Records(Box::new(records.into_iter())),
                 &sender,
@@ -437,5 +440,5 @@ where
         })
         .await;
     let tally = pipeline.finish(body).await?;
-    Ok(tally.into_receipt(fence, unit))
+    Ok(tally.into_receipt(grant, unit))
 }

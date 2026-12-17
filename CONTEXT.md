@@ -173,7 +173,7 @@ One deterministic emission task of a Shard Map whose every attempt writes the sa
 _Avoid_: Lease, task attempt
 
 **Unit Receipt**:
-The plain record of what one Build Unit wrote under an epoch — Record-ID interval, Partition Key spans, Tree Manifest roots, counts, and conservation digests — checked as a complete set before publication.
+The O(1)-size plain record of what one Build Unit wrote under an epoch — Record-ID and Tree Key bounds, counts, identifier spans and high-water marks, and conservation digests — checked as a complete set before publication.
 _Avoid_: Signed token, checkpoint
 
 ## Relationships

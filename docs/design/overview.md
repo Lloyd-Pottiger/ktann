@@ -218,8 +218,10 @@ Coarse Shards, Record-ID buckets, and the two-wave Build Units of one Shard Map;
 they run bounded intra-shard balanced Lloyd refinement and shard-local level-2
 planning inside single-pass shard emission without whole-tree residency, and emit
 canonical serving KV records directly across fenced pipelined writer lanes.
-Publication verifies the units' exact-membership and tree-closure homomorphic
-multiset digests and atomically publishes the original identity as Active. The
+Publication verifies the epoch's complete set of O(1) Unit Receipts against the
+[publication equations](bulk-build.md#35-unit-receipts-and-publication) in
+O(units) memory — complementing unit-local emitter checks — and atomically
+publishes the original identity as Active. The
 local driver runs every primitive in one process: builds that fit in memory
 perform zero filesystem I/O; larger builds spill to a process-private local
 directory removed when the attempt ends. External engines schedule the same

@@ -5,19 +5,21 @@
 //! buckets and up to [`MAX_TOTAL_SHARDS`] Coarse Shards (`HeavyTreePlan` via deterministic
 //! uniform seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
 //! empty/starved clusters and optional two-level `super_index` when
-//! `k >= SUPER_INDEX_MIN_CENTERS`, plus hashed light Tree Keys).
+//! `k >= SUPER_INDEX_MIN_CENTERS`, plus contiguous quantile light Tree Key bounds).
 
 use std::collections::{BTreeMap, BinaryHeap};
+use std::fmt;
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, IndexConfig, Record, Result};
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
-use crate::storage::keys::TreeKey;
+use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, source};
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
+use super::spill::corrupt;
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
@@ -77,15 +79,170 @@ impl HeavyTreePlan {
     }
 }
 
+/// Half-open `[lo, hi)` Tree Key byte interval owned by one light shard
+/// (`None` means unbounded on that side).
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct LightShardBounds<'a> {
+    pub lo: Option<&'a [u8]>,
+    pub hi: Option<&'a [u8]>,
+}
+
+impl fmt::Debug for LightShardBounds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LightShardBounds")
+            .field("lo", &self.lo.map(|_| "[REDACTED]"))
+            .field("hi", &self.hi.map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl LightShardBounds<'_> {
+    /// Returns whether raw `tree_key` bytes lie in `[lo, hi)`.
+    #[must_use]
+    pub(crate) fn contains(self, tree_key: &[u8]) -> bool {
+        self.lo.is_none_or(|lo| tree_key >= lo) && self.hi.is_none_or(|hi| tree_key < hi)
+    }
+}
+
+/// Contiguous light-tree shard pool `[shard_start, shard_start + shard_count())`
+/// partitioned by strictly ascending non-empty encoded Tree Key splitters.
+///
+/// Invariant: `shard_count() == splitters.len() + 1 >= 1`, so an absent light pool is
+/// represented as `Option<LightPool>::None` and count/splitter mismatches are unrepresentable.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct LightPool {
+    shard_start: u32,
+    splitters: Vec<Bytes>,
+}
+
+impl fmt::Debug for LightPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LightPool")
+            .field("shard_start", &self.shard_start)
+            .field("shard_count", &self.shard_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl LightPool {
+    /// Constructs a validated `LightPool`, enforcing strictly ascending non-empty splitters
+    /// within `MAX_TREE_KEY_BYTES` and `shard_start + splitters.len() + 1 <= MAX_TOTAL_SHARDS`.
+    pub(crate) fn new(shard_start: u32, splitters: Vec<Bytes>) -> Result<Self> {
+        let shard_count =
+            u32::try_from(splitters.len().saturating_add(1)).map_err(|_| corrupt())?;
+        let end = shard_start.checked_add(shard_count).ok_or_else(corrupt)?;
+        if (end as usize) > MAX_TOTAL_SHARDS
+            || splitters
+                .iter()
+                .any(|b| b.is_empty() || b.len() > MAX_TREE_KEY_BYTES)
+            || splitters.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(corrupt());
+        }
+        Ok(Self {
+            shard_start,
+            splitters,
+        })
+    }
+
+    /// Returns whether every splitter in `self` is absent from strictly ascending `sorted_keys`.
+    #[must_use]
+    pub(crate) fn is_disjoint_from<'a>(
+        &self,
+        sorted_keys: impl IntoIterator<Item = &'a [u8]>,
+    ) -> bool {
+        let mut keys = sorted_keys.into_iter().peekable();
+        for splitter in &self.splitters {
+            while keys.peek().is_some_and(|&k| k < splitter.as_ref()) {
+                keys.next();
+            }
+            if keys.peek().is_some_and(|&k| k == splitter.as_ref()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Validates `pool` against `manifest`: every splitter decodes under the index's
+    /// `TreeKey` schema, every non-empty multi-tree build reserves at least one light shard,
+    /// and every non-empty zero-Tree-Key build has a light shard iff it has no heavy tree.
+    pub(crate) fn validate_for_manifest(
+        pool: Option<&Self>,
+        manifest: &IndexManifest,
+        has_heavy_trees: bool,
+    ) -> Result<()> {
+        if pool.is_none() && !has_heavy_trees {
+            return Ok(());
+        }
+        if let Some(pool) = pool {
+            let (types, count) = manifest.tree_key_types();
+            for bound in &pool.splitters {
+                TreeKey::validate_encoded(&types[..count], bound).map_err(|_| corrupt())?;
+            }
+        }
+        let light_count = pool.map_or(0, Self::shard_count);
+        let valid = if manifest.is_zero_tree_key() {
+            light_count == u32::from(!has_heavy_trees)
+        } else {
+            light_count >= 1
+        };
+        if !valid {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn shard_count(&self) -> u32 {
+        (self.splitters.len() + 1) as u32
+    }
+
+    #[must_use]
+    pub(crate) fn splitters(&self) -> &[Bytes] {
+        &self.splitters
+    }
+
+    /// Routes raw `tree_key` bytes deterministically to its owning light shard ordinal.
+    #[must_use]
+    pub(crate) fn route(&self, tree_key: &[u8]) -> u32 {
+        let local = self
+            .splitters
+            .partition_point(|bound| bound.as_ref() <= tree_key) as u32;
+        self.shard_start + local
+    }
+
+    /// Returns the half-open `[lo, hi)` Tree Key byte interval owned by light shard `shard`.
+    pub(crate) fn bounds_for_shard(&self, shard: u32) -> Result<LightShardBounds<'_>> {
+        let local = shard.checked_sub(self.shard_start).ok_or_else(corrupt)? as usize;
+        if local > self.splitters.len() {
+            return Err(corrupt());
+        }
+        let lo = local.checked_sub(1).map(|i| self.splitters[i].as_ref());
+        let hi = self.splitters.get(local).map(Bytes::as_ref);
+        Ok(LightShardBounds { lo, hi })
+    }
+
+    #[must_use]
+    pub(crate) fn memory_footprint_bytes(&self) -> usize {
+        bytes_vec_footprint(&self.splitters)
+    }
+}
+
+fn bytes_vec_footprint(xs: &[Bytes]) -> usize {
+    xs.iter().fold(0_usize, |acc, b| {
+        acc.saturating_add(b.len().saturating_add(std::mem::size_of::<Bytes>()))
+    })
+}
+
 /// Complete deterministic shard layout for one Bulk Build.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ShardPlan {
     /// Strict ascending Record ID splitters defining `id_bounds.len() + 1` buckets.
     pub id_bounds: Vec<Bytes>,
     /// Heavy trees sorted by `tree_key.as_bytes()` for binary search.
     pub heavy_trees: Vec<HeavyTreePlan>,
-    pub light_shard_start: u32,
-    pub light_shard_count: u32,
+    /// Optional contiguous light-tree shard pool following all heavy-tree shards.
+    pub light_pool: Option<LightPool>,
     pub total_shards: u32,
     /// Mean sampled Record ID byte length (local sizing hint, not serialized).
     pub sampled_mean_id_bytes: u64,
@@ -172,19 +329,7 @@ impl ShardPlan {
                 first?;
                 return Err(Error::invalid_argument());
             }
-            return Ok((
-                Self {
-                    id_bounds: Vec::new(),
-                    heavy_trees: Vec::new(),
-                    light_shard_start: 0,
-                    light_shard_count: 0,
-                    total_shards: 0,
-                    sampled_mean_id_bytes: 0,
-                    sampled_mean_meta_bytes: 0,
-                    sampled_mean_record_bytes: 0,
-                },
-                0,
-            ));
+            return Ok((Self::default(), 0));
         }
 
         let kernel = manifest.vector_kernel()?;
@@ -310,7 +455,7 @@ impl ShardPlan {
         let mut by_tree: TreeSampleMap = BTreeMap::new();
         for (id, tree_key, rot_vec) in samples {
             by_tree
-                .entry(Bytes::copy_from_slice(tree_key.as_bytes()))
+                .entry(tree_key.to_bytes())
                 .or_insert_with(|| (tree_key, Vec::new()))
                 .1
                 .push((id, rot_vec));
@@ -319,8 +464,10 @@ impl ShardPlan {
         let has_tree_fields = !config.tree_key_fields().is_empty();
         let initial_heavy_cap = MAX_TOTAL_SHARDS - usize::from(has_tree_fields);
 
+        let mut sampled_tree_counts: Vec<(Bytes, usize)> = Vec::with_capacity(by_tree.len());
         let mut heavy_candidates = Vec::new();
-        for (_, (tree_key, tree_samples)) in by_tree {
+        for (tk_bytes, (tree_key, tree_samples)) in by_tree {
+            sampled_tree_counts.push((tk_bytes, tree_samples.len()));
             let est_rows =
                 ((tree_samples.len() as u128 * total_items as u128) / sample_len as u128) as u64;
             let tree_target = if est_rows > three_level_threshold {
@@ -342,12 +489,15 @@ impl ShardPlan {
             }
         }
 
-        let light_shard_count = allocate_shard_budgets(
+        let max_light_splitter_bytes = worker_memory_bytes / 16;
+        let (light_tree_key_bounds, light_shard_count) = allocate_light_pool(
             &mut heavy_candidates,
+            sampled_tree_counts,
             total_items,
             target_shard_rows,
             has_tree_fields,
-        ) as u32;
+            max_light_splitter_bytes,
+        );
 
         let dim = config.dimension();
         let plan_parallelism = parallelism.clamp(1, 8);
@@ -395,18 +545,18 @@ impl ShardPlan {
             });
         }
 
-        let light_shard_start = next_shard;
+        let light_pool = (light_shard_count > 0)
+            .then(|| LightPool::new(next_shard, light_tree_key_bounds))
+            .transpose()?;
         let total_shards = next_shard
             .checked_add(light_shard_count)
-            .filter(|&tot| (tot as usize) <= MAX_TOTAL_SHARDS)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            .ok_or_else(corrupt)?;
 
         Ok((
             Self {
                 id_bounds,
                 heavy_trees,
-                light_shard_start,
-                light_shard_count,
+                light_pool,
                 total_shards,
                 sampled_mean_id_bytes,
                 sampled_mean_meta_bytes,
@@ -416,31 +566,51 @@ impl ShardPlan {
         ))
     }
 
-    /// Resident heap bytes held by decoded coarse centers, super-centers, and ID splitters.
+    /// Resident heap bytes held by `id_bounds`, `light_pool` splitters, and heavy Tree Keys.
+    fn key_footprint_bytes(&self) -> usize {
+        let light_bounds = self
+            .light_pool
+            .as_ref()
+            .map_or(0, LightPool::memory_footprint_bytes);
+        let heavy_keys = self.heavy_trees.iter().fold(0_usize, |acc, h| {
+            acc.saturating_add(
+                h.tree_key
+                    .as_bytes()
+                    .len()
+                    .saturating_add(std::mem::size_of::<Bytes>()),
+            )
+        });
+        bytes_vec_footprint(&self.id_bounds)
+            .saturating_add(light_bounds)
+            .saturating_add(heavy_keys)
+    }
+
+    /// Conservative resident heap footprint of the `ShardMap` built from this plan.
+    #[must_use]
+    pub(crate) fn est_shard_map_footprint_bytes(&self) -> usize {
+        let slots = (self.total_shards as usize)
+            .saturating_add(self.id_bucket_count() as usize)
+            .saturating_add(self.heavy_trees.len());
+        self.key_footprint_bytes()
+            .saturating_add(slots.saturating_mul(64))
+    }
+
+    /// Resident heap bytes held by decoded coarse centers, super-centers, and splitters.
     #[must_use]
     pub(crate) fn memory_footprint_bytes(&self) -> usize {
-        let bounds: usize = self
-            .id_bounds
-            .iter()
-            .map(|b| b.len().saturating_add(std::mem::size_of::<Bytes>()))
-            .sum();
-        let centers: usize = self
-            .heavy_trees
-            .iter()
-            .map(|h| {
+        let centers = self.heavy_trees.iter().fold(0_usize, |acc, h| {
+            let children = h.super_children.iter().fold(0_usize, |c_acc, c| {
+                c_acc.saturating_add(c.len().saturating_mul(std::mem::size_of::<u32>()))
+            });
+            acc.saturating_add(
                 h.centers
                     .len()
                     .saturating_add(h.super_centers.len())
                     .saturating_mul(std::mem::size_of::<f32>())
-                    .saturating_add(
-                        h.super_children
-                            .iter()
-                            .map(|c| c.len().saturating_mul(std::mem::size_of::<u32>()))
-                            .sum::<usize>(),
-                    )
-            })
-            .sum();
-        bounds.saturating_add(centers)
+                    .saturating_add(children),
+            )
+        });
+        self.key_footprint_bytes().saturating_add(centers)
     }
 
     #[must_use]
@@ -465,11 +635,13 @@ impl ShardPlan {
             .ok()
     }
 
-    /// Routes one light-tree key deterministically into the shared light shard pool.
-    #[must_use]
-    pub(crate) fn route_light_shard(&self, tree_key: &TreeKey) -> u32 {
-        let h = xxh3_64(tree_key.as_bytes());
-        self.light_shard_start + (h % u64::from(self.light_shard_count.max(1))) as u32
+    /// Routes one light-tree key deterministically into its contiguous light shard,
+    /// failing closed with `Corruption` if this plan has no light shard pool.
+    pub(crate) fn route_light_shard(&self, tree_key: &TreeKey) -> Result<u32> {
+        self.light_pool
+            .as_ref()
+            .map(|pool| pool.route(tree_key.as_bytes()))
+            .ok_or_else(corrupt)
     }
 
     /// Routes a flat batch of preprocessed vectors belonging to `heavy_idx` into their
@@ -557,7 +729,7 @@ impl ShardPlan {
             self.route_heavy_batch(kernel, idx, rot_vec, &mut shard);
             return shard[0];
         }
-        self.route_light_shard(tree_key)
+        self.route_light_shard(tree_key).unwrap()
     }
 }
 
@@ -1546,78 +1718,244 @@ struct HeavyCandidate<T> {
     shards: usize,
 }
 
-fn desired_shards(rows: u64, target_rows: usize) -> usize {
+fn desired_shards(rows: u64, target_rows: u64) -> usize {
     rows.max(1)
-        .div_ceil(target_rows as u64)
+        .div_ceil(target_rows.max(1))
         .clamp(1, MAX_TOTAL_SHARDS as u64) as usize
 }
 
+/// Encoded wire + `Bytes`-header footprint of one light-pool splitter key.
+const fn splitter_entry_bytes(key_len: usize) -> usize {
+    key_len.saturating_add(4 + std::mem::size_of::<Bytes>())
+}
+
 /// Allocates coarse shard budgets across heavy trees and the shared light pool in one pass,
-/// guaranteeing `sum(heavy.shards) + light_shards <= MAX_TOTAL_SHARDS` and preserving at least
-/// one light shard whenever `has_tree_fields || heavy.is_empty()`.
+/// guaranteeing `sum(heavy.shards) + light_shards <= MAX_TOTAL_SHARDS`, capping light-pool
+/// demand by distinct remaining sampled trees, and preserving at least one light shard
+/// whenever `has_tree_fields || heavy.is_empty()`.
 fn allocate_shard_budgets<T>(
     heavy: &mut Vec<HeavyCandidate<T>>,
+    sampled_tree_count: usize,
     total_items: u64,
     target_shard_rows: usize,
     has_tree_fields: bool,
 ) -> usize {
-    let needs_light = has_tree_fields || heavy.is_empty();
+    let target = target_shard_rows as u64;
+    if !has_tree_fields {
+        return if heavy.is_empty() {
+            1
+        } else {
+            // Zero-Tree-Key indexes have at most one tree; clamp its heavy shard budget directly.
+            heavy.truncate(1);
+            heavy[0].shards = heavy[0].shards.min(MAX_TOTAL_SHARDS);
+            0
+        };
+    }
+    let light_want = |kept_trees: usize, kept_rows: u64, row_target: u64| {
+        let rem_rows = total_items.saturating_sub(kept_rows);
+        let tree_cap = sampled_tree_count
+            .saturating_sub(kept_trees)
+            .clamp(1, MAX_TOTAL_SHARDS);
+        desired_shards(rem_rows, row_target).min(tree_cap)
+    };
     if heavy.is_empty() {
-        return desired_shards(total_items, target_shard_rows);
+        return light_want(0, 0, target);
     }
 
     let raw_heavy_est = heavy
         .iter()
         .fold(0_u64, |acc, c| acc.saturating_add(c.est_rows));
-    let raw_light_want = if needs_light {
-        desired_shards(total_items.saturating_sub(raw_heavy_est), target_shard_rows)
-    } else {
-        0
-    };
-    let heavy_want: usize = heavy.iter().map(|c| c.shards).sum();
+    let raw_light_want = light_want(heavy.len(), raw_heavy_est, target);
+    let heavy_want = heavy
+        .iter()
+        .fold(0_usize, |acc, c| acc.saturating_add(c.shards));
     if heavy_want.saturating_add(raw_light_want) <= MAX_TOTAL_SHARDS {
         return raw_light_want;
     }
 
-    let light_floor = if needs_light {
-        let total_want = (heavy_want as u128).saturating_add(raw_light_want as u128);
-        ((raw_light_want as u128 * MAX_TOTAL_SHARDS as u128) / total_want)
-            .clamp(1, (MAX_TOTAL_SHARDS - 2) as u128) as usize
-    } else {
-        0
+    // Reserve proportional fair shares for the largest heavy trees and the light pool
+    // (original + demoted rows), leaving room for at least 1 light shard (`MAX_TOTAL_SHARDS - 1`).
+    heavy.sort_by(|a, b| {
+        b.est_rows
+            .cmp(&a.est_rows)
+            .then_with(|| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()))
+    });
+    let eff_target = target
+        .max(total_items.div_ceil((MAX_TOTAL_SHARDS - 1) as u64))
+        .max(1);
+    let fair_of = |c: &HeavyCandidate<T>| -> usize {
+        let max_fair = c.shards.clamp(2, MAX_TOTAL_SHARDS - 1) as u64;
+        (c.est_rows / eff_target).clamp(2, max_fair) as usize
     };
-    let heavy_budget = MAX_TOTAL_SHARDS - light_floor;
-    if heavy.len() * 2 > heavy_budget {
-        heavy.sort_by(|a, b| {
-            b.est_rows
-                .cmp(&a.est_rows)
-                .then_with(|| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()))
-        });
-        heavy.truncate(heavy_budget / 2);
-        heavy.sort_by(|a, b| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()));
-    }
-    let remaining_want: usize = heavy.iter().map(|c| c.shards).sum();
-    if remaining_want > heavy_budget {
-        let base = heavy.len() * 2;
-        let extra_budget = heavy_budget.saturating_sub(base) as u128;
-        let extra_want = remaining_want.saturating_sub(base).max(1) as u128;
-        for cand in heavy.iter_mut() {
-            let over = cand.shards.saturating_sub(2) as u128;
-            cand.shards = 2 + ((over * extra_budget) / extra_want) as usize;
+    let mut kept_est = 0_u64;
+    let mut kept_shards = 0_usize;
+    let mut best_keep = 0_usize;
+    let mut best_light = MAX_TOTAL_SHARDS;
+    for (k, cand) in heavy.iter().enumerate() {
+        kept_est = kept_est.saturating_add(cand.est_rows);
+        kept_shards = kept_shards.saturating_add(fair_of(cand));
+        let light_need = light_want(k + 1, kept_est, eff_target);
+        if kept_shards.saturating_add(light_need) <= MAX_TOTAL_SHARDS {
+            best_keep = k + 1;
+            best_light = light_need;
         }
     }
-    if !needs_light {
-        return 0;
+    heavy.truncate(best_keep);
+    if heavy.is_empty() {
+        return light_want(0, 0, target);
     }
-    let used_heavy: usize = heavy.iter().map(|c| c.shards).sum();
+    let heavy_budget = MAX_TOTAL_SHARDS - best_light;
+    heavy.sort_by(|a, b| a.tree_key.as_bytes().cmp(b.tree_key.as_bytes()));
+
+    let remaining_want = heavy
+        .iter()
+        .fold(0_usize, |acc, c| acc.saturating_add(c.shards));
+    if remaining_want > heavy_budget {
+        // Preserve every kept tree's fair-share floor and distribute only surplus above it.
+        let base_fair = heavy
+            .iter()
+            .fold(0_usize, |acc, c| acc.saturating_add(fair_of(c)));
+        let extra_budget = heavy_budget.saturating_sub(base_fair) as u128;
+        let extra_want = remaining_want.saturating_sub(base_fair).max(1) as u128;
+        for cand in heavy.iter_mut() {
+            let fair = fair_of(cand);
+            let over = cand.shards.saturating_sub(fair) as u128;
+            cand.shards = fair + ((over * extra_budget) / extra_want) as usize;
+        }
+    }
+    let used_heavy = heavy
+        .iter()
+        .fold(0_usize, |acc, c| acc.saturating_add(c.shards));
     let kept_heavy_est = heavy
         .iter()
         .fold(0_u64, |acc, c| acc.saturating_add(c.est_rows));
-    desired_shards(
-        total_items.saturating_sub(kept_heavy_est),
+    light_want(heavy.len(), kept_heavy_est, target).min(MAX_TOTAL_SHARDS - used_heavy)
+}
+
+/// Allocates heavy/light shard budgets, returns any demoted heavy candidates into the light
+/// pool in canonical ascending Tree Key order, and computes row-weighted quantile splitters
+/// strictly bounded by `max_splitter_bytes`.
+fn allocate_light_pool<T>(
+    heavy: &mut Vec<HeavyCandidate<T>>,
+    mut sampled_tree_counts: Vec<(Bytes, usize)>,
+    total_items: u64,
+    target_shard_rows: usize,
+    has_tree_fields: bool,
+    max_splitter_bytes: usize,
+) -> (Vec<Bytes>, u32) {
+    let desired_light_shards = allocate_shard_budgets(
+        heavy,
+        sampled_tree_counts.len(),
+        total_items,
         target_shard_rows,
+        has_tree_fields,
+    );
+    if desired_light_shards <= 1 {
+        return (Vec::new(), desired_light_shards as u32);
+    }
+    if !heavy.is_empty() {
+        let mut hi = 0_usize;
+        sampled_tree_counts.retain(|(tk, _)| {
+            while hi < heavy.len() && heavy[hi].tree_key.as_bytes() < tk.as_ref() {
+                hi += 1;
+            }
+            hi >= heavy.len() || heavy[hi].tree_key.as_bytes() != tk.as_ref()
+        });
+    }
+    compute_light_tree_key_bounds(
+        &sampled_tree_counts,
+        desired_light_shards,
+        max_splitter_bytes,
     )
-    .min(MAX_TOTAL_SHARDS - used_heavy)
+}
+
+/// Selects strictly ascending row-weighted quantile Tree Key splitters for `target >= 2`
+/// light shards, clamping away from index `0` so a large leading tree never leaves shard `0`
+/// empty.
+fn select_quantile_bounds(
+    light_tree_counts: &[(Bytes, usize)],
+    total_rows: u128,
+    target: usize,
+) -> Vec<Bytes> {
+    let mut bounds: Vec<Bytes> = Vec::with_capacity(target - 1);
+    let mut idx = 0_usize;
+    let mut prev_cum = 0_u128;
+    let mut cum = light_tree_counts[0].1 as u128;
+    for s in 1..target {
+        let q = (s as u128 * total_rows) / (target as u128);
+        while idx + 1 < light_tree_counts.len() && cum <= q {
+            prev_cum = cum;
+            idx += 1;
+            cum += light_tree_counts[idx].1 as u128;
+        }
+        let split = if idx == 0 {
+            1
+        } else if idx + 1 < light_tree_counts.len() && (cum - q) < (q - prev_cum) {
+            idx + 1
+        } else {
+            idx
+        };
+        let candidate = &light_tree_counts[split].0;
+        if bounds.last().is_none_or(|prev| prev < candidate) {
+            bounds.push(candidate.clone());
+        }
+    }
+    bounds
+}
+
+/// Builds strictly ascending row-weighted quantile Tree Key splitters over sorted distinct
+/// sampled light trees `(tree_key, sample_count)`, returning `(bounds, light_shard_count)`
+/// whose total encoded + `Bytes`-header footprint is guaranteed `<= max_splitter_bytes`.
+///
+/// Returns `([], 0)` when `desired_light_shards == 0` (a zero-Tree-Key index with a heavy
+/// tree). Otherwise returns `light_shard_count = bounds.len() + 1` in
+/// `1..=desired_light_shards`.
+fn compute_light_tree_key_bounds(
+    light_tree_counts: &[(Bytes, usize)],
+    desired_light_shards: usize,
+    max_splitter_bytes: usize,
+) -> (Vec<Bytes>, u32) {
+    if desired_light_shards == 0 {
+        return (Vec::new(), 0);
+    }
+    let target = desired_light_shards.min(light_tree_counts.len());
+    if target <= 1 {
+        return (Vec::new(), 1);
+    }
+    let total_rows: u128 = light_tree_counts
+        .iter()
+        .map(|(_, count)| *count as u128)
+        .sum();
+    if total_rows == 0 {
+        return (Vec::new(), 1);
+    }
+    let measure = |bounds: &[Bytes]| -> usize {
+        bounds.iter().fold(0_usize, |acc, b| {
+            acc.saturating_add(splitter_entry_bytes(b.len()))
+        })
+    };
+    let bounds = select_quantile_bounds(light_tree_counts, total_rows, target);
+    if measure(&bounds) <= max_splitter_bytes {
+        let light_shard_count = (bounds.len() + 1) as u32;
+        return (bounds, light_shard_count);
+    }
+    // Binary-search `target` so dominant skewed trees (where `bounds.len() << target`) do not
+    // over-collapse when fitting selected splitters inside `max_splitter_bytes`.
+    let mut lo = 2_usize;
+    let mut hi = target - 1;
+    let mut best: Vec<Bytes> = Vec::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = select_quantile_bounds(light_tree_counts, total_rows, mid);
+        if measure(&cand) <= max_splitter_bytes {
+            best = cand;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let light_shard_count = (best.len() + 1) as u32;
+    (best, light_shard_count)
 }
 
 #[cfg(test)]
@@ -1768,12 +2106,9 @@ mod tests {
                 super_centers_max_abs,
                 super_children,
             }],
-            light_shard_start: n,
-            light_shard_count: 0,
+            light_pool: None,
             total_shards: n,
-            sampled_mean_id_bytes: 0,
-            sampled_mean_meta_bytes: 0,
-            sampled_mean_record_bytes: 0,
+            ..ShardPlan::default()
         }
     }
 
@@ -1798,7 +2133,11 @@ mod tests {
     #[test]
     fn allocate_shard_budgets_respects_ceiling_and_light_pool_invariants() {
         let mut empty: Vec<HeavyCandidate<()>> = Vec::new();
-        assert_eq!(allocate_shard_budgets(&mut empty, 1_000, 100, false), 10);
+        assert_eq!(allocate_shard_budgets(&mut empty, 1, 1_000, 100, false), 1);
+        assert_eq!(
+            allocate_shard_budgets(&mut empty, 100, 1_000, 100, true),
+            10
+        );
 
         let mut single = vec![HeavyCandidate {
             tree_key: TreeKey::encode(&[], &[]).unwrap(),
@@ -1806,7 +2145,10 @@ mod tests {
             est_rows: 10_000,
             shards: 10,
         }];
-        assert_eq!(allocate_shard_budgets(&mut single, 10_000, 1_000, false), 0);
+        assert_eq!(
+            allocate_shard_budgets(&mut single, 1, 10_000, 1_000, false),
+            0
+        );
         assert_eq!(single[0].shards, 10);
 
         for (n_trees, est_rows, shards, total) in [
@@ -1821,7 +2163,8 @@ mod tests {
                     shards,
                 })
                 .collect();
-            let light = allocate_shard_budgets(&mut cands, total, 1_000, true);
+            let light =
+                allocate_shard_budgets(&mut cands, (n_trees as usize) + 1_000, total, 1_000, true);
             let heavy_sum: usize = cands.iter().map(|c| c.shards).sum();
             assert!(light >= 1 && heavy_sum + light <= MAX_TOTAL_SHARDS);
             assert!(cands.iter().all(|c| c.shards >= 2));
@@ -2393,5 +2736,317 @@ mod tests {
             .unwrap();
         assert_eq!(children.len(), 2);
         assert!(children.iter().all(|list| list.len() == 4));
+    }
+
+    #[test]
+    fn light_tree_key_bounds_partition_row_weighted_and_route_contiguously() {
+        let tk = |s: &'static [u8]| Bytes::from_static(s);
+        // Zero desired light shards -> no light pool.
+        assert_eq!(
+            compute_light_tree_key_bounds(&[(tk(b"a"), 10), (tk(b"b"), 10)], 0, usize::MAX),
+            (Vec::new(), 0)
+        );
+        // Empty or single sampled light tree -> one unbounded light shard.
+        assert_eq!(
+            compute_light_tree_key_bounds(&[], 4, usize::MAX),
+            (Vec::new(), 1)
+        );
+        assert_eq!(
+            compute_light_tree_key_bounds(&[(tk(b"a"), 100)], 4, usize::MAX),
+            (Vec::new(), 1)
+        );
+        // Uniform row weights split evenly.
+        assert_eq!(
+            compute_light_tree_key_bounds(
+                &[
+                    (tk(b"a"), 100),
+                    (tk(b"b"), 100),
+                    (tk(b"c"), 100),
+                    (tk(b"d"), 100),
+                ],
+                2,
+                usize::MAX,
+            ),
+            (vec![tk(b"c")], 2)
+        );
+        // Dominant leading tree avoids leaving shard 0 empty.
+        assert_eq!(
+            compute_light_tree_key_bounds(&[(tk(b"a"), 900), (tk(b"b"), 100)], 2, usize::MAX),
+            (vec![tk(b"b")], 2)
+        );
+        // Dominant middle tree isolates itself cleanly across three shards.
+        assert_eq!(
+            compute_light_tree_key_bounds(
+                &[(tk(b"a"), 100), (tk(b"b"), 800), (tk(b"c"), 100)],
+                3,
+                usize::MAX,
+            ),
+            (vec![tk(b"b"), tk(b"c")], 3)
+        );
+
+        // End-to-end `build_from_sample` with one heavy tree (`"t-0200"`) sitting strictly
+        // inside a multi-shard light pool: bounds stay strictly ascending, exclude the heavy
+        // key, match `light_shard_count - 1`, and route unseen light keys monotonically.
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_fields(vec![
+                crate::api::FieldSchema::new("tenant", DataType::String).unwrap(),
+            ])
+            .unwrap()
+            .with_tree_key_fields(vec![crate::api::FieldId(0)])
+            .unwrap()
+            .with_leaf_partition_entries(4, 16)
+            .unwrap();
+        let manifest = IndexManifest::new(
+            crate::storage::values::IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            config,
+            [7; 32],
+        )
+        .unwrap();
+        let mut records = Vec::new();
+        let mut next_id = 0_u32;
+        for i in 0..400_u32 {
+            let name = format!("t-{i:04}");
+            records.push(
+                Record::new(
+                    Bytes::copy_from_slice(&next_id.to_be_bytes()),
+                    vec![i as f32, 1.0],
+                    vec![Value::string(name).unwrap()],
+                )
+                .unwrap(),
+            );
+            next_id += 1;
+        }
+        // Heavy tree `"t-0200"` with 200 extra rows so it splits into >= 2 heavy shards.
+        for j in 0..200_u32 {
+            records.push(
+                Record::new(
+                    Bytes::copy_from_slice(&next_id.to_be_bytes()),
+                    vec![(j % 17) as f32, (j / 17) as f32],
+                    vec![Value::string("t-0200").unwrap()],
+                )
+                .unwrap(),
+            );
+            next_id += 1;
+        }
+        // Tight worker memory forces target_shard_rows = min_shard_rows = 64 -> multiple light
+        // shards and one heavy tree.
+        let (plan, seen) = ShardPlan::build_from_sample(
+            records.into_iter().map(Ok),
+            next_id as u64,
+            &manifest,
+            1_024,
+            24 * 1024,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(seen, next_id as u64);
+        assert_eq!(plan.heavy_trees.len(), 1);
+        let pool = plan.light_pool.as_ref().expect("light pool");
+        assert!(pool.shard_count() >= 2);
+        assert!(pool.splitters().windows(2).all(|w| w[0] < w[1]));
+        let heavy_tk = plan.heavy_trees[0].tree_key.as_bytes();
+        assert!(pool.splitters().iter().all(|b| b.as_ref() != heavy_tk));
+        // Unseen light keys route monotonically in Tree Key order across all light shards.
+        let mut prev_shard = pool.shard_start;
+        for probe in [
+            "t-0000-a", "t-0050-z", "t-0199-z", "t-0200-z", "t-0399-z", "z-unseen",
+        ] {
+            let key =
+                TreeKey::encode(&[DataType::String], &[Value::string(probe).unwrap()]).unwrap();
+            let shard = plan.route_light_shard(&key).unwrap();
+            assert!(shard >= prev_shard && shard < plan.total_shards);
+            prev_shard = shard;
+        }
+    }
+
+    #[test]
+    fn truncated_heavy_candidates_reenter_light_tree_key_bounds_in_order() {
+        // More than `MAX_TOTAL_SHARDS / 2` heavy candidates force `allocate_shard_budgets`
+        // to demote the smallest heavy candidates back into the light pool.
+        let total_candidates = (MAX_TOTAL_SHARDS / 2) + 20;
+        let mut heavy = Vec::with_capacity(total_candidates);
+        let mut sampled_tree_counts = Vec::with_capacity(total_candidates);
+        let mut total_items = 0_u64;
+        for i in 0..total_candidates {
+            let tk = TreeKey::encode(&[DataType::I64], &[Value::I64(i as i64)]).unwrap();
+            let tk_bytes = tk.to_bytes();
+            // Make the last 24 candidates smallest so they are demoted, with varied weights so
+            // multiple demoted candidates are split across light shards.
+            let est_rows = if i + 24 >= total_candidates {
+                1_000 + ((i % 7) as u64) * 50
+            } else {
+                100_000 + (i as u64)
+            };
+            total_items += est_rows;
+            sampled_tree_counts.push((tk_bytes, (est_rows / 10) as usize));
+            heavy.push(HeavyCandidate {
+                tree_key: tk,
+                samples: (),
+                est_rows,
+                shards: 2,
+            });
+        }
+        let all_sampled = sampled_tree_counts.clone();
+        let (bounds, light_shards) = allocate_light_pool(
+            &mut heavy,
+            sampled_tree_counts,
+            total_items,
+            2_000,
+            true,
+            usize::MAX,
+        );
+        let heavy_shards: usize = heavy.iter().map(|h| h.shards).sum();
+        assert!(heavy.len() < total_candidates);
+        assert!(heavy_shards + light_shards as usize <= MAX_TOTAL_SHARDS);
+        assert!(
+            light_shards >= 2,
+            "demoted candidates must split across light shards, got {light_shards}"
+        );
+        assert_eq!(bounds.len() + 1, light_shards as usize);
+        assert!(bounds.windows(2).all(|w| w[0] < w[1]));
+        // Every splitter belongs to a demoted candidate, never a surviving heavy tree.
+        for bound in &bounds {
+            assert!(
+                heavy
+                    .binary_search_by(|h| h.tree_key.as_bytes().cmp(bound.as_ref()))
+                    .is_err()
+            );
+            assert!(
+                all_sampled
+                    .binary_search_by(|(tk, _)| tk.as_ref().cmp(bound.as_ref()))
+                    .is_ok()
+            );
+        }
+
+        // Skewed heavy contention preserves a giant tree's proportional share alongside the light
+        // pool while keeping total shards within `MAX_TOTAL_SHARDS`.
+        let mut skewed_heavy: Vec<HeavyCandidate<()>> = Vec::with_capacity(35_001);
+        skewed_heavy.push(HeavyCandidate {
+            tree_key: TreeKey::encode(&[DataType::I64], &[Value::I64(0)]).unwrap(),
+            samples: (),
+            est_rows: 1_000_000_000,
+            shards: 50_000,
+        });
+        for i in 1..=35_000_i64 {
+            skewed_heavy.push(HeavyCandidate {
+                tree_key: TreeKey::encode(&[DataType::I64], &[Value::I64(i)]).unwrap(),
+                samples: (),
+                est_rows: 25_000,
+                shards: 2,
+            });
+        }
+        let skewed_light =
+            allocate_shard_budgets(&mut skewed_heavy, 100_000, 2_000_000_000, 20_000, true);
+        let giant = skewed_heavy
+            .iter()
+            .find(|h| h.est_rows == 1_000_000_000)
+            .unwrap();
+        let skewed_heavy_sum: usize = skewed_heavy.iter().map(|h| h.shards).sum();
+        assert!(giant.shards >= 30_000 && skewed_light >= 30_000);
+        assert!(skewed_heavy_sum + skewed_light <= MAX_TOTAL_SHARDS);
+
+        // Skewed 90%-dominant light tree under a tight splitter budget fits `max_splitter_bytes`
+        // via `allocate_light_pool` without over-collapsing the tail.
+        let mut skewed_light_counts: Vec<(Bytes, usize)> = Vec::with_capacity(1_001);
+        skewed_light_counts.push((Bytes::from(vec![b'a'; 100]), 9_000));
+        for i in 0..1_000_u32 {
+            let mut key = vec![b'b'; 100];
+            key[1..5].copy_from_slice(&i.to_be_bytes());
+            skewed_light_counts.push((Bytes::from(key), 1));
+        }
+        let skew_budget = 60 * splitter_entry_bytes(100);
+        let mut no_heavy: Vec<HeavyCandidate<()>> = Vec::new();
+        let (skew_bounds, skew_shards) = allocate_light_pool(
+            &mut no_heavy,
+            skewed_light_counts,
+            10_000_000,
+            10_000,
+            true,
+            skew_budget,
+        );
+        assert!((55..=60).contains(&skew_bounds.len()));
+        assert_eq!(skew_shards as usize, skew_bounds.len() + 1);
+
+        // Variable-length light keys strictly respect `max_splitter_bytes`.
+        let mut var_counts: Vec<(Bytes, usize)> = Vec::with_capacity(500);
+        for i in 0..400_u32 {
+            var_counts.push((Bytes::from(format!("a-{i:04}")), 1));
+        }
+        for i in 0..100_u32 {
+            let mut key = vec![b'b'; 4096];
+            key[1..5].copy_from_slice(&i.to_be_bytes());
+            var_counts.push((Bytes::from(key), 100));
+        }
+        let budget = 24 * 1024;
+        let (capped_bounds, capped_shards) =
+            allocate_light_pool(&mut no_heavy, var_counts, 1_000_000, 10_000, true, budget);
+        let actual_bytes: usize = capped_bounds
+            .iter()
+            .map(|b| splitter_entry_bytes(b.len()))
+            .sum();
+        assert!(actual_bytes <= budget);
+        assert!((2..=8).contains(&capped_shards));
+        assert_eq!(capped_bounds.len() + 1, capped_shards as usize);
+    }
+
+    #[test]
+    fn light_pool_validates_bounds_disjointness_and_manifest() {
+        use crate::api::{FieldId, FieldSchema};
+        use crate::storage::test_support::test_manifest;
+
+        let b_a = Bytes::from_static(b"a");
+        let b_b = Bytes::from_static(b"b");
+        let huge = Bytes::from(vec![b'x'; MAX_TREE_KEY_BYTES + 1]);
+
+        assert_eq!(
+            LightPool::new(MAX_TOTAL_SHARDS as u32, Vec::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        for bad in [
+            vec![Bytes::new(), b_b.clone()],
+            vec![b_a.clone(), huge],
+            vec![b_b.clone(), b_a.clone()],
+            vec![b_a.clone(), b_a.clone()],
+        ] {
+            assert_eq!(
+                LightPool::new(0, bad).unwrap_err().kind(),
+                ErrorKind::Corruption
+            );
+        }
+
+        let pool = LightPool::new(0, vec![b_a.clone(), b_b.clone()]).unwrap();
+        assert!(pool.is_disjoint_from([&b"0"[..], &b"ab"[..], &b"z"[..]]));
+        assert!(!pool.is_disjoint_from([&b"0"[..], &b"b"[..], &b"z"[..]]));
+
+        let zero_manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [1; 32]);
+        let multi_manifest = test_manifest(
+            1,
+            IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_fields(vec![FieldSchema::new("t", DataType::String).unwrap()])
+                .unwrap()
+                .with_tree_key_fields(vec![FieldId(0)])
+                .unwrap(),
+            [1; 32],
+        );
+        let single = LightPool::new(0, Vec::new()).unwrap();
+        for (p, m, has_heavy) in [
+            (Some(&pool), &zero_manifest, false),
+            (Some(&single), &zero_manifest, true),
+            (None, &multi_manifest, true),
+            (Some(&pool), &multi_manifest, false),
+        ] {
+            assert_eq!(
+                LightPool::validate_for_manifest(p, m, has_heavy)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
     }
 }

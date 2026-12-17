@@ -110,6 +110,16 @@ impl TreeKey {
         Ok(Self(bytes))
     }
 
+    /// Validates canonical encoded Tree Key bytes against `types` without cloning.
+    pub(crate) fn validate_encoded(types: &[DataType], bytes: &[u8]) -> Result<()> {
+        check_complete(types, bytes)
+    }
+
+    /// Shares the canonical encoded Tree Key bytes zero-copy.
+    pub(crate) fn to_bytes(&self) -> Bytes {
+        self.0.clone()
+    }
+
     /// Appends one pre-validated canonical scalar's memcomparable Tree Key bytes.
     pub(crate) fn push_scalar(scalar: TypedScalarRef<'_>, out: &mut Vec<u8>) {
         match scalar {

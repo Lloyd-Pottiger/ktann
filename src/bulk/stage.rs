@@ -5,8 +5,10 @@
 //! (the local `complete` driver or an external engine) derives byte-identical plans. The
 //! Shard Map fixes every Build Unit's key ownership in two waves: Wave 0 (`EmitShard`)
 //! builds and emits each non-empty Coarse Shard directly into its disjoint bit-partitioned
-//! Partition Key slice, and Wave 1 (`EmitTreeTop`, `EmitRecords`) emits multi-shard heavy
-//! tree tops and Record-ID buckets.
+//! Partition Key slice (`MultiShardHeavy`), self-contained `heavy_tree_id(tree)`
+//! (`HeavySingleShard`), or disjoint `Light` `TreeId` slice and contiguous quantile Tree
+//! Key interval (`Light`), and Wave 1 (`EmitTreeTop`, `EmitRecords`) emits multi-shard
+//! heavy tree tops and Record-ID buckets.
 //!
 //! Public types decode context-free so engines can route artifacts; Tree Keys stay raw bytes
 //! until a job binds a plan or map to its Index Manifest and validates them.
@@ -25,7 +27,7 @@ use crate::storage::values::IndexManifest;
 use crate::storage::values::wire::{Decoder, Encoder};
 
 use super::artifact::{ArtifactKey, StageArtifact};
-use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
+use super::plan::{HeavyTreePlan, LightPool, LightShardBounds, MAX_TOTAL_SHARDS, ShardPlan};
 use super::sharded::compute_shard_remap;
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
@@ -46,13 +48,14 @@ pub(crate) const fn shard_key_base(shard: u32) -> u64 {
     2 + (shard as u64) * SHARD_KEY_STRIDE
 }
 
-/// Exclusive `TreeId` stride reserved for each `SelfContained` Coarse Shard (`4,294,967,296` trees/shard).
-pub(crate) const SELF_CONTAINED_TREE_ID_STRIDE: u64 = 1 << 32;
+/// Exclusive `TreeId` stride reserved for each `Light` Coarse Shard (`4,294,967,296` trees/shard).
+pub(crate) const LIGHT_TREE_ID_STRIDE: u64 = 1 << 32;
 
-/// Deterministic `TreeId` for multi-shard heavy tree ordinal `tree` (`0..MAX_TOTAL_SHARDS`).
+/// Deterministic `TreeId` for heavy tree ordinal `tree` (`0..MAX_TOTAL_SHARDS`), used by
+/// both multi-shard heavy trees and remap-collapsed `HeavySingleShard` trees.
 ///
-/// Maps `tree = 0` to `TreeId::INITIAL` (`1`) so single-tree (zero-Tree-Key) multi-shard
-/// builds always use `TreeId::INITIAL`, and keeps all heavy trees in `[1, MAX_TOTAL_SHARDS]`.
+/// Maps `tree = 0` to `TreeId::INITIAL` (`1`) so single-tree (zero-Tree-Key) heavy builds
+/// always use `TreeId::INITIAL`, and keeps all heavy trees in `[1, MAX_TOTAL_SHARDS]`.
 pub(crate) fn heavy_tree_id(tree: u32) -> Result<TreeId> {
     if (tree as usize) >= MAX_TOTAL_SHARDS {
         return Err(corrupt());
@@ -61,15 +64,15 @@ pub(crate) fn heavy_tree_id(tree: u32) -> Result<TreeId> {
 }
 
 /// Deterministic `TreeId` for the `local_index`-th tree (in canonical `TreeKey` order)
-/// emitted by a `SelfContained` Coarse Shard on a multi-tree index.
+/// emitted by a `Light` Coarse Shard on a multi-tree index.
 ///
-/// Strictly above `[1, MAX_TOTAL_SHARDS]` and disjoint across shards because every shard
-/// owns a dedicated `2^32`-wide slice `[base(shard), base(shard) + 2^32)`.
-pub(crate) fn self_contained_tree_id(shard: u32, local_index: u64) -> Result<TreeId> {
+/// Strictly above `[1, MAX_TOTAL_SHARDS]` and disjoint across shards because every light
+/// shard owns a dedicated `2^32`-wide slice `[base(shard), base(shard) + 2^32)`.
+pub(crate) fn light_tree_id(shard: u32, local_index: u64) -> Result<TreeId> {
     if (shard as usize) >= MAX_TOTAL_SHARDS {
         return Err(corrupt());
     }
-    if local_index >= SELF_CONTAINED_TREE_ID_STRIDE {
+    if local_index >= LIGHT_TREE_ID_STRIDE {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
     let raw = 1_u64 + (MAX_TOTAL_SHARDS as u64) + ((shard as u64) << 32) + local_index;
@@ -128,13 +131,13 @@ pub struct BuildPlan {
     scatter_units: u32,
     id_bounds: Vec<Bytes>,
     shard_offset: usize,
-    bound: OnceLock<Arc<ShardPlan>>,
+    bound: OnceLock<(IndexManifest, Arc<ShardPlan>)>,
 }
 
 impl BuildPlan {
-    /// Encodes a freshly built plan.
+    /// Encodes a freshly built plan and binds it to `manifest`'s immutable identity.
     pub(crate) fn new(
-        index_id: u64,
+        manifest: &IndexManifest,
         expected_items: u64,
         options: BulkBuildOptions,
         memory_bytes: u64,
@@ -147,18 +150,18 @@ impl BuildPlan {
         {
             return Err(invalid());
         }
+        let index_id = manifest.logical_index_id().get();
         let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
             w.u64(index_id);
             w.u64(expected_items);
-            w.u64(options.sample_items as u64);
-            w.u8(options.refinement_rounds);
+            encode_build_options(w, options);
             w.u64(memory_bytes);
             w.u32(scatter_units);
-            encode_id_bounds(w, &shard.id_bounds)?;
+            encode_sorted_bounds(w, &shard.id_bounds)?;
             encode_shard_plan_body(w, &shard)
         })?;
         let plan = Self::parse(artifact)?;
-        let _ = plan.bound.set(Arc::new(shard));
+        let _ = plan.bound.set((manifest.clone(), Arc::new(shard)));
         Ok(plan)
     }
 
@@ -174,17 +177,12 @@ impl BuildPlan {
     }
 
     fn parse(artifact: StageArtifact) -> Result<Self> {
-        let payload = artifact.payload();
+        let payload = artifact.payload_bytes();
+        let payload_len = payload.len();
         let mut r = Decoder::unbounded(payload);
         let index_id = r.u64()?;
         let expected_items = r.u64()?;
-        let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
-        let refinement_rounds = r.u8()?;
-        let options = BulkBuildOptions {
-            sample_items,
-            refinement_rounds,
-        };
-        options.validate().map_err(|_| corrupt())?;
+        let options = decode_build_options(&mut r)?;
         let _memory_bytes = r.u64()?;
         let scatter_units = r.u32()?;
         if (expected_items == 0 && scatter_units != 0)
@@ -192,11 +190,13 @@ impl BuildPlan {
         {
             return Err(corrupt());
         }
-        let id_bounds = decode_id_bounds(&mut r)?;
-        if expected_items == 0 && !id_bounds.is_empty() {
-            return Err(corrupt());
-        }
-        let shard_offset = payload.len() - r.remaining();
+        let max_id_bounds = if expected_items == 0 {
+            0
+        } else {
+            (u32::MAX - 1) as usize
+        };
+        let id_bounds = decode_sorted_bounds(&mut r, 1, MAX_RECORD_ID_BYTES, max_id_bounds)?;
+        let shard_offset = payload_len - r.remaining();
         let digest = sha256(artifact.as_bytes());
         Ok(Self {
             artifact,
@@ -261,7 +261,8 @@ impl BuildPlan {
             .saturating_add(shard.memory_footprint_bytes())
     }
 
-    /// Validates that the plan belongs to this job and returns its decoded `ShardPlan`.
+    /// Validates that the plan belongs to `manifest`'s immutable index identity and returns
+    /// its decoded `ShardPlan`.
     pub(crate) fn bind(
         &self,
         manifest: &IndexManifest,
@@ -272,17 +273,25 @@ impl BuildPlan {
         {
             return Err(invalid());
         }
-        if let Some(plan) = self.bound.get() {
+        if let Some((bound_manifest, plan)) = self.bound.get() {
+            if !bound_manifest.has_same_immutable_identity(manifest) {
+                return Err(invalid());
+            }
             return Ok(Arc::clone(plan));
         }
-        let mut r = Decoder::unbounded(&self.artifact.payload()[self.shard_offset..]);
+        let mut r = Decoder::unbounded(self.artifact.payload_bytes().slice(self.shard_offset..));
         let plan = Arc::new(decode_shard_plan_body(
             &mut r,
             manifest,
+            self.expected_items,
             self.id_bounds.clone(),
         )?);
         r.finish()?;
-        Ok(Arc::clone(self.bound.get_or_init(|| plan)))
+        let (bound_manifest, cached) = self.bound.get_or_init(|| (manifest.clone(), plan));
+        if !bound_manifest.has_same_immutable_identity(manifest) {
+            return Err(invalid());
+        }
+        Ok(Arc::clone(cached))
     }
 
     /// Checks that `artifact` was derived from this plan.
@@ -317,41 +326,86 @@ fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
     Ok(())
 }
 
-fn read_f32s(r: &mut Decoder<&[u8]>) -> Result<Vec<f32>> {
+fn read_f32s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<f32>> {
     let n = r.count(4)?;
     Ok(r.canonical_f32s(n)?.into_vec())
 }
 
-fn read_u32s(r: &mut Decoder<&[u8]>) -> Result<Vec<u32>> {
+fn read_u32s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<u32>> {
     let n = r.count(4)?;
-    (0..n).map(|_| r.u32()).collect()
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.u32()?);
+    }
+    Ok(out)
 }
 
-fn read_tree_key(r: &mut Decoder<&[u8]>, manifest: &IndexManifest) -> Result<TreeKey> {
+fn read_tree_key(r: &mut Decoder<Bytes>, manifest: &IndexManifest) -> Result<TreeKey> {
     let (types, count) = manifest.tree_key_types();
-    TreeKey::from_encoded(&types[..count], r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?)
+    TreeKey::from_encoded(&types[..count], r.slice_sized_bytes(0, MAX_TREE_KEY_BYTES)?)
         .map_err(|_| corrupt())
 }
 
-fn encode_id_bounds(w: &mut Encoder, id_bounds: &[Bytes]) -> Result<()> {
-    w.len_u32(id_bounds.len())?;
-    for bound in id_bounds {
+fn encode_build_options(w: &mut Encoder, options: BulkBuildOptions) {
+    w.u64(options.sample_items as u64);
+    w.u8(options.refinement_rounds);
+}
+
+fn decode_build_options<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<BulkBuildOptions> {
+    let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
+    let refinement_rounds = r.u8()?;
+    let options = BulkBuildOptions {
+        sample_items,
+        refinement_rounds,
+    };
+    options.validate().map_err(|_| corrupt())?;
+    Ok(options)
+}
+
+fn write_u64s(w: &mut Encoder, values: &[u64]) -> Result<()> {
+    w.len_u32(values.len())?;
+    for &v in values {
+        w.u64(v);
+    }
+    Ok(())
+}
+
+fn read_u64s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<u64>> {
+    let n = r.count(8)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.u64()?);
+    }
+    Ok(out)
+}
+
+fn encode_sorted_bounds(w: &mut Encoder, bounds: &[Bytes]) -> Result<()> {
+    w.len_u32(bounds.len())?;
+    for bound in bounds {
         w.sized_u32_bytes(bound)?;
     }
     Ok(())
 }
 
-fn decode_id_bounds(r: &mut Decoder<&[u8]>) -> Result<Vec<Bytes>> {
-    let n = r.count(4)?;
-    let mut id_bounds: Vec<Bytes> = Vec::with_capacity(n);
+fn decode_sorted_bounds(
+    r: &mut Decoder<Bytes>,
+    min_len: usize,
+    max_len: usize,
+    max_count: usize,
+) -> Result<Vec<Bytes>> {
+    let n = r.count(4_usize.saturating_add(min_len))?;
+    if n > max_count {
+        return Err(corrupt());
+    }
+    let mut bounds: Vec<Bytes> = Vec::with_capacity(n);
     for _ in 0..n {
-        let bound = r.copy_sized_bytes(0, MAX_RECORD_ID_BYTES)?;
-        if id_bounds.last().is_some_and(|prev| *prev >= bound) {
+        let bound = r.slice_sized_bytes(min_len, max_len)?;
+        if bounds.last().is_some_and(|prev| *prev >= bound) {
             return Err(corrupt());
         }
-        id_bounds.push(bound);
+        bounds.push(bound);
     }
-    Ok(id_bounds)
+    Ok(bounds)
 }
 
 fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
@@ -367,15 +421,20 @@ fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
             write_u32s(w, children)?;
         }
     }
-    w.u32(plan.light_shard_start);
-    w.u32(plan.light_shard_count);
-    w.u32(plan.total_shards);
+    match &plan.light_pool {
+        None => w.bool(false),
+        Some(pool) => {
+            w.bool(true);
+            encode_sorted_bounds(w, pool.splitters())?;
+        }
+    }
     Ok(())
 }
 
 fn decode_shard_plan_body(
-    r: &mut Decoder<&[u8]>,
+    r: &mut Decoder<Bytes>,
     manifest: &IndexManifest,
+    expected_items: u64,
     id_bounds: Vec<Bytes>,
 ) -> Result<ShardPlan> {
     let dim = manifest.config().dimension();
@@ -396,10 +455,14 @@ fn decode_shard_plan_body(
             }
             super_children.push(children);
         }
+        let expected_centers = usize::try_from(shard_count)
+            .ok()
+            .and_then(|c| c.checked_mul(dim));
+        let expected_super = super_children.len().checked_mul(dim);
         if shard_start != next_shard
             || shard_count == 0
-            || centers.len() != shard_count as usize * dim
-            || super_centers.len() != super_children.len() * dim
+            || Some(centers.len()) != expected_centers
+            || Some(super_centers.len()) != expected_super
             || heavy_trees
                 .last()
                 .is_some_and(|prev| prev.tree_key.as_bytes() >= tree_key.as_bytes())
@@ -419,23 +482,28 @@ fn decode_shard_plan_body(
             super_children,
         });
     }
-    let (light_shard_start, light_shard_count, total_shards) = (r.u32()?, r.u32()?, r.u32()?);
-    if light_shard_start != next_shard
-        || light_shard_start.checked_add(light_shard_count) != Some(total_shards)
-        || total_shards as usize > MAX_TOTAL_SHARDS
-        || (total_shards == 0 && !id_bounds.is_empty())
-    {
+    let light_pool = if r.bool()? {
+        let splitters = decode_sorted_bounds(r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
+        let pool = LightPool::new(next_shard, splitters)?;
+        if !pool.is_disjoint_from(heavy_trees.iter().map(|h| h.tree_key.as_bytes())) {
+            return Err(corrupt());
+        }
+        Some(pool)
+    } else {
+        None
+    };
+    let light_shards = light_pool.as_ref().map_or(0, LightPool::shard_count);
+    let total_shards = next_shard.checked_add(light_shards).ok_or_else(corrupt)?;
+    if (total_shards as usize) > MAX_TOTAL_SHARDS || (expected_items == 0) != (total_shards == 0) {
         return Err(corrupt());
     }
+    LightPool::validate_for_manifest(light_pool.as_ref(), manifest, !heavy_trees.is_empty())?;
     Ok(ShardPlan {
         id_bounds,
         heavy_trees,
-        light_shard_start,
-        light_shard_count,
+        light_pool,
         total_shards,
-        sampled_mean_id_bytes: 0,
-        sampled_mean_meta_bytes: 0,
-        sampled_mean_record_bytes: 0,
+        ..ShardPlan::default()
     })
 }
 
@@ -677,7 +745,7 @@ pub struct UnitSpec {
 }
 
 /// Descriptor of one heavy tree in a [`ShardMap`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct HeavyTreeEntry {
     /// Encoded Tree Key bytes (validated once against `IndexManifest` by `ShardMap::bind`).
     pub tree_key: Bytes,
@@ -691,17 +759,30 @@ pub(crate) struct HeavyTreeEntry {
     pub active_shards: Vec<u32>,
 }
 
+impl fmt::Debug for HeavyTreeEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeavyTreeEntry")
+            .field("tree_key", &"[REDACTED]")
+            .field("shard_start", &self.shard_start)
+            .field("shard_count", &self.shard_count)
+            .field("three_level", &self.three_level)
+            .field("active_shards", &self.active_shards)
+            .finish()
+    }
+}
+
 /// Emission role of one non-empty destination shard in Wave 0 (`EmitShard`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ShardRole {
-    /// Light shard or single-shard heavy tree: emits complete trees including `TreeManifest`s.
-    SelfContained,
-    /// Multi-shard heavy tree below the 3-level threshold: emits leaves with
-    /// `parent_hint = Some(INITIAL_ROOT)` and outputs leaf centroids in `ShardUpper`.
-    HeavyTwoLevel { tree: u32 },
-    /// Multi-shard heavy tree above the 3-level threshold: emits leaves and shard-local
-    /// level-2 nodes, and outputs level-2 centroids in `ShardUpper`.
-    HeavyThreeLevel { tree: u32 },
+    /// Light shard: owns contiguous light Tree Keys `[lo, hi) \ heavy_trees` and emits
+    /// complete trees including `TreeManifest` and `TreeReverse`.
+    Light,
+    /// Heavy tree collapsed by remapping into one surviving shard: owns solely
+    /// `heavy_trees[tree].tree_key` and emits one complete tree under `heavy_tree_id(tree)`.
+    HeavySingleShard { tree: u32 },
+    /// Multi-shard heavy tree: emits leaves (plus shard-local level-2 nodes when
+    /// `three_level`) under `heavy_tree_id(tree)` and outputs `ShardUpper` for `EmitTreeTop`.
+    MultiShardHeavy { tree: u32, three_level: bool },
 }
 
 /// Deterministic shard remapping and two-wave Build Unit schedule.
@@ -824,25 +905,87 @@ impl ShardMap {
         self.0.heavy_trees.get(tree as usize).ok_or_else(corrupt)
     }
 
-    /// Requires the map to belong to `manifest`'s Logical Index and validates every heavy
-    /// Tree Key against it once.
+    /// Returns the half-open `[lo, hi)` Tree Key byte bounds owned by light shard `shard`
+    /// (`None` means unbounded on that side).
+    pub(crate) fn light_shard_bounds(&self, shard: u32) -> Result<LightShardBounds<'_>> {
+        self.0
+            .light_pool
+            .as_ref()
+            .ok_or_else(corrupt)?
+            .bounds_for_shard(shard)
+    }
+
+    /// Returns the sorted subslice of heavy trees whose keys fall inside `bounds`.
+    pub(crate) fn heavy_trees_in_bounds(&self, bounds: LightShardBounds<'_>) -> &[HeavyTreeEntry] {
+        let start = bounds.lo.map_or(0, |lo| {
+            self.0
+                .heavy_trees
+                .partition_point(|h| h.tree_key.as_ref() < lo)
+        });
+        let end = bounds.hi.map_or(self.0.heavy_trees.len(), |hi| {
+            self.0
+                .heavy_trees
+                .partition_point(|h| h.tree_key.as_ref() < hi)
+        });
+        &self.0.heavy_trees[start..end.max(start)]
+    }
+
+    /// Returns total planned rows (equal to total planned Record IDs) across all shards.
+    #[must_use]
+    pub(crate) fn total_rows(&self) -> u64 {
+        self.0.total_rows
+    }
+
+    /// Conservative resident heap footprint of this Shard Map for `ConcurrencyLimits` budgeting.
+    #[must_use]
+    pub(crate) fn memory_footprint_bytes(&self) -> usize {
+        let d = &self.0;
+        // Key/splitter buffers slice zero-copy from `d.artifact`, so count the encoded artifact
+        // once plus a conservative per-entry allowance for decoded tables and unit indices.
+        let slots = d
+            .remap
+            .len()
+            .saturating_add(d.bucket_ids.len())
+            .saturating_add(d.units.len());
+        d.artifact
+            .as_bytes()
+            .len()
+            .saturating_add(slots.saturating_mul(64))
+    }
+
+    /// Requires the map to belong to `manifest`'s immutable index identity and validates every
+    /// heavy Tree Key and light Tree Key splitter against it once.
     pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
         let data = &self.0;
         if data.index_id != manifest.logical_index_id().get() {
             return Err(invalid());
         }
-        if let Some(keys) = data.bound.get() {
+        if let Some((bound_manifest, keys)) = data.bound.get() {
+            if !bound_manifest.has_same_immutable_identity(manifest) {
+                return Err(invalid());
+            }
             return Ok(Arc::clone(keys));
         }
+        LightPool::validate_for_manifest(
+            data.light_pool.as_ref(),
+            manifest,
+            !data.heavy_trees.is_empty(),
+        )?;
         let (types, count) = manifest.tree_key_types();
-        let keys = data
-            .heavy_trees
-            .iter()
-            .map(|h| {
-                TreeKey::from_encoded(&types[..count], h.tree_key.clone()).map_err(|_| corrupt())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::clone(data.bound.get_or_init(|| Arc::new(keys))))
+        let mut keys = Vec::with_capacity(data.heavy_trees.len());
+        for h in &data.heavy_trees {
+            keys.push(
+                TreeKey::from_encoded(&types[..count], h.tree_key.clone())
+                    .map_err(|_| corrupt())?,
+            );
+        }
+        let (bound_manifest, cached) = data
+            .bound
+            .get_or_init(|| (manifest.clone(), Arc::new(keys)));
+        if !bound_manifest.has_same_immutable_identity(manifest) {
+            return Err(invalid());
+        }
+        Ok(Arc::clone(cached))
     }
 }
 
@@ -875,17 +1018,21 @@ pub(crate) struct ShardMapData {
     id_bounds: Vec<Bytes>,
     /// Heavy trees sorted by `tree_key` bytes; index `h` is the `tree: u32` unit/artifact ID.
     heavy_trees: Vec<HeavyTreeEntry>,
+    /// Optional contiguous light-tree shard pool following all heavy-tree shards.
+    light_pool: Option<LightPool>,
     /// Remapping from scatter shard to destination shard.
     remap: Vec<u32>,
     /// Expected rows per destination shard.
     shard_rows: Vec<u64>,
     /// Expected Record IDs per bucket.
     bucket_ids: Vec<u64>,
+    /// Total planned rows (equal to total planned Record IDs across all buckets).
+    total_rows: u64,
     /// Per-shard emission role derived from `heavy_trees` and `shard_rows`.
     shard_roles: Vec<ShardRole>,
     units: Vec<UnitSpec>,
     index: UnitIndex,
-    bound: OnceLock<Arc<Vec<TreeKey>>>,
+    bound: OnceLock<(IndexManifest, Arc<Vec<TreeKey>>)>,
 }
 
 impl ShardMapData {
@@ -899,6 +1046,11 @@ impl ShardMapData {
         rows_by_source: &[u64],
         bucket_ids: Vec<u64>,
     ) -> Result<ShardMap> {
+        if rows_by_source.len() != shard.total_shards as usize
+            || bucket_ids.len() != shard.id_bucket_count() as usize
+        {
+            return Err(corrupt());
+        }
         let config = manifest.config();
         let threshold = three_level_row_threshold(config);
         let remap = compute_shard_remap(
@@ -916,7 +1068,6 @@ impl ShardMapData {
             *rows = rows.checked_add(rows_by_source[src]).ok_or_else(corrupt)?;
         }
         let mut heavy_trees = Vec::with_capacity(shard.heavy_trees.len());
-        let mut bound_keys = Vec::with_capacity(shard.heavy_trees.len());
         for h in &shard.heavy_trees {
             let start = h.shard_start as usize;
             let end = start + h.shard_count as usize;
@@ -925,14 +1076,17 @@ impl ShardMapData {
                 .try_fold(0_u64, |acc, &n| acc.checked_add(n))
                 .ok_or_else(corrupt)?;
             heavy_trees.push(HeavyTreeEntry {
-                tree_key: Bytes::copy_from_slice(h.tree_key.as_bytes()),
+                tree_key: h.tree_key.to_bytes(),
                 shard_start: h.shard_start,
                 shard_count: h.shard_count,
                 three_level: tree_total > threshold,
                 active_shards: Vec::new(),
             });
-            bound_keys.push(h.tree_key.clone());
         }
+        let light_splitters = shard
+            .light_pool
+            .as_ref()
+            .map_or(&[][..], LightPool::splitters);
         let artifact = StageArtifact::build(plan.digest(), ArtifactKey::ShardMap, |w| {
             encode_shard_map(
                 w,
@@ -940,123 +1094,34 @@ impl ShardMapData {
                 plan.options,
                 &shard.id_bounds,
                 &heavy_trees,
+                light_splitters,
                 &remap,
                 &shard_rows,
                 &bucket_ids,
             )
         })?;
-        let map = Self::from_artifact(artifact)?;
-        let _ = map.bound.set(Arc::new(bound_keys));
-        Ok(ShardMap(Arc::new(map)))
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "assembles the validated ShardMap fields and dense unit schedule"
-    )]
-    fn assemble(
-        artifact: StageArtifact,
-        index_id: u64,
-        options: BulkBuildOptions,
-        id_bounds: Vec<Bytes>,
-        mut heavy_trees: Vec<HeavyTreeEntry>,
-        remap: Vec<u32>,
-        shard_rows: Vec<u64>,
-        bucket_ids: Vec<u64>,
-    ) -> Result<Self> {
-        let total_shards = remap.len();
-        let mut shard_roles = vec![ShardRole::SelfContained; total_shards];
-        let mut units = Vec::new();
-        let mut index = UnitIndex::default();
-        let push = |units: &mut Vec<UnitSpec>, wave: u8, kind: UnitKind| -> Result<u32> {
-            let id =
-                u32::try_from(units.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            units.push(UnitSpec { id, wave, kind });
-            Ok(id)
-        };
-
-        for (tree_idx, h) in heavy_trees.iter_mut().enumerate() {
-            let active: Vec<u32> = (h.shard_start..h.shard_start + h.shard_count)
-                .filter(|&s| shard_rows[s as usize] > 0)
-                .collect();
-            if active.len() > 1 {
-                let role = if h.three_level {
-                    ShardRole::HeavyThreeLevel {
-                        tree: tree_idx as u32,
-                    }
-                } else {
-                    ShardRole::HeavyTwoLevel {
-                        tree: tree_idx as u32,
-                    }
-                };
-                for &s in &active {
-                    shard_roles[s as usize] = role;
-                }
-            }
-            h.active_shards = active;
-        }
-
-        // Wave 0: EmitShard for every non-empty destination shard.
-        for (shard, &rows) in shard_rows.iter().enumerate() {
-            if rows > 0 {
-                let shard = shard as u32;
-                let id = push(&mut units, 0, UnitKind::EmitShard { shard })?;
-                index.emit_shard.insert(shard, id);
-            }
-        }
-
-        // Wave 1: EmitTreeTop for every multi-shard heavy tree, and EmitRecords per non-empty bucket.
-        for (tree_idx, h) in heavy_trees.iter().enumerate() {
-            if h.active_shards.len() > 1 {
-                let tree = tree_idx as u32;
-                let id = push(&mut units, 1, UnitKind::EmitTreeTop { tree })?;
-                index.emit_tree_top.insert(tree, id);
-            }
-        }
-        for (bucket, &n) in bucket_ids.iter().enumerate() {
-            if n > 0 {
-                let bucket = bucket as u32;
-                let id = push(&mut units, 1, UnitKind::EmitRecords { bucket })?;
-                index.emit_records.insert(bucket, id);
-            }
-        }
-
-        Ok(Self {
-            digest: sha256(artifact.as_bytes()),
-            artifact,
-            index_id,
-            options,
-            id_bounds,
-            heavy_trees,
-            remap,
-            shard_rows,
-            bucket_ids,
-            shard_roles,
-            units,
-            index,
-            bound: OnceLock::new(),
-        })
+        // Decode from the compact `ShardMap` artifact (validating row/ID totals and remap
+        // invariants) and bind immediately so all key/splitter slices share `artifact`
+        // zero-copy and never pin `BuildPlan` or duplicate key buffers.
+        let shard_map = ShardMap(Arc::new(Self::from_artifact(artifact)?));
+        shard_map.bind(manifest)?;
+        Ok(shard_map)
     }
 
     fn from_artifact(artifact: StageArtifact) -> Result<Self> {
         if artifact.key() != ArtifactKey::ShardMap {
             return Err(invalid());
         }
-        let mut r = Decoder::unbounded(artifact.payload());
+        let mut r = Decoder::unbounded(artifact.payload_bytes());
         let index_id = r.u64()?;
-        let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
-        let refinement_rounds = r.u8()?;
-        let options = BulkBuildOptions {
-            sample_items,
-            refinement_rounds,
-        };
-        options.validate().map_err(|_| corrupt())?;
-        let id_bounds = decode_id_bounds(&mut r)?;
+        let options = decode_build_options(&mut r)?;
+        let id_bounds =
+            decode_sorted_bounds(&mut r, 1, MAX_RECORD_ID_BYTES, (u32::MAX - 1) as usize)?;
         let n = r.count(13)?;
         let mut heavy_trees: Vec<HeavyTreeEntry> = Vec::with_capacity(n);
         let mut heavy_end = 0_u32;
         for _ in 0..n {
-            let tree_key = r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?;
+            let tree_key = r.slice_sized_bytes(0, MAX_TREE_KEY_BYTES)?;
             let shard_start = r.u32()?;
             let shard_count = r.u32()?;
             let three_level = r.bool()?;
@@ -1077,30 +1142,57 @@ impl ShardMapData {
                 active_shards: Vec::new(),
             });
         }
+        let light_splitters =
+            decode_sorted_bounds(&mut r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
         let remap = read_u32s(&mut r)?;
         if remap.len() > MAX_TOTAL_SHARDS || (heavy_end as usize) > remap.len() {
             return Err(corrupt());
         }
-        let mut lists = [Vec::new(), Vec::new()];
-        for list in &mut lists {
-            let n = r.count(8)?;
-            *list = (0..n).map(|_| r.u64()).collect::<Result<_>>()?;
-        }
+        let light_shard_count = (remap.len() as u32) - heavy_end;
+        let light_pool = if light_shard_count == 0 {
+            if !light_splitters.is_empty() {
+                return Err(corrupt());
+            }
+            None
+        } else {
+            if light_splitters.len() + 1 != light_shard_count as usize {
+                return Err(corrupt());
+            }
+            let pool = LightPool::new(heavy_end, light_splitters)?;
+            if !pool.is_disjoint_from(heavy_trees.iter().map(|h| h.tree_key.as_ref())) {
+                return Err(corrupt());
+            }
+            Some(pool)
+        };
+        let shard_rows = read_u64s(&mut r)?;
+        let bucket_ids = read_u64s(&mut r)?;
         r.finish()?;
-        let [shard_rows, bucket_ids] = lists;
         if remap.len() != shard_rows.len()
-            || remap.iter().any(|&d| d as usize >= remap.len())
             || (remap.is_empty() && (!id_bounds.is_empty() || !bucket_ids.is_empty()))
             || (!remap.is_empty() && bucket_ids.len() != id_bounds.len() + 1)
         {
             return Err(corrupt());
         }
-        // Validate shard remap stays within each heavy tree and leaves light shards fixed.
+        let total_rows = shard_rows
+            .iter()
+            .try_fold(0_u64, |acc, &n| acc.checked_add(n))
+            .ok_or_else(corrupt)?;
+        let total_ids = bucket_ids
+            .iter()
+            .try_fold(0_u64, |acc, &n| acc.checked_add(n))
+            .ok_or_else(corrupt)?;
+        if total_rows != total_ids || remap.is_empty() != (total_rows == 0) {
+            return Err(corrupt());
+        }
+        // Validate shard remap stays within each heavy tree, redirects only empty sources into
+        // non-empty destinations (which also implies idempotence), and leaves light shards fixed.
         for h in &heavy_trees {
             let range = h.shard_start..h.shard_start + h.shard_count;
             for s in range.clone() {
                 let dst = remap[s as usize];
-                if !range.contains(&dst) || (dst != s && shard_rows[s as usize] != 0) {
+                if !range.contains(&dst)
+                    || (dst != s && (shard_rows[s as usize] != 0 || shard_rows[dst as usize] == 0))
+                {
                     return Err(corrupt());
                 }
             }
@@ -1110,16 +1202,74 @@ impl ShardMapData {
                 return Err(corrupt());
             }
         }
-        Self::assemble(
+
+        let mut shard_roles = vec![ShardRole::Light; remap.len()];
+        let mut units = Vec::new();
+        let mut index = UnitIndex::default();
+        let push = |units: &mut Vec<UnitSpec>, wave: u8, kind: UnitKind| -> Result<u32> {
+            let id =
+                u32::try_from(units.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+            units.push(UnitSpec { id, wave, kind });
+            Ok(id)
+        };
+        for (tree_idx, h) in heavy_trees.iter_mut().enumerate() {
+            let tree = tree_idx as u32;
+            let active: Vec<u32> = (h.shard_start..h.shard_start + h.shard_count)
+                .filter(|&s| shard_rows[s as usize] > 0)
+                .collect();
+            let role = if active.len() > 1 {
+                ShardRole::MultiShardHeavy {
+                    tree,
+                    three_level: h.three_level,
+                }
+            } else {
+                ShardRole::HeavySingleShard { tree }
+            };
+            for s in h.shard_start..h.shard_start + h.shard_count {
+                shard_roles[s as usize] = role;
+            }
+            h.active_shards = active;
+        }
+        // Wave 0: EmitShard for every non-empty destination shard.
+        for (shard, &rows) in shard_rows.iter().enumerate() {
+            if rows > 0 {
+                let shard = shard as u32;
+                let id = push(&mut units, 0, UnitKind::EmitShard { shard })?;
+                index.emit_shard.insert(shard, id);
+            }
+        }
+        // Wave 1: EmitTreeTop for every multi-shard heavy tree, and EmitRecords per non-empty bucket.
+        for (tree_idx, h) in heavy_trees.iter().enumerate() {
+            if h.active_shards.len() > 1 {
+                let tree = tree_idx as u32;
+                let id = push(&mut units, 1, UnitKind::EmitTreeTop { tree })?;
+                index.emit_tree_top.insert(tree, id);
+            }
+        }
+        for (bucket, &n) in bucket_ids.iter().enumerate() {
+            if n > 0 {
+                let bucket = bucket as u32;
+                let id = push(&mut units, 1, UnitKind::EmitRecords { bucket })?;
+                index.emit_records.insert(bucket, id);
+            }
+        }
+        Ok(Self {
+            digest: sha256(artifact.as_bytes()),
             artifact,
             index_id,
             options,
             id_bounds,
             heavy_trees,
+            light_pool,
             remap,
             shard_rows,
             bucket_ids,
-        )
+            total_rows,
+            shard_roles,
+            units,
+            index,
+            bound: OnceLock::new(),
+        })
     }
 }
 
@@ -1133,14 +1283,14 @@ fn encode_shard_map(
     options: BulkBuildOptions,
     id_bounds: &[Bytes],
     heavy_trees: &[HeavyTreeEntry],
+    light_tree_key_bounds: &[Bytes],
     remap: &[u32],
     shard_rows: &[u64],
     bucket_ids: &[u64],
 ) -> Result<()> {
     w.u64(index_id);
-    w.u64(options.sample_items as u64);
-    w.u8(options.refinement_rounds);
-    encode_id_bounds(w, id_bounds)?;
+    encode_build_options(w, options);
+    encode_sorted_bounds(w, id_bounds)?;
     w.len_u32(heavy_trees.len())?;
     for h in heavy_trees {
         w.sized_u32_bytes(&h.tree_key)?;
@@ -1148,13 +1298,10 @@ fn encode_shard_map(
         w.u32(h.shard_count);
         w.bool(h.three_level);
     }
+    encode_sorted_bounds(w, light_tree_key_bounds)?;
     write_u32s(w, remap)?;
-    for counts in [shard_rows, bucket_ids] {
-        w.len_u32(counts.len())?;
-        for &c in counts {
-            w.u64(c);
-        }
-    }
+    write_u64s(w, shard_rows)?;
+    write_u64s(w, bucket_ids)?;
     Ok(())
 }
 
@@ -1188,6 +1335,305 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
+        );
+    }
+
+    #[test]
+    fn shard_map_validates_light_tree_key_bounds_and_splits_roles() {
+        use crate::api::{DataType, FieldId, FieldSchema, Metric, Value};
+        use crate::storage::test_support::test_manifest;
+
+        let multi_manifest = test_manifest(
+            1,
+            IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_fields(vec![FieldSchema::new("tenant", DataType::String).unwrap()])
+                .unwrap()
+                .with_tree_key_fields(vec![FieldId(0)])
+                .unwrap(),
+            [9; 32],
+        );
+        let zero_manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [9; 32]);
+        let enc_tk = |s: &str| {
+            TreeKey::encode(&[DataType::String], &[Value::string(s).unwrap()])
+                .unwrap()
+                .to_bytes()
+        };
+        let (heavy_a, heavy_b, split_1, split_2) = (
+            enc_tk("secret-b"),
+            enc_tk("secret-m"),
+            enc_tk("secret-f"),
+            enc_tk("secret-r"),
+        );
+        let heavy_trees = vec![
+            HeavyTreeEntry {
+                tree_key: heavy_a,
+                shard_start: 0,
+                shard_count: 2,
+                three_level: false,
+                active_shards: Vec::new(),
+            },
+            HeavyTreeEntry {
+                tree_key: heavy_b.clone(),
+                shard_start: 2,
+                shard_count: 2,
+                three_level: false,
+                active_shards: Vec::new(),
+            },
+        ];
+        // Heavy tree 0 collapses to 1 active shard (`HeavySingleShard`); heavy tree 1 keeps 2
+        // (`MultiShardHeavy`); shards 4..7 are 3 contiguous `Light` shards.
+        let encode_map_with_buckets = |heavy: &[HeavyTreeEntry],
+                                       bounds: &[Bytes],
+                                       remap: &[u32],
+                                       rows: &[u64],
+                                       buckets: &[u64]| {
+            let art = StageArtifact::build([1; 32], ArtifactKey::ShardMap, |w| {
+                encode_shard_map(
+                    w,
+                    1,
+                    BulkBuildOptions::new(),
+                    &[],
+                    heavy,
+                    bounds,
+                    remap,
+                    rows,
+                    buckets,
+                )
+            })?;
+            ShardMap::from_artifact(art)
+        };
+        let encode_map =
+            |heavy: &[HeavyTreeEntry], bounds: &[Bytes], remap: &[u32], rows: &[u64]| {
+                encode_map_with_buckets(heavy, bounds, remap, rows, &[rows.iter().sum()])
+            };
+        let remap = [0, 0, 2, 3, 4, 5, 6];
+        let rows = [10, 0, 20, 20, 5, 5, 5];
+
+        let map = encode_map(
+            &heavy_trees,
+            &[split_1.clone(), split_2.clone()],
+            &remap,
+            &rows,
+        )
+        .unwrap();
+        map.bind(&multi_manifest).unwrap();
+        // `Debug` on internal Tree-Key containers must redact raw Tree Key bytes.
+        let dbg = format!(
+            "{:?} {:?} {:?}",
+            map.heavy_tree(0).unwrap(),
+            map.light_shard_bounds(5).unwrap(),
+            map.0.light_pool,
+        );
+        assert!(
+            !dbg.contains("secret-"),
+            "Debug leaked raw Tree Key bytes: {dbg}"
+        );
+        assert_eq!(
+            map.shard_role(0).unwrap(),
+            ShardRole::HeavySingleShard { tree: 0 }
+        );
+        assert_eq!(
+            map.shard_role(2).unwrap(),
+            ShardRole::MultiShardHeavy {
+                tree: 1,
+                three_level: false,
+            }
+        );
+        assert_eq!(map.shard_role(4).unwrap(), ShardRole::Light);
+        assert_eq!(
+            map.light_shard_bounds(4).unwrap(),
+            LightShardBounds {
+                lo: None,
+                hi: Some(split_1.as_ref()),
+            }
+        );
+        assert_eq!(
+            map.light_shard_bounds(5).unwrap(),
+            LightShardBounds {
+                lo: Some(split_1.as_ref()),
+                hi: Some(split_2.as_ref()),
+            }
+        );
+        assert_eq!(
+            map.light_shard_bounds(6).unwrap(),
+            LightShardBounds {
+                lo: Some(split_2.as_ref()),
+                hi: None,
+            }
+        );
+        assert_eq!(
+            map.heavy_trees_in_bounds(map.light_shard_bounds(5).unwrap())
+                .iter()
+                .map(|h| &h.tree_key)
+                .collect::<Vec<_>>(),
+            vec![&heavy_b]
+        );
+        assert!(
+            map.heavy_trees_in_bounds(map.light_shard_bounds(6).unwrap())
+                .is_empty()
+        );
+        assert_eq!(
+            map.light_shard_bounds(0).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        // Wrong bound count, heavy-key collision, and remap / total-count corruption fail decode.
+        for bad_bounds in [vec![split_1.clone()], vec![split_1.clone(), heavy_b]] {
+            assert_eq!(
+                encode_map(&heavy_trees, &bad_bounds, &remap, &rows)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
+        let good_bounds = [split_1, split_2.clone()];
+        assert_eq!(
+            encode_map_with_buckets(&heavy_trees, &good_bounds, &remap, &rows, &[1])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            encode_map(&heavy_trees, &good_bounds, &[0, 1, 2, 3, 4, 5, 6], &[0; 7])
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            encode_map(
+                &heavy_trees,
+                &good_bounds,
+                &[1, 1, 2, 3, 4, 5, 6],
+                &[0, 0, 20, 20, 5, 5, 5],
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Schema validation and manifest binding reject invalid splitters or another manifest.
+        let bad_encoding = encode_map(
+            &heavy_trees,
+            &[Bytes::from_static(b"not-terminated"), split_2],
+            &remap,
+            &rows,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_encoding.bind(&multi_manifest).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            map.bind(&zero_manifest).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn build_plan_bind_rejects_corrupt_light_pool_and_empty_mismatch() {
+        use crate::api::{DataType, FieldId, FieldSchema, Metric, Value};
+        use crate::storage::test_support::test_manifest;
+
+        let multi_manifest = test_manifest(
+            1,
+            IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_fields(vec![FieldSchema::new("tenant", DataType::String).unwrap()])
+                .unwrap()
+                .with_tree_key_fields(vec![FieldId(0)])
+                .unwrap(),
+            [9; 32],
+        );
+        let zero_manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [9; 32]);
+        let raw_plan = |manifest: &IndexManifest, shard: &ShardPlan| {
+            let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+                w.u64(manifest.logical_index_id().get());
+                w.u64(10);
+                encode_build_options(w, BulkBuildOptions::new());
+                w.u64(1 << 20);
+                w.u32(1);
+                encode_sorted_bounds(w, &shard.id_bounds)?;
+                encode_shard_plan_body(w, shard)
+            })
+            .unwrap();
+            BuildPlan::from_artifact(artifact).unwrap()
+        };
+        let heavy_2d = |tree_key| HeavyTreePlan {
+            tree_key,
+            shard_start: 0,
+            shard_count: 2,
+            dim: 2,
+            centers: vec![0.0, 0.0, 1.0, 0.0],
+            centers_max_abs: 1.0,
+            super_centers: Vec::new(),
+            super_centers_max_abs: 0.0,
+            super_children: Vec::new(),
+        };
+        let heavy_key =
+            TreeKey::encode(&[DataType::String], &[Value::string("a").unwrap()]).unwrap();
+
+        // Missing multi-tree light pool, splitter colliding with heavy key, and empty shard count.
+        for bad_shard in [
+            ShardPlan {
+                heavy_trees: vec![heavy_2d(heavy_key.clone())],
+                total_shards: 2,
+                ..ShardPlan::default()
+            },
+            ShardPlan {
+                heavy_trees: vec![heavy_2d(heavy_key.clone())],
+                light_pool: Some(LightPool::new(2, vec![heavy_key.to_bytes()]).unwrap()),
+                total_shards: 4,
+                ..ShardPlan::default()
+            },
+            ShardPlan::default(),
+        ] {
+            assert_eq!(
+                raw_plan(&multi_manifest, &bad_shard)
+                    .bind(&multi_manifest, 10)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
+
+        // Zero-Tree-Key plan rejects heavy + light pool combination, and bound plan rejects a
+        // different manifest sharing the same `LogicalIndexId`.
+        let zero_mixed = ShardPlan {
+            heavy_trees: vec![heavy_2d(TreeKey::encode(&[], &[]).unwrap())],
+            light_pool: Some(LightPool::new(2, Vec::new()).unwrap()),
+            total_shards: 3,
+            ..ShardPlan::default()
+        };
+        assert_eq!(
+            raw_plan(&zero_manifest, &zero_mixed)
+                .bind(&zero_manifest, 10)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let valid_plan = BuildPlan::new(
+            &zero_manifest,
+            10,
+            BulkBuildOptions::new(),
+            1 << 20,
+            1,
+            ShardPlan {
+                light_pool: Some(LightPool::new(0, Vec::new()).unwrap()),
+                total_shards: 1,
+                ..ShardPlan::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            valid_plan.bind(&multi_manifest, 10).err().unwrap().kind(),
+            ErrorKind::InvalidArgument
         );
     }
 }

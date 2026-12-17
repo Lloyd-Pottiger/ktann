@@ -146,11 +146,17 @@ impl<B: Backend> Engine<B> {
         Ok(ship(&parts[0]))
     }
 
-    /// Runs Plan, Scatter, and Shard Map across the workers.
+    /// Runs Plan, Scatter, and Shard Map across the workers using the full dataset as sample.
     pub async fn prepare(&self) -> Result<Prepared> {
+        self.prepare_with_sample(&self.records).await
+    }
+
+    /// Runs Plan (from `sample`), Scatter (over all `self.records`), and Shard Map across
+    /// the workers.
+    pub async fn prepare_with_sample(&self, sample: &[Record]) -> Result<Prepared> {
         let (driver, options) = self.worker(0);
         let splits = self.scatter_units();
-        let sample: Vec<Result<Record>> = self.records.iter().cloned().map(Ok).collect();
+        let sample: Vec<Result<Record>> = sample.iter().cloned().map(Ok).collect();
         let plan = driver
             .plan_from_sample(sample, splits, self.build_options, &options)
             .await?;
@@ -190,7 +196,8 @@ impl<B: Backend> Engine<B> {
         p.store.select(|k| p.map.consumers(k).contains(&unit))
     }
 
-    /// Runs one unit on worker `w`, shipping the grant and receipt as bytes.
+    /// Runs one unit on worker `w`, shipping the grant, Shard Map, and receipt as bytes so
+    /// worker primitives exercise cold `ShardMap::bind`.
     pub async fn run_unit(
         &self,
         p: &Prepared,
@@ -200,18 +207,19 @@ impl<B: Backend> Engine<B> {
     ) -> Result<DriverUnitOutput> {
         let (job, options) = self.worker(w);
         let grant = WriterGrant::from_bytes(&grant.to_bytes()).unwrap();
-        let spec = p.map.units()[unit as usize];
+        let map = ShardMap::from_artifact(ship(p.map.to_artifact().as_bytes())).unwrap();
+        let spec = map.units()[unit as usize];
         let mut out = match spec.kind {
             UnitKind::EmitRecords { bucket } => {
                 let bucket_recs: Vec<Result<Record>> =
-                    Self::bucket_records(&self.records, &p.map, bucket)
+                    Self::bucket_records(&self.records, &map, bucket)
                         .into_iter()
                         .map(Ok)
                         .collect();
                 let receipt = job
                     .emit_records(
                         &grant,
-                        &p.map,
+                        &map,
                         unit,
                         Self::inputs(p, unit),
                         bucket_recs,
@@ -225,7 +233,7 @@ impl<B: Backend> Engine<B> {
             }
             _ => {
                 let out = job
-                    .run_unit(&grant, &p.map, unit, Self::inputs(p, unit), &options)
+                    .run_unit(&grant, &map, unit, Self::inputs(p, unit), &options)
                     .await?;
                 DriverUnitOutput {
                     receipt: out.receipt,
@@ -259,7 +267,9 @@ impl<B: Backend> Engine<B> {
                 let attempts = if faults.duplicate { 2 } else { 1 };
                 for attempt in 0..attempts {
                     let (job, options) = self.worker(i + attempt);
-                    let (grant, map) = (*grant, p.map.clone());
+                    let grant = *grant;
+                    let map =
+                        ShardMap::from_artifact(ship(p.map.to_artifact().as_bytes())).unwrap();
                     let inputs = Self::inputs(p, spec.id);
                     let records = Arc::clone(&self.records);
                     let interrupt = faults.interrupt;
@@ -337,7 +347,17 @@ impl<B: Backend> Engine<B> {
     /// Runs the pure stages, claims an epoch, and runs every unit, stopping before
     /// publication; returns the receipts and the grant.
     pub async fn load(&self, faults: Faults) -> Result<(Prepared, WriterGrant, Vec<UnitReceipt>)> {
-        let mut prepared = self.prepare().await?;
+        self.load_with_sample(&self.records, faults).await
+    }
+
+    /// Runs the pure stages (planning from `sample`), claims an epoch, and runs every unit,
+    /// stopping before publication.
+    pub async fn load_with_sample(
+        &self,
+        sample: &[Record],
+        faults: Faults,
+    ) -> Result<(Prepared, WriterGrant, Vec<UnitReceipt>)> {
+        let mut prepared = self.prepare_with_sample(sample).await?;
         let grant = self.workers[0].claim(&prepared.map).await?;
         let receipts = self.run_units(&mut prepared, &grant, faults).await?;
         Ok((prepared, grant, receipts))

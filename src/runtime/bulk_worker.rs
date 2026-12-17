@@ -440,7 +440,12 @@ pub(crate) async fn claim_epoch<B: Backend>(
     request: BuildRequest,
     shard_map: &crate::bulk::ShardMap,
 ) -> Result<WriteFence> {
-    shard_map.bind(index)?;
+    if shard_map.total_rows() != request.expected_items() {
+        return Err(Error::invalid_argument());
+    }
+    let (map_c, index_c) = (shard_map.clone(), index.clone());
+    bulk.blocking(move || map_c.bind(&index_c).map(|_| ()))
+        .await?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
     let id = index.logical_index_id();

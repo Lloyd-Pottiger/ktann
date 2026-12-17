@@ -35,8 +35,10 @@ index does not account for.
    them and repartition/sort source records natively by `ShardMap::id_bucket`.
    KTANN keeps no scheduler, lease protocol, or shared-filesystem workspace.
 3. **Fix work with a deterministic Shard Map and bit-partitioned keys.**
-   Record-ID buckets, Coarse Shards, `BulkBuildOptions`, per-shard Partition Key
-   slices (`SHARD_KEY_STRIDE = 2^24`), and two-wave Build Units (`EmitShard`,
+   Record-ID buckets, Coarse Shards, `BulkBuildOptions`, contiguous quantile
+   light Tree Key intervals, per-shard `Light` `TreeId` slices
+   (`LIGHT_TREE_ID_STRIDE = 2^32`) and multi-shard heavy `PartitionKey` slices
+   (`SHARD_KEY_STRIDE = 2^24`), and two-wave Build Units (`EmitShard`,
    then `EmitTreeTop` + `EmitRecords`) are deterministic functions of the build
    inputs and the plan's pinned memory budget. Multi-shard heavy trees above the
    3-level threshold emit shard-local level-2 partitions directly inside
@@ -45,16 +47,15 @@ index does not account for.
    bytes. A claimed monotonic epoch binds the Shard Map digest under
    `get_for_update`, and every write conflict-protects `(IndexManifest, BuildState)`
    against that epoch and map digest, so stale writers cannot commit.
-4. **Publish from opaque Unit Receipts.** Each unit returns an opaque canonical
-   receipt carrying its Record-ID interval, Partition Key spans, Tree Manifest
-   roots, counts, and 128-bit homomorphic multiset membership and
-   closure digests. Publication requires one receipt per unit of the claimed
-   epoch, disjoint intervals and spans, one `ROOT` per tree covered by a written
-   partition span, exact `expected_items` counts, and both conservation
-   equations, then initializes the index-wide `KeyAllocator` to the
-   maximum allocated `TreeId` or `PartitionKey` and flips `Building -> Active` atomically.
-   Receipts carry no MAC: a caller that could forge one can already write the
-   backend; the checks catch driver and builder errors.
+4. **Publish from O(1)-size opaque Unit Receipts.** Emitters verify unit-local
+   root binding before flushing final tails, self-contained units verify tree
+   edge closure when building their receipt tally, and each unit returns an
+   opaque canonical O(1)-size role-tagged receipt. Publication checks the complete
+   epoch receipt set in O(units) memory per the
+   [publication equations](../design/bulk-build.md#35-unit-receipts-and-publication),
+   initializes the index-wide `KeyAllocator`, and flips `Building -> Active`
+   atomically. Receipts carry no MAC: a caller that could forge one can already
+   write the backend; the checks catch driver and builder errors.
 5. **Run the single-machine build as a local driver over the same
    primitives.** `complete` passes typed values directly when resident, but
    shares stage code, unit planning, fencing, receipts, and publication
@@ -66,10 +67,11 @@ index does not account for.
   correctness invariant, not an optimization, and is tested directly.
 - Pure-stage outputs survive a failed epoch, so an engine re-runs only
   emission; a driver holding its grant re-runs only units without receipts.
-- Bit-partitioned per-shard Partition Key slices (`2 + shard * 2^24`),
-  `TREE_TOP_KEY_BASE`, and per-shard `SelfContained` `TreeId` slices
-  (`1 + MAX_TOTAL_SHARDS + (shard << 32)`) leave valid gaps below the
-  `KeyAllocator` high-water mark.
+- Bit-partitioned per-shard `PartitionKey` and `Light` `TreeId` slices plus
+  contiguous quantile light Tree Key splitters
+  ([§3.2](../design/bulk-build.md#32-deterministic-shard-map-and-bit-partitioned-keys))
+  guarantee disjoint serving key ownership across shards while leaving valid
+  gaps below the `KeyAllocator` high-water mark.
 - External engines shuffle `ScatterRows` and `ShardLocations` artifacts by
   `ShardMap::consumers` and partition/sort their native records by
   `ShardMap::id_bucket` without any POSIX mount or random `pread`.
