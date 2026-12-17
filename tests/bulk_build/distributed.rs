@@ -655,3 +655,327 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     assert_verified(&job.publish(receipts).await.unwrap(), Some(1_500)).await;
     cluster.shutdown().await;
 }
+
+/// 4D multi-tenant config and tight worker options that keep `target_shard_rows` small so
+/// both heavy tenants and the light pool split across multiple shards.
+fn multi_tenant_test_setup() -> (ktann::api::IndexConfig, BulkWorkerOptions) {
+    use ktann::api::{FieldId, FieldSchema, IndexConfig};
+
+    let cfg = IndexConfig::new(4, Metric::L2)
+        .unwrap()
+        .with_fields(vec![FieldSchema::new("tenant", DataType::String).unwrap()])
+        .unwrap()
+        .with_tree_key_fields(vec![FieldId(0)])
+        .unwrap()
+        .with_leaf_partition_entries(4, 16)
+        .unwrap()
+        .with_internal_partition_entries(2, 16)
+        .unwrap();
+    let worker_opts = BulkWorkerOptions::new()
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(32 * 1024)
+        .unwrap()
+        .with_txn_limits(64, 64 * 1024)
+        .unwrap();
+    (cfg, worker_opts)
+}
+
+/// A mixed index with thousands of light tenants and a heavy tenant whose Tree Key sits
+/// strictly inside a light shard's `[first, last]` span builds across multiple contiguous
+/// light shards, produces O(1)-size receipts independent of tenant count, and verifies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_heavy_and_many_light_tenants_emit_constant_size_receipts_and_verify() {
+    use ktann::api::Value;
+
+    let light_tenants = 2_000_u32;
+    let heavy_rows = 300_u32;
+    let total = u64::from(light_tenants + heavy_rows);
+    let mut records = Vec::with_capacity(total as usize);
+    let mut next_id = 0_u32;
+    for i in 0..light_tenants {
+        records.push(
+            Record::new(
+                Bytes::from(format!("r-{next_id:06}")),
+                vec![
+                    (i % 29) as f32 * 0.1 + 0.1,
+                    ((i / 29) % 29) as f32 * 0.1 + 0.1,
+                    (i % 7) as f32 * 0.25,
+                    1.0,
+                ],
+                vec![Value::string(format!("tenant-{i:04}")).unwrap()],
+            )
+            .unwrap(),
+        );
+        next_id += 1;
+    }
+    // Heavy tenant `"tenant-1000"` sits strictly in the middle of the light keyspace.
+    for j in 0..heavy_rows {
+        records.push(
+            Record::new(
+                Bytes::from(format!("r-{next_id:06}")),
+                vec![
+                    (j % 19) as f32 * 0.2 - 1.5,
+                    (j / 19) as f32 * 0.2 - 1.5,
+                    (j % 5) as f32 * 0.3,
+                    -0.5,
+                ],
+                vec![Value::string("tenant-1000").unwrap()],
+            )
+            .unwrap(),
+        );
+        next_id += 1;
+    }
+
+    let (cfg, worker_opts) = multi_tenant_test_setup();
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("many-tenants", cfg, total, [9; 32])
+        .await
+        .unwrap();
+    let engine = Engine {
+        workers: vec![job.clone()],
+        records: Arc::new(records),
+        build_options: construction_options(),
+        options: vec![worker_opts],
+    };
+    let (prepared, _grant, receipts) = engine.load(Faults::default()).await.unwrap();
+    let emit_shards: Vec<u32> = prepared
+        .map
+        .units()
+        .iter()
+        .filter_map(|u| match u.kind {
+            UnitKind::EmitShard { shard } => Some(shard),
+            _ => None,
+        })
+        .collect();
+    let heavy_emit_shards = emit_shards
+        .iter()
+        .filter(|&&s| {
+            prepared
+                .store
+                .artifacts
+                .keys()
+                .any(|k| matches!(k, ArtifactKey::ShardUpper { shard, .. } if *shard == s))
+        })
+        .count();
+    let light_emit_shards = emit_shards.len() - heavy_emit_shards;
+    let tree_tops = prepared
+        .map
+        .units()
+        .iter()
+        .filter(|u| matches!(u.kind, UnitKind::EmitTreeTop { .. }))
+        .count();
+    assert!(
+        tree_tops >= 1 && heavy_emit_shards >= 2,
+        "heavy tenant must split into a multi-shard heavy tree: tree_tops={tree_tops}, heavy_emit_shards={heavy_emit_shards}"
+    );
+    assert!(
+        light_emit_shards >= 4,
+        "light pool must span multiple contiguous light shards, got {light_emit_shards} (total emit_shards={})",
+        emit_shards.len()
+    );
+    // Every receipt stays O(1) bytes even though shards own hundreds of light tenants each.
+    for receipt in &receipts {
+        let encoded_len = receipt.to_bytes().unwrap().len();
+        assert!(
+            encoded_len <= 320,
+            "UnitReceipt must be O(1) bytes, got {encoded_len} bytes for unit {}",
+            receipt.unit()
+        );
+    }
+    let index = job.publish(receipts).await.unwrap();
+    assert_verified(&index, Some(total)).await;
+    rt.shutdown().await.unwrap();
+}
+
+/// A heavy tree whose key lies strictly inside a light shard's `[first, last]` span and
+/// whose populated shards collapse to a single `HeavySingleShard` during `shard_map`
+/// remapping emits zero `EmitTreeTop` units, publishes alongside multiple light shards,
+/// and passes `Index::verify`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remap_collapsed_heavy_single_shard_publishes_alongside_light_shards() {
+    use ktann::api::Value;
+    use std::collections::BTreeSet;
+
+    let mut records = Vec::with_capacity(1_000);
+    let mut sample = Vec::with_capacity(100);
+    let mut next_id = 0_u32;
+    for i in 0..989_u32 {
+        if i == 500 {
+            continue;
+        }
+        let rec = Record::new(
+            Bytes::from(format!("r-{next_id:06}")),
+            vec![
+                (i % 23) as f32 * 0.1 + 0.1,
+                ((i / 23) % 23) as f32 * 0.1 + 0.1,
+                (i % 5) as f32 * 0.25,
+                1.0,
+            ],
+            vec![Value::string(format!("tenant-{i:04}")).unwrap()],
+        )
+        .unwrap();
+        if sample.len() < 88 && i.is_multiple_of(11) {
+            sample.push(rec.clone());
+        }
+        records.push(rec);
+        next_id += 1;
+    }
+    // Heavy tenant `"tenant-0500"` sits strictly inside the light keyspace with 12 rows
+    // (`<= max_leaf = 16`) split across two distant spatial clusters: over-represented in
+    // the 100-row sample (`est_rows = 120 > target_shard_rows = 64`), it plans 2 heavy
+    // shards, scatters across both, and remaps down to 1 `HeavySingleShard`.
+    for j in 0..12_u32 {
+        let sign = if j < 6 { -10.0 } else { 10.0 };
+        let rec = Record::new(
+            Bytes::from(format!("r-{next_id:06}")),
+            vec![sign + (j % 6) as f32 * 0.1, 0.2 * (j as f32), 0.0, 1.0],
+            vec![Value::string("tenant-0500").unwrap()],
+        )
+        .unwrap();
+        sample.push(rec.clone());
+        records.push(rec);
+        next_id += 1;
+    }
+    let total = records.len() as u64;
+    assert_eq!((total, sample.len()), (1_000, 100));
+
+    let (cfg, worker_opts) = multi_tenant_test_setup();
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("heavy-single-collapse", cfg, total, [11; 32])
+        .await
+        .unwrap();
+    let engine = Engine {
+        workers: vec![job.clone()],
+        records: Arc::new(records),
+        build_options: construction_options(),
+        options: vec![worker_opts],
+    };
+    let (prepared, _grant, receipts) = engine
+        .load_with_sample(&sample, Faults::default())
+        .await
+        .unwrap();
+
+    let scattered_shards: BTreeSet<u32> = prepared
+        .store
+        .artifacts
+        .keys()
+        .filter_map(|k| match k {
+            ArtifactKey::ScatterRows { shard, .. } => Some(*shard),
+            _ => None,
+        })
+        .collect();
+    let emit_shards = prepared
+        .map
+        .units()
+        .iter()
+        .filter(|u| matches!(u.kind, UnitKind::EmitShard { .. }))
+        .count();
+    let tree_tops = prepared
+        .map
+        .units()
+        .iter()
+        .filter(|u| matches!(u.kind, UnitKind::EmitTreeTop { .. }))
+        .count();
+    assert_eq!(
+        tree_tops, 0,
+        "collapsed HeavySingleShard must emit zero EmitTreeTop units"
+    );
+    assert!(
+        emit_shards < scattered_shards.len(),
+        "heavy tree's 2 populated scatter shards must remap down to 1 HeavySingleShard: emit_shards={emit_shards} scattered_shards={}",
+        scattered_shards.len()
+    );
+    assert!(
+        emit_shards >= 5,
+        "must have 1 HeavySingleShard plus >= 4 light shards, got {emit_shards}"
+    );
+
+    let index = job.publish(receipts).await.unwrap();
+    assert_verified(&index, Some(total)).await;
+    let heavy_rec = index
+        .get(Bytes::from("r-000999"), GetOptions::default())
+        .await
+        .unwrap()
+        .expect("heavy-single-shard record must be readable after publish");
+    assert_eq!(
+        heavy_rec.fields()[0],
+        Value::String("tenant-0500".to_owned())
+    );
+    rt.shutdown().await.unwrap();
+}
+
+/// `claim()` rejects a `ShardMap` whose planned row count disagrees with the job's
+/// `expected_items` (`InvalidArgument`) without mutating `BuildState`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_rejects_shard_map_with_mismatched_expected_items() {
+    let cfg = config(Metric::L2, false);
+    let rt_a = runtime(MemoryBackend::new());
+    let rt_b = runtime(MemoryBackend::new());
+    let opts = BulkWorkerOptions::new();
+
+    // Job A is empty (`expected_items = 0`, index ID 1); Job B is non-empty (`expected_items = 4`,
+    // index ID 1 on a separate backend so `index_id` matches and only `total_rows` differs).
+    let empty_job = rt_a
+        .start_bulk_build("idx", cfg.clone(), 0, [1; 32])
+        .await
+        .unwrap();
+    let nonempty_job = rt_b.start_bulk_build("idx", cfg, 4, [2; 32]).await.unwrap();
+
+    let empty_plan = empty_job
+        .plan_from_sample(std::iter::empty(), 0, construction_options(), &opts)
+        .await
+        .unwrap();
+    let empty_map = empty_job.shard_map(&empty_plan, Vec::new()).await.unwrap();
+
+    let recs: Vec<Record> = (0..4).map(record).collect();
+    let nonempty_plan = nonempty_job
+        .plan_from_sample(
+            recs.clone().into_iter().map(Ok),
+            1,
+            construction_options(),
+            &opts,
+        )
+        .await
+        .unwrap();
+    let scattered = nonempty_job
+        .scatter_records(&nonempty_plan, 0, recs.into_iter().map(Ok))
+        .await
+        .unwrap();
+    let summaries: Vec<StageArtifact> = scattered
+        .into_iter()
+        .filter(|a| a.key() == ArtifactKey::ScatterSummary)
+        .collect();
+    let nonempty_map = nonempty_job
+        .shard_map(&nonempty_plan, summaries)
+        .await
+        .unwrap();
+
+    // Round-trip both Shard Maps through `from_artifact` so they are unbound (`index_id == 1`,
+    // identical schema) and only `total_rows != expected_items` distinguishes the cross-claims.
+    let empty_map = ktann::bulk::ShardMap::from_artifact(empty_map.to_artifact()).unwrap();
+    let nonempty_map = ktann::bulk::ShardMap::from_artifact(nonempty_map.to_artifact()).unwrap();
+
+    assert_eq!(
+        nonempty_job.claim(&empty_map).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        empty_job.claim(&nonempty_map).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    // Neither failed claim mutated `BuildState`: both jobs remain unclaimed (`BulkBuildBusy`).
+    assert_eq!(
+        nonempty_job.publish(Vec::new()).await.unwrap_err().kind(),
+        ErrorKind::BulkBuildBusy
+    );
+    assert_eq!(
+        empty_job.publish(Vec::new()).await.unwrap_err().kind(),
+        ErrorKind::BulkBuildBusy
+    );
+
+    rt_a.shutdown().await.unwrap();
+    rt_b.shutdown().await.unwrap();
+}

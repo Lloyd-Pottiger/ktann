@@ -60,7 +60,7 @@ const NS_INDEX_ID_ALLOCATOR: u8 = 0x00;
 const NS_INDEX_NAME_DIRECTORY: u8 = 0x01;
 
 const KIND_MANIFEST: u8 = 0x00;
-const KIND_RECORD_GROUP: u8 = 0x01;
+pub(super) const KIND_RECORD_GROUP: u8 = 0x01;
 pub(super) const KIND_LEAF_COUNTER: u8 = 0x02;
 pub(super) const KIND_TREE_MANIFEST: u8 = 0x03;
 pub(super) const KIND_TREE_REVERSE: u8 = 0x04;

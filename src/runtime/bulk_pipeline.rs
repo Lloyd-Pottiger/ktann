@@ -34,9 +34,10 @@ use crate::storage::values::{BuildRequest, IndexManifest};
 
 use super::bulk_units::{
     ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitContext, UnitSink,
-    UnitSource, UnitTally, emit_records_body, run_unit_body,
+    UnitSource, emit_records_body, run_unit_body,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
+use crate::bulk::receipt::UnitTally;
 
 /// Target records per streamed scatter chunk.
 const SCATTER_CHUNK_ROWS: usize = 16_384;
@@ -121,7 +122,10 @@ impl ConcurrencyLimits {
     ) -> Self {
         let slot_bytes = (budget.max_mutations as u64)
             .saturating_mul(size_of::<(bytes::Bytes, bytes::Bytes)>() as u64);
-        let chunk_buffer_bytes = (budget.max_mutation_bytes as u64).saturating_add(slot_bytes);
+        let chunk_buffer_bytes = (budget
+            .max_mutation_bytes
+            .min(crate::storage::MAX_TXN_AFFECTED_BYTES) as u64)
+            .saturating_add(slot_bytes);
         let mut limits = Self {
             dim: config.dimension(),
             mean_id_bytes: shard.sampled_mean_id_bytes,
@@ -140,6 +144,7 @@ impl ConcurrencyLimits {
             shard.total_shards,
             config.max_leaf_partition_entries(),
             plan_footprint,
+            shard.est_shard_map_footprint_bytes(),
         );
         limits
     }
@@ -152,6 +157,7 @@ impl ConcurrencyLimits {
         total_shards: u32,
         max_leaf: u32,
         plan_footprint: usize,
+        est_map_footprint: usize,
     ) -> bool {
         if expected_items == 0 {
             return true;
@@ -179,7 +185,7 @@ impl ConcurrencyLimits {
         };
 
         // Wave 0 holds rotated `vec` + `loc` + `ShardUpper` + refinement scratch (plus plan
-        // during Scatter before it drops).
+        // and newly constructed `ShardMap` briefly overlapping before `plan` drops).
         let wave0_per_row = dim
             .saturating_mul(4)
             .saturating_add(self.mean_meta_bytes)
@@ -188,11 +194,12 @@ impl ConcurrencyLimits {
         let wave0_peak = expected_items
             .saturating_mul(wave0_per_row)
             .saturating_add(plan_footprint as u64)
+            .saturating_add(est_map_footprint as u64)
             .saturating_add(shard_upper_bytes)
             .saturating_add(refine_bytes);
 
         // Wave 1 runs after `vec` is freed and holds bucketed `rec` (each a buffered `Record`)
-        // + `loc` + `ShardUpper`.
+        // + `loc` + `ShardUpper` + resident `ShardMap`.
         let wave1_per_row = self
             .mean_record_bytes
             .saturating_add(self.mean_id_bytes)
@@ -200,7 +207,8 @@ impl ConcurrencyLimits {
             .saturating_add(self.record_fixed_bytes);
         let wave1_peak = expected_items
             .saturating_mul(wave1_per_row)
-            .saturating_add(shard_upper_bytes);
+            .saturating_add(shard_upper_bytes)
+            .saturating_add(est_map_footprint as u64);
 
         wave0_peak.max(wave1_peak).saturating_add(4096) <= self.effective_mem as u64
     }
@@ -230,7 +238,12 @@ impl ConcurrencyLimits {
     }
 
     /// Concurrent Wave 0 `EmitShard` units (`<= 8` so `vec` readers + `loc` writers stay `<= 64` FDs).
-    fn emit_shards(self, max_shard_rows: u64, non_empty_shards: usize) -> usize {
+    fn emit_shards(
+        self,
+        max_shard_rows: u64,
+        non_empty_shards: usize,
+        map_footprint: usize,
+    ) -> usize {
         let cap = self.parallelism.clamp(1, 8).min(non_empty_shards.max(1));
         if self.in_memory || max_shard_rows == 0 {
             return cap;
@@ -263,13 +276,15 @@ impl ConcurrencyLimits {
             .saturating_add(leaf_bytes)
             .saturating_add(kv_buffer_bytes)
             .max(1);
-        usize::try_from((self.effective_mem as u64) / shard_bytes)
+        let avail = self.effective_mem.saturating_sub(map_footprint).max(1) as u64;
+        usize::try_from(avail / shard_bytes)
             .unwrap_or(usize::MAX)
             .clamp(1, cap)
     }
 
-    /// Concurrent Wave 1 `EmitRecords` units sized to actual maximum ID-bucket working bytes.
-    fn records_emit(self, max_bucket_ids: u64) -> usize {
+    /// Concurrent Wave 1 `EmitRecords` units sized to actual maximum ID-bucket working bytes
+    /// plus each worker's streaming transaction `ChunkBuffer`.
+    fn records_emit(self, max_bucket_ids: u64, map_footprint: usize) -> usize {
         let cap = self.parallelism.clamp(1, 8);
         if self.in_memory || max_bucket_ids == 0 {
             return cap;
@@ -278,9 +293,13 @@ impl ConcurrencyLimits {
             .mean_id_bytes
             .saturating_mul(4)
             .saturating_add(ID_BUCKET_ENTRY_OVERHEAD);
-        let bucket_bytes = max_bucket_ids.saturating_mul(entry_bytes).max(1);
-        let avail = (self.effective_mem as u64 / 2).max(1);
-        usize::try_from(avail / bucket_bytes)
+        let locs_bytes = max_bucket_ids.saturating_mul(entry_bytes);
+        let per_worker = locs_bytes
+            .saturating_mul(2)
+            .max(locs_bytes.saturating_add(self.chunk_buffer_bytes))
+            .max(1);
+        let avail_total = self.effective_mem.saturating_sub(map_footprint).max(1) as u64;
+        usize::try_from(avail_total / per_worker)
             .unwrap_or(usize::MAX)
             .clamp(1, cap)
     }
@@ -654,7 +673,7 @@ impl<B: Backend> EmitContext<B> {
             .await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, tally)| tally.into_receipt(env.fence, unit))
+            .map(|(unit, tally)| tally.into_receipt(env.fence.into(), unit))
             .collect())
     }
 
@@ -679,7 +698,7 @@ impl<B: Backend> EmitContext<B> {
         let outputs = pipeline.finish(outputs).await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, tally)| tally.into_receipt(env.fence, unit))
+            .map(|(unit, tally)| tally.into_receipt(env.fence.into(), unit))
             .collect())
     }
 
@@ -733,7 +752,6 @@ impl<B: Backend> EmitContext<B> {
         ));
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let eff_conc = records_conc.min(record_units).max(1);
-        let memory_share = (self.ctx.limits.effective_mem / eff_conc).max(1);
         let mut all_tallies = Vec::with_capacity(record_units);
         let body: Result<Vec<(u32, UnitTally)>> = async {
             loop {
@@ -757,7 +775,7 @@ impl<B: Backend> EmitContext<B> {
                     .collect();
                 let batch = Arc::new(batch);
                 let tallies = self
-                    .run_record_batch(batch_units, eff_conc, memory_share, &sender, batch)
+                    .run_record_batch(batch_units, eff_conc, &sender, batch)
                     .await?;
                 all_tallies.extend(tallies);
             }
@@ -768,7 +786,7 @@ impl<B: Backend> EmitContext<B> {
         let outputs = pipeline.finish(body).await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, tally)| tally.into_receipt(env.fence, unit))
+            .map(|(unit, tally)| tally.into_receipt(env.fence.into(), unit))
             .collect())
     }
 
@@ -825,7 +843,6 @@ impl<B: Backend> EmitContext<B> {
         self: &Arc<Self>,
         items: Vec<(u32, u32)>,
         concurrency: usize,
-        memory_share: usize,
         sender: &ChunkCommitSender,
         batch: Arc<RecordShuffleBatch>,
     ) -> Result<Vec<(u32, UnitTally)>> {
@@ -871,7 +888,6 @@ impl<B: Backend> EmitContext<B> {
                                 &emit_c.map,
                                 bucket,
                                 emit_c.ctx.hard_limits,
-                                memory_share,
                                 locs,
                                 source,
                                 &sender,
@@ -931,7 +947,7 @@ where
             }
             let scatter_units = u32::from(expected_items > 0);
             let plan = BuildPlan::new(
-                manifest.logical_index_id().get(),
+                &manifest,
                 expected_items,
                 build_options,
                 memory_bytes as u64,
@@ -1066,8 +1082,11 @@ where
     let non_empty_shards = map.shard_rows().iter().filter(|&&n| n > 0).count();
     let max_shard_rows = map.shard_rows().iter().copied().max().unwrap_or(0);
     let max_bucket_ids = map.bucket_ids().iter().copied().max().unwrap_or(0);
-    let shard_conc = ctx.limits.emit_shards(max_shard_rows, non_empty_shards);
-    let records_conc = ctx.limits.records_emit(max_bucket_ids);
+    let map_footprint = map.memory_footprint_bytes();
+    let shard_conc = ctx
+        .limits
+        .emit_shards(max_shard_rows, non_empty_shards, map_footprint);
+    let records_conc = ctx.limits.records_emit(max_bucket_ids, map_footprint);
 
     let fence = claim_epoch(bulk, index, request, &map).await?;
     let env = StageEnv::new(bulk, index, fence, options)?;
@@ -1089,6 +1108,8 @@ where
             .await?,
     );
     ctx.store.finish_units();
+    drop(emit);
+    drop(map);
     report.emit = emit_start.elapsed();
 
     let publish_start = Instant::now();
@@ -1212,8 +1233,8 @@ mod tests {
             parallelism: 8,
             in_memory: false,
         };
-        assert_eq!(tight.emit_shards(152_588, 4_096), 1);
-        assert!(tight.records_emit(600_000) <= 2);
+        assert_eq!(tight.emit_shards(152_588, 4_096, 0), 1);
+        assert!(tight.records_emit(600_000, 0) <= 2);
         // Streaming KV buffers are capped at `4 * chunk_buffer_bytes` instead of scaling
         // linearly with `max_shard_rows`: at 300k wide-metadata rows (`~338 MiB` rows +
         // `~326 MiB` total encoded KVs), a `4 MiB` chunk budget fits two concurrent shards in
@@ -1230,15 +1251,17 @@ mod tests {
             chunk_buffer_bytes: 4 * mib as u64,
             ..wide_chunk
         };
-        assert_eq!(wide_chunk.emit_shards(300_000, 4_096), 1);
-        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096), 2);
+        assert_eq!(wide_chunk.emit_shards(300_000, 4_096, 0), 1);
+        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096, 0), 2);
+        // Subtracting a large resident `ShardMap` footprint throttles shard concurrency.
+        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096, 256 * mib), 1);
 
         let ample = ConcurrencyLimits {
             effective_mem: 16 * 1024 * mib,
             ..tight
         };
-        assert_eq!(ample.emit_shards(16_384, 4_096), 8);
-        assert_eq!(ample.records_emit(16_384), 8);
+        assert_eq!(ample.emit_shards(16_384, 4_096, 0), 8);
+        assert_eq!(ample.records_emit(16_384, 0), 8);
 
         let (conc, chunk) = tight.scatter_chunking(64 * mib);
         assert!((1..=8).contains(&conc));

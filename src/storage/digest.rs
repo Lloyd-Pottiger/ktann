@@ -52,6 +52,9 @@ pub enum Domain {
     /// `(Tree ID, source Partition Key, target Partition Key, level)` verify
     /// `DrainingSplit` <-> `ReceivingSplit` pairing conservation.
     VerifySplitPair = 9,
+    /// `(Tree ID, root Partition Key)` binding between `TreeManifest` (`+`) and
+    /// emitted root `Header` (`-`) in Bulk Build `TreeBatchEmitter` conservation.
+    BulkRoot = 10,
 }
 
 /// A commutative 128-bit multiset digest under wrapping `u128` addition.

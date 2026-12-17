@@ -348,8 +348,13 @@ impl Decoder<Bytes> {
     }
 
     pub(super) fn sized_bytes(&mut self, maximum: usize) -> Result<Bytes> {
+        self.slice_sized_bytes(0, maximum)
+    }
+
+    /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` as a zero-copy [`Bytes`] slice.
+    pub(crate) fn slice_sized_bytes(&mut self, minimum: usize, maximum: usize) -> Result<Bytes> {
         let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
-        if length > maximum {
+        if length < minimum || length > maximum {
             return Err(corrupt());
         }
         self.take_bytes(length)

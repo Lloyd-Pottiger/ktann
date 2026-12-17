@@ -45,7 +45,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
         shard_map: state.shard_map,
         units: state.units,
         items: request.expected_items(),
-        zero_tree_key: index.config().tree_key_fields().is_empty(),
+        tree_key_types: index.tree_key_types(),
     };
     let totals = bulk
         .blocking(move || verify_receipts(binding, receipts))

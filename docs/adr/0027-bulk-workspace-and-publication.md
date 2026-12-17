@@ -14,10 +14,12 @@ scan of every serving key before activation costs as much as the load itself
   Stage Artifacts and source splits.
 - **Publication trusts committed serving writes and verifies receipts.** Like
   online mutations, Bulk Build trusts the transactional durability of the KVs
-  its fenced epoch committed. Publication checks the complete set of Unit
-  Receipts — disjoint Record-ID intervals and Partition Key spans, tree roots,
-  exact item counts, and the membership and tree-closure conservation digests —
-  then atomically initializes the index-wide `KeyAllocator`, deletes
+  its fenced epoch committed. Unit-local emitters verify root binding before
+  flushing final tails and self-contained units verify tree edge closure when
+  building their receipt tally, while publication checks the complete set of
+  O(1)-size Unit Receipts in O(units) memory — covering bounds, identifier
+  disjointness, heavy-tree pairing, counts, and cross-unit conservation
+  digests — then atomically initializes the index-wide `KeyAllocator`, deletes
   `BuildState`, and flips the Index Manifest to `Active` without re-reading
   serving data. Offline
   [`Index::verify`](0019-fail-closed-and-verify-offline.md) audits persistent
