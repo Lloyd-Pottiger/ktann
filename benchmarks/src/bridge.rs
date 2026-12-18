@@ -118,15 +118,12 @@ pub fn run() -> Result<(), String> {
             use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
             let mut config = rocksdb::Options::default();
             config.create_if_missing(true);
-            let db = Arc::new(
-                ktann_rocksdb::open_database(&config, &options.database)
-                    .map_err(|e| e.to_string())?,
-            );
+            let db = ktann_rocksdb::open_database(&config, &options.database)
+                .map_err(|e| e.to_string())?;
             let backend = RocksDbBackend::new(
                 db,
                 BackendNamespace::new("ktann-vdbbench").map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+            );
             serve(
                 backend,
                 "rust-rocksdb=0.24.0; rocksdb=10.4.2".into(),

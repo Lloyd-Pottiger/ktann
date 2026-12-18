@@ -86,6 +86,8 @@ pub(crate) struct GatedTxn<'a> {
 impl Backend for Gated {
     type ReadTxn<'a> = MemoryReadTxn;
     type WriteTxn<'a> = GatedTxn<'a>;
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
 
     fn hard_limits(&self) -> HardLimits {
         self.memory.hard_limits()
@@ -100,6 +102,10 @@ impl Backend for Gated {
         self.memory.sync_commits().await?;
         self.gate.unsynced.fetch_sub(unsynced, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        self.memory.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
@@ -133,6 +139,8 @@ impl ReadOps for GatedTxn<'_> {
 }
 
 impl WriteTxn for GatedTxn<'_> {
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         self.inner.protect(keys)
     }
@@ -151,6 +159,10 @@ impl WriteTxn for GatedTxn<'_> {
 
     async fn batch_mutate(&mut self, m: Vec<RawMutation>) -> Result<()> {
         self.inner.batch_mutate(m).await
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+        self.inner.ingest_bulk_run(run).await
     }
 
     async fn clear_range(&mut self, r: &KeyRange) -> Result<()> {

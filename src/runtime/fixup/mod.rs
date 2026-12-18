@@ -809,6 +809,8 @@ mod tests {
     impl Backend for GatedBackend {
         type ReadTxn<'backend> = MockReadTxn;
         type WriteTxn<'backend> = FailingTxn;
+        type BulkRun = crate::storage::backend::NoBulkRun;
+        type BulkRunWriter<'backend> = crate::storage::backend::NoBulkRun;
 
         fn hard_limits(&self) -> crate::storage::backend::HardLimits {
             FailingBackend.hard_limits()
@@ -820,6 +822,10 @@ mod tests {
 
         async fn sync_commits(&self) -> crate::api::Result<()> {
             Ok(())
+        }
+
+        fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
+            Ok(None)
         }
 
         async fn begin_read(&self) -> crate::api::Result<MockReadTxn> {

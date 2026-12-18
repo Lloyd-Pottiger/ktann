@@ -270,8 +270,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let reuse = db_dir.exists();
     let mut db_options = Options::default();
     db_options.create_if_missing(true);
-    let database = Arc::new(ktann_rocksdb::open_database(&db_options, db_dir)?);
-    let backend = RocksDbBackend::new(database, BackendNamespace::new("multi-tenant")?)?;
+    let database = ktann_rocksdb::open_database(&db_options, db_dir)?;
+    let backend = RocksDbBackend::new(database, BackendNamespace::new("multi-tenant")?);
     let runtime = Runtime::new(backend, RuntimeConfig::default())?;
     let build_started = Instant::now();
     let index = if reuse {

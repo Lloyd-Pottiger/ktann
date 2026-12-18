@@ -2291,6 +2291,8 @@ mod tests {
         }
 
         impl WriteTxn for TrackingWriteTxn {
+            type BulkRun = crate::storage::backend::NoBulkRun;
+
             fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
                 self.locked_reads
                     .lock()
@@ -2329,6 +2331,10 @@ mod tests {
 
             async fn batch_mutate(&mut self, _m: Vec<Mutation>) -> Result<()> {
                 Ok(())
+            }
+
+            async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+                match *run {}
             }
 
             async fn clear_range(&mut self, _r: &KeyRange) -> Result<()> {

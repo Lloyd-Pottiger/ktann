@@ -275,26 +275,41 @@ cut into primitives, artifacts, and units.
 
 Serving writes respect `BulkWorkerOptions` transaction limits, an `8 MiB`
 estimated FoundationDB affected-bytes cap, and the adapter's `AdmissionBudget`.
-Within one call, CPU encoding overlaps backend commit RTTs across
-`parallelism.clamp(1, 64)` pipelined commit lanes via
-`WriteLogicalTxn::apply_sorted_blind_puts`. Before emitting chunks, each unit
+Within one call, CPU encoding overlaps backend commits across
+`parallelism.clamp(1, 64)` pipelined commit lanes. Every emitted family starts
+in an inline `ChunkBuffer` packed to one transaction budget so small shards and
+trailing families (`LeafCounter`, `TreeManifest`, `TreeReverse`) coalesce into
+one `WriteLogicalTxn::apply_sorted_blind_puts` commit. When a family in
+`EmitShard` or `EmitRecords` overflows its first inline chunk and
+`Backend::begin_bulk_run` returns a native `BulkRunWriter` (RocksDB SST
+staging), the buffer promotes that family out of band—draining its buffered
+chunk and streaming all subsequent KVs into `BulkRunWriter` (rolling at the
+adapter's target SST size, `64 MiB` on RocksDB) for atomic ingestion via
+`WriteLogicalTxn::ingest_bulk_run`. `EmitTreeTop` stays on inline chunks
+because tree tops are compact and their `INITIAL_ROOT` (`pk = 1`) plus
+`TREE_TOP_KEY_BASE..` keys bracket every heavy shard slice.
+
+Before emitting batches, each unit
 claims a monotonic `UnitAttempt(unit)` counter (attempt `1` skips clears;
 retries `>= 2` clear the unit's disjoint serving slice, packing clear
 operations into the bump transaction and spilling any remainder into
 `UnitAttempt`-guarded follow-up transactions within the effective transaction
-budget). Every chunk commit validates and read-protects `(IndexManifest,
-BuildState, UnitAttempt(unit))` in one batched `warm_for_update` round trip
-against the grant's `(epoch, map_epoch, shard_map)` and the attempt number. A
-unit always drains its commit lanes before returning, reporting the error of a
-lane that failed first (and so stopped the unit) ahead of the unit's own, and
-returns its receipt only after every chunk committed and `Backend::sync_commits`
-made the chunks durable (chunk commits are sorted-run-only, so RocksDB
-acknowledges them before its WAL sync; `UnitAttempt` and clear transactions
-sync immediately). An unknown commit outcome on a chunk retries the same blind
-puts (idempotent under its fixed attempt), and an unknown outcome on
-`begin_unit_attempt` retries safely by bumping to the next attempt and clearing
-the unit's slice. Blocking CPU/disk work runs off the async executor under
-cooperative cancellation and retains runtime admission until exit.
+budget). Every chunk or bulk-run commit validates and read-protects
+`(IndexManifest, BuildState, UnitAttempt(unit))` in one batched
+`warm_for_update` round trip against the grant's `(epoch, map_epoch,
+shard_map)` and the attempt number. A unit always drains its commit lanes
+before returning, reporting the error of a lane that failed first (and so
+stopped the unit) ahead of the unit's own, and returns its receipt only after
+every batch committed and `Backend::sync_commits` made any unsynced sorted-run
+chunks durable (`UnitAttempt`, clear, and bulk-run ingestion commits are
+already durable on return). An unknown commit outcome on an inline chunk
+retries the same blind puts (idempotent under its fixed attempt), whereas an
+unknown commit outcome on `ingest_bulk_run` surfaces `CommitOutcomeUnknown` so
+a unit retry bumps `UnitAttempt` and clears rather than reusing a moved SST; an
+unknown outcome on `begin_unit_attempt` retries safely by bumping to the next
+attempt and clearing the unit's slice. Blocking CPU/disk work (including SST
+file construction) runs off the async executor under cooperative cancellation
+and retains runtime admission until exit.
 
 ## 3. Stage primitives
 

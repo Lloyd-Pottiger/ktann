@@ -712,6 +712,8 @@ impl ktann::storage::backend::ReadTxn for ScanGatedReadTxn {}
 impl Backend for ScanGated {
     type ReadTxn<'a> = ScanGatedReadTxn;
     type WriteTxn<'a> = <MemoryBackend as Backend>::WriteTxn<'a>;
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
 
     fn hard_limits(&self) -> HardLimits {
         self.inner.hard_limits()
@@ -723,6 +725,10 @@ impl Backend for ScanGated {
 
     async fn sync_commits(&self) -> ktann::api::Result<()> {
         self.inner.sync_commits().await
+    }
+
+    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+        self.inner.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> ktann::api::Result<ScanGatedReadTxn> {
@@ -2388,6 +2394,8 @@ impl ReadOps for StaleCleanupHookWriteTxn<'_> {
 }
 
 impl ktann::storage::backend::WriteTxn for StaleCleanupHookWriteTxn<'_> {
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> ktann::api::Result<()> {
         if keys.iter().any(|k| k == &self.backend.hot_counter) {
             self.protected_hot = true;
@@ -2407,6 +2415,10 @@ impl ktann::storage::backend::WriteTxn for StaleCleanupHookWriteTxn<'_> {
         mutations: Vec<ktann::storage::backend::Mutation>,
     ) -> ktann::api::Result<()> {
         self.inner.batch_mutate(mutations).await
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> ktann::api::Result<()> {
+        self.inner.ingest_bulk_run(run).await
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> ktann::api::Result<()> {
@@ -2462,6 +2474,8 @@ impl ktann::storage::backend::WriteTxn for StaleCleanupHookWriteTxn<'_> {
 impl Backend for StaleCleanupHookBackend {
     type ReadTxn<'a> = <MemoryBackend as Backend>::ReadTxn<'a>;
     type WriteTxn<'a> = StaleCleanupHookWriteTxn<'a>;
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
 
     fn hard_limits(&self) -> HardLimits {
         self.inner.hard_limits()
@@ -2473,6 +2487,10 @@ impl Backend for StaleCleanupHookBackend {
 
     async fn sync_commits(&self) -> ktann::api::Result<()> {
         self.inner.sync_commits().await
+    }
+
+    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+        self.inner.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {

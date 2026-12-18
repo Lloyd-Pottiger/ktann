@@ -227,11 +227,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut corpus: Corpus = data.ids.into_iter().zip(data.base).collect();
     let mut options = Options::default();
     options.create_if_missing(true);
-    let database = Arc::new(ktann_rocksdb::open_database(
-        &options,
-        output.join("database"),
-    )?);
-    let raw = RocksDbBackend::new(database, BackendNamespace::new("mutable-tree-experiment")?)?;
+    let database = ktann_rocksdb::open_database(&options, output.join("database"))?;
+    let raw = RocksDbBackend::new(database, BackendNamespace::new("mutable-tree-experiment")?);
     let (raw, counters) = MeasuredBackend::new(raw);
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(2, 1024)?

@@ -832,6 +832,8 @@ impl<T: ReadOps> ReadOps for RecordingTxn<T> {
 impl<T: ReadTxn> ReadTxn for RecordingTxn<T> {}
 
 impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
+    type BulkRun = T::BulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         self.locked_keys
             .lock()
@@ -870,6 +872,10 @@ impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
 
     async fn batch_mutate(&mut self, mutations: Vec<BackendMutation>) -> Result<()> {
         self.inner.batch_mutate(mutations).await
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+        self.inner.ingest_bulk_run(run).await
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {

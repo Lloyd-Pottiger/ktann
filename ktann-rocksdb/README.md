@@ -13,11 +13,11 @@ scans, and group commits acquire a short-lived blocking permit only across each
 synchronous native call, without pinning a permit or worker thread across
 `.await` points.
 
-The caller opens a `rocksdb::DB` with an explicit default column family via
-`ktann_rocksdb::open_database` and passes it, or a shared `Arc<rocksdb::DB>`,
-to `RocksDbBackend`. Each adapter instance adds a RocksDB-specific physical
-prefix containing its caller-selected Backend Namespace; logical codecs and
-index algorithms remain in `ktann`.
+The caller opens a `RocksDbDatabase` with an explicit default column family
+via `ktann_rocksdb::open_database` (cloning cheaply via `Arc` when sharing one
+database across namespaces) and passes it to `RocksDbBackend`. Each adapter
+instance adds a RocksDB-specific physical prefix containing its caller-selected
+Backend Namespace; logical codecs and index algorithms remain in `ktann`.
 
 ## Quick start
 
@@ -38,7 +38,7 @@ let mut options = Options::default();
 options.create_if_missing(true);
 let db = ktann_rocksdb::open_database(&options, "/tmp/ktann-rocksdb-quickstart").unwrap();
 let namespace = BackendNamespace::new("example")?;
-let runtime = Runtime::new(RocksDbBackend::new(db, namespace)?, RuntimeConfig::default())?;
+let runtime = Runtime::new(RocksDbBackend::new(db, namespace), RuntimeConfig::default())?;
 let index = runtime.create_index("vectors", IndexConfig::new(3, Metric::L2)?).await?;
 
 index
@@ -70,23 +70,29 @@ disjoint. The logical key bytes follow the namespace unchanged.
 ## Database configuration
 
 Open the database with `ktann_rocksdb::open_database`, as in the quick start.
-It opens an explicit default column family handle. Both read and write
+It returns a `RocksDbDatabase` bundling the opened `rocksdb::DB` (with its
+explicit default column family handle) and the normalized `Options` used to
+open it. Both read and write
 `batch_get` calls read through that handle: a small batch first probes keys
 inline at the memory-only block-cache tier (see below), and the keys the
 probe cannot serve, or a whole larger batch, use RocksDB's batched `MultiGet`
-(sorted input, pinned values). `clear_range` uses `WriteBatch::delete_range_cf`;
-`DB::open` or `DB::open_default` leaves the handle unavailable, so
-`RocksDbBackend` construction rejects such a database with `InvalidArgument`.
+(sorted input, pinned values). `clear_range` uses `WriteBatch::delete_range_cf`,
+and Bulk Build SST ingestion uses `DB::ingest_external_file_cf_opts`. Because
+`RocksDbBackend` accepts only a `RocksDbDatabase` produced by `open_database`,
+databases missing the explicit default column family handle cannot be passed.
 `open_database` applies the given `Options` to both the database and the
-default column family, so block-based table, memtable, and prefix-extractor
-settings take effect. The database holds only plain values: the group-commit
+default column family, so block-based table, memtable, compression, and
+prefix-extractor settings take effect for both live writes and Bulk Build SST
+files. The database holds only plain values: the group-commit
 leader, the only writer of its Backend Namespace, folds each commutative add
 onto the key's current value in exact validation order and writes a put.
 Folding is exact only if a group whose WAL write or sync failed (reported as
 `CommitOutcomeUnknown`) can never replay after a later group, so
 `open_database` forces `paranoid_checks`. RocksDB then treats the failure as a
 background error that stops writes until it recovers by flushing past that WAL
-or the database reopens.
+or the database reopens. Once RocksDB acquires the exclusive database lock,
+`open_database` also removes any orphaned `.ktann-sst-staging/` directory left
+by a previous process crash during Bulk Build.
 
 ## Transactions and conflicts
 
@@ -117,12 +123,18 @@ row cache is enabled, which breaks `WriteTxn::clear_range`. Use RocksDB's block
 cache alongside KTANN's `RuntimeConfig::partition_cache_bytes` instead.
 
 The adapter keeps WAL enabled and sets `sync=true` for every transaction
-except one that staged nothing but sorted put runs (Bulk Build emission), which
-is acknowledged after its unsynced WAL write; any put, delete, add, or clear
-makes the commit synced, even inside a run's range. `Backend::sync_commits`
+except one that staged nothing but sorted put runs (inline Bulk Build chunks),
+which is acknowledged after its unsynced WAL write; any put, delete, add, or
+clear makes the commit synced, even inside a run's range. `Backend::sync_commits`
 syncs the WAL (`DB::flush_wal(true)`) before a Bulk Build unit returns its
 receipt, so `open_database` forces `allow_mmap_writes` off (RocksDB cannot sync
-a memory-mapped WAL that way). It
+a memory-mapped WAL that way). Larger Bulk Build families promote to external
+SST files (`Backend::begin_bulk_run` / `WriteTxn::ingest_bulk_run`), staged
+under `<db_path>/.ktann-sst-staging/` at `64 MiB` target size and ingested as
+solo conflict-validated commits (`move_files`, `snapshot_consistency`,
+`allow_global_seqno`, `allow_blocking_flush`), bypassing the WAL and memtable
+while staying crash-durable (`SstFileWriter::finish` syncs each SST and
+ingestion syncs the DB directory and `MANIFEST`). The adapter
 uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
 mutation bytes, and 4 MiB per scan page. Transactional `clear_range` is
 supported natively via `WriteBatch::delete_range_cf` in the same synced WAL

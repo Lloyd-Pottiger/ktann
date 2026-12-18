@@ -9,7 +9,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId};
 use crate::search::rabitq::{CentroidFormat, CodeRef, LeafCenter, ValidatedRaBitQ};
-use crate::storage::backend::{AdmissionBudget, HardLimits};
+use crate::storage::backend::{AdmissionBudget, Backend, BulkRunWriter, HardLimits};
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::logical_keys::{
@@ -57,30 +57,56 @@ const fn base_txn_affected_bytes(budget: AdmissionBudget) -> usize {
         .saturating_add(512)
 }
 
+/// One flushed output of a streaming Bulk Build emitter: either a bounded
+/// transaction chunk (`WriteTxn::put_sorted_run`) or a backend-staged
+/// [`crate::storage::backend::BulkRun`] (`WriteTxn::ingest_bulk_run`).
+pub(crate) enum EmittedBatch<R> {
+    Chunk(Vec<(Bytes, Bytes)>),
+    BulkRun(R),
+}
+
+enum BufferStorage<'b, B: Backend> {
+    /// Initial single-chunk inline buffer (`<= effective_budget`).
+    Inline {
+        kvs: Vec<(Bytes, Bytes)>,
+        bytes: usize,
+        affected: usize,
+        /// When `Some`, the first chunk overflow attempts to promote this
+        /// family stream into a backend-staged [`BulkRunWriter`].
+        bulk_backend: Option<&'b B>,
+    },
+    /// Streaming directly into a backend-staged bulk-run writer (e.g. SST).
+    Bulk(B::BulkRunWriter<'b>),
+}
+
 /// Transaction-sized strictly-sorted single-family KV stream shared by Bulk Build
 /// partition/directory ([`TreeBatchEmitter`]) and record-group ([`RecordBatchEmitter`]) emission.
 ///
-/// Flushes *before* appending any KV that would exceed `budget` (`max_mutations`,
-/// `max_mutation_bytes`, `mutation_key_overhead_bytes`) or [`MAX_TXN_AFFECTED_BYTES`], so
-/// every flushed chunk is tightly packed and ready to commit without re-splitting. Fails
-/// closed with `Corruption` on out-of-order keys (including across flush boundaries) or
-/// wrong logical key family, and with `LimitExceeded` when a single KV exceeds transaction
+/// Buffers up to one transaction chunk inline (`budget` / [`MAX_TXN_AFFECTED_BYTES`]).
+/// When `bulk_backend` is supplied and supports out-of-band bulk ingestion, the
+/// first overflow promotes this family directly into a [`BulkRunWriter`] so
+/// large families stream into SST files while small families (`<= 1` chunk)
+/// stay inline and coalesce cleanly. Fails closed with `Corruption` on
+/// out-of-order keys (including across flush/roll boundaries) or wrong logical
+/// key family, and with `LimitExceeded` when a single KV exceeds transaction
 /// limits.
 #[must_use]
-struct ChunkBuffer {
+struct ChunkBuffer<'b, B: Backend> {
     budget: AdmissionBudget,
     family_tag: u8,
     base_affected: usize,
-    kvs: Vec<(Bytes, Bytes)>,
-    bytes: usize,
-    affected: usize,
+    storage: BufferStorage<'b, B>,
     pushed: u64,
-    /// Last key emitted in the previous flush; compared in O(1) when `kvs` is empty.
+    /// Last key emitted in the previous flush or bulk push; compared in O(1).
     prev_flushed_key: Option<Bytes>,
 }
 
-impl ChunkBuffer {
-    fn for_family(budget: AdmissionBudget, family_tag: u8) -> Result<Self> {
+impl<'b, B: Backend> ChunkBuffer<'b, B> {
+    fn for_family(
+        budget: AdmissionBudget,
+        family_tag: u8,
+        bulk_backend: Option<&'b B>,
+    ) -> Result<Self> {
         if budget.max_mutations == 0 || budget.max_mutation_bytes == 0 {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
@@ -89,9 +115,12 @@ impl ChunkBuffer {
             budget,
             family_tag,
             base_affected,
-            kvs: Vec::new(),
-            bytes: 0,
-            affected: base_affected,
+            storage: BufferStorage::Inline {
+                kvs: Vec::new(),
+                bytes: 0,
+                affected: base_affected,
+                bulk_backend,
+            },
             pushed: 0,
             prev_flushed_key: None,
         })
@@ -101,11 +130,13 @@ impl ChunkBuffer {
         if index_key_family(key) != Some(self.family_tag) {
             return Err(corrupt());
         }
-        let prev = self
-            .kvs
-            .last()
-            .map(|(k, _)| k.as_ref())
-            .or(self.prev_flushed_key.as_deref());
+        let prev = match &self.storage {
+            BufferStorage::Inline { kvs, .. } => kvs
+                .last()
+                .map(|(k, _)| k.as_ref())
+                .or(self.prev_flushed_key.as_deref()),
+            BufferStorage::Bulk(_) => self.prev_flushed_key.as_deref(),
+        };
         if prev.is_some_and(|p| p >= key) {
             return Err(corrupt());
         }
@@ -130,119 +161,199 @@ impl ChunkBuffer {
         Ok((item_bytes, item_affected))
     }
 
-    fn would_overflow(&self, item_bytes: usize, item_affected: usize) -> bool {
-        !self.kvs.is_empty()
-            && (self.kvs.len() >= self.budget.max_mutations
-                || self
-                    .bytes
-                    .checked_add(item_bytes)
-                    .is_none_or(|n| n > self.budget.max_mutation_bytes)
-                || self
-                    .affected
-                    .checked_add(item_affected)
-                    .is_none_or(|n| n > MAX_TXN_AFFECTED_BYTES))
-    }
-
-    fn flush_current(
-        &mut self,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
-    ) -> Result<()> {
-        if self.kvs.is_empty() {
-            return Ok(());
-        }
-        let last_key = self.kvs.last().map(|(k, _)| k.clone());
-        let chunk = std::mem::take(&mut self.kvs);
-        self.bytes = 0;
-        self.affected = self.base_affected;
-        self.prev_flushed_key = last_key;
-        flush(chunk)
-    }
-
     /// Appends pre-validated `(key, val)` whose sizes were computed by
-    /// [`Self::validate_and_measure`], flushing the current chunk first if it would overflow.
+    /// [`Self::validate_and_measure`], flushing or promoting to a [`BulkRunWriter`]
+    /// if the inline chunk would overflow.
     fn push_measured(
         &mut self,
         key: Bytes,
         val: Bytes,
         item_bytes: usize,
         item_affected: usize,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
-        if self.would_overflow(item_bytes, item_affected) {
-            let next_cap = self.kvs.len();
-            self.flush_current(flush)?;
-            self.kvs.reserve_exact(next_cap);
+        match &mut self.storage {
+            BufferStorage::Inline {
+                kvs,
+                bytes,
+                affected,
+                bulk_backend,
+            } => {
+                let overflow = !kvs.is_empty()
+                    && (kvs.len() >= self.budget.max_mutations
+                        || bytes
+                            .checked_add(item_bytes)
+                            .is_none_or(|n| n > self.budget.max_mutation_bytes)
+                        || affected
+                            .checked_add(item_affected)
+                            .is_none_or(|n| n > MAX_TXN_AFFECTED_BYTES));
+                if overflow {
+                    if let Some(backend) = *bulk_backend {
+                        match backend.begin_bulk_run()? {
+                            Some(writer) => {
+                                let prior = std::mem::take(kvs);
+                                *bytes = 0;
+                                *affected = self.base_affected;
+                                self.storage = BufferStorage::Bulk(writer);
+                                let BufferStorage::Bulk(writer) = &mut self.storage else {
+                                    return Err(corrupt());
+                                };
+                                for (k, v) in prior {
+                                    let rolled = writer.push(&k, &v)?;
+                                    self.prev_flushed_key = Some(k);
+                                    if let Some(run) = rolled {
+                                        flush(EmittedBatch::BulkRun(run))?;
+                                    }
+                                }
+                                let rolled = writer.push(&key, &val)?;
+                                self.prev_flushed_key = Some(key);
+                                self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
+                                if let Some(run) = rolled {
+                                    flush(EmittedBatch::BulkRun(run))?;
+                                }
+                                return Ok(());
+                            }
+                            None => {
+                                *bulk_backend = None;
+                            }
+                        }
+                    }
+                    let next_cap = kvs.len();
+                    let last_key = kvs.last().map(|(k, _)| k.clone());
+                    let chunk = std::mem::take(kvs);
+                    *bytes = 0;
+                    *affected = self.base_affected;
+                    self.prev_flushed_key = last_key;
+                    flush(EmittedBatch::Chunk(chunk))?;
+                    kvs.reserve_exact(next_cap);
+                }
+                *bytes += item_bytes;
+                *affected += item_affected;
+                self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
+                kvs.push((key, val));
+                Ok(())
+            }
+            BufferStorage::Bulk(writer) => {
+                let rolled = writer.push(&key, &val)?;
+                self.prev_flushed_key = Some(key);
+                self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
+                if let Some(run) = rolled {
+                    flush(EmittedBatch::BulkRun(run))?;
+                }
+                Ok(())
+            }
         }
-        self.bytes += item_bytes;
-        self.affected += item_affected;
-        self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
-        self.kvs.push((key, val));
-        Ok(())
     }
 
-    /// Validates `(key, val)`, flushes the current chunk first if appending would overflow
+    /// Validates `(key, val)`, flushes or promotes if appending would overflow
     /// the transaction budget, and appends `(key, val)`.
     fn push(
         &mut self,
         key: Bytes,
         val: Bytes,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         let (item_bytes, item_affected) = self.validate_and_measure(&key, &val)?;
         self.push_measured(key, val, item_bytes, item_affected, flush)
     }
 
-    /// Flushes any buffered tail chunk.
-    fn finish(mut self, flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>) -> Result<()> {
-        self.flush_current(flush)
+    /// Flushes any buffered tail chunk or finalizes any active bulk-run writer.
+    fn finish(self, flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>) -> Result<()> {
+        match self.storage {
+            BufferStorage::Inline { kvs, .. } => {
+                if !kvs.is_empty() {
+                    flush(EmittedBatch::Chunk(kvs))?;
+                }
+            }
+            BufferStorage::Bulk(writer) => {
+                if let Some(run) = writer.finish()? {
+                    flush(EmittedBatch::BulkRun(run))?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 /// Flushes remaining partial tails from disjoint ascending key families
-/// (`LeafCounter 0x02 < TreeManifest 0x03 < TreeReverse 0x04 < Partition 0x05`) by greedily
-/// coalescing whole tails only when combining them fits one transaction budget (actually
-/// saving a commit), otherwise emitting each tail zero-copy without widening key-family
-/// ranges.
-fn flush_tails_coalesced(
-    tails: impl IntoIterator<Item = ChunkBuffer>,
-    flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+/// (`LeafCounter 0x02 < TreeManifest 0x03 < TreeReverse 0x04 < Partition 0x05`).
+///
+/// Inline tails coalesce greedily only when combining them fits one transaction
+/// budget (saving a commit); families promoted to [`BulkRunWriter`] finalize
+/// into [`EmittedBatch::BulkRun`]s directly.
+fn flush_tails_coalesced<'b, B: Backend>(
+    tails: impl IntoIterator<Item = ChunkBuffer<'b, B>>,
+    flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
 ) -> Result<()> {
-    let mut acc: Option<ChunkBuffer> = None;
+    struct InlineTail {
+        budget: AdmissionBudget,
+        base_affected: usize,
+        kvs: Vec<(Bytes, Bytes)>,
+        bytes: usize,
+        affected: usize,
+    }
+
+    let mut acc: Option<InlineTail> = None;
     for tail in tails {
-        if tail.kvs.is_empty() {
-            continue;
-        }
-        match acc.as_mut() {
-            None => acc = Some(tail),
-            Some(cur) => {
-                let last = cur.kvs.last().expect("non-empty").0.as_ref();
-                let first = tail.kvs[0].0.as_ref();
-                if last >= first {
-                    return Err(corrupt());
+        match tail.storage {
+            BufferStorage::Bulk(writer) => {
+                if let Some(prev) = acc.take() {
+                    flush(EmittedBatch::Chunk(prev.kvs))?;
                 }
-                let extra_affected = tail.affected.saturating_sub(tail.base_affected);
-                let fits = cur.kvs.len().saturating_add(tail.kvs.len()) <= cur.budget.max_mutations
-                    && cur
-                        .bytes
-                        .checked_add(tail.bytes)
-                        .is_some_and(|b| b <= cur.budget.max_mutation_bytes)
-                    && cur
-                        .affected
-                        .checked_add(extra_affected)
-                        .is_some_and(|a| a <= MAX_TXN_AFFECTED_BYTES);
-                if fits {
-                    cur.bytes += tail.bytes;
-                    cur.affected += extra_affected;
-                    cur.kvs.extend(tail.kvs);
-                } else {
-                    let prev = acc.replace(tail).expect("occupied");
-                    flush(prev.kvs)?;
+                if let Some(run) = writer.finish()? {
+                    flush(EmittedBatch::BulkRun(run))?;
+                }
+            }
+            BufferStorage::Inline {
+                kvs,
+                bytes,
+                affected,
+                ..
+            } => {
+                if kvs.is_empty() {
+                    continue;
+                }
+                let next = InlineTail {
+                    budget: tail.budget,
+                    base_affected: tail.base_affected,
+                    kvs,
+                    bytes,
+                    affected,
+                };
+                match acc.as_mut() {
+                    None => acc = Some(next),
+                    Some(cur) => {
+                        let last = cur.kvs.last().expect("non-empty").0.as_ref();
+                        let first = next.kvs[0].0.as_ref();
+                        if last >= first {
+                            return Err(corrupt());
+                        }
+                        let extra_affected = next.affected.saturating_sub(next.base_affected);
+                        let fits = cur.kvs.len().saturating_add(next.kvs.len())
+                            <= cur.budget.max_mutations
+                            && cur
+                                .bytes
+                                .checked_add(next.bytes)
+                                .is_some_and(|b| b <= cur.budget.max_mutation_bytes)
+                            && cur
+                                .affected
+                                .checked_add(extra_affected)
+                                .is_some_and(|a| a <= MAX_TXN_AFFECTED_BYTES);
+                        if fits {
+                            cur.bytes += next.bytes;
+                            cur.affected += extra_affected;
+                            cur.kvs.extend(next.kvs);
+                        } else {
+                            let prev = acc.replace(next).expect("occupied");
+                            flush(EmittedBatch::Chunk(prev.kvs))?;
+                        }
+                    }
                 }
             }
         }
     }
     if let Some(last) = acc {
-        flush(last.kvs)?;
+        flush(EmittedBatch::Chunk(last.kvs))?;
     }
     Ok(())
 }
@@ -484,29 +595,30 @@ impl std::fmt::Debug for RecordEmitSummary {
 /// bounded by one transaction chunk (`<= min(max_mutation_bytes, MAX_TXN_AFFECTED_BYTES)`)
 /// and partial tails carry smoothly across records without tiny leftover commits.
 #[must_use]
-pub(crate) struct RecordBatchEmitter<'a> {
+pub(crate) struct RecordBatchEmitter<'a, 'b, B: Backend> {
     manifest: &'a IndexManifest,
     codec: ValueCodec<'a>,
     hard_limits: HardLimits,
-    chunk: ChunkBuffer,
+    chunk: ChunkBuffer<'b, B>,
     first_id: Option<Bytes>,
     last_id: Option<Bytes>,
     records: u64,
     location_digest: MultisetDigest,
 }
 
-impl<'a> RecordBatchEmitter<'a> {
+impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
     /// Creates an empty streaming record emitter sized to `budget` and checked against `hard_limits`.
     pub(crate) fn new(
         manifest: &'a IndexManifest,
         hard_limits: HardLimits,
         budget: AdmissionBudget,
+        bulk_backend: Option<&'b B>,
     ) -> Result<Self> {
         Ok(Self {
             manifest,
             codec: ValueCodec::for_index(manifest),
             hard_limits,
-            chunk: ChunkBuffer::for_family(budget, KIND_RECORD_GROUP)?,
+            chunk: ChunkBuffer::for_family(budget, KIND_RECORD_GROUP, bulk_backend)?,
             first_id: None,
             last_id: None,
             records: 0,
@@ -522,7 +634,7 @@ impl<'a> RecordBatchEmitter<'a> {
         tree_id: TreeId,
         leaf: PartitionKey,
         parts: source::ServingParts,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         if self.last_id.as_ref().is_some_and(|prev| prev >= &id) {
             return Err(corrupt());
@@ -567,7 +679,7 @@ impl<'a> RecordBatchEmitter<'a> {
     /// Flushes the final tail chunk and returns the accumulated [`RecordEmitSummary`].
     pub(crate) fn finish(
         self,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<RecordEmitSummary> {
         let (Some(first_id), Some(last_id)) = (self.first_id, self.last_id) else {
             return Err(corrupt());
@@ -605,33 +717,34 @@ pub(crate) struct LeafTarget<'a> {
 /// re-splitting. At completion, remaining partial tails coalesce greedily in ascending
 /// family order (`0x02 < 0x03 < 0x04 < 0x05`) only when combining them saves a commit.
 #[must_use]
-pub(crate) struct TreeBatchEmitter<'a> {
+pub(crate) struct TreeBatchEmitter<'a, 'b, B: Backend> {
     manifest: &'a IndexManifest,
     codec: ValueCodec<'a>,
     hard_limits: HardLimits,
     summary: PartitionEmitSummary,
-    counters: ChunkBuffer,
-    manifests: ChunkBuffer,
-    reverses: ChunkBuffer,
-    bodies: ChunkBuffer,
+    counters: ChunkBuffer<'b, B>,
+    manifests: ChunkBuffer<'b, B>,
+    reverses: ChunkBuffer<'b, B>,
+    bodies: ChunkBuffer<'b, B>,
 }
 
-impl<'a> TreeBatchEmitter<'a> {
+impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
     /// Creates an empty streaming emitter sized to `budget` and checked against `hard_limits`.
     pub(crate) fn new(
         manifest: &'a IndexManifest,
         hard_limits: HardLimits,
         budget: AdmissionBudget,
+        bulk_backend: Option<&'b B>,
     ) -> Result<Self> {
         Ok(Self {
             manifest,
             codec: ValueCodec::for_index(manifest),
             hard_limits,
             summary: PartitionEmitSummary::default(),
-            counters: ChunkBuffer::for_family(budget, KIND_LEAF_COUNTER)?,
-            manifests: ChunkBuffer::for_family(budget, KIND_TREE_MANIFEST)?,
-            reverses: ChunkBuffer::for_family(budget, KIND_TREE_REVERSE)?,
-            bodies: ChunkBuffer::for_family(budget, KIND_PARTITION)?,
+            counters: ChunkBuffer::for_family(budget, KIND_LEAF_COUNTER, bulk_backend)?,
+            manifests: ChunkBuffer::for_family(budget, KIND_TREE_MANIFEST, bulk_backend)?,
+            reverses: ChunkBuffer::for_family(budget, KIND_TREE_REVERSE, bulk_backend)?,
+            bodies: ChunkBuffer::for_family(budget, KIND_PARTITION, bulk_backend)?,
         })
     }
 
@@ -643,7 +756,7 @@ impl<'a> TreeBatchEmitter<'a> {
         tree_key: &TreeKey,
         tree_id: TreeId,
         root: PartitionKey,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         let index = self.manifest.logical_index_id();
         let (mk, mv) = encode_kv(
@@ -692,7 +805,7 @@ impl<'a> TreeBatchEmitter<'a> {
         center: &LeafCenter,
         entries: impl IntoIterator<Item = (&'r Bytes, &'r [f32], &'r Bytes)>,
         check: &(dyn Fn() -> Result<()> + Sync),
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         let index_id = self.manifest.logical_index_id();
         let dim = self.manifest.config().dimension();
@@ -798,7 +911,7 @@ impl<'a> TreeBatchEmitter<'a> {
     pub(crate) fn push_internal_batch(
         &mut self,
         batch: EncodedPartitionBatch,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         for (k, v) in batch.kvs {
             self.bodies.push(k, v, flush)?;
@@ -812,7 +925,7 @@ impl<'a> TreeBatchEmitter<'a> {
     /// only when combining them saves a commit.
     pub(crate) fn finish(
         mut self,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<PartitionEmitSummary> {
         if self.summary.root_digest != MultisetDigest::ZERO {
             return Err(corrupt());
@@ -921,7 +1034,15 @@ mod tests {
     use super::*;
     use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric};
     use crate::search::rabitq::CentroidCode;
-    use crate::storage::test_support::test_manifest;
+    use crate::storage::backend::NoBulkRun;
+    use crate::storage::test_support::{FailingBackend, test_manifest};
+
+    fn unwrap_chunk(batch: EmittedBatch<NoBulkRun>) -> Vec<(Bytes, Bytes)> {
+        match batch {
+            EmittedBatch::Chunk(kvs) => kvs,
+            EmittedBatch::BulkRun(no) => match no {},
+        }
+    }
 
     fn test_hard_limits() -> HardLimits {
         HardLimits {
@@ -1016,9 +1137,11 @@ mod tests {
         let empty_fields = Bytes::new();
         let check = || Ok(());
 
-        let mut emitter = TreeBatchEmitter::new(&manifest, limits, budget).unwrap();
+        let mut emitter =
+            TreeBatchEmitter::new(&manifest, limits, budget, None::<&FailingBackend>).unwrap();
         let mut mid_stream_chunks: Vec<Vec<(Bytes, Bytes)>> = Vec::new();
-        let mut flush_mid = |chunk: Vec<(Bytes, Bytes)>| {
+        let mut flush_mid = |batch: EmittedBatch<NoBulkRun>| {
+            let chunk = unwrap_chunk(batch);
             assert!(!chunk.is_empty());
             assert!(chunk.len() <= budget.max_mutations);
             assert!(chunk.windows(2).all(|w| w[0].0 < w[1].0));
@@ -1111,7 +1234,8 @@ mod tests {
 
         let mut tail_chunks: Vec<Vec<(Bytes, Bytes)>> = Vec::new();
         let summary = emitter
-            .finish(&mut |chunk| {
+            .finish(&mut |batch| {
+                let chunk = unwrap_chunk(batch);
                 assert!(!chunk.is_empty());
                 assert!(chunk.len() <= budget.max_mutations);
                 assert!(chunk.windows(2).all(|w| w[0].0 < w[1].0));
@@ -1151,7 +1275,8 @@ mod tests {
 
         // When tails exceed one chunk (`16 counters + 18 bodies = 34 > 25`), greedy coalescing
         // keeps both tails separate and single-family rather than mixing for 0 saved commits.
-        let mut unmerged_emitter = TreeBatchEmitter::new(&manifest, limits, budget).unwrap();
+        let mut unmerged_emitter =
+            TreeBatchEmitter::new(&manifest, limits, budget, None::<&FailingBackend>).unwrap();
         for leaf_idx in 0..16_u64 {
             let pk = PartitionKey::new(2 + leaf_idx).unwrap();
             let ids: Vec<Bytes> = (0..4_usize)
@@ -1173,8 +1298,8 @@ mod tests {
         }
         let mut unmerged_tails: Vec<Vec<(Bytes, Bytes)>> = Vec::new();
         unmerged_emitter
-            .finish(&mut |chunk| {
-                unmerged_tails.push(chunk);
+            .finish(&mut |batch| {
+                unmerged_tails.push(unwrap_chunk(batch));
                 Ok(())
             })
             .unwrap();
@@ -1214,7 +1339,8 @@ mod tests {
         let empty_fields = Bytes::new();
         let check = || Ok(());
 
-        let mut emitter = TreeBatchEmitter::new(&manifest, limits, budget).unwrap();
+        let mut emitter =
+            TreeBatchEmitter::new(&manifest, limits, budget, None::<&FailingBackend>).unwrap();
         let mut chunks: Vec<Vec<(Bytes, Bytes)>> = Vec::new();
         let one_id = Bytes::from_static(b"only");
         let mut expected_membership = MultisetDigest::ZERO;
@@ -1225,8 +1351,8 @@ mod tests {
                 &[crate::api::Value::string(format!("t{i:02}")).unwrap()],
             )
             .unwrap();
-            let mut push_chunk = |chunk| {
-                chunks.push(chunk);
+            let mut push_chunk = |batch| {
+                chunks.push(unwrap_chunk(batch));
                 Ok(())
             };
             emitter
@@ -1249,8 +1375,8 @@ mod tests {
         }
         assert!(chunks.is_empty());
         let summary = emitter
-            .finish(&mut |chunk| {
-                chunks.push(chunk);
+            .finish(&mut |batch| {
+                chunks.push(unwrap_chunk(batch));
                 Ok(())
             })
             .unwrap();
@@ -1312,7 +1438,8 @@ mod tests {
                 &[PartitionKey::INITIAL_ROOT][..],
             ),
         ] {
-            let mut bad = TreeBatchEmitter::new(&manifest, limits, budget).unwrap();
+            let mut bad =
+                TreeBatchEmitter::new(&manifest, limits, budget, None::<&FailingBackend>).unwrap();
             bad.push_tree_directory(&tk, tid, manifest_root, &mut |_| Ok(()))
                 .unwrap();
             for &pk in leaf_roots {
@@ -1355,23 +1482,36 @@ mod tests {
 
         // Zero budget fails closed with `LimitExceeded`.
         assert_eq!(
-            ChunkBuffer::for_family(test_budget(0, 1024), KIND_RECORD_GROUP)
-                .err()
-                .unwrap()
-                .kind(),
+            ChunkBuffer::for_family(
+                test_budget(0, 1024),
+                KIND_RECORD_GROUP,
+                None::<&FailingBackend>
+            )
+            .err()
+            .unwrap()
+            .kind(),
             ErrorKind::LimitExceeded
         );
         assert_eq!(
-            ChunkBuffer::for_family(test_budget(10, 0), KIND_RECORD_GROUP)
-                .err()
-                .unwrap()
-                .kind(),
+            ChunkBuffer::for_family(
+                test_budget(10, 0),
+                KIND_RECORD_GROUP,
+                None::<&FailingBackend>
+            )
+            .err()
+            .unwrap()
+            .kind(),
             ErrorKind::LimitExceeded
         );
 
         // Byte-bound flush: each counter KV is 42B + 16B overhead = 58B; 90B cap forces
         // 1 KV per chunk while enforcing strict key order and single-family membership.
-        let mut buf = ChunkBuffer::for_family(test_budget(100, 90), KIND_LEAF_COUNTER).unwrap();
+        let mut buf = ChunkBuffer::for_family(
+            test_budget(100, 90),
+            KIND_LEAF_COUNTER,
+            None::<&FailingBackend>,
+        )
+        .unwrap();
         let mut flushed = Vec::new();
         let k1 = Bytes::from(
             keys::encode_key(&LogicalKey::LeafCounter {
@@ -1450,7 +1590,9 @@ mod tests {
         // `MAX_TXN_AFFECTED_BYTES` flushes even when `max_mutations` and `max_mutation_bytes`
         // are both generous, and rejects a single KV exceeding `MAX_TXN_AFFECTED_BYTES`.
         let big_budget = test_budget(10_000, 32 * 1024 * 1024);
-        let mut aff_buf = ChunkBuffer::for_family(big_budget, KIND_RECORD_GROUP).unwrap();
+        let mut aff_buf =
+            ChunkBuffer::for_family(big_budget, KIND_RECORD_GROUP, None::<&FailingBackend>)
+                .unwrap();
         let half_val = Bytes::from(vec![0_u8; MAX_TXN_AFFECTED_BYTES / 2]);
         let mut aff_chunks = 0_usize;
         let rec_k =
@@ -1490,8 +1632,13 @@ mod tests {
         // `RecordBatchEmitter` packs records across transaction chunks tightly without tiny
         // sub-batch tails and rejects non-ascending Record IDs.
         let mut rec_chunks = Vec::new();
-        let mut rec_emitter =
-            RecordBatchEmitter::new(&manifest, limits, test_budget(4, 16 * 1024)).unwrap();
+        let mut rec_emitter = RecordBatchEmitter::new(
+            &manifest,
+            limits,
+            test_budget(4, 16 * 1024),
+            None::<&FailingBackend>,
+        )
+        .unwrap();
         let mut exp_loc = MultisetDigest::ZERO;
         let parts = || source::ServingParts {
             leaf_fields: Bytes::new(),
@@ -1503,7 +1650,7 @@ mod tests {
             exp_loc += membership_digest(tid, PartitionKey::INITIAL_ROOT, &id, b"");
             rec_emitter
                 .push_record(id, tid, PartitionKey::INITIAL_ROOT, parts(), &mut |c| {
-                    rec_chunks.push(c);
+                    rec_chunks.push(unwrap_chunk(c));
                     Ok(())
                 })
                 .unwrap();
@@ -1523,7 +1670,7 @@ mod tests {
         );
         let rec_summary = rec_emitter
             .finish(&mut |c| {
-                rec_chunks.push(c);
+                rec_chunks.push(unwrap_chunk(c));
                 Ok(())
             })
             .unwrap();
@@ -1542,8 +1689,12 @@ mod tests {
         assert_eq!(rec_chunks[1].len(), 2);
 
         // Even if a flush fails leaving `buf` empty, `prev_flushed_key` still rejects stale keys.
-        let mut empty_after_err =
-            ChunkBuffer::for_family(test_budget(1, 1024), KIND_LEAF_COUNTER).unwrap();
+        let mut empty_after_err = ChunkBuffer::for_family(
+            test_budget(1, 1024),
+            KIND_LEAF_COUNTER,
+            None::<&FailingBackend>,
+        )
+        .unwrap();
         let k3 = Bytes::from(
             keys::encode_key(&LogicalKey::LeafCounter {
                 index: idx,
@@ -1579,8 +1730,13 @@ mod tests {
             max_key_bytes: 32,
             max_value_bytes: 100_000,
         };
-        let mut tight_emitter =
-            TreeBatchEmitter::new(&manifest, tight_limits, test_budget(100, 1024 * 1024)).unwrap();
+        let mut tight_emitter = TreeBatchEmitter::new(
+            &manifest,
+            tight_limits,
+            test_budget(100, 1024 * 1024),
+            None::<&FailingBackend>,
+        )
+        .unwrap();
         let long_id = Bytes::from(vec![b'x'; 64]);
         let limit_err = tight_emitter
             .push_leaf(
@@ -1597,8 +1753,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(limit_err.kind(), ErrorKind::LimitExceeded);
 
-        let mut dup_emitter =
-            TreeBatchEmitter::new(&manifest, limits, test_budget(100, 1024 * 1024)).unwrap();
+        let mut dup_emitter = TreeBatchEmitter::new(
+            &manifest,
+            limits,
+            test_budget(100, 1024 * 1024),
+            None::<&FailingBackend>,
+        )
+        .unwrap();
         let dup_ids = [Bytes::from_static(b"dup"), Bytes::from_static(b"dup")];
         let dup_err = dup_emitter
             .push_leaf(
@@ -1615,8 +1776,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(dup_err.kind(), ErrorKind::RecordAlreadyExists);
 
-        let mut empty_leaf =
-            TreeBatchEmitter::new(&manifest, limits, test_budget(1, 1024 * 1024)).unwrap();
+        let mut empty_leaf = TreeBatchEmitter::new(
+            &manifest,
+            limits,
+            test_budget(1, 1024 * 1024),
+            None::<&FailingBackend>,
+        )
+        .unwrap();
         let mut flushed_empty = false;
         let empty_err = empty_leaf
             .push_leaf(
@@ -1636,5 +1802,292 @@ mod tests {
             .unwrap_err();
         assert_eq!(empty_err.kind(), ErrorKind::Corruption);
         assert!(!flushed_empty);
+    }
+
+    /// When a backend supplies a [`BulkRunWriter`], families that fit one chunk
+    /// stay inline and coalesce cleanly while any family overflowing one chunk
+    /// promotes to the bulk writer, rolls on target size, and enforces strict
+    /// ordering across promotion and roll boundaries.
+    #[test]
+    fn tree_batch_emitter_promotes_overflowing_families_to_bulk_runs_and_keeps_small_tails_inline()
+    {
+        use crate::storage::backend::{BulkRun, BulkRunWriter, ReadOps, ReadTxn, WriteTxn};
+
+        struct StubRun {
+            kvs: Vec<(Bytes, Bytes)>,
+        }
+
+        impl BulkRun for StubRun {
+            fn len(&self) -> usize {
+                self.kvs.len()
+            }
+
+            fn logical_bytes(&self) -> usize {
+                self.kvs.iter().map(|(k, v)| k.len() + v.len()).sum()
+            }
+
+            fn key_bounds(&self) -> Option<(&[u8], &[u8])> {
+                Some((&self.kvs.first()?.0, &self.kvs.last()?.0))
+            }
+        }
+
+        struct StubWriter {
+            roll_at: usize,
+            kvs: Vec<(Bytes, Bytes)>,
+        }
+
+        impl BulkRunWriter for StubWriter {
+            type Run = StubRun;
+
+            fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<StubRun>> {
+                self.kvs
+                    .push((Bytes::copy_from_slice(key), Bytes::copy_from_slice(value)));
+                if self.kvs.len() >= self.roll_at {
+                    return Ok(Some(StubRun {
+                        kvs: std::mem::take(&mut self.kvs),
+                    }));
+                }
+                Ok(None)
+            }
+
+            fn finish(self) -> Result<Option<StubRun>> {
+                if self.kvs.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(StubRun { kvs: self.kvs }))
+                }
+            }
+        }
+
+        struct StubTxn;
+
+        impl ReadOps for StubTxn {
+            async fn get(&mut self, _key: Bytes) -> Result<Option<Bytes>> {
+                Ok(None)
+            }
+
+            async fn batch_get(&mut self, _keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                Ok(Vec::new())
+            }
+
+            async fn scan(
+                &mut self,
+                _range: &crate::storage::keys::KeyRange,
+                limits: crate::storage::backend::ScanLimits,
+            ) -> Result<crate::storage::backend::ScanPage> {
+                Ok(crate::storage::backend::ScanPageBuilder::new(limits)?.terminal())
+            }
+
+            async fn batch_scan(
+                &mut self,
+                _ranges: &[crate::storage::keys::KeyRange],
+                _limits: crate::storage::backend::ScanLimits,
+            ) -> Result<Vec<crate::storage::backend::ScanPage>> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl ReadTxn for StubTxn {}
+
+        impl WriteTxn for StubTxn {
+            type BulkRun = StubRun;
+
+            fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+                Ok(())
+            }
+
+            fn protect_range(&mut self, _range: &crate::storage::keys::KeyRange) -> Result<()> {
+                Ok(())
+            }
+
+            async fn batch_mutate(
+                &mut self,
+                _mutations: Vec<crate::storage::backend::Mutation>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn ingest_bulk_run(&mut self, _run: &StubRun) -> Result<()> {
+                Ok(())
+            }
+
+            async fn clear_range(&mut self, _range: &crate::storage::keys::KeyRange) -> Result<()> {
+                Ok(())
+            }
+
+            async fn commit_with(self, start: crate::storage::backend::CommitStart) -> Result<()> {
+                start.begin()
+            }
+
+            async fn rollback(self) {}
+        }
+
+        struct BulkCapableBackend {
+            roll_at: usize,
+        }
+
+        impl Backend for BulkCapableBackend {
+            type ReadTxn<'backend> = StubTxn;
+            type WriteTxn<'backend> = StubTxn;
+            type BulkRun = StubRun;
+            type BulkRunWriter<'backend> = StubWriter;
+
+            fn hard_limits(&self) -> HardLimits {
+                test_hard_limits()
+            }
+
+            fn admission_budget(&self) -> AdmissionBudget {
+                test_budget(10_000, 9_000_000)
+            }
+
+            async fn sync_commits(&self) -> Result<()> {
+                Ok(())
+            }
+
+            fn begin_bulk_run(&self) -> Result<Option<StubWriter>> {
+                Ok(Some(StubWriter {
+                    roll_at: self.roll_at,
+                    kvs: Vec::new(),
+                }))
+            }
+
+            async fn begin_read(&self) -> Result<StubTxn> {
+                Ok(StubTxn)
+            }
+
+            async fn begin_write(&self) -> Result<StubTxn> {
+                Ok(StubTxn)
+            }
+        }
+
+        let manifest = test_manifest(11, IndexConfig::new(4, Metric::L2).unwrap(), [4; 32]);
+        let limits = test_hard_limits();
+        // `max_mutations = 10`: 3 leaves x 6 body KVs = 18 -> bodies promote to
+        // BulkRunWriter (rolling at 12 -> 12 + 6), while 3 LeafCounters + 1
+        // TreeManifest + 1 TreeReverse stay inline and coalesce into 1 chunk.
+        let budget = test_budget(10, 64 * 1024);
+        let backend = BulkCapableBackend { roll_at: 12 };
+        let tree_id = TreeId::INITIAL;
+        let center = LeafCenter::quantize(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+        let centroid = PartitionCentroid::with_dispersion(&[1.0, 0.0, 0.0, 0.0], 0.25).unwrap();
+        let vec = [1.0_f32, 0.25, -0.5, 0.75];
+        let empty_fields = Bytes::new();
+        let empty_tk = TreeKey::encode(&[], &[]).unwrap();
+
+        let mut emitter = TreeBatchEmitter::new(&manifest, limits, budget, Some(&backend)).unwrap();
+        let mut inline_chunks: Vec<Vec<(Bytes, Bytes)>> = Vec::new();
+        let mut bulk_runs: Vec<StubRun> = Vec::new();
+        let mut sink = |batch: EmittedBatch<StubRun>| {
+            match batch {
+                EmittedBatch::Chunk(kvs) => inline_chunks.push(kvs),
+                EmittedBatch::BulkRun(run) => bulk_runs.push(run),
+            }
+            Ok(())
+        };
+
+        emitter
+            .push_tree_directory(&empty_tk, tree_id, PartitionKey::INITIAL_ROOT, &mut sink)
+            .unwrap();
+        let root_enc = encode_internal_partition(
+            &manifest,
+            tree_id,
+            PartitionKey::INITIAL_ROOT,
+            2,
+            None,
+            &centroid,
+            vec![
+                (PartitionKey::new(2).unwrap(), centroid.clone()),
+                (PartitionKey::new(3).unwrap(), centroid.clone()),
+                (PartitionKey::new(4).unwrap(), centroid.clone()),
+            ],
+            limits,
+        )
+        .unwrap();
+        emitter.push_internal_batch(root_enc, &mut sink).unwrap();
+        for leaf_idx in 0..3_u64 {
+            let pk = PartitionKey::new(2 + leaf_idx).unwrap();
+            let ids: Vec<Bytes> = (0..4_usize)
+                .map(|r| Bytes::from(format!("b{leaf_idx:02}-r{r:02}")))
+                .collect();
+            emitter
+                .push_leaf(
+                    LeafTarget {
+                        tree_id,
+                        partition_key: pk,
+                        parent: Some((PartitionKey::INITIAL_ROOT, &centroid)),
+                    },
+                    &center,
+                    ids.iter().map(|id| (id, vec.as_slice(), &empty_fields)),
+                    &|| Ok(()),
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        let summary = emitter.finish(&mut sink).unwrap();
+
+        // 3 counters + 1 manifest + 1 reverse = 5 inline KVs coalesced into 1 chunk.
+        assert_eq!(inline_chunks.len(), 1);
+        assert_eq!(inline_chunks[0].len(), 5);
+        assert!(inline_chunks[0].windows(2).all(|w| w[0].0 < w[1].0));
+        // 4 root body KVs + 18 leaf body KVs = 22 body KVs -> rolled at 12 + 10.
+        assert_eq!(bulk_runs.len(), 2);
+        assert_eq!(bulk_runs[0].len(), 12);
+        assert_eq!(bulk_runs[1].len(), 10);
+        assert!(bulk_runs[0].kvs.last().unwrap().0 < bulk_runs[1].kvs[0].0);
+        assert_eq!(summary.kvs, 27);
+
+        // Even when a bulk-run flush fails (on promotion or steady-state roll),
+        // `ChunkBuffer` preserves `prev_flushed_key` and rejects duplicate/out-of-order keys.
+        let roll_at_2 = BulkCapableBackend { roll_at: 2 };
+        let mut buf = ChunkBuffer::for_family(
+            AdmissionBudget {
+                max_mutations: 2,
+                max_mutation_bytes: 1024,
+                mutation_key_overhead_bytes: 0,
+            },
+            0x01,
+            Some(&roll_at_2),
+        )
+        .unwrap();
+        let rec_key = |name: &'static [u8]| {
+            Bytes::from(
+                keys::record_key(manifest.logical_index_id(), &Bytes::from_static(name)).unwrap(),
+            )
+        };
+        let mut ok_sink = |_: EmittedBatch<StubRun>| Ok(());
+        buf.push(rec_key(b"k1"), Bytes::from_static(b"v"), &mut ok_sink)
+            .unwrap();
+        buf.push(rec_key(b"k2"), Bytes::from_static(b"v"), &mut ok_sink)
+            .unwrap();
+        let mut fail_sink = |_: EmittedBatch<StubRun>| Err(Error::new(ErrorKind::RetryableAbort));
+        // Overflow promotes `k1`, `k2` -> rolls run of 2 -> `fail_sink` returns RetryableAbort.
+        assert_eq!(
+            buf.push(rec_key(b"k3"), Bytes::from_static(b"v"), &mut fail_sink)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::RetryableAbort
+        );
+        // `k2` was already accepted into the promoted writer before `fail_sink` ran.
+        assert_eq!(
+            buf.push(rec_key(b"k2"), Bytes::from_static(b"v"), &mut ok_sink)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        // Steady-state bulk roll failure also advances `prev_flushed_key`.
+        buf.push(rec_key(b"k3"), Bytes::from_static(b"v"), &mut ok_sink)
+            .unwrap();
+        assert_eq!(
+            buf.push(rec_key(b"k4"), Bytes::from_static(b"v"), &mut fail_sink)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::RetryableAbort
+        );
+        assert_eq!(
+            buf.push(rec_key(b"k4"), Bytes::from_static(b"v"), &mut ok_sink)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 }

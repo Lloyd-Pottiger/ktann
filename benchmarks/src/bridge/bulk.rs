@@ -475,7 +475,6 @@ mod tests {
     use bytes::Bytes;
     use ktann::api::{Metric, RuntimeConfig};
     use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
-    use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -483,10 +482,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
-        let database =
-            Arc::new(ktann_rocksdb::open_database(&options, directory.path().join("db")).unwrap());
-        let backend =
-            RocksDbBackend::new(database, BackendNamespace::new("resume").unwrap()).unwrap();
+        let database = ktann_rocksdb::open_database(&options, directory.path().join("db")).unwrap();
+        let backend = RocksDbBackend::new(database, BackendNamespace::new("resume").unwrap());
         let runtime = Runtime::new(
             backend,
             RuntimeConfig::default().with_maintenance(0, 1).unwrap(),

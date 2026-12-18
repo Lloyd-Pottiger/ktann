@@ -1,34 +1,42 @@
 //! RocksDB mapping for KTANN's backend-neutral transactional KV seam.
 //!
-//! Each adapter instance isolates one [`BackendNamespace`] under the physical
-//! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
-//! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
-//! immutable native snapshot directly without pinning a worker thread or
-//! blocking permit across `.await` points. Point reads of at most 1,024 keys
-//! (including the point half of a `batch_get_and_scan` that reads points
-//! separately from scans) first run inline at RocksDB's memory-only
+//! Callers open a [`RocksDbDatabase`] through [`open_database`], which pairs an
+//! explicit default column family handle with the normalized [`Options`] used
+//! to open it, forces `paranoid_checks` on and `allow_mmap_writes` off, and
+//! sweeps any crashed Bulk Build SST staging files once RocksDB holds the DB
+//! lock. Each adapter instance isolates one [`BackendNamespace`] under the
+//! physical prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on
+//! plain [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`]
+//! capture an immutable native snapshot directly without pinning a worker
+//! thread or blocking permit across `.await` points. Point reads of at most
+//! 1,024 keys (including the point half of a `batch_get_and_scan` that reads
+//! points separately from scans) first run inline at RocksDB's memory-only
 //! `ReadTier::BlockCache` up to the first miss — per-key `Get`s for `< 8`
 //! keys, and a 1-key cold cutoff followed by sorted `DBRawIterator` chunks of
 //! at most 256 keys (yielding between chunks) for `8..=1,024` keys (batched
 //! `MultiGet` does not honor `ReadTier::BlockCache`); the remaining keys,
-//! larger batches, scans, and group commits acquire a [`BlockingPermit`]
-//! across one short synchronous native call.
+//! larger batches, scans, group commits, and SST ingestions acquire a
+//! [`BlockingPermit`] across one short synchronous native call.
 //!
 //! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in an
-//! in-memory read-your-writes overlay. Commit validates protected keys against
-//! the adapter's [`ConflictTracker`] (covering point writes, cleared ranges,
-//! and the covering ranges of sorted put runs) and publishes validated batches
+//! in-memory read-your-writes overlay, or stages one pre-built
+//! [`RocksDbBulkRun`] from [`Backend::begin_bulk_run`]. Commit validates
+//! protected keys and protected key ranges against the adapter's
+//! [`ConflictTracker`] (covering point writes, cleared ranges, and the covering
+//! ranges of sorted put runs and ingested SST runs). Ordinary writes publish
 //! through an async leader-follower group commit via one
 //! `DB::write_opt(WriteBatch, write_options)`, using
-//! `WriteBatch::delete_range_cf` for transactional range clears. The WAL is
+//! `WriteBatch::delete_range_cf` for transactional range clears; the WAL is
 //! always enabled and synced unless every commit in the group writes only
-//! sorted put runs, which [`Backend::sync_commits`] makes durable later. The
-//! group leader folds commutative adds into plain puts, so the database holds
-//! no merge operands.
+//! sorted put runs, which [`Backend::sync_commits`] makes durable later, and
+//! the group leader folds commutative adds into plain puts so the database
+//! holds no merge operands. Pre-built SST bulk runs publish solo through the
+//! same leader serialization via `DB::ingest_external_file_cf_opts`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Bound::{Excluded, Included};
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +45,9 @@ use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, PreparedMutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range,
-    fold_adds, sorted_ranges_contain,
+    AdmissionBudget, Backend, BulkRun, CommitStart, HardLimits, Mutation, MutationOp,
+    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le,
+    coalesce_range, fold_adds, sorted_ranges_contain,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
@@ -49,26 +57,82 @@ use rocksdb::{
 };
 
 use crate::blocking::BlockingPool;
+use crate::bulk_ingest::{self, BulkIngestContext, RocksDbBulkRun, RocksDbBulkRunWriter};
 use crate::config::RocksDbConfig;
-use crate::conflicts::{CommitBatch, ConflictTracker, StartGate, WriterSnapshot};
+use crate::conflicts::{
+    CommitBatch, CommitGroupPolicy, ConflictTracker, StartGate, WriterSnapshot,
+};
 use crate::observe;
 
 pub use ktann::storage::backend::BackendNamespace;
 
 const ROCKSDB_MAX_PHYSICAL_KEY_BYTES: usize = u32::MAX as usize;
-const ROCKSDB_MAX_VALUE_BYTES: usize = u32::MAX as usize;
+pub(crate) const ROCKSDB_MAX_VALUE_BYTES: usize = u32::MAX as usize;
 const DEFAULT_MAX_MUTATIONS: usize = 10_000;
 const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
 const MAX_SCAN_PAGE_BYTES: usize = 4 << 20;
 const MAX_BATCH_POINT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 
+/// An opened RocksDB database paired with the normalized [`Options`] used to
+/// open it.
+///
+/// Created exclusively by [`open_database`], which opens an explicit default
+/// column family handle, forces `paranoid_checks = true` and
+/// `allow_mmap_writes = false`, sweeps any leftover SST staging files once the
+/// database lock is held, and retains the exact [`Options`] for Bulk Build SST
+/// generation. Cloning is cheap (`Arc` handles), and [`Deref`] exposes the
+/// underlying [`rocksdb::DB`] directly.
+#[derive(Clone)]
+pub struct RocksDbDatabase {
+    database: Arc<DB>,
+    options: Arc<Options>,
+}
+
+impl RocksDbDatabase {
+    /// Returns a shared reference to the underlying [`rocksdb::DB`].
+    #[must_use]
+    pub fn db(&self) -> &DB {
+        &self.database
+    }
+
+    /// Returns the normalized [`Options`] used to open this database.
+    #[must_use]
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+}
+
+impl Deref for RocksDbDatabase {
+    type Target = DB;
+
+    fn deref(&self) -> &Self::Target {
+        &self.database
+    }
+}
+
+impl AsRef<DB> for RocksDbDatabase {
+    fn as_ref(&self) -> &DB {
+        &self.database
+    }
+}
+
+impl fmt::Debug for RocksDbDatabase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RocksDbDatabase")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Opens the database at `path` in the layout [`RocksDbBackend::new`] requires.
 ///
 /// `options` configure both the database and its explicitly opened default
-/// column family, whose handle `batched_multi_get_cf_opt` and
-/// `delete_range_cf` need and which `DB::open` does not expose; column-family
-/// settings such as the table factory and block cache therefore take effect.
+/// column family, whose handle `batched_multi_get_cf_opt`, `delete_range_cf`,
+/// and `ingest_external_file_cf_opts` need and which `DB::open` does not
+/// expose; column-family settings such as the table factory, block cache,
+/// bloom filters, compression, and prefix extractors therefore take effect for
+/// both live writes and Bulk Build SST ingestion.
 ///
 /// It also forces `paranoid_checks`: a failed WAL write or sync must stop
 /// writes (as a background error) until RocksDB recovers by flushing past that
@@ -76,7 +140,9 @@ const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 /// unknown outcome, could stay in the WAL and replay after later groups that
 /// folded adds without it. It also forces `allow_mmap_writes` off, because
 /// [`Backend::sync_commits`] syncs the WAL with `DB::flush_wal(true)`, which
-/// RocksDB rejects with `NotSupported` for memory-mapped WAL files.
+/// RocksDB rejects with `NotSupported` for memory-mapped WAL files. After
+/// opening succeeds (so RocksDB holds the exclusive lock), any orphaned Bulk
+/// Build SST staging directory from a previous process crash is removed.
 ///
 /// See the [crate example](crate#example).
 ///
@@ -86,17 +152,22 @@ const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 pub fn open_database(
     options: &Options,
     path: impl AsRef<Path>,
-) -> std::result::Result<DB, RocksError> {
+) -> std::result::Result<RocksDbDatabase, RocksError> {
     let mut options = options.clone();
     options.set_paranoid_checks(true);
     options.set_allow_mmap_writes(false);
     let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
-    DB::open_cf_descriptors(&options, path, [default_cf])
+    let database = DB::open_cf_descriptors(&options, path, [default_cf])?;
+    bulk_ingest::sweep_staging_dir(database.path());
+    Ok(RocksDbDatabase {
+        database: Arc::new(database),
+        options: Arc::new(options),
+    })
 }
 
 /// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.
 #[derive(Clone, Debug)]
-struct PhysicalPrefix {
+pub(crate) struct PhysicalPrefix {
     bytes: Bytes,
 }
 
@@ -130,14 +201,18 @@ impl PhysicalPrefix {
         }
     }
 
-    fn check_key_len(&self, logical_key: &[u8]) -> Result<()> {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn check_key_len(&self, logical_key: &[u8]) -> Result<()> {
         if logical_key.len() > self.max_logical_key_bytes() {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
         Ok(())
     }
 
-    fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
+    pub(crate) fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
         self.check_key_len(logical_key)?;
         let mut physical_key = Vec::with_capacity(self.bytes.len() + logical_key.len());
         physical_key.extend_from_slice(&self.bytes);
@@ -194,12 +269,23 @@ impl Overlay<'_> {
 }
 
 /// One write transaction's ordered mutations handed to group-commit publication.
-pub(crate) struct CommitPayload {
-    clears: Vec<KeyRange>,
-    writes: BTreeMap<Bytes, StagedWrite>,
-    /// Whether the commit must be durable before it is acknowledged. Only a
-    /// commit whose writes are all sorted runs may skip its WAL sync.
-    durable: bool,
+enum CommitPayload {
+    /// Ordinary transactional `WriteBatch` mutations (puts, deletes, adds, clears).
+    Batch {
+        clears: Vec<KeyRange>,
+        writes: BTreeMap<Bytes, StagedWrite>,
+        /// Whether the commit must be durable before it is acknowledged. Only a
+        /// commit whose writes are all sorted runs may skip its WAL sync.
+        durable: bool,
+    },
+    /// Solo external SST file ingestion produced by [`RocksDbBulkRunWriter`].
+    IngestSst(RocksDbBulkRun),
+}
+
+impl CommitGroupPolicy for CommitPayload {
+    fn is_solo(&self) -> bool {
+        matches!(self, Self::IngestSst(_))
+    }
 }
 
 /// Linearizes a dropped commit future against group-commit admission.
@@ -230,9 +316,11 @@ impl CommitOwnership {
 
 /// The RocksDB adapter for KTANN's backend-neutral transaction seam.
 ///
-/// The caller owns the database configuration and lifecycle. Multiple adapter
-/// instances may share one database through [`Arc`] while binding different
-/// Backend Namespaces. The adapter never performs internal transaction retries.
+/// The caller configures [`rocksdb::Options`], opens the database with
+/// [`open_database`], and passes the [`RocksDbDatabase`] handle to
+/// [`RocksDbBackend::new`]. Multiple adapter instances may share one database
+/// by cloning [`RocksDbDatabase`] while binding different Backend Namespaces.
+/// The adapter never performs internal transaction retries.
 pub struct RocksDbBackend {
     database: Arc<DB>,
     namespace: BackendNamespace,
@@ -240,15 +328,17 @@ pub struct RocksDbBackend {
     config: RocksDbConfig,
     blocking: BlockingPool,
     conflicts: ConflictTracker<CommitPayload>,
+    bulk_ingest: BulkIngestContext,
 }
 
 impl RocksDbBackend {
     /// Constructs an adapter over `database` and one Backend Namespace.
     ///
-    /// An owned [`DB`] or a shared `Arc<DB>` may be passed. Database options
-    /// remain caller-owned; transaction commits always keep WAL enabled and
-    /// request a synchronous WAL flush, except sorted-run-only commits, which
-    /// [`Backend::sync_commits`] syncs.
+    /// Multiple namespaces can share one opened database by cloning
+    /// [`RocksDbDatabase`]. Transaction commits keep WAL enabled and sync on
+    /// commit, except sorted-run-only commits (which [`Backend::sync_commits`]
+    /// syncs) and staged Bulk Build SST runs (which are ingested atomically
+    /// with `DB::ingest_external_file_cf_opts`).
     ///
     /// # Database requirements
     ///
@@ -257,51 +347,47 @@ impl RocksDbBackend {
     /// semantics are unsupported because physical namespace isolation and
     /// ordered logical range scans depend on raw byte order.
     ///
-    /// Open the database with [`open_database`]. It opens an explicit default
-    /// column family handle — which `batched_multi_get_cf_opt` and
-    /// `delete_range_cf` use and which `DB::open` and `open_default` do not
-    /// expose. Do not enable RocksDB's
-    /// row cache (`Options::set_row_cache`): RocksDB rejects `DeleteRange`
-    /// with `NotSupported` whenever a row cache is configured.
+    /// Do not enable RocksDB's row cache (`Options::set_row_cache`): RocksDB
+    /// rejects `DeleteRange` with `NotSupported` whenever a row cache is
+    /// configured.
     ///
     /// Every write to this adapter's Backend Namespace must go through this
     /// adapter instance, which validates commit conflicts in process.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidArgument` when the database has no default column
-    /// family handle.
-    pub fn new(database: impl Into<Arc<DB>>, namespace: BackendNamespace) -> Result<Self> {
+    #[must_use]
+    pub fn new(database: RocksDbDatabase, namespace: BackendNamespace) -> Self {
         Self::with_config(database, namespace, RocksDbConfig::default())
     }
 
     /// Constructs an adapter with explicit process-local resource limits.
     ///
     /// The configured blocking limit bounds concurrent in-flight native RocksDB
-    /// calls (snapshot reads and active group-commit syncs). Neither read nor
-    /// write transactions hold blocking permits across `.await` points.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidArgument` when the database has no default column
-    /// family handle; see [`RocksDbBackend::new`].
+    /// calls (snapshot reads, active group-commit syncs, and SST ingestions).
+    /// Neither read nor write transactions hold blocking permits across
+    /// `.await` points.
+    #[must_use]
     pub fn with_config(
-        database: impl Into<Arc<DB>>,
+        database: RocksDbDatabase,
         namespace: BackendNamespace,
         config: RocksDbConfig,
-    ) -> Result<Self> {
-        let database = database.into();
-        default_column_family(&database)?;
+    ) -> Self {
+        let RocksDbDatabase { database, options } = database;
+        let bulk_ingest = BulkIngestContext::new(database.path(), options);
         let prefix = PhysicalPrefix::new(&namespace);
         let blocking = BlockingPool::new(config.blocking_resource_limit());
-        Ok(Self {
+        Self {
             database,
             namespace,
             prefix,
             config,
             blocking,
             conflicts: ConflictTracker::default(),
-        })
+            bulk_ingest,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bulk_sst_target_bytes(&mut self, bytes: u64) {
+        self.bulk_ingest.set_target_sst_bytes(bytes);
     }
 
     /// Returns this adapter's Backend Namespace.
@@ -386,6 +472,12 @@ pub struct RocksDbWriteTxn<'backend> {
     /// Such a commit must be durable before it is acknowledged even when its
     /// keys fall inside a run's range.
     point_writes: bool,
+    /// Optional out-of-band staged SST run to ingest atomically at commit time.
+    /// Cannot be combined with staged point writes, clears, sorted runs, or
+    /// subsequent reads.
+    bulk_run: Option<RocksDbBulkRun>,
+    /// Owner identity of the backend that opened this write transaction.
+    bulk_owner_id: u64,
     size: TransactionSize,
 }
 
@@ -401,6 +493,10 @@ impl Backend for RocksDbBackend {
     type ReadTxn<'backend> = RocksDbReadTxn<'backend>;
 
     type WriteTxn<'backend> = RocksDbWriteTxn<'backend>;
+
+    type BulkRun = RocksDbBulkRun;
+
+    type BulkRunWriter<'backend> = RocksDbBulkRunWriter<'backend>;
 
     fn hard_limits(&self) -> HardLimits {
         HardLimits {
@@ -421,6 +517,13 @@ impl Backend for RocksDbBackend {
     async fn sync_commits(&self) -> Result<()> {
         let permit = self.blocking.acquire().await?;
         permit.run(|| self.database.flush_wal(true).map_err(map_operation_error))
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        Ok(Some(RocksDbBulkRunWriter::new(
+            &self.bulk_ingest,
+            &self.prefix,
+        )))
     }
 
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
@@ -454,6 +557,8 @@ impl Backend for RocksDbBackend {
             clears: Vec::new(),
             runs: Vec::new(),
             point_writes: false,
+            bulk_run: None,
+            bulk_owner_id: self.bulk_ingest.owner_id(),
             size: TransactionSize::default(),
         })
     }
@@ -750,6 +855,9 @@ impl RocksDbWriteTxn<'_> {
 
 impl ReadOps for RocksDbWriteTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         let physical = self.view.prefix.encode_key(&key)?;
         match self.writes.get(&physical) {
             Some(StagedWrite::Put(value)) => Ok(Some(value.clone())),
@@ -764,6 +872,9 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         if !self.has_overlay() {
             return self.view.batch_get(keys).await;
         }
@@ -811,6 +922,9 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         self.view.scan_overlay(self.overlay(), range, limits).await
     }
 
@@ -819,6 +933,9 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         self.view
             .batch_scan_overlay(self.overlay(), ranges, limits)
             .await
@@ -830,6 +947,9 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         if !self.has_overlay() {
             return self.view.batch_get_and_scan(keys, ranges, limits).await;
         }
@@ -849,6 +969,8 @@ impl ReadOps for RocksDbWriteTxn<'_> {
 }
 
 impl WriteTxn for RocksDbWriteTxn<'_> {
+    type BulkRun = RocksDbBulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         let physical = keys
             .iter()
@@ -869,6 +991,9 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         if !mutations.is_empty() {
             self.stage_batch(mutations)?;
             self.point_writes = true;
@@ -877,6 +1002,9 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 
     async fn put_sorted_run(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
             return Ok(());
         };
@@ -897,7 +1025,24 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         Ok(())
     }
 
+    async fn ingest_bulk_run(&mut self, run: &RocksDbBulkRun) -> Result<()> {
+        if self.bulk_run.is_some()
+            || self.has_overlay()
+            || !self.runs.is_empty()
+            || self.point_writes
+            || run.owner_id() != self.bulk_owner_id
+            || run.is_claimed()
+        {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
+        self.bulk_run = Some(run.clone());
+        Ok(())
+    }
+
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+        if self.bulk_run.is_some() {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         if range.start() >= range.end() {
             return Ok(());
         }
@@ -920,23 +1065,39 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 
     async fn commit_with(self, start: CommitStart) -> Result<()> {
         let ownership = CommitOwnership::waiting();
-        // Keys inside a sorted run are covered by the run's range evidence.
-        let written: BTreeSet<Bytes> = self
-            .writes
-            .keys()
-            .filter(|key| !sorted_ranges_contain(&self.runs, key))
-            .cloned()
-            .collect();
-        // Durability follows what was staged, not the conflict evidence: a
-        // point write inside a run's range is absent from `written` but still
-        // needs a synced commit.
-        let durable = self.point_writes || !self.clears.is_empty();
-        let mut ranges = self.clears.clone();
-        ranges.extend(self.runs);
-        let payload = CommitPayload {
-            clears: self.clears,
-            writes: self.writes,
-            durable,
+        let (written, ranges, charged_bytes, payload) = if let Some(run) = self.bulk_run {
+            let range = run.physical_range().clone();
+            let bytes = run.logical_bytes();
+            (
+                BTreeSet::new(),
+                vec![range],
+                bytes,
+                CommitPayload::IngestSst(run),
+            )
+        } else {
+            // Keys inside a sorted run are covered by the run's range evidence.
+            let written: BTreeSet<Bytes> = self
+                .writes
+                .keys()
+                .filter(|key| !sorted_ranges_contain(&self.runs, key))
+                .cloned()
+                .collect();
+            // Durability follows what was staged, not the conflict evidence: a
+            // point write inside a run's range is absent from `written` but still
+            // needs a synced commit.
+            let durable = self.point_writes || !self.clears.is_empty();
+            let mut ranges = self.clears.clone();
+            ranges.extend(self.runs);
+            (
+                written,
+                ranges,
+                self.size.bytes(),
+                CommitPayload::Batch {
+                    clears: self.clears,
+                    writes: self.writes,
+                    durable,
+                },
+            )
         };
 
         let RocksDbReadTxn {
@@ -956,7 +1117,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 self.protected_ranges,
                 written,
                 ranges,
-                self.size.bytes(),
+                charged_bytes,
                 payload,
                 StartGate::Commit { start, ownership },
                 || blocking.acquire(),
@@ -970,9 +1131,9 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     async fn rollback(self) {}
 }
 
-/// Builds one native `WriteBatch` from an ordered commit group and publishes it
-/// with the WAL enabled, syncing it unless every commit is a sorted-run-only
-/// commit, whose durability [`Backend::sync_commits`] provides later.
+/// Publishes one validated commit group: either a solo external SST ingestion
+/// (`DB::ingest_external_file_cf_opts`) or one merged `WriteBatch` written with
+/// the WAL enabled (synced unless every commit in the group is sorted-run-only).
 ///
 /// Adds become plain puts of their folded sums. Only this adapter's group
 /// leader writes its Backend Namespace, so every earlier group is already
@@ -983,23 +1144,40 @@ fn publish_group(
     default_cf: &ColumnFamily,
     group: CommitBatch<CommitPayload>,
 ) -> Result<()> {
+    if group.payloads.len() == 1
+        && let CommitPayload::IngestSst(run) = &group.payloads[0]
+    {
+        return bulk_ingest::ingest_sst(database, default_cf, run);
+    }
     let mut write_options = WriteOptions::default();
-    write_options.set_sync(group.payloads.iter().any(|payload| payload.durable));
-    // Only keys some commit in this group adds to need their latest value.
-    let added: BTreeSet<Bytes> = group
-        .payloads
-        .iter()
-        .flat_map(|payload| &payload.writes)
-        .filter(|(_, op)| matches!(op, StagedWrite::Add(_)))
-        .map(|(key, _)| key.clone())
-        .collect();
+    let mut sync = false;
+    let mut added: BTreeSet<Bytes> = BTreeSet::new();
+    for payload in &group.payloads {
+        match payload {
+            CommitPayload::Batch {
+                writes, durable, ..
+            } => {
+                sync |= *durable;
+                for (key, op) in writes {
+                    if matches!(op, StagedWrite::Add(_)) {
+                        added.insert(key.clone());
+                    }
+                }
+            }
+            CommitPayload::IngestSst(_) => return Err(Error::new(ErrorKind::Backend)),
+        }
+    }
+    write_options.set_sync(sync);
     // This group's latest value (`None` = deleted) of each added key it wrote,
     // and every range it cleared so far.
     let mut latest: BTreeMap<Bytes, Option<Bytes>> = BTreeMap::new();
     let mut cleared: Vec<KeyRange> = Vec::new();
     let mut batch = WriteBatch::with_capacity_bytes(group.total_bytes);
     for payload in group.payloads {
-        for range in payload.clears {
+        let CommitPayload::Batch { clears, writes, .. } = payload else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        for range in clears {
             batch.delete_range_cf(default_cf, range.start(), range.end());
             if !added.is_empty() {
                 latest.retain(|key, _| {
@@ -1008,7 +1186,7 @@ fn publish_group(
                 cleared = coalesce_range(&cleared, &range);
             }
         }
-        for (key, op) in payload.writes {
+        for (key, op) in writes {
             let value = match op {
                 StagedWrite::Put(value) => Some(value),
                 StagedWrite::Delete => None,
@@ -1732,7 +1910,7 @@ fn batch_scan(
         .collect()
 }
 
-fn map_operation_error(error: RocksError) -> Error {
+pub(crate) fn map_operation_error(error: RocksError) -> Error {
     let kind = map_operation_error_kind(error.kind());
     Error::with_source(kind, error)
 }
@@ -1752,7 +1930,7 @@ fn map_operation_error_kind(kind: RocksErrorKind) -> ErrorKind {
     }
 }
 
-fn map_commit_error(error: RocksError) -> Error {
+pub(crate) fn map_commit_error(error: RocksError) -> Error {
     let kind = map_commit_error_kind(error.kind());
     Error::with_source(kind, error)
 }
@@ -1866,15 +2044,16 @@ mod tests {
         }
         db.flush().expect("flush seed");
 
-        let payload =
-            |clears: Vec<KeyRange>, writes: Vec<(&'static [u8], StagedWrite)>| CommitPayload {
+        let payload = |clears: Vec<KeyRange>, writes: Vec<(&'static [u8], StagedWrite)>| {
+            CommitPayload::Batch {
                 clears,
                 writes: writes
                     .into_iter()
                     .map(|(key, op)| (Bytes::from_static(key), op))
                     .collect(),
                 durable: true,
-            };
+            }
+        };
         let add = |operand: Bytes| StagedWrite::Add(vec![operand]);
         // T1 adds, T2 puts / clears / deletes, T3 adds again, in one group.
         let group = CommitBatch {
@@ -2008,12 +2187,11 @@ mod tests {
         let mut table = rocksdb::BlockBasedOptions::default();
         table.disable_cache();
         options.set_block_based_table_factory(&table);
-        let db = Arc::new(open_database(&options, dir.path()).expect("open rocksdb"));
+        let db = open_database(&options, dir.path()).expect("open rocksdb");
         let backend = RocksDbBackend::new(
-            Arc::clone(&db),
+            db.clone(),
             BackendNamespace::new("tiered").expect("namespace"),
-        )
-        .expect("backend");
+        );
 
         let mut seed = backend.begin_write().await.expect("begin flushed");
         seed.put(Bytes::from_static(b"flushed"), Bytes::from_static(b"f"))
@@ -2096,12 +2274,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut options = Options::default();
         options.create_if_missing(true);
-        let db = Arc::new(open_database(&options, dir.path()).expect("open rocksdb"));
+        let db = open_database(&options, dir.path()).expect("open rocksdb");
         let backend = RocksDbBackend::new(
-            Arc::clone(&db),
+            db.clone(),
             BackendNamespace::new("range-add").expect("namespace"),
-        )
-        .expect("backend");
+        );
 
         // Seed a key via Put + Add, flush into an SST.
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -2225,12 +2402,11 @@ mod tests {
         };
         let value_for = |i: u32| Bytes::from(format!("val-{i:05}-{}", "x".repeat(120)));
 
-        let db = Arc::new(open_database(&make_options(), dir.path()).expect("open rocksdb"));
+        let db = open_database(&make_options(), dir.path()).expect("open rocksdb");
         let backend = RocksDbBackend::new(
-            Arc::clone(&db),
+            db.clone(),
             BackendNamespace::new("sorted-probe").expect("namespace"),
-        )
-        .expect("backend");
+        );
 
         // Write 700 keys (spanning >90 1 KiB SST data blocks) plus an empty value, then flush + compact.
         let mut writer = backend.begin_write().await.expect("begin seed");
@@ -2252,12 +2428,11 @@ mod tests {
         drop(db);
 
         // Reopen with a brand-new cold block cache.
-        let db = Arc::new(open_database(&make_options(), dir.path()).expect("reopen"));
+        let db = open_database(&make_options(), dir.path()).expect("reopen");
         let backend = RocksDbBackend::new(
-            Arc::clone(&db),
+            db.clone(),
             BackendNamespace::new("sorted-probe").expect("namespace"),
-        )
-        .expect("backend");
+        );
 
         // Build an unsorted 606-key batch (> 256 chunk size) with duplicates
         // (including duplicates of keys[0] and duplicates straddling the
@@ -2345,12 +2520,11 @@ mod tests {
         // 4. Partial-chunk and mid-multi-chunk fallback: reopen with a fresh cold
         //    block cache, warm ONLY early SST data blocks (`lc/00000..00299`),
         //    leaving later SST blocks (`lc/00660..00699`) strictly uncached.
-        let db = Arc::new(open_database(&make_options(), dir.path()).expect("reopen partial"));
+        let db = open_database(&make_options(), dir.path()).expect("reopen partial");
         let backend = RocksDbBackend::new(
-            Arc::clone(&db),
+            db.clone(),
             BackendNamespace::new("sorted-probe").expect("namespace"),
-        )
-        .expect("backend");
+        );
         let mut warm_head = backend.begin_read().await.expect("warm head");
         for i in 0..300_u32 {
             assert_eq!(
@@ -2424,11 +2598,7 @@ mod tests {
         no_cache_opts.set_block_based_table_factory(&no_cache_table);
         {
             let db2 = open_database(&no_cache_opts, dir2.path()).expect("open2");
-            let be2 = RocksDbBackend::new(
-                Arc::new(db2),
-                BackendNamespace::new("sorted-probe").expect("ns"),
-            )
-            .expect("be2");
+            let be2 = RocksDbBackend::new(db2, BackendNamespace::new("sorted-probe").expect("ns"));
             let mut w = be2.begin_write().await.expect("w");
             for i in 0..20_u32 {
                 w.put(
@@ -2441,13 +2611,12 @@ mod tests {
             w.commit().await.expect("commit");
             be2.shutdown().await;
         }
-        let db2 = Arc::new(open_database(&no_cache_opts, dir2.path()).expect("reopen2"));
+        let db2 = open_database(&no_cache_opts, dir2.path()).expect("reopen2");
         db2.flush().expect("flush2");
         let be2 = RocksDbBackend::new(
-            Arc::clone(&db2),
+            db2.clone(),
             BackendNamespace::new("sorted-probe").expect("ns"),
-        )
-        .expect("be2");
+        );
         // Put one memtable key so keys[0] passes the 1-key pre-probe, forcing the
         // sorted iterator to encounter uncached flushed SST blocks.
         let mut w = be2.begin_write().await.expect("w mem");
@@ -2494,6 +2663,90 @@ mod tests {
         drop(r2);
         drop(snap2);
         be2.shutdown().await;
+        backend.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_run_writer_rolls_multiple_ssts_enforces_order_and_cleans_up_on_drop() {
+        use ktann::storage::backend::BulkRunWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let db = open_database(&options, dir.path()).expect("open rocksdb");
+        let mut backend =
+            RocksDbBackend::new(db, BackendNamespace::new("bulk-roll").expect("namespace"));
+        // Small roll target forces multiple SST files across a few KB of values.
+        backend.set_bulk_sst_target_bytes(8 * 1024);
+
+        let mut writer = backend
+            .begin_bulk_run()
+            .expect("begin")
+            .expect("RocksDB supports bulk runs");
+        let mut runs = Vec::new();
+        let val = vec![0xAB_u8; 2_048];
+        for i in 0..16_u32 {
+            let k = format!("k/{i:04}");
+            if let Some(run) = writer.push(k.as_bytes(), &val).expect("push") {
+                runs.push(run);
+            }
+        }
+        // Duplicate or out-of-order keys fail closed across roll boundaries.
+        assert_eq!(
+            writer.push(b"k/0015", &val).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            writer.push(b"k/0000", &val).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        if let Some(tail) = writer.finish().expect("finish") {
+            runs.push(tail);
+        }
+        assert!(
+            runs.len() >= 2,
+            "expected multiple rolled SSTs, got {}",
+            runs.len()
+        );
+        assert_eq!(runs.iter().map(BulkRun::len).sum::<usize>(), 16);
+
+        // Ingest all but the last run; dropping the last run must unlink its staging file.
+        let dropped_run = runs.pop().expect("at least one run");
+        let dropped_path = dropped_run.path().to_path_buf();
+        assert!(dropped_path.exists());
+        drop(dropped_run);
+        assert!(
+            !dropped_path.exists(),
+            "dropping an uningested run must remove its staging SST file"
+        );
+
+        let mut ingested_count = 0_usize;
+        for run in &runs {
+            let mut txn = backend.begin_write().await.expect("begin write");
+            txn.ingest_bulk_run(run).await.expect("stage ingest");
+            txn.commit().await.expect("commit ingest");
+            assert!(
+                !run.path().exists(),
+                "move_files=true must unlink the staging path after ingest"
+            );
+            ingested_count += run.len();
+        }
+        let mut read = backend.begin_read().await.expect("begin read");
+        for i in 0..ingested_count {
+            let k = Bytes::from(format!("k/{i:04}"));
+            assert_eq!(
+                read.get(k).await.expect("get").as_deref(),
+                Some(val.as_slice())
+            );
+        }
+        // Empty writer finishes with `None` and creates no staging file.
+        let empty = backend
+            .begin_bulk_run()
+            .expect("begin empty")
+            .expect("bulk writer");
+        assert!(empty.finish().expect("finish empty").is_none());
+
+        drop(read);
         backend.shutdown().await;
     }
 }

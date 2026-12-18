@@ -94,6 +94,19 @@ impl StartGate {
     }
 }
 
+/// Controls whether a commit payload may be merged into a multi-commit group.
+///
+/// Ordinary `WriteBatch` commits share a group commit; out-of-band SST
+/// ingestion commits execute solo so they never mix with a `WriteBatch`.
+pub(crate) trait CommitGroupPolicy {
+    fn is_solo(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+impl CommitGroupPolicy for () {}
+
 /// One validated group of commit payloads in exact conflict-validation order.
 pub(crate) struct CommitBatch<P> {
     pub(crate) payloads: Vec<P>,
@@ -308,7 +321,9 @@ impl<P> ConflictTracker<P> {
             .lock()
             .map_err(|_| Error::new(ErrorKind::Backend))
     }
+}
 
+impl<P: CommitGroupPolicy> ConflictTracker<P> {
     /// Registers a writer at the current published revision under the short
     /// tracker lock, then creates its native snapshot with `open` outside the
     /// lock.
@@ -478,18 +493,21 @@ impl<P> ConflictTracker<P> {
             return Err(error);
         }
 
+        let first_solo = first.payload.is_solo();
         let mut accepted = vec![(first.revision, None)];
         let mut payloads = vec![first.payload];
         let mut total_bytes = first.charged_bytes;
         let mut rejected: Vec<(oneshot::Sender<WaiterWake>, Result<()>)> = Vec::new();
         let mut group_ranges = first.ranges;
 
-        let written: Vec<Bytes> = if state.pending.is_empty() {
+        let written: Vec<Bytes> = if first_solo || state.pending.is_empty() {
             first.written.into_iter().collect()
         } else {
             let mut group_written: HashSet<Bytes> = first.written.into_iter().collect();
             while let Some(front) = state.pending.front() {
-                if total_bytes.saturating_add(front.charged_bytes) > MAX_GROUP_COMMIT_BYTES {
+                if front.payload.is_solo()
+                    || total_bytes.saturating_add(front.charged_bytes) > MAX_GROUP_COMMIT_BYTES
+                {
                     break;
                 }
                 let Some(candidate) = state.pending.pop_front() else {
@@ -646,7 +664,9 @@ mod tests {
         KeyRange::new(start.to_vec(), end.to_vec())
     }
 
-    fn begin<P>(tracker: &ConflictTracker<P>) -> WriterSnapshot<'_, P> {
+    impl CommitGroupPolicy for u32 {}
+
+    fn begin<P: CommitGroupPolicy>(tracker: &ConflictTracker<P>) -> WriterSnapshot<'_, P> {
         tracker.begin(|| ()).unwrap().1
     }
 
@@ -1084,5 +1104,112 @@ mod tests {
         assert!(!state.publishing);
         assert!(state.pending.is_empty());
         assert!(state.history.is_idle());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TestPayload {
+        Group(u32),
+        Solo(u32),
+    }
+
+    impl CommitGroupPolicy for TestPayload {
+        fn is_solo(&self) -> bool {
+            matches!(self, Self::Solo(_))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn solo_payloads_do_not_coalesce_with_group_or_other_solo_commits() {
+        let tracker = Arc::new(ConflictTracker::<TestPayload>::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let published_groups = Arc::new(Mutex::new(Vec::<Vec<TestPayload>>::new()));
+
+        let publish_fn = |groups: &Arc<Mutex<Vec<Vec<TestPayload>>>>,
+                          batch: CommitBatch<TestPayload>| {
+            groups.lock().unwrap().push(batch.payloads);
+            Ok(())
+        };
+
+        // Hold the leader in its publish callback while queuing:
+        // [Group(1), Group(2), Solo(3), Solo(4), Group(5)].
+        // Expected groups: [Group(0)], [Group(1), Group(2)], [Solo(3)], [Solo(4)], [Group(5)].
+        let leader = {
+            let tracker = Arc::clone(&tracker);
+            let groups = Arc::clone(&published_groups);
+            tokio::spawn(async move {
+                let writer = begin(&tracker);
+                tracker
+                    .commit(
+                        writer,
+                        BTreeSet::new(),
+                        Vec::new(),
+                        keys(&[b"k0"]),
+                        vec![],
+                        64,
+                        TestPayload::Group(0),
+                        ok_gate(),
+                        || async { Ok(()) },
+                        move |_, batch| {
+                            entered_tx.send(()).unwrap();
+                            tokio::task::block_in_place(|| release_rx.recv().unwrap());
+                            publish_fn(&groups, batch)
+                        },
+                    )
+                    .await
+            })
+        };
+        entered_rx.recv().unwrap();
+
+        let queued = [
+            (b"k1".as_slice(), TestPayload::Group(1)),
+            (b"k2".as_slice(), TestPayload::Group(2)),
+            (b"k3".as_slice(), TestPayload::Solo(3)),
+            (b"k4".as_slice(), TestPayload::Solo(4)),
+            (b"k5".as_slice(), TestPayload::Group(5)),
+        ];
+        let mut handles = Vec::new();
+        for (idx, (key, payload)) in queued.into_iter().enumerate() {
+            let worker_tracker = Arc::clone(&tracker);
+            let groups = Arc::clone(&published_groups);
+            handles.push(tokio::spawn(async move {
+                let writer = begin(&worker_tracker);
+                worker_tracker
+                    .commit(
+                        writer,
+                        BTreeSet::new(),
+                        Vec::new(),
+                        [Bytes::copy_from_slice(key)].into_iter().collect(),
+                        vec![],
+                        64,
+                        payload,
+                        ok_gate(),
+                        || async { Ok(()) },
+                        move |_, batch| publish_fn(&groups, batch),
+                    )
+                    .await
+            }));
+            while tracker.lock().unwrap().pending.len() < idx + 1 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        release_tx.send(()).unwrap();
+        leader.await.unwrap().unwrap();
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+
+        let groups = published_groups.lock().unwrap().clone();
+        assert_eq!(
+            groups,
+            vec![
+                vec![TestPayload::Group(0)],
+                vec![TestPayload::Group(1), TestPayload::Group(2)],
+                vec![TestPayload::Solo(3)],
+                vec![TestPayload::Solo(4)],
+                vec![TestPayload::Group(5)],
+            ]
+        );
     }
 }

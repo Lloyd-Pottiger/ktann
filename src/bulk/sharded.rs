@@ -16,9 +16,9 @@ use crate::api::{
 };
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
 use crate::search::rabitq::CentroidDot;
-use crate::storage::backend::HardLimits;
+use crate::storage::backend::{Backend, HardLimits};
 use crate::storage::bulk_emit::{
-    EncodedPartitionBatch, LeafTarget, TreeBatchEmitter, encode_internal_partition,
+    EmittedBatch, EncodedPartitionBatch, LeafTarget, TreeBatchEmitter, encode_internal_partition,
     validate_record_limits,
 };
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
@@ -1870,14 +1870,14 @@ pub(crate) struct InternalNodePlan {
 ///
 /// `target_for(i)` supplies `(partition_key, parent_hint)` for `leaves[i]`; level-2 routing
 /// centroids are quantized only when `parent_hint.is_some()` (non-root leaves).
-pub(crate) fn stream_leaf_slice(
-    emitter: &mut TreeBatchEmitter<'_>,
+pub(crate) fn stream_leaf_slice<B: Backend>(
+    emitter: &mut TreeBatchEmitter<'_, '_, B>,
     tree_id: TreeId,
     rows: &ShardRows,
     leaves: &[ShardLeaf],
     mut target_for: impl FnMut(usize) -> Result<(PartitionKey, Option<PartitionKey>)>,
     check: &(dyn Fn() -> Result<()> + Sync),
-    flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+    flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
 ) -> Result<()> {
     for (i, leaf) in leaves.iter().enumerate() {
         check()?;

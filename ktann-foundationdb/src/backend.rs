@@ -27,8 +27,8 @@ use futures_util::future::{try_join, try_join_all};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, PreparedMutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, NoBulkRun,
+    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -214,6 +214,10 @@ impl Backend for FoundationDbBackend {
 
     type WriteTxn<'backend> = FoundationDbWriteTxn<'backend>;
 
+    type BulkRun = NoBulkRun;
+
+    type BulkRunWriter<'backend> = NoBulkRun;
+
     fn hard_limits(&self) -> HardLimits {
         HardLimits {
             max_key_bytes: self.prefix.max_logical_key_bytes(),
@@ -228,6 +232,10 @@ impl Backend for FoundationDbBackend {
     /// FoundationDB acknowledges a commit only once it is durable.
     async fn sync_commits(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        Ok(None)
     }
 
     async fn begin_read(&self) -> Result<FoundationDbReadTxn<'_>> {
@@ -312,6 +320,8 @@ impl FoundationDbWriteTxn<'_> {
 }
 
 impl WriteTxn for FoundationDbWriteTxn<'_> {
+    type BulkRun = NoBulkRun;
+
     /// Adds one native point read-conflict range per key at the pinned read
     /// version, which is exactly the conflict a serializable read would add.
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
@@ -409,6 +419,10 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
         }
         self.size = size;
         Ok(())
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &NoBulkRun) -> Result<()> {
+        match *run {}
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {

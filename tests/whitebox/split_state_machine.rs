@@ -2240,6 +2240,8 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
     impl Backend for InterceptFirstWrite {
         type ReadTxn<'a> = crate::support::MemoryReadTxn;
         type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
+        type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
+        type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
 
         fn hard_limits(&self) -> HardLimits {
             self.inner.hard_limits()
@@ -2251,6 +2253,10 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
 
         async fn sync_commits(&self) -> ktann::api::Result<()> {
             self.inner.sync_commits().await
+        }
+
+        fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+            self.inner.begin_bulk_run()
         }
 
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
@@ -2495,6 +2501,8 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
     impl Backend for CountingInterceptBackend {
         type ReadTxn<'a> = CountingReadTxn;
         type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
+        type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
+        type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
 
         fn hard_limits(&self) -> HardLimits {
             self.inner.hard_limits()
@@ -2506,6 +2514,10 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
 
         async fn sync_commits(&self) -> ktann::api::Result<()> {
             self.inner.sync_commits().await
+        }
+
+        fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+            self.inner.begin_bulk_run()
         }
 
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
@@ -2802,6 +2814,8 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
     impl Backend for PauseAfterBegin {
         type ReadTxn<'a> = crate::support::MemoryReadTxn;
         type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
+        type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
+        type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
 
         fn hard_limits(&self) -> HardLimits {
             self.inner.hard_limits()
@@ -2813,6 +2827,10 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
 
         async fn sync_commits(&self) -> ktann::api::Result<()> {
             self.inner.sync_commits().await
+        }
+
+        fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+            self.inner.begin_bulk_run()
         }
 
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {

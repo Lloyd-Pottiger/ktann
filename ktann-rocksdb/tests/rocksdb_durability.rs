@@ -68,7 +68,7 @@ async fn rocksdb_data_survives_process_restart() {
             if path.exists() {
                 fs::remove_dir_all(&path).expect("clear previous durability database");
             }
-            let backend = RocksDbBackend::new(open_database(&path), namespace).expect("backend");
+            let backend = RocksDbBackend::new(open_database(&path), namespace);
             let mut transaction = backend.begin_write().await.expect("begin durable write");
             for (key, value) in PROBE_ENTRIES {
                 transaction
@@ -83,7 +83,7 @@ async fn rocksdb_data_survives_process_restart() {
             std::process::exit(0);
         }
         Ok("verify") => {
-            let backend = RocksDbBackend::new(open_database(&path), namespace).expect("backend");
+            let backend = RocksDbBackend::new(open_database(&path), namespace);
             let mut transaction = backend.begin_read().await.expect("begin durable read");
             for (key, value) in PROBE_ENTRIES {
                 assert_eq!(
@@ -122,26 +122,27 @@ const CRASH_DIMENSION: usize = 8;
 /// Opens the crash-boundary database with a process-local WAL buffer, so a
 /// process exit loses every write the adapter has not flushed or synced,
 /// as a power loss loses unsynced WAL bytes.
-fn open_crash_database(path: &Path) -> rocksdb::DB {
+fn open_crash_database(path: &Path) -> ktann_rocksdb::RocksDbDatabase {
     let mut options = Options::default();
     options.create_if_missing(true);
     options.set_manual_wal_flush(true);
     support::open_database_with(path, &options)
 }
 
-fn crash_runtime(path: &Path) -> Runtime<RocksDbBackend> {
+fn crash_runtime(path: &Path) -> (Runtime<RocksDbBackend>, ktann_rocksdb::RocksDbDatabase) {
+    let database = open_crash_database(&path.join("database"));
     let backend = RocksDbBackend::new(
-        open_crash_database(&path.join("database")),
+        database.clone(),
         BackendNamespace::new("ktann-bulk-crash").expect("namespace"),
-    )
-    .expect("backend");
-    Runtime::new(
+    );
+    let runtime = Runtime::new(
         backend,
         RuntimeConfig::default()
             .with_maintenance(0, 1)
             .expect("maintenance"),
     )
-    .expect("runtime")
+    .expect("runtime");
+    (runtime, database)
 }
 
 fn crash_records() -> Arc<Vec<Record>> {
@@ -183,7 +184,7 @@ async fn bulk_build_crash_child() {
         return;
     };
     let path = PathBuf::from(std::env::var(CRASH_PATH_ENV).expect("crash path"));
-    let runtime = crash_runtime(&path);
+    let (runtime, _database) = crash_runtime(&path);
     let config = IndexConfig::new(CRASH_DIMENSION, Metric::L2)
         .and_then(|config| config.with_leaf_partition_entries(4, 16))
         .expect("index config");
@@ -254,7 +255,15 @@ async fn bulk_build_crash_boundaries_keep_receipted_and_published_data() {
             .expect("spawn crash child");
         assert!(status.success(), "crash child failed in phase {phase}");
 
-        let runtime = crash_runtime(directory.path());
+        let (runtime, database) = crash_runtime(directory.path());
+        assert!(
+            database
+                .live_files()
+                .expect("live files after crash")
+                .iter()
+                .any(|file| file.level == 6),
+            "phase {phase}: Bulk Build should have ingested SSTs into L6 before the crash"
+        );
         let index = if phase == "units" {
             assert_eq!(
                 runtime.open_index(CRASH_INDEX).await.unwrap_err().kind(),

@@ -7,17 +7,18 @@
 //! # Ownership and lifecycle
 //!
 //! The caller configures `rocksdb::Options`, opens the database with
-//! [`open_database`], then passes it (or an `Arc<rocksdb::DB>`) to
-//! [`RocksDbBackend::new`] with a [`BackendNamespace`]. Both [`RocksDbReadTxn`]
-//! and [`RocksDbWriteTxn`] own immutable native snapshots directly without
-//! pinning a worker thread or blocking permit across `.await`. Point reads of
-//! at most 256 keys run inline while the memtable or block cache serves them,
-//! up to the first miss; each native call that
-//! may block on storage (point-read fallbacks, scans, WAL syncs, group
-//! commits) acquires one short-lived permit bounded by
-//! [`RocksDbConfig::blocking_resource_limit`]. Call `Runtime::shutdown` (or
-//! [`RocksDbBackend::shutdown`] when driving the adapter directly) to await
-//! in-flight native calls before reopening or destroying the database.
+//! [`open_database`], and passes the resulting [`RocksDbDatabase`] (which
+//! clones cheaply via `Arc`) to [`RocksDbBackend::new`] with a
+//! [`BackendNamespace`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] own
+//! immutable native snapshots directly without pinning a worker thread or
+//! blocking permit across `.await`. Point reads of at most 1,024 keys run
+//! inline while the memtable or block cache serves them, up to the first miss;
+//! each native call that may block on storage (point-read fallbacks, scans,
+//! WAL syncs, group commits, and Bulk Build SST ingestion) acquires one
+//! short-lived permit bounded by [`RocksDbConfig::blocking_resource_limit`].
+//! Call `Runtime::shutdown` (or [`RocksDbBackend::shutdown`] when driving the
+//! adapter directly) to await in-flight native calls before reopening or
+//! destroying the database.
 //!
 //! # Example
 //!
@@ -34,7 +35,7 @@
 //! let mut options = Options::default();
 //! options.create_if_missing(true);
 //! let db = ktann_rocksdb::open_database(&options, dir.path())?;
-//! let backend = RocksDbBackend::new(db, BackendNamespace::new("app")?)?;
+//! let backend = RocksDbBackend::new(db, BackendNamespace::new("app")?);
 //! let runtime = Runtime::new(backend, RuntimeConfig::default())?;
 //!
 //! let index = runtime
@@ -61,11 +62,14 @@
 
 mod backend;
 mod blocking;
+mod bulk_ingest;
 mod config;
 mod conflicts;
 mod observe;
 
 pub use backend::{
-    BackendNamespace, RocksDbBackend, RocksDbReadTxn, RocksDbWriteTxn, open_database,
+    BackendNamespace, RocksDbBackend, RocksDbDatabase, RocksDbReadTxn, RocksDbWriteTxn,
+    open_database,
 };
+pub use bulk_ingest::{RocksDbBulkRun, RocksDbBulkRunWriter};
 pub use config::RocksDbConfig;

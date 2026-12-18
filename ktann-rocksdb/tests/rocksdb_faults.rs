@@ -16,7 +16,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::Path;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::ErrorKind;
@@ -50,9 +49,9 @@ fn truncate_ssts(directory: &Path) {
 #[tokio::test(flavor = "multi_thread")]
 async fn corrupted_sstable_surfaces_corruption_on_point_read_and_scan() {
     let directory = tempfile::tempdir().expect("temporary database directory");
-    let database = Arc::new(open_database(directory.path()));
+    let database = open_database(directory.path());
     let namespace = BackendNamespace::new("ktann-issue-34-corruption").expect("namespace");
-    let backend = RocksDbBackend::new(Arc::clone(&database), namespace).expect("backend");
+    let backend = RocksDbBackend::new(database.clone(), namespace);
 
     let mut txn = backend.begin_write().await.expect("begin seed");
     txn.put(key(b"corrupt/a"), Bytes::from(vec![0x42; 4_096]))

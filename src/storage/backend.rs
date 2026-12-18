@@ -736,6 +736,81 @@ pub trait ReadOps: Send {
 /// can never receive a write transaction. It reads one consistent snapshot.
 pub trait ReadTxn: ReadOps {}
 
+/// An opaque, backend-staged sorted KV run ready for atomic, conflict-validated
+/// ingestion by [`WriteTxn::ingest_bulk_run`].
+///
+/// Dropping a staged run without committing releases any backend-local staging
+/// resources (such as temporary SST files) without modifying persistent state.
+pub trait BulkRun: Send + Sync + 'static {
+    /// Number of key-value pairs staged in this run.
+    fn len(&self) -> usize;
+
+    /// Returns `true` when no key-value pairs were staged.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Logical key plus value bytes staged in this run.
+    fn logical_bytes(&self) -> usize;
+
+    /// Covering logical `[first_key, last_key]` bounds of this run, if non-empty.
+    fn key_bounds(&self) -> Option<(&[u8], &[u8])>;
+}
+
+/// A synchronous, backend-owned builder streaming strictly ascending logical
+/// `(key, value)` pairs into one or more [`BulkRun`] batches without holding a
+/// write transaction open.
+pub trait BulkRunWriter: Send {
+    /// Finished staged run type ingested by the same backend's [`WriteTxn`].
+    type Run: BulkRun;
+
+    /// Appends one strictly ascending `(key, value)` pair to the staged run.
+    ///
+    /// Keys that are not strictly greater than the previous key fail with
+    /// [`ErrorKind::InvalidArgument`]; keys or values exceeding the backend's
+    /// [`HardLimits`] fail with [`ErrorKind::LimitExceeded`].
+    ///
+    /// Returns `Ok(Some(run))` when the writer rolled a complete batch (such as
+    /// reaching its target file size) ready for fenced ingestion while
+    /// continuing to accept subsequent keys; `Ok(None)` otherwise.
+    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<Option<Self::Run>>;
+
+    /// Finalizes any remaining staged entries into a [`BulkRun`], or `Ok(None)`
+    /// if no entries were appended since the last roll.
+    fn finish(self) -> Result<Option<Self::Run>>;
+}
+
+/// Uninhabited [`BulkRun`] and [`BulkRunWriter`] marker for backends that emit
+/// Bulk Build data solely through [`WriteTxn::put_sorted_run`].
+#[derive(Debug)]
+pub enum NoBulkRun {}
+
+impl BulkRun for NoBulkRun {
+    fn len(&self) -> usize {
+        match *self {}
+    }
+
+    fn logical_bytes(&self) -> usize {
+        match *self {}
+    }
+
+    fn key_bounds(&self) -> Option<(&[u8], &[u8])> {
+        match *self {}
+    }
+}
+
+impl BulkRunWriter for NoBulkRun {
+    type Run = Self;
+
+    fn push(&mut self, _key: &[u8], _value: &[u8]) -> Result<Option<Self::Run>> {
+        match *self {}
+    }
+
+    fn finish(self) -> Result<Option<Self::Run>> {
+        match self {}
+    }
+}
+
 /// A write transaction opened by [`Backend::begin_write`].
 ///
 /// A write transaction reads one consistent snapshot, sees its own uncommitted
@@ -743,6 +818,11 @@ pub trait ReadTxn: ReadOps {}
 /// commits or rolls back atomically. It is `Send` but not required to be
 /// `Sync`.
 pub trait WriteTxn: ReadOps {
+    /// Staged bulk-run type accepted by [`ingest_bulk_run`](Self::ingest_bulk_run).
+    ///
+    /// Backends without staged bulk-run ingestion use [`NoBulkRun`].
+    type BulkRun: BulkRun;
+
     /// Protects `keys`: this transaction's commit reports
     /// `ErrorKind::RetryableAbort` if another transaction committed a write to
     /// any of them after this transaction's snapshot.
@@ -836,6 +916,21 @@ pub trait WriteTxn: ReadOps {
         }
     }
 
+    /// Stages a finished [`BulkRun`] for atomic, conflict-validated ingestion at
+    /// commit time.
+    ///
+    /// Conflict evidence covers `[first_key, last_key]`, matching
+    /// [`put_sorted_run`](Self::put_sorted_run), and durability is guaranteed
+    /// when commit returns `Ok(())`. A transaction that stages a bulk run cannot
+    /// mix point mutations, range clears, or subsequent reads
+    /// (`InvalidArgument`). On [`ErrorKind::RetryableAbort`], `run` remains
+    /// intact so the caller may retry on a fresh snapshot without rebuilding it;
+    /// once native ingestion starts, `run` cannot be ingested again.
+    ///
+    /// This method deliberately has no default so wrapping backends forward it
+    /// explicitly.
+    fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> impl Future<Output = Result<()>> + Send;
+
     /// Clears every key in the half-open `[start, end)` range transactionally.
     ///
     /// The clear composes with the transaction's other reads and mutations,
@@ -882,7 +977,19 @@ pub trait Backend: Send + Sync + 'static {
         Self: 'backend;
 
     /// The write transaction type borrowing this backend.
-    type WriteTxn<'backend>: WriteTxn + Send + 'backend
+    type WriteTxn<'backend>: WriteTxn<BulkRun = Self::BulkRun> + Send + 'backend
+    where
+        Self: 'backend;
+
+    /// Finished staged bulk run accepted by [`WriteTxn::ingest_bulk_run`].
+    ///
+    /// Backends without out-of-band bulk ingestion use [`NoBulkRun`].
+    type BulkRun: BulkRun;
+
+    /// Synchronous builder streaming strictly ascending KVs into [`Self::BulkRun`]s.
+    ///
+    /// Backends without out-of-band bulk ingestion use [`NoBulkRun`].
+    type BulkRunWriter<'backend>: BulkRunWriter<Run = Self::BulkRun> + 'backend
     where
         Self: 'backend;
 
@@ -910,6 +1017,14 @@ pub trait Backend: Send + Sync + 'static {
     /// it to the wrapped backend, or Bulk Build receipts would outlive data a
     /// crash can still lose.
     fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_;
+
+    /// Opens a staged bulk-run writer when the backend supports out-of-band
+    /// sorted-file ingestion (for example RocksDB SST ingestion), or returns
+    /// `Ok(None)` to emit through [`WriteTxn::put_sorted_run`] chunks.
+    ///
+    /// This method deliberately has no default so wrapping backends forward it
+    /// explicitly.
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>>;
 
     /// Opens a read transaction over the current consistent snapshot.
     fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_;

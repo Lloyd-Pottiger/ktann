@@ -999,6 +999,13 @@ impl Backend for FaultingReadBackend {
     where
         Self: 'a;
 
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+
+    type BulkRunWriter<'a>
+        = <MemoryBackend as Backend>::BulkRunWriter<'a>
+    where
+        Self: 'a;
+
     fn hard_limits(&self) -> HardLimits {
         self.inner.hard_limits()
     }
@@ -1009,6 +1016,10 @@ impl Backend for FaultingReadBackend {
 
     async fn sync_commits(&self) -> ktann::api::Result<()> {
         self.inner.sync_commits().await
+    }
+
+    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+        self.inner.begin_bulk_run()
     }
 
     async fn shutdown(&self) {

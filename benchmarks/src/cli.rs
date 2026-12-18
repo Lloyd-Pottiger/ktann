@@ -590,8 +590,6 @@ async fn run_rocksdb(
     options: &WorkerOptions,
     scenario: &ScenarioSpec,
 ) -> Result<BenchmarkReport, String> {
-    use std::sync::Arc;
-
     use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
     use rocksdb::{BlockBasedOptions, Cache, Options};
 
@@ -628,10 +626,8 @@ async fn run_rocksdb(
     let mut table_options = BlockBasedOptions::default();
     table_options.set_block_cache(&cache);
     database_options.set_block_based_table_factory(&table_options);
-    let database = Arc::new(
-        ktann_rocksdb::open_database(&database_options, &database_path)
-            .map_err(|error| format!("open RocksDB: {error}"))?,
-    );
+    let database = ktann_rocksdb::open_database(&database_options, &database_path)
+        .map_err(|error| format!("open RocksDB: {error}"))?;
     let config = RocksDbConfig::default();
     let config = if let Some(limit) = scenario.blocking_resource_limit {
         config
@@ -644,12 +640,11 @@ async fn run_rocksdb(
     let mut effective_scenario = scenario.clone();
     effective_scenario.blocking_resource_limit = Some(config.blocking_resource_limit());
     let backend = RocksDbBackend::with_config(
-        Arc::clone(&database),
+        database.clone(),
         BackendNamespace::new("ktann-benchmark")
             .map_err(|error| format!("namespace: {error:?}"))?,
         config,
-    )
-    .map_err(|error| format!("RocksDB backend: {error:?}"))?;
+    );
     let report = runner::run_scenario(
         "rocksdb",
         format!("rust-rocksdb=0.24.0; rocksdb=10.4.2; block-cache-bytes={cache_bytes}"),

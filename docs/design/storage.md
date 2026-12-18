@@ -15,20 +15,29 @@ one blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect` and
 `protect_range`, the read-and-protect conveniences `get_for_update` and
 `batch_get_for_update`, `put`, `delete`, bounded `batch_mutate` (puts, deletes,
 and commutative little-endian `Add`s), `put_sorted_run` (strictly ascending
-blind puts), transactional `clear_range`, and consuming `commit`/`rollback`.
+blind puts), `ingest_bulk_run` (atomic ingestion of a pre-staged `BulkRun`),
+transactional `clear_range`, and consuming `commit`/`rollback`.
+`Backend::begin_bulk_run` optionally returns a synchronous `BulkRunWriter` for
+out-of-band staging of strictly ascending Bulk Build runs (`Ok(None)` when the
+adapter has no native bulk-load path, in which case `BulkRun` is the
+uninhabited `NoBulkRun`).
 
 Conflicts come only from protected keys and protected key ranges: a commit
 aborts with `RetryableAbort` exactly when another transaction committed a put,
-delete, add, or range clear overlapping one of its protected keys or protected
-ranges after its snapshot. Writes never
+delete, add, range clear, or bulk-run ingestion overlapping one of its
+protected keys or protected ranges after its snapshot. Writes never
 conflict with each other; concurrent puts resolve to the later commit and
 concurrent adds accumulate. An add treats its operand and the stored value as
 unsigned little-endian integers of the operand's width (an absent value reads
 as zero) and wraps on overflow; callers use one width per key. An adapter may
-record a `put_sorted_run`'s conflict evidence as its covering key range, so a
-protected key inside that range may conflict even if the run did not write it;
-only Bulk Build emission into a hidden index uses it, whose emitted families
-contain no key another transaction protects. A commit whose writes are all
+record a `put_sorted_run` or `ingest_bulk_run`'s conflict evidence as its
+covering key range, so a protected key inside that range may conflict even if
+the run did not write it; only Bulk Build emission into a hidden index uses
+them, whose emitted families contain no key another transaction protects. A
+transaction calling `ingest_bulk_run` must mix no other mutations or subsequent
+reads (protected reads prior to staging are valid), and the staged run is
+reusable after a definite `RetryableAbort` but single-use once an ingestion
+succeeds or returns `CommitOutcomeUnknown`. A commit whose writes are all
 sorted runs may also be acknowledged before it is durable;
 `Backend::sync_commits` makes every acknowledged commit durable, and each Bulk
 Build unit calls it before returning its receipt.
@@ -127,8 +136,8 @@ batch) are read from the same snapshot under a short-lived `BlockingPermit`
 Scans and the active group commit also hold a permit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
 protected keys and protected key ranges (against committed writes, cleared
-ranges, and the covering ranges of sorted put runs) in the adapter's bounded
-in-process conflict
+ranges, and the covering ranges of sorted put runs and ingested bulk runs) in
+the adapter's bounded in-process conflict
 history and publishes validated batches through an async leader-follower
 group commit where only the active leader holds a blocking permit during WAL
 sync (merging queued commits into one ordered `WriteBatch` per sync while
@@ -136,9 +145,24 @@ followers await a `oneshot`). The leader, the only writer of its Backend
 Namespace, folds each add onto the key's current value (the database value
 overlaid by the group's earlier mutations, in validation order) and writes a
 plain put, so no merge operands are stored.
-`open_database` opens the default column family handle that
-`batched_multi_get_cf_opt` and `delete_range_cf` need; construction rejects a
-database without it (`InvalidArgument`). `Runtime::shutdown` awaits
+For Bulk Build, `Backend::begin_bulk_run` streams strictly ascending KVs
+directly into external SST files via `rocksdb::SstFileWriter` (inheriting the
+database's normalized `Options`, rolling at `64 MiB` under
+`<db_path>/.ktann-sst-staging/`, and unlinking uningested files on drop).
+`WriteTxn::ingest_bulk_run` publishes each finished SST as a solo commit
+through the same `ConflictTracker` (never coalesced into a `WriteBatch` group)
+via `DB::ingest_external_file_cf_opts` (`move_files = true`,
+`snapshot_consistency = true`, `allow_global_seqno = true`,
+`allow_blocking_flush = true`), bypassing the WAL and memtable while landing
+non-overlapping runs directly in the bottommost level, shadowing retry range
+clears cleanly, and remaining crash-durable (`SstFileWriter::finish` syncs the
+SST, ingestion syncs the DB directory and `MANIFEST`).
+`open_database` returns a [`RocksDbDatabase`](../../ktann-rocksdb/src/backend.rs)
+bundling the database opened with its explicit default column family handle
+(needed by `batched_multi_get_cf_opt`, `delete_range_cf`, and
+`ingest_external_file_cf_opts`), normalized `Options` (`paranoid_checks = true`,
+`allow_mmap_writes = false`), and a startup sweep of `.ktann-sst-staging/` once
+RocksDB holds the exclusive database lock. `Runtime::shutdown` awaits
 `BlockingPool::wait_for_idle`. See the
 [RocksDB adapter guide](../../ktann-rocksdb/README.md).
 
@@ -423,11 +447,13 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and
   batched, exactly fenced stale `MaintenanceHint` cleanup;
 - applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
-  `WriteLogicalTxn::apply_sorted_blind_puts` (one `put_sorted_run`), enforcing
+  `WriteLogicalTxn::apply_sorted_blind_puts` (one `put_sorted_run`) or
+  ingesting pre-staged runs via `WriteLogicalTxn::ingest_bulk_run`, enforcing
   that every key lies in the bound index's serving-data range (the range
   evidence precondition), strict ascending key order, uniqueness, hard limits,
-  mutation/byte and affected-bytes budgets, and overlapping read-cache
-  invalidation;
+  mutation/byte and affected-bytes budgets (for inline chunks), and read-cache
+  invalidation (overlapping keys for inline chunks; full cache clear for
+  `ingest_bulk_run`);
 - bounded deletion of one partition prefix or full index range.
 
 `WriteLogicalTxn::affected_bytes` accounts for protected point reads, protected
