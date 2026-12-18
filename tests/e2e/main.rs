@@ -358,11 +358,7 @@ impl Harness {
             self.workers = 0;
         }
 
-        let job = match self
-            .runtime()
-            .start_bulk_build(&name, config, records.len() as u64, [0; 32])
-            .await
-        {
+        let job = match self.runtime().start_bulk_build(&name, config).await {
             Ok(job) => job,
             Err(error) => return format!("error: {:?}\n", error.kind()),
         };

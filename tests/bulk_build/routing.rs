@@ -51,10 +51,7 @@ async fn build(
     let runtime = runtime(backend);
     let cfg = config(metric, keyed);
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(row).collect());
-    let job = runtime
-        .start_bulk_build("routing", cfg, count, [1; 32])
-        .await
-        .unwrap();
+    let job = runtime.start_bulk_build("routing", cfg).await.unwrap();
     let index = job
         .complete(
             super::common::record_stream(records),
@@ -86,10 +83,7 @@ async fn build_wide(
         ])
         .unwrap();
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(row).collect());
-    let job = runtime
-        .start_bulk_build("routing", cfg, count, [2; 32])
-        .await
-        .unwrap();
+    let job = runtime.start_bulk_build("routing", cfg).await.unwrap();
     let index = job
         .complete(
             super::common::record_stream(records),
@@ -596,7 +590,7 @@ async fn filtered_search_finds_sparse_matches_across_tree_levels() {
             .collect(),
     );
     let index = rt
-        .start_bulk_build("filtered", cfg, COUNT, [3; 32])
+        .start_bulk_build("filtered", cfg)
         .await
         .unwrap()
         .complete(

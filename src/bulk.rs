@@ -1,21 +1,25 @@
 //! Deterministic shard planning, bounded local shuffle storage, and Bulk Build stage primitives.
 //!
-//! Bulk Build runs as deterministic, source-agnostic stage primitives that exchange opaque
-//! Stage Artifacts, partition serving emission into the Build Units of one Shard Map, and
-//! publish once the complete set of Unit Receipts verifies.
+//! Bulk Build runs as deterministic, source-agnostic stage primitives: a backend-free
+//! [`BuildSpec`] drives the four pure stages synchronously into plain concatenable row
+//! shuffles and compact barrier tokens ([`BuildPlan`], [`ScatterSummary`], [`ShardMap`]),
+//! [`BulkBuildJob`](crate::api::BulkBuildJob) executes the two waves of fenced Build Units
+//! ([`ShardUpper`] and plain location shuffles between waves), and publication verifies the
+//! complete set of [`UnitReceipt`]s.
 
 pub(crate) mod artifact;
 pub(crate) mod clustering;
 pub(crate) mod plan;
 pub(crate) mod receipt;
 pub(crate) mod sharded;
+pub(crate) mod spec;
 pub(crate) mod spill;
 pub(crate) mod stage;
 
-pub use artifact::{ArtifactKey, StageArtifact};
 pub(crate) use plan::ShardPlan;
 pub use receipt::{UnitReceipt, WriterGrant};
-pub use stage::{BuildPlan, ShardMap, UnitKind, UnitSpec};
+pub use spec::BuildSpec;
+pub use stage::{BuildPlan, ScatterSummary, ShardMap, ShardUpper, UnitKind, UnitSpec};
 
 /// Locks `m`, recovering the guard if a panicking holder poisoned it.
 ///

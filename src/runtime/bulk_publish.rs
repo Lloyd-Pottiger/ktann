@@ -18,9 +18,7 @@ use crate::bulk::receipt::{ReceiptBinding, ReceiptTotals, verify_receipts};
 use crate::observe::labels::Operation;
 use crate::storage::backend::{Backend, ReadTxn, ScanLimits};
 use crate::storage::keys::LogicalKey;
-use crate::storage::values::{
-    BuildRequest, IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue,
-};
+use crate::storage::values::{IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue};
 use crate::storage::{LogicalRange, ReadLogicalTxn};
 
 use super::bulk_worker::{
@@ -39,11 +37,10 @@ const UNIT_ATTEMPT_SCAN_LIMITS: ScanLimits = ScanLimits {
 pub(crate) async fn publish_receipts<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    request: BuildRequest,
     receipts: Vec<UnitReceipt>,
 ) -> Result<(IndexManifest, ReceiptTotals)> {
     bulk.checkpoint()?;
-    let state = match bulk_worker::read_build_view(bulk, index, request).await? {
+    let state = match bulk_worker::read_build_view(bulk, index).await? {
         BuildView::Active(m) => return Ok((m, ReceiptTotals::default())),
         BuildView::Building(state) => state,
     };
@@ -54,7 +51,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
         map_epoch: state.map_epoch,
         shard_map: state.shard_map,
         units: state.units,
-        items: request.expected_items(),
+        items: state.total_items,
         tree_key_types: index.tree_key_types(),
     };
     let (totals, expected_attempts) = bulk
@@ -91,14 +88,14 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 IndexLifecycle::Building => {}
             }
             let current = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.request == request => *s,
+                Some(PersistentValue::BuildState(s)) => *s,
                 _ => return Err(corrupt()),
             };
-            if current.map_epoch != binding.map_epoch
-                || current.shard_map != binding.shard_map
-                || current.units != binding.units
-            {
+            if current.map_epoch != binding.map_epoch || current.shard_map != binding.shard_map {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+            }
+            if current.units != binding.units || current.total_items != binding.items {
+                return Err(corrupt());
             }
             // Protect the entire `0x09` `UnitAttempt` family so any concurrent attempt
             // bump (which clears that unit's slice) aborts publication via write-skew

@@ -42,7 +42,7 @@ pub use authority::{
     TreeManifest, TreeReverse, child_entry_digest,
 };
 #[doc(inline)]
-pub use build::{BuildRequest, BuildState, UnitAttempt};
+pub use build::{BuildState, UnitAttempt};
 pub(crate) use data::TypedScalarRef;
 #[cfg(test)]
 pub(crate) use data::canonical_f64;
@@ -50,6 +50,7 @@ pub(crate) use data::canonical_f64;
 pub use entry::{ChildEntry, LeafCenterValue, LeafEntry};
 #[doc(inline)]
 pub use manifest::{IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry};
+pub(crate) use manifest::{decode_index_manifest, encode_index_manifest};
 pub(crate) use record::OPAQUE_PAYLOAD_HEADER_LEN;
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
@@ -101,7 +102,7 @@ const TAG_UNIT_ATTEMPT: u8 = 0x19;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ValueKind {
-    /// Bulk Build request identity, claimed epoch, Shard Map binding, and unit count.
+    /// Bulk Build claimed epoch, `map_epoch`, Shard Map binding, unit count, and `total_items`.
     BuildState,
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator,
@@ -169,7 +170,7 @@ impl ValueKind {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PersistentValue {
-    /// Bulk Build request identity, claimed epoch, Shard Map binding, and unit count.
+    /// Bulk Build claimed epoch, `map_epoch`, Shard Map binding, unit count, and `total_items`.
     BuildState(Box<BuildState>),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),

@@ -157,12 +157,12 @@ The process-local count of pending plus running actionable Fixups used to observ
 _Avoid_: Partition count, convergence state
 
 **Build State**:
-The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with the monotonic claimed epoch, Shard Map generation, and bound Shard Map.
+The index-scoped authoritative record for one `Building` Logical Index tracking its monotonic claimed epoch, Shard Map generation, bound Shard Map digest, unit count, and authoritative total record count.
 _Avoid_: Active manifest, durable work queue
 
-**Stage Artifact**:
-Opaque, versioned, checksummed bytes exchanged between Bulk Build stage primitives, bound to one Build Plan and addressed by a public routing key.
-_Avoid_: Shard file, persistent format
+**Build Spec**:
+The self-contained, backend-free descriptor of one `Building` Logical Index (immutable Index Manifest and backend Hard Limits) that lets stateless workers run all pure Bulk Build stages synchronously without a Runtime or storage adapter.
+_Avoid_: Active manifest, runtime handle
 
 **Shard Map**:
 The deterministic shard remapping and two-wave Build Unit schedule of one Bulk Build, fixing each Build Unit's disjoint serving key ownership; claiming an epoch binds it.
@@ -188,5 +188,5 @@ _Avoid_: Signed token, checkpoint
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Tree Keys** conservatively select trees before exact per-entry evaluation in leaves.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
-- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, exchanges **Stage Artifacts** across **Coarse Shards**, writes serving data through the **Build Units** of one claimed **Shard Map**, and atomically transitions the index to Active once one **Unit Receipt** per unit verifies exact membership and tree closure.
+- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, runs pure stages synchronously via a backend-free **Build Spec** into plain concatenable row shuffles and compact barrier tokens across **Coarse Shards**, writes serving data through the **Build Units** of one claimed **Shard Map**, and atomically transitions the index to Active once one **Unit Receipt** per unit verifies exact membership and tree closure.
 - **Index Verification** runs read-only (single-snapshot alongside live foreground work, or quiescent across renewed snapshots) and never mutates or repairs persistent state.

@@ -1,208 +1,30 @@
-//! Opaque, versioned, checksummed Stage Artifacts exchanged between Bulk Build primitives.
+//! Shared `FORMAT_VERSION`-tagged, `xxh3_64`-checksummed `KTANNBF` framing for
+//! Bulk Build descriptors, barriers, upper centroids, grants, and receipts.
 //!
-//! Every artifact, Writer Grant, and Unit Receipt shares one `FORMAT_VERSION`-tagged,
-//! `xxh3_64`-checksummed frame (see `docs/design/storage.md` §6.3 and
-//! `docs/design/bulk-build.md` §3.1). An artifact binds its payload to its Build Plan
-//! digest (zeros for the Build Plan itself) and routing key; a version mismatch is
-//! `UnsupportedFormat`, and a bad checksum, unknown kind, truncation, or trailing bytes
-//! are `Corruption`.
-
-use std::fmt;
+//! Every framed boundary token (`BuildSpec`, `BuildPlan`, `ScatterSummary`,
+//! `ShardMap`, `ShardUpper`, `WriterGrant`, and `UnitReceipt`) shares one header
+//! and trailing checksum (see `docs/design/storage.md` §6.3): a version mismatch
+//! is `UnsupportedFormat`, and a bad checksum, unknown or wrong kind, truncation,
+//! or trailing bytes are `Corruption`.
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{Error, ErrorKind, Result};
 use crate::storage::FORMAT_VERSION;
-use crate::storage::values::wire::{Decoder, Encoder};
+use crate::storage::values::wire::Encoder;
 
 const MAGIC: &[u8; 7] = b"KTANNBF";
 const PREFIX_BYTES: usize = 10;
-
 const CHECKSUM_BYTES: usize = 8;
 
-pub(crate) const KIND_RECEIPT: u8 = 16;
-pub(crate) const KIND_GRANT: u8 = 17;
-
-/// Public routing key of one Stage Artifact.
-///
-/// Engines route artifacts to the Build Units that consume them with
-/// [`ShardMap::consumers`](super::ShardMap::consumers); the content behind a key is opaque.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[non_exhaustive]
-pub enum ArtifactKey {
-    /// The Build Plan.
-    BuildPlan,
-    /// Rows one scatter unit routed to one Coarse Shard.
-    ScatterRows {
-        /// Producing scatter unit.
-        scatter: u32,
-        /// Coarse Shard the rows were routed to before remapping.
-        shard: u32,
-    },
-    /// Mergeable per-shard row and per-bucket ID counts of a set of scatter units.
-    ScatterSummary,
-    /// The Shard Map (also the Build Unit schedule).
-    ShardMap,
-    /// Upper-level child `(PartitionKey, TrainedCentroid)` pairs emitted by one heavy shard
-    /// (leaves for a 2-level heavy tree, local level-2 nodes for a 3+-level heavy tree).
-    ShardUpper {
-        /// Heavy tree index in the Shard Map.
-        tree: u32,
-        /// Destination Coarse Shard.
-        shard: u32,
-    },
-    /// Final `(Record ID, Tree Key, Leaf Partition Key)` locations emitted by one shard for
-    /// one Record-ID bucket.
-    ShardLocations {
-        /// Destination Coarse Shard.
-        shard: u32,
-        /// Record-ID bucket.
-        bucket: u32,
-    },
-}
-
-impl ArtifactKey {
-    const fn kind(self) -> u8 {
-        match self {
-            Self::BuildPlan => 1,
-            Self::ScatterRows { .. } => 2,
-            Self::ScatterSummary => 3,
-            Self::ShardMap => 4,
-            Self::ShardUpper { .. } => 5,
-            Self::ShardLocations { .. } => 6,
-        }
-    }
-
-    const fn fields(self) -> [Option<u32>; 2] {
-        match self {
-            Self::BuildPlan | Self::ScatterSummary | Self::ShardMap => [None, None],
-            Self::ScatterRows {
-                scatter: a,
-                shard: b,
-            }
-            | Self::ShardUpper { tree: a, shard: b }
-            | Self::ShardLocations {
-                shard: a,
-                bucket: b,
-            } => [Some(a), Some(b)],
-        }
-    }
-
-    fn decode(kind: u8, r: &mut Decoder<&[u8]>) -> Result<Self> {
-        let key = match kind {
-            1 => Self::BuildPlan,
-            2 => Self::ScatterRows {
-                scatter: r.u32()?,
-                shard: r.u32()?,
-            },
-            3 => Self::ScatterSummary,
-            4 => Self::ShardMap,
-            5 => Self::ShardUpper {
-                tree: r.u32()?,
-                shard: r.u32()?,
-            },
-            6 => Self::ShardLocations {
-                shard: r.u32()?,
-                bucket: r.u32()?,
-            },
-            _ => return Err(corrupt()),
-        };
-        Ok(key)
-    }
-}
-
-/// Opaque, versioned, checksummed bytes plus their public routing key.
-///
-/// Artifacts are byte-deterministic: every producer attempt of one key under one Build Plan
-/// yields identical bytes, so consumers keep one copy of exact duplicates and reject two
-/// different artifacts with one key as `Corruption`.
-#[derive(Clone, Eq, PartialEq)]
-pub struct StageArtifact {
-    key: ArtifactKey,
-    plan: [u8; 32],
-    bytes: Bytes,
-    payload_start: usize,
-}
-
-impl StageArtifact {
-    /// Encodes the payload `encode` writes under `plan` and `key`, directly into the frame.
-    pub(crate) fn build(
-        plan: [u8; 32],
-        key: ArtifactKey,
-        encode: impl FnOnce(&mut Encoder) -> Result<()>,
-    ) -> Result<Self> {
-        let mut w = frame_writer(key.kind());
-        w.bytes(&plan);
-        for field in key.fields().into_iter().flatten() {
-            w.u32(field);
-        }
-        let payload_start = w.len();
-        encode(&mut w)?;
-        Ok(Self {
-            key,
-            plan,
-            bytes: finish_frame(w),
-            payload_start,
-        })
-    }
-
-    /// Validates the frame header, checksum, and routing key without decoding the payload.
-    ///
-    /// # Errors
-    /// `UnsupportedFormat` for another format version; `Corruption` for a bad checksum,
-    /// unknown kind, or truncation.
-    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
-        let (kind, body) = decode_frame(&bytes)?;
-        let mut r = Decoder::unbounded(body);
-        let plan = r.array::<32>()?;
-        let key = ArtifactKey::decode(kind, &mut r)?;
-        let payload_start = bytes.len() - CHECKSUM_BYTES - r.remaining();
-        Ok(Self {
-            key,
-            plan,
-            bytes,
-            payload_start,
-        })
-    }
-
-    /// The routing key.
-    #[must_use]
-    pub const fn key(&self) -> ArtifactKey {
-        self.key
-    }
-
-    /// The complete encoded artifact.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &Bytes {
-        &self.bytes
-    }
-
-    /// Digest of the Build Plan that produced this artifact (zeros for the plan itself).
-    pub(crate) const fn plan(&self) -> [u8; 32] {
-        self.plan
-    }
-
-    /// The internal payload after the routing key.
-    pub(crate) fn payload(&self) -> &[u8] {
-        &self.bytes[self.payload_start..self.bytes.len() - CHECKSUM_BYTES]
-    }
-
-    /// The internal payload after the routing key as a zero-copy [`Bytes`] slice.
-    pub(crate) fn payload_bytes(&self) -> Bytes {
-        self.bytes
-            .slice(self.payload_start..self.bytes.len() - CHECKSUM_BYTES)
-    }
-}
-
-impl fmt::Debug for StageArtifact {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StageArtifact")
-            .field("key", &self.key)
-            .field("bytes", &self.bytes.len())
-            .finish_non_exhaustive()
-    }
-}
+pub(crate) const KIND_BUILD_SPEC: u8 = 1;
+pub(crate) const KIND_BUILD_PLAN: u8 = 2;
+pub(crate) const KIND_SCATTER_SUMMARY: u8 = 3;
+pub(crate) const KIND_SHARD_MAP: u8 = 4;
+pub(crate) const KIND_SHARD_UPPER: u8 = 5;
+pub(crate) const KIND_GRANT: u8 = 6;
+pub(crate) const KIND_RECEIPT: u8 = 7;
 
 /// Starts a checksummed frame of `kind`; the writer already holds the frame prefix.
 pub(crate) fn frame_writer(kind: u8) -> Encoder {
@@ -211,6 +33,16 @@ pub(crate) fn frame_writer(kind: u8) -> Encoder {
     w.u16(FORMAT_VERSION);
     w.u8(kind);
     w
+}
+
+/// Encodes one framed value of `kind`, appending the trailing `xxh3_64` checksum.
+pub(crate) fn build_frame(
+    kind: u8,
+    encode: impl FnOnce(&mut Encoder) -> Result<()>,
+) -> Result<Bytes> {
+    let mut w = frame_writer(kind);
+    encode(&mut w)?;
+    Ok(finish_frame(w))
 }
 
 /// Appends the frame checksum.
@@ -237,6 +69,29 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Result<(u8, &[u8])> {
     Ok((bytes[9], &framed[PREFIX_BYTES..]))
 }
 
+/// Checks magic, version, checksum, and exact `expected_kind`, returning the body slice.
+pub(crate) fn decode_frame_kind(bytes: &[u8], expected_kind: u8) -> Result<&[u8]> {
+    let (kind, body) = decode_frame(bytes)?;
+    if kind != expected_kind {
+        return Err(corrupt());
+    }
+    Ok(body)
+}
+
+/// Checks magic, version, checksum, and exact `expected_kind`, returning a zero-copy
+/// [`Bytes`] body slice.
+pub(crate) fn decode_frame_bytes(bytes: &Bytes, expected_kind: u8) -> Result<Bytes> {
+    decode_frame_kind(bytes, expected_kind)?;
+    Ok(validated_frame_body(bytes))
+}
+
+/// Returns the zero-copy body slice of a `KTANNBF` frame already validated by
+/// [`decode_frame_bytes`] or [`build_frame`], without recomputing `xxh3_64`.
+pub(crate) fn validated_frame_body(bytes: &Bytes) -> Bytes {
+    debug_assert!(bytes.len() >= PREFIX_BYTES + CHECKSUM_BYTES);
+    bytes.slice(PREFIX_BYTES..bytes.len() - CHECKSUM_BYTES)
+}
+
 fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
 }
@@ -246,38 +101,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn artifact_round_trips_and_rejects_tampering() {
-        let key = ArtifactKey::ShardLocations {
-            shard: 7,
-            bucket: 9,
-        };
-        let art = StageArtifact::build([3; 32], key, |w| {
+    fn frame_round_trips_and_rejects_tampering_version_and_wrong_kind() {
+        let encoded = build_frame(KIND_SHARD_UPPER, |w| {
             w.bytes(b"payload");
             Ok(())
         })
         .unwrap();
-        let back = StageArtifact::from_bytes(art.as_bytes().clone()).unwrap();
-        assert_eq!(back, art);
-        assert_eq!(back.key(), key);
-        assert_eq!(back.plan(), [3; 32]);
-        assert_eq!(back.payload(), b"payload");
-
-        let mut raw = art.as_bytes().to_vec();
-        let mid = raw.len() / 2;
-        raw[mid] ^= 1;
+        let body = decode_frame_bytes(&encoded, KIND_SHARD_UPPER).unwrap();
+        assert_eq!(body.as_ref(), b"payload");
         assert_eq!(
-            StageArtifact::from_bytes(raw.into()).unwrap_err().kind(),
+            decode_frame_bytes(&encoded, KIND_SHARD_MAP)
+                .unwrap_err()
+                .kind(),
             ErrorKind::Corruption
         );
-        let mut raw = art.as_bytes().to_vec();
-        raw[8] ^= 0x7f;
+
+        let mut tampered = encoded.to_vec();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 1;
         assert_eq!(
-            StageArtifact::from_bytes(raw.into()).unwrap_err().kind(),
+            decode_frame(&tampered).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        let mut version = encoded.to_vec();
+        version[8] ^= 0x7f;
+        assert_eq!(
+            decode_frame(&version).unwrap_err().kind(),
             ErrorKind::UnsupportedFormat
         );
-        let raw = art.as_bytes().slice(..art.as_bytes().len() - 1);
+
+        let truncated = encoded.slice(..encoded.len() - 1);
         assert_eq!(
-            StageArtifact::from_bytes(raw).unwrap_err().kind(),
+            decode_frame(&truncated).unwrap_err().kind(),
             ErrorKind::Corruption
         );
     }

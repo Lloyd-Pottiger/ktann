@@ -9,7 +9,7 @@ use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, GetOptions,
     LogicalIndexId, Metric, PartitionKey, PayloadProjection, Record, RuntimeConfig, TreeId,
 };
-use ktann::bulk::{ArtifactKey, StageArtifact, UnitKind, UnitReceipt};
+use ktann::bulk::{BuildPlan, BuildSpec, ShardMap, UnitKind, UnitReceipt};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
@@ -38,7 +38,7 @@ impl Cluster {
         let records: Arc<Vec<Record>> = Arc::new((0..count).rev().map(record).collect());
         let first = runtime(memory.clone());
         let job = first
-            .start_bulk_build("bulk", config(Metric::L2, keyed), count, [1; 32])
+            .start_bulk_build("bulk", config(Metric::L2, keyed))
             .await
             .unwrap();
         let mut runtimes = vec![first];
@@ -262,7 +262,11 @@ async fn adversarial_receipts_fail_before_activation() {
             &grant,
             map,
             records_unit,
-            Engine::<MemoryBackend>::inputs(&prepared, records_unit),
+            prepared
+                .store
+                .locations_for(map, records_unit)
+                .into_iter()
+                .map(Ok),
             drifted.into_iter().map(Ok),
             &cluster.engine.options[0],
         )
@@ -323,11 +327,8 @@ async fn adversarial_receipts_fail_before_activation() {
             .run_unit(&other_prepared, &new_grant, spec.id, spec.id as usize)
             .await
             .unwrap();
-        for artifact in out.artifacts {
-            other_prepared
-                .store
-                .artifacts
-                .insert(artifact.key(), artifact.as_bytes().clone());
+        if let UnitKind::EmitShard { shard } = spec.kind {
+            other_prepared.store.put_shard_output(shard, &out);
         }
         fresh.push(out.receipt);
     }
@@ -382,7 +383,7 @@ async fn payload_drift_fails_and_leaves_no_stale_payload() {
                 &grant,
                 map,
                 unit,
-                Engine::<MemoryBackend>::inputs(&prepared, unit),
+                prepared.store.locations_for(map, unit).into_iter().map(Ok),
                 drifted.into_iter().map(Ok),
                 &cluster.engine.options[0],
             )
@@ -490,12 +491,7 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
     // Neither job accepts the other's Shard Map.
     let rt = &cluster.runtimes[0];
     let twin = rt
-        .start_bulk_build(
-            "twin",
-            config(Metric::L2, true),
-            cluster.engine.records.len() as u64,
-            [2; 32],
-        )
+        .start_bulk_build("twin", config(Metric::L2, true))
         .await
         .unwrap();
     let twin_map = Engine {
@@ -561,6 +557,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     let cluster = Cluster::new(false, 1_500).await;
     let mut prepared = cluster.engine.prepare().await.unwrap();
     let job = cluster.job();
+    let spec = &prepared.spec;
     let options = &cluster.engine.options[0];
     let (plan, map) = (&prepared.plan, &prepared.map);
     let shard_unit = map
@@ -569,33 +566,27 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .find(|u| matches!(u.kind, UnitKind::EmitShard { .. }))
         .unwrap()
         .id;
-    let rows = Engine::<MemoryBackend>::inputs(&prepared, shard_unit);
-    let misrouted = prepared
+    let rows = prepared.store.shard_rows_for(map, shard_unit);
+    let other_shard_rows = prepared
         .store
-        .artifacts
+        .scatter_rows
         .iter()
-        .find(|(k, _)| {
-            matches!(k, ArtifactKey::ScatterRows { .. }) && !map.consumers(k).contains(&shard_unit)
-        })
-        .map(|(_, b)| StageArtifact::from_bytes(b.clone()).unwrap())
+        .find(|&(&s, _)| map.shard_unit(s) != Some(shard_unit))
+        .map(|(_, b)| b.clone())
         .unwrap();
 
-    // Tampered bytes and a foreign format version are rejected at decode.
-    let mut tampered = rows[0].as_bytes().to_vec();
+    // Tampered bytes and a foreign format version are rejected at token decode.
+    let mut tampered = map.to_bytes().to_vec();
     let mid = tampered.len() / 2;
     tampered[mid] ^= 1;
     assert_eq!(
-        StageArtifact::from_bytes(tampered.into())
-            .unwrap_err()
-            .kind(),
+        ShardMap::from_bytes(tampered.into()).unwrap_err().kind(),
         ErrorKind::Corruption
     );
-    let mut version = rows[0].as_bytes().to_vec();
+    let mut version = plan.to_bytes().to_vec();
     version[8] ^= 0x40;
     assert_eq!(
-        StageArtifact::from_bytes(version.into())
-            .unwrap_err()
-            .kind(),
+        BuildPlan::from_bytes(version.into()).unwrap_err().kind(),
         ErrorKind::UnsupportedFormat
     );
 
@@ -605,84 +596,82 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .cloned()
         .map(Ok)
         .collect();
-    let summary = job.scatter_records(plan, 0, split0).await.unwrap();
-    let summary = summary
-        .into_iter()
-        .find(|a| a.key() == ArtifactKey::ScatterSummary)
+    let summary = spec
+        .scatter_records(plan, 0, split0, |_, _| Ok(()))
         .unwrap();
-    let merged = job
-        .merge_summaries(plan, vec![summary.clone(), summary.clone()])
-        .await
+    let merged = spec
+        .merge_summaries(plan, &[summary.clone(), summary.clone()])
         .unwrap();
     assert_eq!(merged, summary);
     assert_eq!(
-        job.shard_map(plan, Vec::new()).await.unwrap_err().kind(),
+        spec.shard_map(plan, &[]).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
-
-    // Complete summaries whose totals miss `expected_items` (one split yielded one
-    // record fewer) fail shard_map, as the local driver's scatter count check does.
-    let chunk = cluster
-        .engine
-        .records
-        .len()
-        .div_ceil(plan.scatter_units() as usize);
-    let mut short = Vec::new();
-    for (unit, split) in cluster.engine.records.chunks(chunk).enumerate() {
-        let kept = if unit == 0 { &split[1..] } else { split };
-        let batch: Vec<_> = kept.iter().cloned().map(Ok).collect();
-        let artifacts = job.scatter_records(plan, unit as u32, batch).await.unwrap();
-        short.extend(
-            artifacts
-                .into_iter()
-                .filter(|a| a.key() == ArtifactKey::ScatterSummary),
-        );
-    }
-    assert_eq!(short.len(), plan.scatter_units() as usize);
+    // Missing scatter split fails shard_map before any unit runs.
+    assert!(plan.scatter_units() > 1);
     assert_eq!(
-        job.shard_map(plan, short).await.unwrap_err().kind(),
+        spec.shard_map(plan, &[summary]).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
 
-    // Misrouted or missing inputs fail `run_unit` before writing and do not fail the build.
+    // Extra, missing, or truncated plain rows fail `emit_shard` before writing and do not fail the build.
     let grant = job.claim(map).await.unwrap();
-    let mut with_misrouted = rows.clone();
-    with_misrouted.push(misrouted);
-    for bad in [with_misrouted, Vec::new()] {
+    let mut with_extra = rows.clone();
+    with_extra.push(other_shard_rows);
+    for bad in [with_extra, Vec::new()] {
         assert_eq!(
-            job.run_unit(&grant, map, shard_unit, bad, options)
+            job.emit_shard(&grant, map, shard_unit, bad.into_iter().map(Ok), options)
                 .await
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidArgument
         );
     }
+    let truncated_row = rows[0].slice(..rows[0].len() - 1);
+    assert_eq!(
+        job.emit_shard(
+            &grant,
+            map,
+            shard_unit,
+            std::iter::once(Ok(truncated_row)),
+            options,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corruption
+    );
     assert!(cluster.serving().await.is_empty());
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
-    // Exact duplicate inputs are accepted cleanly.
-    let mut doubled = rows.clone();
-    doubled.extend(rows.iter().cloned());
-    job.run_unit(&grant, map, shard_unit, doubled, options)
+    // Arbitrary concatenation + empty chunks decode identically in `emit_shard`.
+    let mut single_concat = Vec::new();
+    for chunk in &rows {
+        single_concat.extend_from_slice(chunk);
+    }
+    let out = job
+        .emit_shard(
+            &grant,
+            map,
+            shard_unit,
+            vec![
+                Ok(Bytes::new()),
+                Ok(Bytes::from(single_concat)),
+                Ok(Bytes::new()),
+            ],
+            options,
+        )
         .await
         .unwrap();
+    assert!(out.upper.is_some());
 
-    // Passing an EmitRecords unit to `run_unit` fails with InvalidArgument.
+    // Wrong unit kind fails with InvalidArgument on each emit primitive.
     let rec_unit = map
         .units()
         .iter()
         .find(|u| matches!(u.kind, UnitKind::EmitRecords { .. }))
         .unwrap()
         .id;
-    assert_eq!(
-        job.run_unit(&grant, map, rec_unit, Vec::new(), options)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-
-    // A Wave 1 unit missing an input fails before writing.
     let top_unit = map
         .units()
         .iter()
@@ -690,7 +679,37 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .unwrap()
         .id;
     assert_eq!(
-        job.run_unit(&grant, map, top_unit, Vec::new(), options)
+        job.emit_shard(&grant, map, rec_unit, std::iter::empty(), options)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        job.emit_tree_top(&grant, map, shard_unit, Vec::new(), options)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        job.emit_records(
+            &grant,
+            map,
+            shard_unit,
+            std::iter::empty(),
+            std::iter::empty(),
+            options,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Missing `ShardUpper` fails `emit_tree_top` before writing.
+    assert_eq!(
+        job.emit_tree_top(&grant, map, top_unit, Vec::new(), options)
             .await
             .unwrap_err()
             .kind(),
@@ -703,15 +722,69 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .await
         .unwrap();
 
-    // Mutating only a record's Tree Key field between Wave 0 and Wave 1 must fail
-    // fast in `emit_records` with `InvalidArgument` via the per-location record
-    // fingerprint, which covers the Tree Key.
+    // Exact duplicate `ShardUpper` collapses cleanly in `emit_tree_top`.
+    let mut doubled_uppers = prepared.store.uppers_for(&prepared.map, top_unit);
+    doubled_uppers.push(doubled_uppers[0].clone());
+    let dedup_top_receipt = job
+        .emit_tree_top(&grant, &prepared.map, top_unit, doubled_uppers, options)
+        .await
+        .unwrap();
+
+    // Truncated plain location bytes fail `emit_records` with `Corruption` before writing.
     let UnitKind::EmitRecords { bucket: rec_bucket } = prepared.map.units()[rec_unit as usize].kind
     else {
         panic!("expected EmitRecords unit");
     };
-    let mut bad_bucket_recs =
+    let loc_chunks = prepared.store.locations_for(&prepared.map, rec_unit);
+    let truncated_loc = loc_chunks[0].slice(..loc_chunks[0].len() - 1);
+    let good_bucket_recs =
         Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, &prepared.map, rec_bucket);
+    assert_eq!(
+        job.emit_records(
+            &grant,
+            &prepared.map,
+            rec_unit,
+            std::iter::once(Ok(truncated_loc)),
+            good_bucket_recs.clone().into_iter().map(Ok),
+            options,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corruption
+    );
+
+    // Misrouted location bytes from another bucket fail `emit_records` before writing.
+    if let Some(other_rec_unit) = prepared
+        .map
+        .units()
+        .iter()
+        .find(|u| matches!(u.kind, UnitKind::EmitRecords { .. }) && u.id != rec_unit)
+        .map(|u| u.id)
+    {
+        let other_locs = prepared.store.locations_for(&prepared.map, other_rec_unit);
+        let err = job
+            .emit_records(
+                &grant,
+                &prepared.map,
+                rec_unit,
+                other_locs.into_iter().map(Ok),
+                good_bucket_recs.clone().into_iter().map(Ok),
+                options,
+            )
+            .await
+            .unwrap_err()
+            .kind();
+        assert!(matches!(
+            err,
+            ErrorKind::InvalidArgument | ErrorKind::Corruption
+        ));
+    }
+
+    // Mutating only a record's Tree Key field between Wave 0 and Wave 1 must fail
+    // fast in `emit_records` with `InvalidArgument` via the per-location record
+    // fingerprint, which covers the Tree Key.
+    let mut bad_bucket_recs = good_bucket_recs;
     let orig = bad_bucket_recs[0].clone();
     let mut mutated_fields = orig.fields().to_vec();
     mutated_fields[0] = ktann::api::Value::String("mutated-tree-key".to_owned());
@@ -722,7 +795,11 @@ async fn primitives_reject_bad_artifacts_before_writing() {
             &grant,
             &prepared.map,
             rec_unit,
-            Engine::<MemoryBackend>::inputs(&prepared, rec_unit),
+            prepared
+                .store
+                .locations_for(&prepared.map, rec_unit)
+                .into_iter()
+                .map(Ok),
             bad_bucket_recs.into_iter().map(Ok),
             options,
         )
@@ -742,6 +819,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .await
         .unwrap();
     let mut receipts = receipts;
+    receipts.push(dedup_top_receipt);
     receipts.push(refreshed.receipt);
     assert_verified(&job.publish(receipts).await.unwrap(), Some(1_500)).await;
     cluster.shutdown().await;
@@ -873,10 +951,7 @@ async fn mixed_heavy_and_many_light_tenants_emit_constant_size_receipts_and_veri
 
     let (cfg, worker_opts) = multi_tenant_test_setup();
     let rt = runtime(MemoryBackend::new());
-    let job = rt
-        .start_bulk_build("many-tenants", cfg, total, [9; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("many-tenants", cfg).await.unwrap();
     let engine = Engine {
         workers: vec![job.clone()],
         records: Arc::new(records),
@@ -898,9 +973,9 @@ async fn mixed_heavy_and_many_light_tenants_emit_constant_size_receipts_and_veri
         .filter(|&&s| {
             prepared
                 .store
-                .artifacts
+                .shard_uppers
                 .keys()
-                .any(|k| matches!(k, ArtifactKey::ShardUpper { shard, .. } if *shard == s))
+                .any(|&(_, shard)| shard == s)
         })
         .count();
     let light_emit_shards = emit_shards.len() - heavy_emit_shards;
@@ -948,7 +1023,7 @@ async fn remap_collapsed_heavy_single_shard_publishes_alongside_light_shards() {
     let (cfg, worker_opts) = multi_tenant_test_setup();
     let rt = runtime(MemoryBackend::new());
     let job = rt
-        .start_bulk_build("heavy-single-collapse", cfg, total, [11; 32])
+        .start_bulk_build("heavy-single-collapse", cfg)
         .await
         .unwrap();
     let engine = Engine {
@@ -962,15 +1037,7 @@ async fn remap_collapsed_heavy_single_shard_publishes_alongside_light_shards() {
         .await
         .unwrap();
 
-    let scattered_shards: BTreeSet<u32> = prepared
-        .store
-        .artifacts
-        .keys()
-        .filter_map(|k| match k {
-            ArtifactKey::ScatterRows { shard, .. } => Some(*shard),
-            _ => None,
-        })
-        .collect();
+    let scattered_shards: BTreeSet<u32> = prepared.store.scatter_rows.keys().copied().collect();
     let emit_shards = prepared
         .map
         .units()
@@ -1011,77 +1078,138 @@ async fn remap_collapsed_heavy_single_shard_publishes_alongside_light_shards() {
     rt.shutdown().await.unwrap();
 }
 
-/// `claim()` rejects a `ShardMap` whose planned row count disagrees with the job's
-/// `expected_items` (`InvalidArgument`) without mutating `BuildState`.
+/// `claim()` locks `ShardMap::total_rows()` into `BuildState.total_items`, updates it
+/// atomically when switching to a different-size `ShardMap` (including a filtered empty
+/// build whose splits yield zero rows after a non-empty sample), and rejects foreign-index
+/// maps (`InvalidArgument`) without mutating `BuildState`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claim_rejects_shard_map_with_mismatched_expected_items() {
+async fn claim_locks_and_switches_total_items_and_supports_filtered_empty_build() {
     let cfg = config(Metric::L2, false);
-    let rt_a = runtime(MemoryBackend::new());
-    let rt_b = runtime(MemoryBackend::new());
+    let rt = runtime(MemoryBackend::new());
     let opts = BulkWorkerOptions::new();
 
-    // Job A is empty (`expected_items = 0`, index ID 1); Job B is non-empty (`expected_items = 4`,
-    // index ID 1 on a separate backend so `index_id` matches and only `total_rows` differs).
-    let empty_job = rt_a
-        .start_bulk_build("idx", cfg.clone(), 0, [1; 32])
-        .await
-        .unwrap();
-    let nonempty_job = rt_b.start_bulk_build("idx", cfg, 4, [2; 32]).await.unwrap();
+    let job_a = rt.start_bulk_build("idx-a", cfg.clone()).await.unwrap();
+    let job_b = rt.start_bulk_build("idx-b", cfg).await.unwrap();
+    let spec_a = BuildSpec::from_bytes(&job_a.build_spec().to_bytes().unwrap()).unwrap();
+    let spec_b = BuildSpec::from_bytes(&job_b.build_spec().to_bytes().unwrap()).unwrap();
 
-    let empty_plan = empty_job
-        .plan_from_sample(std::iter::empty(), 0, construction_options(), &opts)
-        .await
-        .unwrap();
-    let empty_map = empty_job.shard_map(&empty_plan, Vec::new()).await.unwrap();
-
-    let recs: Vec<Record> = (0..4).map(record).collect();
-    let nonempty_plan = nonempty_job
+    // Job A's foreign map is rejected by Job B without mutating BuildState.
+    let recs4: Vec<Record> = (0..4).map(record).collect();
+    let plan_a = spec_a
         .plan_from_sample(
-            recs.clone().into_iter().map(Ok),
+            recs4.clone().into_iter().map(Ok),
+            Some(4),
             1,
             construction_options(),
             &opts,
         )
-        .await
         .unwrap();
-    let scattered = nonempty_job
-        .scatter_records(&nonempty_plan, 0, recs.into_iter().map(Ok))
-        .await
+    let sum_a = spec_a
+        .scatter_records(&plan_a, 0, recs4.into_iter().map(Ok), |_, _| Ok(()))
         .unwrap();
-    let summaries: Vec<StageArtifact> = scattered
-        .into_iter()
-        .filter(|a| a.key() == ArtifactKey::ScatterSummary)
-        .collect();
-    let nonempty_map = nonempty_job
-        .shard_map(&nonempty_plan, summaries)
-        .await
-        .unwrap();
-
-    // Round-trip both Shard Maps through `from_artifact` so they are unbound (`index_id == 1`,
-    // identical schema) and only `total_rows != expected_items` distinguishes the cross-claims.
-    let empty_map = ktann::bulk::ShardMap::from_artifact(empty_map.to_artifact()).unwrap();
-    let nonempty_map = ktann::bulk::ShardMap::from_artifact(nonempty_map.to_artifact()).unwrap();
-
+    let map_a =
+        ShardMap::from_bytes(spec_a.shard_map(&plan_a, &[sum_a]).unwrap().to_bytes()).unwrap();
+    assert_eq!(map_a.total_rows(), 4);
     assert_eq!(
-        nonempty_job.claim(&empty_map).await.unwrap_err().kind(),
+        job_b.claim(&map_a).await.unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
     assert_eq!(
-        empty_job.claim(&nonempty_map).await.unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
-    // Neither failed claim mutated `BuildState`: both jobs remain unclaimed (`BulkBuildBusy`).
-    assert_eq!(
-        nonempty_job.publish(Vec::new()).await.unwrap_err().kind(),
-        ErrorKind::BulkBuildBusy
-    );
-    assert_eq!(
-        empty_job.publish(Vec::new()).await.unwrap_err().kind(),
+        job_b.publish(Vec::new()).await.unwrap_err().kind(),
         ErrorKind::BulkBuildBusy
     );
 
-    rt_a.shutdown().await.unwrap();
-    rt_b.shutdown().await.unwrap();
+    // Filtered empty build on Job B: non-empty sample, scatter yields 0 rows -> canonical
+    // empty `ShardMap` -> claim locks `total_items = 0, units = 0` -> publishes empty index.
+    let sample_b: Vec<Record> = (0..4).map(record).collect();
+    let plan_b = spec_b
+        .plan_from_sample(
+            sample_b.into_iter().map(Ok),
+            Some(100),
+            2,
+            construction_options(),
+            &opts,
+        )
+        .unwrap();
+    let e0 = spec_b
+        .scatter_records(&plan_b, 0, std::iter::empty(), |_, _| Ok(()))
+        .unwrap();
+    let e1 = spec_b
+        .scatter_records(&plan_b, 1, std::iter::empty(), |_, _| Ok(()))
+        .unwrap();
+    let filtered_empty_map = spec_b.shard_map(&plan_b, &[e0, e1]).unwrap();
+    assert_eq!(filtered_empty_map.total_rows(), 0);
+    assert!(filtered_empty_map.units().is_empty());
+    let empty_grant = job_b.claim(&filtered_empty_map).await.unwrap();
+    assert_eq!((empty_grant.epoch(), empty_grant.map_epoch()), (1, 1));
+    let empty_index = job_b.publish(Vec::new()).await.unwrap();
+    assert_verified(&empty_index, Some(0)).await;
+
+    // On Job A, first claim & load 4 records, then switch to a 6-record ShardMap without
+    // aborting/re-reserving: `claim()` atomically updates `total_items` from 4 -> 6, wipes
+    // prior serving data, rejects the 4-record receipts, and publishes the 6-record index.
+    let engine4 = Engine {
+        workers: vec![job_a.clone()],
+        records: Arc::new((0..4).map(record).collect()),
+        build_options: construction_options(),
+        options: vec![opts.clone()],
+    };
+    let (_, g4, receipts4) = engine4.load(Faults::default()).await.unwrap();
+    assert_eq!((g4.epoch(), g4.map_epoch()), (1, 1));
+
+    let engine6 = Engine {
+        workers: vec![job_a.clone()],
+        records: Arc::new((0..6).map(record).collect()),
+        build_options: construction_options(),
+        options: vec![opts],
+    };
+    let (prep6, g6, mut receipts6) = engine6.load(Faults::default()).await.unwrap();
+    assert_eq!(prep6.map.total_rows(), 6);
+    assert_eq!((g6.epoch(), g6.map_epoch()), (2, 2));
+    assert_eq!(
+        job_a.publish(receipts4).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    // Re-run `EmitRecords` with empty + individual per-shard plain location chunks to verify
+    // arbitrary multi-chunk streaming produces an equally publishable receipt.
+    let rec_spec = prep6
+        .map
+        .units()
+        .iter()
+        .find(|u| matches!(u.kind, UnitKind::EmitRecords { .. }))
+        .copied()
+        .unwrap();
+    let UnitKind::EmitRecords { bucket } = rec_spec.kind else {
+        unreachable!()
+    };
+    let mut loc_chunks: Vec<ktann::api::Result<Bytes>> = vec![Ok(Bytes::new())];
+    for (&(_, b), bytes) in &prep6.store.shard_locations {
+        if b == bucket {
+            loc_chunks.push(Ok(bytes.clone()));
+            loc_chunks.push(Ok(Bytes::new()));
+        }
+    }
+    let recs_for_bucket: Vec<_> =
+        Engine::<MemoryBackend>::bucket_records(&engine6.records, &prep6.map, bucket)
+            .into_iter()
+            .map(Ok)
+            .collect();
+    let retry_rec = job_a
+        .emit_records(
+            &g6,
+            &prep6.map,
+            rec_spec.id,
+            loc_chunks,
+            recs_for_bucket,
+            &engine6.options[0],
+        )
+        .await
+        .unwrap();
+    receipts6.push(retry_rec);
+    let index6 = job_a.publish(receipts6).await.unwrap();
+    assert_verified(&index6, Some(6)).await;
+
+    rt.shutdown().await.unwrap();
 }
 
 async fn raw_put(backend: &MemoryBackend, key: Vec<u8>, value: Bytes) {
@@ -1118,10 +1246,7 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
         let (cfg, worker_opts) = multi_tenant_test_setup();
         let memory = MemoryBackend::new();
         let rt = runtime(memory.clone());
-        let job = rt
-            .start_bulk_build("all-roles-mixed", cfg, total, [21; 32])
-            .await
-            .unwrap();
+        let job = rt.start_bulk_build("all-roles-mixed", cfg).await.unwrap();
         let idx = job.logical_index_id();
         let manifest = job.index_manifest().clone();
         let codec = ValueCodec::for_index(&manifest);
@@ -1142,10 +1267,7 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
             .iter()
             .filter_map(|u| match u.kind {
                 UnitKind::EmitShard { shard }
-                    if prepared
-                        .store
-                        .artifacts
-                        .contains_key(&ArtifactKey::ShardUpper { tree: 0, shard }) =>
+                    if prepared.store.shard_uppers.contains_key(&(0, shard)) =>
                 {
                     Some((u.id, shard))
                 }
@@ -1393,7 +1515,7 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
         let memory = MemoryBackend::new();
         let rt = runtime(memory.clone());
         let job = rt
-            .start_bulk_build("retry-heavy-single", cfg, total, [22; 32])
+            .start_bulk_build("retry-heavy-single", cfg)
             .await
             .unwrap();
         let idx = job.logical_index_id();
@@ -1452,12 +1574,7 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
         let memory = MemoryBackend::new();
         let rt = runtime(memory.clone());
         let job = rt
-            .start_bulk_build(
-                "retry-zero-tk-light",
-                config(Metric::L2, false),
-                total,
-                [23; 32],
-            )
+            .start_bulk_build("retry-zero-tk-light", config(Metric::L2, false))
             .await
             .unwrap();
         let idx = job.logical_index_id();
@@ -1590,10 +1707,7 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
         RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
     )
     .unwrap();
-    let job = rt
-        .start_bulk_build("chunked-clear", cfg, total, [24; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("chunked-clear", cfg).await.unwrap();
     let idx = job.logical_index_id();
     let engine = Engine {
         workers: vec![job.clone()],
@@ -1620,9 +1734,7 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
         .iter()
         .filter_map(|u| match u.kind {
             UnitKind::EmitShard { shard }
-                if !prepared.store.artifacts.keys().any(
-                    |k| matches!(k, ArtifactKey::ShardUpper { shard: s, .. } if *s == shard),
-                ) =>
+                if !prepared.store.shard_uppers.keys().any(|&(_, s)| s == shard) =>
             {
                 Some((u.id, shard))
             }
@@ -1664,11 +1776,15 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
     let tight_opts = base_opts.clone().with_txn_limits(3, 4096).unwrap();
     let history_before = memory.history().len();
     let out = job
-        .run_unit(
+        .emit_shard(
             &grant,
             map,
             light_unit,
-            Engine::<Gated>::inputs(&prepared, light_unit),
+            prepared
+                .store
+                .shard_rows_for(map, light_unit)
+                .into_iter()
+                .map(Ok),
             &tight_opts,
         )
         .await
@@ -1703,26 +1819,30 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
     gate.arm(2);
     let job_paused = job.clone();
     let map_paused = map.clone();
-    let inputs_paused = Engine::<Gated>::inputs(&prepared, light_unit);
+    let rows_paused = prepared.store.shard_rows_for(map, light_unit);
     let tight_paused = tight_opts.clone();
     let paused = tokio::spawn(async move {
         job_paused
-            .run_unit(
+            .emit_shard(
                 &grant,
                 &map_paused,
                 light_unit,
-                inputs_paused,
+                rows_paused.into_iter().map(Ok),
                 &tight_paused,
             )
             .await
     });
     gate.wait().await;
     let winner = job
-        .run_unit(
+        .emit_shard(
             &grant,
             map,
             light_unit,
-            Engine::<Gated>::inputs(&prepared, light_unit),
+            prepared
+                .store
+                .shard_rows_for(map, light_unit)
+                .into_iter()
+                .map(Ok),
             &base_opts,
         )
         .await
@@ -1759,7 +1879,7 @@ async fn publish_protect_range_aborts_on_concurrent_unit_retry() {
     let count = 73_u64;
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(record).collect());
     let job = rt
-        .start_bulk_build("publish-skew", config(Metric::L2, true), count, [25; 32])
+        .start_bulk_build("publish-skew", config(Metric::L2, true))
         .await
         .unwrap();
     let opts = BulkWorkerOptions::new()
@@ -1832,11 +1952,8 @@ async fn same_map_reclaim_reuses_completed_units_and_map_switch_prevents_aba() {
             .await
             .unwrap();
         assert_eq!((out.receipt.map_epoch(), out.receipt.attempt()), (1, 1));
-        for artifact in out.artifacts {
-            prep_a
-                .store
-                .artifacts
-                .insert(artifact.key(), artifact.as_bytes().clone());
+        if let UnitKind::EmitShard { shard } = spec.kind {
+            prep_a.store.put_shard_output(shard, &out);
         }
         wave0_a.push(out.receipt);
     }

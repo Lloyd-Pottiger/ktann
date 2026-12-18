@@ -377,18 +377,57 @@ impl<B: Backend> Runtime<B> {
         &self,
         name: &str,
         config: IndexConfig,
-        expected_items: u64,
-        request_id: [u8; 32],
     ) -> Result<BulkBuildJob<B>>;
     pub async fn open_bulk_build(&self, name: &str) -> Result<BulkBuildJob<B>>;
+}
+
+/// Backend-free descriptor for running pure Bulk Build stages on stateless workers.
+pub struct BuildSpec { /* manifest + HardLimits */ }
+impl BuildSpec {
+    pub fn logical_index_id(&self) -> LogicalIndexId;
+    pub fn config(&self) -> &IndexConfig;
+    pub fn hard_limits(&self) -> HardLimits;
+    pub fn to_bytes(&self) -> Result<Bytes>;
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
+
+    // Pure synchronous stage primitives: zero Runtime or backend dependency.
+    pub fn plan_from_sample<I>(
+        &self,
+        sample: I,
+        estimated_items: Option<u64>,
+        scatter_units: u32,
+        build_options: BulkBuildOptions,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<BuildPlan>
+    where
+        I: IntoIterator<Item = Result<Record>>;
+    pub fn scatter_records<I, F>(
+        &self,
+        plan: &BuildPlan,
+        scatter_unit: u32,
+        records: I,
+        emit_row: F,
+    ) -> Result<ScatterSummary>
+    where
+        I: IntoIterator<Item = Result<Record>>,
+        F: FnMut(u32, &[u8]) -> Result<()>;
+    pub fn merge_summaries(
+        &self,
+        plan: &BuildPlan,
+        summaries: &[ScatterSummary],
+    ) -> Result<ScatterSummary>;
+    pub fn shard_map(
+        &self,
+        plan: &BuildPlan,
+        summaries: &[ScatterSummary],
+    ) -> Result<ShardMap>;
 }
 
 impl<B: Backend> BulkBuildJob<B> {
     pub fn name(&self) -> &IndexName;
     pub fn logical_index_id(&self) -> LogicalIndexId;
     pub fn config(&self) -> &IndexConfig;
-    pub fn request_id(&self) -> [u8; 32];
-    pub fn expected_items(&self) -> u64;
+    pub fn build_spec(&self) -> BuildSpec;
     pub async fn status(&self) -> Result<BulkBuildStatus>;
     pub async fn complete<F, I>(
         &self,
@@ -404,103 +443,79 @@ impl<B: Backend> BulkBuildJob<B> {
         source: F,
         build_options: BulkBuildOptions,
         worker_options: BulkWorkerOptions,
-        control: OperationOptions,
     ) -> Result<(Index<B>, BulkBuildReport)>
     where
         F: Fn() -> I + Send + Sync + 'static,
         I: Iterator<Item = Result<Record>>;
     pub async fn abort(&self) -> Result<()>;
 
-    // Pure stage primitives: no backend writes, byte-deterministic.
-    pub async fn plan_from_sample<I>(
-        &self,
-        sample: I,
-        scatter_units: u32,
-        build_options: BulkBuildOptions,
-        worker_options: &BulkWorkerOptions,
-    ) -> Result<BuildPlan>
-    where
-        I: IntoIterator<Item = Result<Record>> + Send + 'static;
-    pub async fn scatter_records<I>(
-        &self,
-        plan: &BuildPlan,
-        scatter_unit: u32,
-        records: I,
-    ) -> Result<Vec<StageArtifact>>
-    where
-        I: IntoIterator<Item = Result<Record>> + Send + 'static;
-    pub async fn merge_summaries(
-        &self,
-        plan: &BuildPlan,
-        summaries: Vec<StageArtifact>,
-    ) -> Result<StageArtifact>;
-    pub async fn shard_map(
-        &self,
-        plan: &BuildPlan,
-        scatter_summaries: Vec<StageArtifact>,
-    ) -> Result<ShardMap>;
-
-    // Epoch, emission, and publication.
+    // Epoch, typed Build Unit emission, and publication.
     pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant>;
-    pub async fn run_unit(
+    pub async fn emit_shard<I>(
         &self,
         grant: &WriterGrant,
         shard_map: &ShardMap,
         unit: u32,
-        inputs: Vec<StageArtifact>,
+        rows: I,
         options: &BulkWorkerOptions,
-    ) -> Result<UnitOutput>;
-    pub async fn emit_records<I>(
+    ) -> Result<ShardOutput>
+    where
+        I: IntoIterator<Item = Result<Bytes>> + Send + 'static;
+    pub async fn emit_tree_top(
         &self,
         grant: &WriterGrant,
         shard_map: &ShardMap,
         unit: u32,
-        locations: Vec<StageArtifact>,
-        records: I,
+        uppers: Vec<ShardUpper>,
+        options: &BulkWorkerOptions,
+    ) -> Result<UnitReceipt>;
+    pub async fn emit_records<L, R>(
+        &self,
+        grant: &WriterGrant,
+        shard_map: &ShardMap,
+        unit: u32,
+        locations: L,
+        records: R,
         options: &BulkWorkerOptions,
     ) -> Result<UnitReceipt>
     where
-        I: IntoIterator<Item = Result<Record>> + Send + 'static;
+        L: IntoIterator<Item = Result<Bytes>> + Send + 'static,
+        R: IntoIterator<Item = Result<Record>> + Send + 'static;
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<Index<B>>;
 }
 
-/// Opaque, versioned, checksummed bytes plus their public routing key.
-pub struct StageArtifact { /* private */ }
-impl StageArtifact {
-    pub fn key(&self) -> ArtifactKey;
-    pub fn as_bytes(&self) -> &Bytes;
-    pub fn from_bytes(bytes: Bytes) -> Result<Self>; // header and checksum only
-}
-
-#[non_exhaustive]
-pub enum ArtifactKey {
-    BuildPlan,
-    ScatterRows { scatter: u32, shard: u32 },
-    ScatterSummary,
-    ShardMap,
-    ShardUpper { tree: u32, shard: u32 },
-    ShardLocations { shard: u32, bucket: u32 },
-}
-
-/// `BuildPlan` and `ShardMap` each wrap one barrier artifact and are cheap to clone.
+/// Barrier and upper-centroid tokens share one versioned, checksummed `to_bytes`/`from_bytes` frame.
 impl BuildPlan {
     pub fn digest(&self) -> [u8; 32];
     pub fn scatter_units(&self) -> u32;
     pub fn options(&self) -> BulkBuildOptions;
     pub fn id_buckets(&self) -> u32;
     pub fn id_bucket(&self, record_id: &[u8]) -> u32;
-    pub fn to_artifact(&self) -> StageArtifact;
-    pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>;
+}
+impl ScatterSummary {
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>;
 }
 impl ShardMap {
     pub fn digest(&self) -> [u8; 32];
+    pub fn total_rows(&self) -> u64;
     pub fn units(&self) -> &[UnitSpec];
-    /// Build Units that consume an artifact produced by `scatter_records` or Wave 0 `EmitShard`.
-    pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32>;
+    pub fn remap_shard(&self, source_shard: u32) -> Option<u32>;
+    pub fn shard_unit(&self, source_shard: u32) -> Option<u32>;
+    pub fn tree_top_unit(&self, tree: u32) -> Option<u32>;
+    pub fn records_unit(&self, bucket: u32) -> Option<u32>;
     pub fn id_buckets(&self) -> u32;
     pub fn id_bucket(&self, record_id: &[u8]) -> u32;
-    pub fn to_artifact(&self) -> StageArtifact;
-    pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>;
+}
+impl ShardUpper {
+    pub fn tree(&self) -> u32;
+    pub fn shard(&self) -> u32;
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>;
 }
 
 pub struct UnitSpec { pub id: u32, pub wave: u8, pub kind: UnitKind }
@@ -523,9 +538,10 @@ impl WriterGrant {
 }
 
 #[non_exhaustive]
-pub struct UnitOutput {
+pub struct ShardOutput {
     pub receipt: UnitReceipt,
-    pub artifacts: Vec<StageArtifact>,
+    pub locations: Vec<(u32, Bytes)>,
+    pub upper: Option<ShardUpper>,
 }
 
 /// Opaque canonical record of what one unit attempt wrote; `to_bytes`/`from_bytes` are canonical.
@@ -543,15 +559,17 @@ impl UnitReceipt {
 }
 ```
 
-`start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` run
-under the handle's `with_operation` control; the primitives also cancel when
-their future is dropped. Repeating an identical
-`start_bulk_build` recovers the reservation; `open_bulk_build` recovers an
-in-flight `Building` job without source I/O and rejects already-`Active`
+`start_bulk_build`, `open_bulk_build`, `status`, `complete`, `claim`,
+`emit_shard`, `emit_tree_top`, `emit_records`, `publish`, and `abort` run under
+the handle's `with_operation` control; the async emit primitives also cancel
+when their future is dropped. Repeating `start_bulk_build` with the same
+`(name, config)` recovers the `Building` reservation (a different config or an
+already-`Active` index returns `IndexAlreadyExists`); `open_bulk_build` recovers
+an in-flight `Building` job without source I/O and rejects already-`Active`
 indexes with `InvalidArgument`. Incomplete builds are rejected by ordinary
-serving calls with `IndexBuilding`. Primitive argument errors (another job's
-or plan's artifacts or Shard Map, a grant of another map, an unknown unit,
-missing or misrouted inputs) return `InvalidArgument` and are never persisted.
+serving calls with `IndexBuilding`. Primitive argument errors (another index's
+plan or Shard Map, a grant of another map, an unknown or wrong-kind unit,
+missing or extra inputs) return `InvalidArgument` and are never persisted.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): deterministic preparation options
   pinned into `BuildPlan` and `ShardMap` — `with_sample_items` (default `1,024`,
@@ -560,14 +578,14 @@ missing or misrouted inputs) return `InvalidArgument` and are never persisted.
 - **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
   driver or primitive call, with validated consuming builders and read-only
   getters. `plan_from_sample` pins `memory_bytes` into the Build Plan; later
-  calls use the pinned value, and `emit_records` also uses `memory_bytes` to
-  size streamed Records sub-batches:
+  unit calls use the pinned value and stream serving KVs directly through
+  transaction-budget chunk buffers:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
 | `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
 | `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan_from_sample`, `emit_records`, and `complete`; sizes shards, ID buckets, and streamed record sub-batches |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan_from_sample` and `complete`; sizes samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode selection |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 

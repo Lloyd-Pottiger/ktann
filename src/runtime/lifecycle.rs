@@ -246,18 +246,19 @@ pub(crate) async fn create_index<B: Backend>(
     config: IndexConfig,
     retry: RetryPolicy,
 ) -> Result<CreateOutcome> {
-    reserve_index(context, name, config, None, retry).await
+    reserve_index(context, name, config, IndexLifecycle::Active, retry).await
 }
 
 /// Atomically allocates identity, reserves the name, and writes lifecycle metadata.
-/// A request selects a hidden Building reservation; ordinary create is Active.
+/// `IndexLifecycle::Building` creates a hidden Bulk Build reservation; `Active` is ordinary create.
 pub(crate) async fn reserve_index<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
     config: IndexConfig,
-    request: Option<crate::storage::values::BuildRequest>,
+    lifecycle: IndexLifecycle,
     retry: RetryPolicy,
 ) -> Result<CreateOutcome> {
+    let is_building = lifecycle == IndexLifecycle::Building;
     let mut failed_attempts = 0_u32;
     loop {
         context.checkpoint()?;
@@ -280,12 +281,12 @@ pub(crate) async fn reserve_index<B: Backend>(
                     return Err(Error::new(ErrorKind::Corruption));
                 };
                 let manifest = read_manifest_for_update(&mut txn, entry.logical_index_id()).await?;
-                if let Some(expected) = request {
+                if is_building {
                     let stored = txn
                         .get_for_update(LogicalKey::BuildState(entry.logical_index_id()))
                         .await?;
                     txn.rollback().await;
-                    return classify_build(manifest, &config, expected, stored).map(|manifest| {
+                    return classify_build(manifest, &config, stored).map(|manifest| {
                         ReservationAttempt::Complete(CreateOutcome {
                             manifest,
                             freshly_created: false,
@@ -308,11 +309,7 @@ pub(crate) async fn reserve_index<B: Backend>(
             let logical_index_id =
                 LogicalIndexId::new(next_high_water).map_err(|_| id_exhausted())?;
             let manifest = IndexManifest::new(
-                if request.is_some() {
-                    IndexLifecycle::Building
-                } else {
-                    IndexLifecycle::Active
-                },
+                lifecycle,
                 logical_index_id,
                 config.clone(),
                 derive_rotation_seed(logical_index_id),
@@ -331,11 +328,11 @@ pub(crate) async fn reserve_index<B: Backend>(
                 LogicalKey::Manifest(logical_index_id),
                 PersistentValue::IndexManifest(Box::new(manifest.clone())),
             )?;
-            if let Some(request) = request {
+            if is_building {
                 mutations.put(
                     LogicalKey::BuildState(logical_index_id),
                     PersistentValue::BuildState(Box::new(
-                        crate::storage::values::BuildState::reserved(request),
+                        crate::storage::values::BuildState::reserved(),
                     )),
                 )?;
             } else {
@@ -364,7 +361,7 @@ pub(crate) async fn reserve_index<B: Backend>(
             Ok(ReservationAttempt::Complete(outcome)) => return Ok(outcome),
             Ok(ReservationAttempt::Recover(id)) => {
                 let manifest =
-                    recover_create(backend.as_ref(), &name, &config, request.map(|r| (id, r)))
+                    recover_create(backend.as_ref(), &name, &config, is_building.then_some(id))
                         .await?;
                 return Ok(CreateOutcome {
                     manifest,
@@ -376,7 +373,7 @@ pub(crate) async fn reserve_index<B: Backend>(
         }
         retry
             .wait_or_exhaust(
-                if request.is_some() {
+                if is_building {
                     Operation::StartBulkBuild
                 } else {
                     Operation::CreateIndex
@@ -394,12 +391,12 @@ enum ReservationAttempt {
 }
 
 /// Resolves an uncertain reservation from a fresh snapshot. Bulk recovery must
-/// match the attempted ID as well as the request, so name reuse cannot retarget it.
+/// match the attempted ID so name reuse cannot retarget it.
 async fn recover_create<B: Backend>(
     backend: &B,
     name: &IndexName,
     config: &IndexConfig,
-    build: Option<(LogicalIndexId, crate::storage::values::BuildRequest)>,
+    build_id: Option<LogicalIndexId>,
 ) -> Result<IndexManifest> {
     let raw = backend.begin_read().await?;
     let mut txn = ReadLogicalTxn::bootstrap(raw);
@@ -410,33 +407,27 @@ async fn recover_create<B: Backend>(
     let PersistentValue::IndexNameEntry(entry) = existing else {
         return Err(Error::new(ErrorKind::Corruption));
     };
-    if build.is_some_and(|(id, _)| id != entry.logical_index_id()) {
+    if build_id.is_some_and(|id| id != entry.logical_index_id()) {
         return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
     }
     let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
-    if let Some((id, expected)) = build {
+    if let Some(id) = build_id {
         let stored = txn.get(LogicalKey::BuildState(id)).await?;
-        return classify_build(manifest, config, expected, stored);
+        return classify_build(manifest, config, stored);
     }
     classify_existing(manifest, config)
 }
 
-/// Reopens only the same configuration and immutable build request; a matching
-/// name alone is insufficient to claim an existing reservation.
+/// Reopens only a matching `Building` reservation with the same immutable configuration.
 fn classify_build(
     manifest: IndexManifest,
     config: &IndexConfig,
-    expected: crate::storage::values::BuildRequest,
     stored: Option<PersistentValue>,
 ) -> Result<IndexManifest> {
     match manifest.lifecycle() {
         IndexLifecycle::Active => Err(Error::new(ErrorKind::IndexAlreadyExists)),
         IndexLifecycle::Building => match stored {
-            Some(PersistentValue::BuildState(actual))
-                if actual.request() == expected && manifest.config() == config =>
-            {
-                Ok(manifest)
-            }
+            Some(PersistentValue::BuildState(_)) if manifest.config() == config => Ok(manifest),
             Some(PersistentValue::BuildState(_)) => Err(Error::new(ErrorKind::IndexAlreadyExists)),
             _ => Err(Error::new(ErrorKind::Corruption)),
         },
@@ -630,13 +621,13 @@ fn id_exhausted() -> Error {
     Error::new(ErrorKind::IdExhausted)
 }
 
-/// Reopens durable request metadata; no source I/O runs on the executor.
+/// Reopens durable `Building` identity without source I/O.
 pub(crate) async fn open_build<B: Backend>(
     backend: &B,
     options: &OperationOptions,
     name: &IndexName,
     retry: RetryPolicy,
-) -> Result<(IndexManifest, crate::storage::values::BuildRequest)> {
+) -> Result<IndexManifest> {
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let entry = match txn
@@ -652,14 +643,13 @@ pub(crate) async fn open_build<B: Backend>(
             IndexLifecycle::Active => return Err(Error::invalid_argument()),
             IndexLifecycle::Building => {}
         }
-        let request = match txn
+        match txn
             .get(LogicalKey::BuildState(entry.logical_index_id()))
             .await?
         {
-            Some(PersistentValue::BuildState(state)) => state.request,
-            _ => return Err(Error::new(ErrorKind::Corruption)),
-        };
-        Ok((manifest, request))
+            Some(PersistentValue::BuildState(_)) => Ok(manifest),
+            _ => Err(Error::new(ErrorKind::Corruption)),
+        }
     })
     .await
 }
@@ -669,7 +659,6 @@ pub(crate) async fn build_status<B: Backend>(
     backend: &B,
     options: &OperationOptions,
     expected: &IndexManifest,
-    request: crate::storage::values::BuildRequest,
     retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
@@ -688,11 +677,10 @@ pub(crate) async fn build_status<B: Backend>(
             IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
             IndexLifecycle::Building => {}
         }
-        let _state = match txn.get(LogicalKey::BuildState(id)).await? {
-            Some(PersistentValue::BuildState(state)) if state.request == request => state,
-            _ => return Err(Error::new(ErrorKind::Corruption)),
-        };
-        Ok(BulkBuildStatus::Building)
+        match txn.get(LogicalKey::BuildState(id)).await? {
+            Some(PersistentValue::BuildState(_)) => Ok(BulkBuildStatus::Building),
+            _ => Err(Error::new(ErrorKind::Corruption)),
+        }
     })
     .await
 }

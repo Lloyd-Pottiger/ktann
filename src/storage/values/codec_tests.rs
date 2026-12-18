@@ -1021,7 +1021,7 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
 
 #[test]
 fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
-    use crate::storage::values::{BuildRequest, BuildState};
+    use crate::storage::values::BuildState;
     let codec = ValueCodec::bootstrap();
     let building = minimal_manifest().with_lifecycle(IndexLifecycle::Building);
     let bytes = codec
@@ -1033,17 +1033,15 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
         PersistentValue::IndexManifest(Box::new(building))
     );
 
-    let request = BuildRequest::new([7_u8; 32], 42);
-    let value = PersistentValue::BuildState(Box::new(BuildState::reserved(request)));
+    let value = PersistentValue::BuildState(Box::new(BuildState::reserved()));
     let key = LogicalKey::BuildState(id(1));
     let bytes = codec.encode(&value).unwrap();
     let mut expected = vec![0x0d];
-    expected.extend_from_slice(&[7_u8; 32]); // request_id
-    expected.extend_from_slice(&42_u64.to_be_bytes()); // expected_items
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&0_u64.to_be_bytes()); // map_epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // shard_map = zero
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
+    expected.extend_from_slice(&0_u64.to_be_bytes()); // total_items = 0
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
     for end in 0..bytes.len() {
@@ -1052,10 +1050,17 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut trailing = bytes.to_vec();
     trailing.push(0);
     assert_corrupt(decode(codec, &key, &trailing));
-    // Reserved state (epoch = 0) keeps zero map_epoch, Shard Map digest, and unit count.
-    let map_epoch_offset = 1 + 32 + 8 + 8;
+    // Reserved state (epoch = 0) keeps zero map_epoch, Shard Map digest, unit count, and total_items.
+    let map_epoch_offset = 1 + 8;
     let plan_offset = map_epoch_offset + 8;
-    for offset in [map_epoch_offset + 7, plan_offset, plan_offset + 32 + 3] {
+    let units_offset = plan_offset + 32;
+    let total_items_offset = units_offset + 4;
+    for offset in [
+        map_epoch_offset + 7,
+        plan_offset,
+        units_offset + 3,
+        total_items_offset + 7,
+    ] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
         assert_corrupt(decode(codec, &key, &reserved_claimed));
@@ -1069,17 +1074,26 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
     let mut s_golden = vec![0x0d];
-    s_golden.extend_from_slice(&[9_u8; 32]); // request_id
-    s_golden.extend_from_slice(&1_000_u64.to_be_bytes()); // expected_items
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&3_u64.to_be_bytes()); // epoch
     let map_epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&2_u64.to_be_bytes()); // map_epoch (1 <= map_epoch <= epoch)
     let plan_offset = s_golden.len();
     s_golden.extend_from_slice(&[3_u8; 32]); // shard_map
+    let units_offset = s_golden.len();
     s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
+    let total_items_offset = s_golden.len();
+    s_golden.extend_from_slice(&1_000_u64.to_be_bytes()); // total_items
     let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
     assert_eq!(codec.encode(&svalue).unwrap(), s_golden);
+    // Claimed empty build (`units == 0 && total_items == 0`) is valid.
+    let mut empty_claimed = s_golden.clone();
+    empty_claimed[units_offset..units_offset + 4].fill(0);
+    empty_claimed[total_items_offset..total_items_offset + 8].fill(0);
+    let empty_val = codec
+        .decode(&skey, Bytes::from(empty_claimed.clone()))
+        .unwrap();
+    assert_eq!(codec.encode(&empty_val).unwrap(), empty_claimed);
     for length in 0..s_golden.len() {
         assert!(
             codec
@@ -1100,6 +1114,15 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
     let mut zero_plan_claimed = s_golden.clone();
     zero_plan_claimed[plan_offset..plan_offset + 32].fill(0);
     assert_corrupt(codec.decode(&skey, Bytes::from(zero_plan_claimed)));
+    // Non-empty build with fewer than 2 units (`0` or `1`) or empty build with nonzero units fails closed.
+    for bad_units in [0_u32, 1_u32] {
+        let mut bad = s_golden.clone();
+        bad[units_offset..units_offset + 4].copy_from_slice(&bad_units.to_be_bytes());
+        assert_corrupt(codec.decode(&skey, Bytes::from(bad)));
+    }
+    let mut empty_with_units = s_golden.clone();
+    empty_with_units[total_items_offset..total_items_offset + 8].fill(0);
+    assert_corrupt(codec.decode(&skey, Bytes::from(empty_with_units)));
     s_golden.push(0);
     assert_corrupt(codec.decode(&skey, Bytes::from(s_golden)));
 

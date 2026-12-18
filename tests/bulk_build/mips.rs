@@ -182,10 +182,7 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
             .collect(),
     );
 
-    let job = rt
-        .start_bulk_build("ip_shells", cfg, records.len() as u64, [1; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("ip_shells", cfg).await.unwrap();
     let index = job
         .complete(
             super::common::record_stream(records),
@@ -318,10 +315,7 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
             .collect(),
     );
 
-    let job = rt
-        .start_bulk_build("ip_online_10x", cfg, records.len() as u64, [2; 32])
-        .await
-        .unwrap();
+    let job = rt.start_bulk_build("ip_online_10x", cfg).await.unwrap();
     let index = job
         .complete(
             super::common::record_stream(records),

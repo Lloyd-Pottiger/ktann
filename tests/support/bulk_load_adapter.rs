@@ -103,7 +103,7 @@ async fn exercise_mode<B: Backend>(
     )
     .unwrap();
     let job = runtime
-        .start_bulk_build("bulk-loader", config, record_count, [7; 32])
+        .start_bulk_build("bulk-loader", config)
         .await
         .unwrap();
     let id = job.logical_index_id();

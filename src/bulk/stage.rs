@@ -20,21 +20,24 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, Result, TreeId};
-use crate::search::numeric::VectorKernel;
+use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, PartitionKey, Result, TreeId};
+use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::search::rabitq::{self, CentroidFormat};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::IndexManifest;
 use crate::storage::values::wire::{Decoder, Encoder};
 
-use super::artifact::{ArtifactKey, StageArtifact};
+use super::artifact::{
+    KIND_BUILD_PLAN, KIND_SCATTER_SUMMARY, KIND_SHARD_MAP, KIND_SHARD_UPPER, build_frame,
+    decode_frame_bytes, validated_frame_body,
+};
 use super::plan::{
     HeavyTreePlan, LightPool, LightShardBounds, MAX_TOTAL_SHARDS, PackedI8Centers, ShardPlan,
 };
-use super::sharded::compute_shard_remap;
+use super::sharded::{compute_shard_remap, decode_shard_upper, write_shard_upper};
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
-const MAX_SCATTER_UNITS: u32 = 1_000_000;
+pub(crate) const MAX_SCATTER_UNITS: u32 = 1_000_000;
 
 /// Partition Key stride reserved for each Coarse Shard inside a multi-shard heavy tree.
 ///
@@ -120,16 +123,15 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// The deterministic plan of one build: `ShardPlan`, scatter unit count, build options,
 /// and pinned memory budget.
 ///
-/// Its digest binds every other Stage Artifact. The header and Record-ID bucket splitters
-/// decode context-free so external engines can partition records by ID without binding to an
-/// Index Manifest; the `ShardPlan` is decoded and validated once against the owning job's
-/// Index Manifest.
+/// Its digest binds every [`ScatterSummary`], [`ShardMap`], and [`ShardUpper`] derived from
+/// it. The header and Record-ID bucket splitters decode context-free so external engines can
+/// partition records by ID without binding to a [`BuildSpec`](super::BuildSpec); the
+/// `ShardPlan` is decoded and validated once against the owning index's manifest.
 #[derive(Clone)]
 pub struct BuildPlan {
-    artifact: StageArtifact,
+    bytes: Bytes,
     digest: [u8; 32],
     index_id: u64,
-    expected_items: u64,
     options: BulkBuildOptions,
     scatter_units: u32,
     id_bounds: Vec<Bytes>,
@@ -141,71 +143,60 @@ impl BuildPlan {
     /// Encodes a freshly built plan and binds it to `manifest`'s immutable identity.
     pub(crate) fn new(
         manifest: &IndexManifest,
-        expected_items: u64,
         options: BulkBuildOptions,
         memory_bytes: u64,
         scatter_units: u32,
         shard: ShardPlan,
     ) -> Result<Self> {
         options.validate()?;
-        if (expected_items == 0 && scatter_units != 0)
-            || (expected_items > 0 && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
+        let empty = shard.total_shards == 0;
+        if (empty && scatter_units != 0)
+            || (!empty && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
         {
             return Err(invalid());
         }
         let index_id = manifest.logical_index_id().get();
-        let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+        let bytes = build_frame(KIND_BUILD_PLAN, |w| {
             w.u64(index_id);
-            w.u64(expected_items);
             encode_build_options(w, options);
             w.u64(memory_bytes);
             w.u32(scatter_units);
             encode_sorted_bounds(w, &shard.id_bounds)?;
             encode_shard_plan_body(w, &shard)
         })?;
-        let plan = Self::parse(artifact)?;
+        let plan = Self::from_bytes(bytes)?;
         let _ = plan.bound.set((manifest.clone(), Arc::new(shard)));
         Ok(plan)
     }
 
-    /// Decodes a Build Plan artifact.
+    /// Decodes a Build Plan produced by [`Self::to_bytes`].
     ///
     /// # Errors
-    /// `InvalidArgument` for another artifact kind; `Corruption` for a malformed header.
-    pub fn from_artifact(artifact: StageArtifact) -> Result<Self> {
-        if artifact.key() != ArtifactKey::BuildPlan || artifact.plan() != [0; 32] {
-            return Err(invalid());
-        }
-        Self::parse(artifact)
-    }
-
-    fn parse(artifact: StageArtifact) -> Result<Self> {
-        let payload = artifact.payload_bytes();
-        let payload_len = payload.len();
-        let mut r = Decoder::unbounded(payload);
+    /// `UnsupportedFormat` for another format version; `Corruption` for a bad checksum,
+    /// wrong frame kind, or malformed header.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
+        let body = decode_frame_bytes(&bytes, KIND_BUILD_PLAN)?;
+        let body_len = body.len();
+        let mut r = Decoder::unbounded(body);
         let index_id = r.u64()?;
-        let expected_items = r.u64()?;
         let options = decode_build_options(&mut r)?;
         let _memory_bytes = r.u64()?;
         let scatter_units = r.u32()?;
-        if (expected_items == 0 && scatter_units != 0)
-            || (expected_items > 0 && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
-        {
+        if scatter_units > MAX_SCATTER_UNITS {
             return Err(corrupt());
         }
-        let max_id_bounds = if expected_items == 0 {
+        let max_id_bounds = if scatter_units == 0 {
             0
         } else {
             (u32::MAX - 1) as usize
         };
         let id_bounds = decode_sorted_bounds(&mut r, 1, MAX_RECORD_ID_BYTES, max_id_bounds)?;
-        let shard_offset = payload_len - r.remaining();
-        let digest = sha256(artifact.as_bytes());
+        let shard_offset = body_len - r.remaining();
+        let digest = sha256(&bytes);
         Ok(Self {
-            artifact,
+            bytes,
             digest,
             index_id,
-            expected_items,
             options,
             scatter_units,
             id_bounds,
@@ -214,7 +205,8 @@ impl BuildPlan {
         })
     }
 
-    /// SHA-256 of the encoded plan; every artifact derived from it carries this digest.
+    /// SHA-256 of the encoded plan; every derived summary, Shard Map, and upper-centroid
+    /// token carries this digest.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
@@ -235,7 +227,7 @@ impl BuildPlan {
     /// Number of Record-ID buckets (`0` for an empty build).
     #[must_use]
     pub fn id_buckets(&self) -> u32 {
-        if self.expected_items == 0 {
+        if self.scatter_units == 0 {
             0
         } else {
             (self.id_bounds.len() + 1) as u32
@@ -249,31 +241,24 @@ impl BuildPlan {
             .partition_point(|bound| bound.as_ref() <= record_id) as u32
     }
 
-    /// The encoded plan.
+    /// Canonical encoded bytes (O(1) reference-counted clone).
     #[must_use]
-    pub fn to_artifact(&self) -> StageArtifact {
-        self.artifact.clone()
+    pub fn to_bytes(&self) -> Bytes {
+        self.bytes.clone()
     }
 
-    /// Resident heap bytes held by this plan's encoded artifact plus its decoded `ShardPlan`.
+    /// Resident heap bytes held by this plan's encoded bytes plus its decoded `ShardPlan`.
     #[must_use]
     pub(crate) fn footprint_bytes(&self, shard: &ShardPlan) -> usize {
-        self.artifact
-            .as_bytes()
+        self.bytes
             .len()
             .saturating_add(shard.memory_footprint_bytes())
     }
 
     /// Validates that the plan belongs to `manifest`'s immutable index identity and returns
     /// its decoded `ShardPlan`.
-    pub(crate) fn bind(
-        &self,
-        manifest: &IndexManifest,
-        expected_items: u64,
-    ) -> Result<Arc<ShardPlan>> {
-        if self.index_id != manifest.logical_index_id().get()
-            || self.expected_items != expected_items
-        {
+    pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<ShardPlan>> {
+        if self.index_id != manifest.logical_index_id().get() {
             return Err(invalid());
         }
         if let Some((bound_manifest, plan)) = self.bound.get() {
@@ -282,11 +267,12 @@ impl BuildPlan {
             }
             return Ok(Arc::clone(plan));
         }
-        let mut r = Decoder::unbounded(self.artifact.payload_bytes().slice(self.shard_offset..));
+        let body = validated_frame_body(&self.bytes);
+        let mut r = Decoder::unbounded(body.slice(self.shard_offset..));
         let plan = Arc::new(decode_shard_plan_body(
             &mut r,
             manifest,
-            self.expected_items,
+            self.scatter_units == 0,
             self.id_bounds.clone(),
         )?);
         r.finish()?;
@@ -295,15 +281,6 @@ impl BuildPlan {
             return Err(invalid());
         }
         Ok(Arc::clone(cached))
-    }
-
-    /// Checks that `artifact` was derived from this plan.
-    fn check_derived(&self, artifact: &StageArtifact) -> Result<()> {
-        if artifact.plan() == self.digest {
-            Ok(())
-        } else {
-            Err(invalid())
-        }
     }
 }
 
@@ -478,7 +455,7 @@ fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
 fn decode_shard_plan_body(
     r: &mut Decoder<Bytes>,
     manifest: &IndexManifest,
-    expected_items: u64,
+    empty: bool,
     id_bounds: Vec<Bytes>,
 ) -> Result<ShardPlan> {
     let dim = manifest.config().dimension();
@@ -549,7 +526,7 @@ fn decode_shard_plan_body(
     };
     let light_shards = light_pool.as_ref().map_or(0, LightPool::shard_count);
     let total_shards = next_shard.checked_add(light_shards).ok_or_else(corrupt)?;
-    if (total_shards as usize) > MAX_TOTAL_SHARDS || (expected_items == 0) != (total_shards == 0) {
+    if (total_shards as usize) > MAX_TOTAL_SHARDS || empty != (total_shards == 0) {
         return Err(corrupt());
     }
     LightPool::validate_for_manifest(light_pool.as_ref(), manifest, !heavy_trees.is_empty())?;
@@ -616,7 +593,7 @@ impl Bitset {
 
     fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
         let len = r.u32()?;
-        if len > MAX_SCATTER_UNITS {
+        if len == 0 || len > MAX_SCATTER_UNITS {
             return Err(corrupt());
         }
         let n = (len as usize).div_ceil(64);
@@ -627,19 +604,125 @@ impl Bitset {
         if len % 64 != 0 && words.last().is_some_and(|w| w >> (len % 64) != 0) {
             return Err(corrupt());
         }
+        if words.iter().all(|&w| w == 0) {
+            return Err(corrupt());
+        }
         Ok(Self { len, words })
+    }
+
+    /// Validates an encoded non-empty canonical bitset in O(1) memory without allocating.
+    fn validate_encoded(r: &mut Decoder<&[u8]>) -> Result<()> {
+        let len = r.u32()?;
+        if len == 0 || len > MAX_SCATTER_UNITS {
+            return Err(corrupt());
+        }
+        let n = (len as usize).div_ceil(64);
+        if n.saturating_mul(8) > r.remaining() {
+            return Err(corrupt());
+        }
+        let mut any_set = false;
+        let mut last = 0_u64;
+        for _ in 0..n {
+            last = r.u64()?;
+            any_set |= last != 0;
+        }
+        if !any_set || (len % 64 != 0 && last >> (len % 64) != 0) {
+            return Err(corrupt());
+        }
+        Ok(())
     }
 }
 
-/// Per-shard row and per-bucket ID counts of a disjoint set of scatter units.
+/// Validates one sparsely encoded `(len, nonzero, (index, count)*)` list in O(1) memory,
+/// returning the checked sum of its nonzero counts.
+fn validate_sparse_counts(r: &mut Decoder<&[u8]>, max_len: usize) -> Result<u64> {
+    let len = r.u32()? as usize;
+    if len == 0 || len > max_len {
+        return Err(corrupt());
+    }
+    let nonzero = r.count(12)?;
+    if nonzero > len {
+        return Err(corrupt());
+    }
+    let mut prev: Option<u32> = None;
+    let mut total = 0_u64;
+    for _ in 0..nonzero {
+        let (i, c) = (r.u32()?, r.u64()?);
+        if prev.is_some_and(|p| p >= i) || (i as usize) >= len || c == 0 {
+            return Err(corrupt());
+        }
+        total = total.checked_add(c).ok_or_else(corrupt)?;
+        prev = Some(i);
+    }
+    Ok(total)
+}
+
+/// Opaque, mergeable per-shard row and per-bucket Record-ID summary emitted by
+/// [`BuildSpec::scatter_records`](super::BuildSpec::scatter_records) and reduced by
+/// [`BuildSpec::merge_summaries`](super::BuildSpec::merge_summaries) and
+/// [`BuildSpec::shard_map`](super::BuildSpec::shard_map).
+#[derive(Clone, Eq, PartialEq)]
+pub struct ScatterSummary {
+    bytes: Bytes,
+    plan: [u8; 32],
+}
+
+impl ScatterSummary {
+    /// Decodes a summary produced by [`Self::to_bytes`].
+    ///
+    /// # Errors
+    /// `UnsupportedFormat` for another format version; `Corruption` for a bad checksum,
+    /// wrong frame kind, or malformed summary payload.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
+        let body = decode_frame_bytes(&bytes, KIND_SCATTER_SUMMARY)?;
+        let mut r = Decoder::unbounded(body.as_ref());
+        let plan = r.array::<32>()?;
+        Bitset::validate_encoded(&mut r)?;
+        let row_sum = validate_sparse_counts(&mut r, MAX_TOTAL_SHARDS)?;
+        let id_sum = validate_sparse_counts(&mut r, u32::MAX as usize)?;
+        if row_sum != id_sum {
+            return Err(corrupt());
+        }
+        r.finish()?;
+        Ok(Self { bytes, plan })
+    }
+
+    /// Canonical encoded bytes (O(1) reference-counted clone).
+    #[must_use]
+    pub fn to_bytes(&self) -> Bytes {
+        self.bytes.clone()
+    }
+
+    pub(crate) const fn plan(&self) -> [u8; 32] {
+        self.plan
+    }
+
+    fn payload(&self) -> Result<Bytes> {
+        let body = validated_frame_body(&self.bytes);
+        if body.len() < 32 {
+            return Err(corrupt());
+        }
+        Ok(body.slice(32..))
+    }
+}
+
+impl fmt::Debug for ScatterSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScatterSummary")
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Decoded per-shard row and per-bucket ID counts of a disjoint set of scatter units.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ScatterSummary {
+pub(crate) struct ScatterSummaryData {
     units: Bitset,
     pub shard_rows: Vec<u64>,
     pub bucket_ids: Vec<u64>,
 }
 
-impl ScatterSummary {
+impl ScatterSummaryData {
     /// The counts of one scatter unit.
     pub(crate) fn new(
         plan: &BuildPlan,
@@ -662,29 +745,35 @@ impl ScatterSummary {
         })
     }
 
-    /// Merges `ScatterSummary` artifacts in one pass, keeping one copy of byte-identical
+    /// Merges [`ScatterSummary`] parts in one pass, keeping one copy of byte-identical
     /// (speculative) duplicates and rejecting any scatter unit counted twice otherwise.
-    pub(crate) fn merge_all(plan: &BuildPlan, parts: &[StageArtifact]) -> Result<Self> {
-        let mut unique: Vec<&StageArtifact> = parts.iter().collect();
-        unique.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        unique.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+    pub(crate) fn merge_all(plan: &BuildPlan, parts: &[ScatterSummary]) -> Result<Self> {
+        let mut unique: Vec<&ScatterSummary> = parts.iter().collect();
+        unique.sort_unstable_by(|a, b| a.bytes.cmp(&b.bytes));
+        unique.dedup_by(|a, b| a.bytes == b.bytes);
         let mut acc = None;
         for part in unique {
-            plan.check_derived(part)?;
-            if part.key() != ArtifactKey::ScatterSummary {
+            if part.plan() != plan.digest() {
                 return Err(invalid());
             }
-            let mut r = Decoder::unbounded(part.payload());
-            Self::merge_encoded(&mut acc, &mut r)?;
+            let payload = part.payload()?;
+            let mut r = Decoder::unbounded(payload.as_ref());
+            Self::merge_encoded(&mut acc, plan, &mut r)?;
             r.finish()?;
         }
         acc.ok_or_else(invalid)
     }
 
-    /// Encodes the summary artifact.
-    pub(crate) fn to_artifact(&self, plan: &BuildPlan) -> Result<StageArtifact> {
-        StageArtifact::build(plan.digest(), ArtifactKey::ScatterSummary, |w| {
+    /// Encodes the summary frame bound to `plan`.
+    pub(crate) fn into_summary(self, plan: &BuildPlan) -> Result<ScatterSummary> {
+        let digest = plan.digest();
+        let bytes = build_frame(KIND_SCATTER_SUMMARY, |w| {
+            w.bytes(&digest);
             self.encode(w)
+        })?;
+        Ok(ScatterSummary {
+            bytes,
+            plan: digest,
         })
     }
 
@@ -704,8 +793,15 @@ impl ScatterSummary {
 
     /// Adds one encoded summary into `acc` (initialized by the first part) without
     /// materializing it densely, rejecting a scatter unit counted twice.
-    fn merge_encoded(acc: &mut Option<Self>, r: &mut Decoder<&[u8]>) -> Result<()> {
+    fn merge_encoded(
+        acc: &mut Option<Self>,
+        plan: &BuildPlan,
+        r: &mut Decoder<&[u8]>,
+    ) -> Result<()> {
         let units = Bitset::decode(r)?;
+        if units.len != plan.scatter_units() {
+            return Err(corrupt());
+        }
         let fresh = acc.is_none();
         let acc = acc.get_or_insert_with(|| Self {
             units: Bitset::new(units.len),
@@ -713,9 +809,18 @@ impl ScatterSummary {
             bucket_ids: Vec::new(),
         });
         acc.units.merge_disjoint(&units)?;
-        for list in [&mut acc.shard_rows, &mut acc.bucket_ids] {
+        let expected_buckets = plan.id_buckets() as usize;
+        for (list_idx, list) in [&mut acc.shard_rows, &mut acc.bucket_ids]
+            .into_iter()
+            .enumerate()
+        {
             let len = r.u32()? as usize;
-            if len > MAX_TOTAL_SHARDS {
+            let valid_len = if list_idx == 0 {
+                (1..=MAX_TOTAL_SHARDS).contains(&len)
+            } else {
+                len == expected_buckets && len >= 1
+            };
+            if !valid_len {
                 return Err(corrupt());
             }
             if fresh {
@@ -724,6 +829,9 @@ impl ScatterSummary {
                 return Err(invalid());
             }
             let nonzero = r.count(12)?;
+            if nonzero > len {
+                return Err(corrupt());
+            }
             let mut prev: Option<u32> = None;
             for _ in 0..nonzero {
                 let (i, c) = (r.u32()?, r.u64()?);
@@ -738,23 +846,133 @@ impl ScatterSummary {
         Ok(())
     }
 
-    /// Requires every scatter unit of `plan` to be counted and both the row and
-    /// the Record ID counts to total the plan's `expected_items`, so a source
-    /// that yielded a different number of records fails before any unit runs.
+    /// Requires every scatter unit of `plan` to be counted and the row and Record-ID
+    /// totals to agree without overflow.
     pub(crate) fn check_complete(&self, plan: &BuildPlan) -> Result<()> {
         let total = |counts: &[u64]| {
             counts
                 .iter()
                 .try_fold(0_u64, |acc, &count| acc.checked_add(count))
         };
+        let Some(total_rows) = total(&self.shard_rows) else {
+            return Err(corrupt());
+        };
+        let Some(total_ids) = total(&self.bucket_ids) else {
+            return Err(corrupt());
+        };
         if self.units.len != plan.scatter_units()
             || (0..self.units.len).any(|u| !self.units.contains(u))
-            || total(&self.shard_rows) != Some(plan.expected_items)
-            || total(&self.bucket_ids) != Some(plan.expected_items)
+            || total_rows != total_ids
         {
             return Err(invalid());
         }
         Ok(())
+    }
+}
+
+// ============================================================================
+// Shard Upper
+// ============================================================================
+
+/// Upper-level child `(PartitionKey, TrainedCentroid)` pairs emitted by one Wave 0
+/// multi-shard heavy `EmitShard` unit and consumed by Wave 1 `EmitTreeTop`.
+///
+/// Route to the consuming Wave 1 unit with [`ShardMap::tree_top_unit`].
+#[derive(Clone, Eq, PartialEq)]
+pub struct ShardUpper {
+    bytes: Bytes,
+    plan: [u8; 32],
+    tree: u32,
+    shard: u32,
+}
+
+impl ShardUpper {
+    pub(crate) fn new(
+        plan: [u8; 32],
+        tree: u32,
+        shard: u32,
+        dim: usize,
+        entries: &[(PartitionKey, TrainedCentroid)],
+    ) -> Result<Self> {
+        let bytes = build_frame(KIND_SHARD_UPPER, |w| {
+            w.bytes(&plan);
+            w.u32(tree);
+            w.u32(shard);
+            write_shard_upper(w, dim, entries)
+        })?;
+        Ok(Self {
+            bytes,
+            plan,
+            tree,
+            shard,
+        })
+    }
+
+    /// Decodes a [`ShardUpper`] produced by [`Self::to_bytes`].
+    ///
+    /// # Errors
+    /// `UnsupportedFormat` for another format version; `Corruption` for a bad checksum,
+    /// wrong frame kind, or truncated header.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
+        let body = decode_frame_bytes(&bytes, KIND_SHARD_UPPER)?;
+        let mut r = Decoder::unbounded(body.as_ref());
+        let plan = r.array::<32>()?;
+        let tree = r.u32()?;
+        let shard = r.u32()?;
+        // Every upper payload starts with at least its `u32` entry count.
+        if r.remaining() < 4 {
+            return Err(corrupt());
+        }
+        Ok(Self {
+            bytes,
+            plan,
+            tree,
+            shard,
+        })
+    }
+
+    /// Heavy tree ordinal in the Shard Map.
+    #[must_use]
+    pub const fn tree(&self) -> u32 {
+        self.tree
+    }
+
+    /// Destination Coarse Shard that produced these upper centroids.
+    #[must_use]
+    pub const fn shard(&self) -> u32 {
+        self.shard
+    }
+
+    /// Canonical encoded bytes (O(1) reference-counted clone).
+    #[must_use]
+    pub fn to_bytes(&self) -> Bytes {
+        self.bytes.clone()
+    }
+
+    pub(crate) const fn plan(&self) -> [u8; 32] {
+        self.plan
+    }
+
+    pub(crate) fn decode_entries(
+        &self,
+        dim: usize,
+    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
+        let body = validated_frame_body(&self.bytes);
+        let header = 32 + 4 + 4;
+        if body.len() < header {
+            return Err(corrupt());
+        }
+        decode_shard_upper(&body[header..], dim)
+    }
+}
+
+impl fmt::Debug for ShardUpper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardUpper")
+            .field("tree", &self.tree)
+            .field("shard", &self.shard)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -847,19 +1065,19 @@ pub(crate) enum ShardRole {
 pub struct ShardMap(Arc<ShardMapData>);
 
 impl ShardMap {
-    /// Decodes a Shard Map artifact.
+    /// Decodes a Shard Map produced by [`Self::to_bytes`].
     ///
     /// # Errors
-    /// `InvalidArgument` for another artifact kind; `Corruption` for malformed or
-    /// inconsistent bytes.
-    pub fn from_artifact(artifact: StageArtifact) -> Result<Self> {
-        ShardMapData::from_artifact(artifact).map(|d| Self(Arc::new(d)))
+    /// `UnsupportedFormat` for another format version; `Corruption` for a bad checksum,
+    /// wrong frame kind, or malformed or inconsistent bytes.
+    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
+        ShardMapData::from_bytes(bytes).map(|d| Self(Arc::new(d)))
     }
 
-    /// The encoded map.
+    /// Canonical encoded bytes (O(1) reference-counted clone).
     #[must_use]
-    pub fn to_artifact(&self) -> StageArtifact {
-        self.0.artifact.clone()
+    pub fn to_bytes(&self) -> Bytes {
+        self.0.bytes.clone()
     }
 
     /// SHA-256 of the encoded map; claiming an epoch binds it.
@@ -868,36 +1086,46 @@ impl ShardMap {
         self.0.digest
     }
 
+    /// Total planned Vector Records across all shards and Record-ID buckets.
+    #[must_use]
+    pub fn total_rows(&self) -> u64 {
+        self.0.total_rows
+    }
+
     /// Every Build Unit in ID order.
     #[must_use]
     pub fn units(&self) -> &[UnitSpec] {
         &self.0.units
     }
 
-    /// Units that consume an artifact produced by `scatter_records` or a Wave 0 `EmitShard` unit.
+    /// Returns the destination Coarse Shard that `source_shard` (emitted by
+    /// [`BuildSpec::scatter_records`](super::BuildSpec::scatter_records)) remaps to,
+    /// or `None` if out of range.
     #[must_use]
-    pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32> {
-        match *key {
-            ArtifactKey::ScatterRows { shard, .. } => self
-                .0
-                .remap
-                .get(shard as usize)
-                .and_then(|&dst| self.unit_for_shard(dst))
-                .into_iter()
-                .collect(),
-            ArtifactKey::ShardLocations { bucket, .. } => {
-                self.unit_for_bucket(bucket).into_iter().collect()
-            }
-            ArtifactKey::ShardUpper { tree, .. } => self
-                .0
-                .index
-                .emit_tree_top
-                .get(&tree)
-                .copied()
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
-        }
+    pub fn remap_shard(&self, source_shard: u32) -> Option<u32> {
+        self.0.remap.get(source_shard as usize).copied()
+    }
+
+    /// Returns the Wave 0 `EmitShard` Build Unit ID consuming plain rows emitted for
+    /// `source_shard`, or `None` if empty or out of range.
+    #[must_use]
+    pub fn shard_unit(&self, source_shard: u32) -> Option<u32> {
+        let dst = self.remap_shard(source_shard)?;
+        self.unit_for_shard(dst)
+    }
+
+    /// Returns the Wave 1 `EmitTreeTop` Build Unit ID consuming [`ShardUpper`] outputs
+    /// for heavy `tree`, or `None` if that tree is single-shard or out of range.
+    #[must_use]
+    pub fn tree_top_unit(&self, tree: u32) -> Option<u32> {
+        self.0.index.emit_tree_top.get(&tree).copied()
+    }
+
+    /// Returns the Wave 1 `EmitRecords` Build Unit ID consuming plain location rows for
+    /// Record-ID `bucket`, or `None` if empty or out of range.
+    #[must_use]
+    pub fn records_unit(&self, bucket: u32) -> Option<u32> {
+        self.unit_for_bucket(bucket)
     }
 
     /// Number of Record-ID buckets (`0` for an empty build).
@@ -933,7 +1161,7 @@ impl ShardMap {
     }
 
     pub(crate) fn plan_digest(&self) -> [u8; 32] {
-        self.0.artifact.plan()
+        self.0.plan
     }
 
     pub(crate) fn shard_rows(&self) -> &[u64] {
@@ -989,27 +1217,18 @@ impl ShardMap {
         &self.0.heavy_trees[start..end.max(start)]
     }
 
-    /// Returns total planned rows (equal to total planned Record IDs) across all shards.
-    #[must_use]
-    pub(crate) fn total_rows(&self) -> u64 {
-        self.0.total_rows
-    }
-
     /// Conservative resident heap footprint of this Shard Map for `ConcurrencyLimits` budgeting.
     #[must_use]
     pub(crate) fn memory_footprint_bytes(&self) -> usize {
         let d = &self.0;
-        // Key/splitter buffers slice zero-copy from `d.artifact`, so count the encoded artifact
+        // Key/splitter buffers slice zero-copy from `d.bytes`, so count the encoded frame
         // once plus a conservative per-entry allowance for decoded tables and unit indices.
         let slots = d
             .remap
             .len()
             .saturating_add(d.bucket_ids.len())
             .saturating_add(d.units.len());
-        d.artifact
-            .as_bytes()
-            .len()
-            .saturating_add(slots.saturating_mul(64))
+        d.bytes.len().saturating_add(slots.saturating_mul(64))
     }
 
     /// Requires the map to belong to `manifest`'s immutable index identity and validates every
@@ -1067,7 +1286,8 @@ struct UnitIndex {
 
 /// Decoded content of a [`ShardMap`].
 pub(crate) struct ShardMapData {
-    artifact: StageArtifact,
+    bytes: Bytes,
+    plan: [u8; 32],
     digest: [u8; 32],
     /// Logical Index the map belongs to; claims and units of another job reject it.
     index_id: u64,
@@ -1110,68 +1330,90 @@ impl ShardMapData {
         {
             return Err(corrupt());
         }
-        let config = manifest.config();
-        let threshold = three_level_row_threshold(config);
-        let remap = compute_shard_remap(
-            kernel,
-            shard,
-            rows_by_source,
-            u64::from(config.min_leaf_partition_entries()),
-            u64::from(config.max_leaf_partition_entries()),
-            u64::from(config.min_internal_partition_entries()),
-            threshold,
-        );
-        let mut shard_rows = vec![0_u64; remap.len()];
-        for (src, &dst) in remap.iter().enumerate() {
-            let rows = &mut shard_rows[dst as usize];
-            *rows = rows.checked_add(rows_by_source[src]).ok_or_else(corrupt)?;
+        let total_rows = rows_by_source
+            .iter()
+            .try_fold(0_u64, |acc, &n| acc.checked_add(n))
+            .ok_or_else(corrupt)?;
+        let total_ids = bucket_ids
+            .iter()
+            .try_fold(0_u64, |acc, &n| acc.checked_add(n))
+            .ok_or_else(corrupt)?;
+        if total_rows != total_ids {
+            return Err(corrupt());
         }
-        let mut heavy_trees = Vec::with_capacity(shard.heavy_trees.len());
-        for h in &shard.heavy_trees {
-            let start = h.shard_start as usize;
-            let end = start + h.shard_count as usize;
-            let tree_total = shard_rows[start..end]
-                .iter()
-                .try_fold(0_u64, |acc, &n| acc.checked_add(n))
-                .ok_or_else(corrupt)?;
-            heavy_trees.push(HeavyTreeEntry {
-                tree_key: h.tree_key.to_bytes(),
-                shard_start: h.shard_start,
-                shard_count: h.shard_count,
-                three_level: tree_total > threshold,
-                active_shards: Vec::new(),
-            });
-        }
-        let light_splitters = shard
-            .light_pool
-            .as_ref()
-            .map_or(&[][..], LightPool::splitters);
-        let artifact = StageArtifact::build(plan.digest(), ArtifactKey::ShardMap, |w| {
-            encode_shard_map(
-                w,
-                plan.index_id,
-                plan.options,
-                &shard.id_bounds,
-                &heavy_trees,
-                light_splitters,
-                &remap,
-                &shard_rows,
-                &bucket_ids,
-            )
-        })?;
-        // Decode from the compact `ShardMap` artifact (validating row/ID totals and remap
-        // invariants) and bind immediately so all key/splitter slices share `artifact`
+        // A filtered scatter over a non-empty plan may yield zero actual rows; normalize it
+        // to the canonical empty Shard Map (`units = 0`, `total_rows = 0`).
+        let bytes = if total_rows == 0 {
+            let plan_digest = plan.digest();
+            build_frame(KIND_SHARD_MAP, |w| {
+                w.bytes(&plan_digest);
+                encode_shard_map(w, plan.index_id, plan.options, &[], &[], &[], &[], &[], &[])
+            })?
+        } else {
+            let config = manifest.config();
+            let threshold = three_level_row_threshold(config);
+            let remap = compute_shard_remap(
+                kernel,
+                shard,
+                rows_by_source,
+                u64::from(config.min_leaf_partition_entries()),
+                u64::from(config.max_leaf_partition_entries()),
+                u64::from(config.min_internal_partition_entries()),
+                threshold,
+            );
+            let mut shard_rows = vec![0_u64; remap.len()];
+            for (src, &dst) in remap.iter().enumerate() {
+                let rows = &mut shard_rows[dst as usize];
+                *rows = rows.checked_add(rows_by_source[src]).ok_or_else(corrupt)?;
+            }
+            let mut heavy_trees = Vec::with_capacity(shard.heavy_trees.len());
+            for h in &shard.heavy_trees {
+                let start = h.shard_start as usize;
+                let end = start + h.shard_count as usize;
+                let tree_total = shard_rows[start..end]
+                    .iter()
+                    .try_fold(0_u64, |acc, &n| acc.checked_add(n))
+                    .ok_or_else(corrupt)?;
+                heavy_trees.push(HeavyTreeEntry {
+                    tree_key: h.tree_key.to_bytes(),
+                    shard_start: h.shard_start,
+                    shard_count: h.shard_count,
+                    three_level: tree_total > threshold,
+                    active_shards: Vec::new(),
+                });
+            }
+            let light_splitters = shard
+                .light_pool
+                .as_ref()
+                .map_or(&[][..], LightPool::splitters);
+            let plan_digest = plan.digest();
+            build_frame(KIND_SHARD_MAP, |w| {
+                w.bytes(&plan_digest);
+                encode_shard_map(
+                    w,
+                    plan.index_id,
+                    plan.options,
+                    &shard.id_bounds,
+                    &heavy_trees,
+                    light_splitters,
+                    &remap,
+                    &shard_rows,
+                    &bucket_ids,
+                )
+            })?
+        };
+        // Decode from the compact `ShardMap` frame (validating row/ID totals and remap
+        // invariants) and bind immediately so all key/splitter slices share `bytes`
         // zero-copy and never pin `BuildPlan` or duplicate key buffers.
-        let shard_map = ShardMap(Arc::new(Self::from_artifact(artifact)?));
+        let shard_map = ShardMap(Arc::new(Self::from_bytes(bytes)?));
         shard_map.bind(manifest)?;
         Ok(shard_map)
     }
 
-    fn from_artifact(artifact: StageArtifact) -> Result<Self> {
-        if artifact.key() != ArtifactKey::ShardMap {
-            return Err(invalid());
-        }
-        let mut r = Decoder::unbounded(artifact.payload_bytes());
+    fn from_bytes(bytes: Bytes) -> Result<Self> {
+        let body = decode_frame_bytes(&bytes, KIND_SHARD_MAP)?;
+        let mut r = Decoder::unbounded(body);
+        let plan = r.array::<32>()?;
         let index_id = r.u64()?;
         let options = decode_build_options(&mut r)?;
         let id_bounds =
@@ -1313,8 +1555,9 @@ impl ShardMapData {
             }
         }
         Ok(Self {
-            digest: sha256(artifact.as_bytes()),
-            artifact,
+            digest: sha256(&bytes),
+            bytes,
+            plan,
             index_id,
             options,
             id_bounds,
@@ -1386,7 +1629,7 @@ mod tests {
         a.encode(&mut w);
         let mut bytes = w.into_bytes();
         assert_eq!(Bitset::decode(&mut Decoder::unbounded(&bytes)).unwrap(), a);
-        // Bits beyond `len` are noncanonical.
+        // Bits beyond `len`, zero `len`, and all-zero bitsets are noncanonical.
         let last = bytes.len() - 1;
         bytes[last - 7] |= 0x80;
         assert_eq!(
@@ -1395,6 +1638,112 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
+        let mut zero_len = Encoder::raw();
+        Bitset::new(0).encode(&mut zero_len);
+        assert_eq!(
+            Bitset::decode(&mut Decoder::unbounded(zero_len.as_bytes()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let mut empty_bits = Encoder::raw();
+        Bitset::new(4).encode(&mut empty_bits);
+        assert_eq!(
+            Bitset::decode(&mut Decoder::unbounded(empty_bits.as_bytes()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // `ScatterSummary::from_bytes` rejects zero-bit and row/ID-mismatched summaries
+        // and accepts plans with more than `MAX_TOTAL_SHARDS` (65,536) Record-ID buckets.
+        let forged_zero_bits = build_frame(KIND_SCATTER_SUMMARY, |w| {
+            w.bytes(&[7; 32]);
+            Bitset::new(2).encode(w);
+            w.u32(1);
+            w.u32(1);
+            w.u32(0);
+            w.u64(5);
+            w.u32(1);
+            w.u32(1);
+            w.u32(0);
+            w.u64(5);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ScatterSummary::from_bytes(forged_zero_bits)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        let mut u0 = Bitset::new(2);
+        u0.insert(0).unwrap();
+        let forged_mismatch = build_frame(KIND_SCATTER_SUMMARY, |w| {
+            w.bytes(&[7; 32]);
+            u0.encode(w);
+            w.u32(1);
+            w.u32(1);
+            w.u32(0);
+            w.u64(5);
+            w.u32(1);
+            w.u32(1);
+            w.u32(0);
+            w.u64(4);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ScatterSummary::from_bytes(forged_mismatch)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // High-bucket-count (> 65,536) summary round-trips and merges cleanly against a matching plan.
+        let large_buckets = MAX_TOTAL_SHARDS + 100;
+        let id_bounds: Vec<Bytes> = (1..large_buckets)
+            .map(|i| Bytes::copy_from_slice(&(i as u32).to_be_bytes()))
+            .collect();
+        let cfg = IndexConfig::new(2, crate::api::Metric::L2).unwrap();
+        let manifest = crate::storage::test_support::test_manifest(1, cfg, [2; 32]);
+        let shard_plan = ShardPlan {
+            id_bounds,
+            light_pool: Some(LightPool::new(0, Vec::new()).unwrap()),
+            total_shards: 1,
+            ..ShardPlan::default()
+        };
+        let plan =
+            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1 << 20, 2, shard_plan).unwrap();
+        let mut s0_buckets = vec![0_u64; large_buckets];
+        s0_buckets[0] = 3;
+        s0_buckets[large_buckets - 1] = 2;
+        let s0 = ScatterSummaryData {
+            units: u0,
+            shard_rows: vec![5],
+            bucket_ids: s0_buckets,
+        }
+        .into_summary(&plan)
+        .unwrap();
+        let s0_back = ScatterSummary::from_bytes(s0.to_bytes()).unwrap();
+        let mut u1 = Bitset::new(2);
+        u1.insert(1).unwrap();
+        let mut s1_buckets = vec![0_u64; large_buckets];
+        s1_buckets[large_buckets - 1] = 4;
+        let s1 = ScatterSummaryData {
+            units: u1,
+            shard_rows: vec![4],
+            bucket_ids: s1_buckets,
+        }
+        .into_summary(&plan)
+        .unwrap();
+        let merged = ScatterSummaryData::merge_all(&plan, &[s0_back, s1]).unwrap();
+        merged.check_complete(&plan).unwrap();
+        assert_eq!(merged.shard_rows, vec![9]);
+        assert_eq!(merged.bucket_ids.len(), large_buckets);
+        assert_eq!(merged.bucket_ids[0], 3);
+        assert_eq!(merged.bucket_ids[large_buckets - 1], 6);
     }
 
     #[test]
@@ -1447,7 +1796,8 @@ mod tests {
                                        remap: &[u32],
                                        rows: &[u64],
                                        buckets: &[u64]| {
-            let art = StageArtifact::build([1; 32], ArtifactKey::ShardMap, |w| {
+            let bytes = build_frame(KIND_SHARD_MAP, |w| {
+                w.bytes(&[1; 32]);
                 encode_shard_map(
                     w,
                     1,
@@ -1460,7 +1810,7 @@ mod tests {
                     buckets,
                 )
             })?;
-            ShardMap::from_artifact(art)
+            ShardMap::from_bytes(bytes)
         };
         let encode_map =
             |heavy: &[HeavyTreeEntry], bounds: &[Bytes], remap: &[u32], rows: &[u64]| {
@@ -1610,9 +1960,8 @@ mod tests {
         );
         let zero_manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [9; 32]);
         let raw_plan = |manifest: &IndexManifest, shard: &ShardPlan| {
-            let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+            let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(manifest.logical_index_id().get());
-                w.u64(10);
                 encode_build_options(w, BulkBuildOptions::new());
                 w.u64(1 << 20);
                 w.u32(1);
@@ -1620,7 +1969,7 @@ mod tests {
                 encode_shard_plan_body(w, shard)
             })
             .unwrap();
-            BuildPlan::from_artifact(artifact).unwrap()
+            BuildPlan::from_bytes(bytes).unwrap()
         };
         let heavy_2d = |tree_key| HeavyTreePlan {
             tree_key,
@@ -1650,7 +1999,7 @@ mod tests {
         ] {
             assert_eq!(
                 raw_plan(&multi_manifest, &bad_shard)
-                    .bind(&multi_manifest, 10)
+                    .bind(&multi_manifest)
                     .err()
                     .unwrap()
                     .kind(),
@@ -1668,7 +2017,7 @@ mod tests {
         };
         assert_eq!(
             raw_plan(&zero_manifest, &zero_mixed)
-                .bind(&zero_manifest, 10)
+                .bind(&zero_manifest)
                 .err()
                 .unwrap()
                 .kind(),
@@ -1676,7 +2025,6 @@ mod tests {
         );
         let valid_plan = BuildPlan::new(
             &zero_manifest,
-            10,
             BulkBuildOptions::new(),
             1 << 20,
             1,
@@ -1688,8 +2036,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            valid_plan.bind(&multi_manifest, 10).err().unwrap().kind(),
+            valid_plan.bind(&multi_manifest).err().unwrap().kind(),
             ErrorKind::InvalidArgument
+        );
+
+        // `ShardUpper` round-trips, exposes `(tree, shard)`, and rejects tampering/wrong kind.
+        let entries = vec![(
+            PartitionKey::new(2).unwrap(),
+            TrainedCentroid::new(vec![1.0, 0.0], 0.25).unwrap(),
+        )];
+        let upper = ShardUpper::new([5; 32], 3, 7, 2, &entries).unwrap();
+        let back = ShardUpper::from_bytes(upper.to_bytes()).unwrap();
+        assert_eq!(back, upper);
+        assert_eq!((back.tree(), back.shard()), (3, 7));
+        assert_eq!(back.decode_entries(2).unwrap(), entries);
+        assert_eq!(
+            ShardMap::from_bytes(upper.to_bytes()).err().unwrap().kind(),
+            ErrorKind::Corruption
+        );
+        let mut bad_upper = upper.to_bytes().to_vec();
+        let mid = bad_upper.len() / 2;
+        bad_upper[mid] ^= 1;
+        assert_eq!(
+            ShardUpper::from_bytes(bad_upper.into()).unwrap_err().kind(),
+            ErrorKind::Corruption
         );
     }
 
@@ -1718,16 +2088,8 @@ mod tests {
             total_shards: k as u32,
             ..ShardPlan::default()
         };
-        let plan = BuildPlan::new(
-            &manifest,
-            1_000_000,
-            BulkBuildOptions::new(),
-            64 << 20,
-            1,
-            shard,
-        )
-        .unwrap();
-        let wire_bytes = plan.to_artifact().as_bytes().len();
+        let plan = BuildPlan::new(&manifest, BulkBuildOptions::new(), 64 << 20, 1, shard).unwrap();
+        let wire_bytes = plan.to_bytes().len();
         let f32_center_bytes = (k + 2) * dim * 4;
         assert!(
             wire_bytes * 3 < f32_center_bytes,
@@ -1735,9 +2097,9 @@ mod tests {
         );
 
         // Fresh decode round-trips and validates identically.
-        let decoded = BuildPlan::from_artifact(plan.to_artifact())
+        let decoded = BuildPlan::from_bytes(plan.to_bytes())
             .unwrap()
-            .bind(&manifest, 1_000_000)
+            .bind(&manifest)
             .unwrap();
         assert_eq!(decoded.heavy_trees.len(), 1);
         assert_eq!(decoded.heavy_trees[0].centers.len(), k);
@@ -1761,9 +2123,8 @@ mod tests {
                 total_shards: 3,
                 ..ShardPlan::default()
             };
-            let art = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+            let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(manifest.logical_index_id().get());
-                w.u64(10);
                 encode_build_options(w, BulkBuildOptions::new());
                 w.u64(1 << 20);
                 w.u32(1);
@@ -1772,9 +2133,9 @@ mod tests {
             })
             .unwrap();
             assert_eq!(
-                BuildPlan::from_artifact(art)
+                BuildPlan::from_bytes(bytes)
                     .unwrap()
-                    .bind(&manifest, 10)
+                    .bind(&manifest)
                     .err()
                     .unwrap()
                     .kind(),
@@ -1796,9 +2157,8 @@ mod tests {
                              center_bytes: &[u8],
                              super_count: u32,
                              super_children_count: u32| {
-            let art = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+            let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(small_manifest.logical_index_id().get());
-                w.u64(10);
                 encode_build_options(w, BulkBuildOptions::new());
                 w.u64(1 << 20);
                 w.u32(1);
@@ -1821,7 +2181,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            BuildPlan::from_artifact(art).unwrap()
+            BuildPlan::from_bytes(bytes).unwrap()
         };
 
         let mut forbidden_i8 = raw_center.clone();
@@ -1844,7 +2204,7 @@ mod tests {
         ] {
             assert_eq!(
                 make_raw_plan(1, 1, &bad_bytes, 0, 0)
-                    .bind(&small_manifest, 10)
+                    .bind(&small_manifest)
                     .err()
                     .unwrap()
                     .kind(),
@@ -1858,7 +2218,7 @@ mod tests {
             make_raw_plan(1, 1, &raw_center, 0, 1),
         ] {
             assert_eq!(
-                bad_plan.bind(&small_manifest, 10).err().unwrap().kind(),
+                bad_plan.bind(&small_manifest).err().unwrap().kind(),
                 ErrorKind::Corruption
             );
         }

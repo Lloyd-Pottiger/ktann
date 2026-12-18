@@ -466,7 +466,7 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
     let rt = runtime(MemoryBackend::new());
     let records: Arc<Vec<Record>> = Arc::new((0..73).rev().map(record).collect());
     let job = rt
-        .start_bulk_build("bulk", config(Metric::Cosine, false), 73, [4; 32])
+        .start_bulk_build("bulk", config(Metric::Cosine, false))
         .await
         .unwrap();
     let opts = worker_options(&dir);
@@ -539,7 +539,7 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
     let rt = runtime(MemoryBackend::new());
     let records: Arc<Vec<Record>> = Arc::new((0..1_500).map(record).collect());
     let job = rt
-        .start_bulk_build("grouped", config(Metric::L2, false), 1_500, [5; 32])
+        .start_bulk_build("grouped", config(Metric::L2, false))
         .await
         .unwrap();
     // 8 KiB allows ~26 resident leaf centroids per plan, far below this tree's leaves.
@@ -625,7 +625,7 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
             let rt = runtime(MemoryBackend::new());
             let records: Arc<Vec<Record>> = Arc::new((0..40).map(record).collect());
             let job = rt
-                .start_bulk_build("bulk", config(Metric::L2, keyed), 40, [3; 32])
+                .start_bulk_build("bulk", config(Metric::L2, keyed))
                 .await
                 .unwrap();
             // `record(i)` has no payload, an empty one, or a non-empty one for

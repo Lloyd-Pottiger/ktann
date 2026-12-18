@@ -1,10 +1,11 @@
 //! Shared execution of Bulk Build Units over typed inputs and fenced commit lanes.
 //!
 //! Each unit kind is one function here, used verbatim by the local driver (typed inputs from
-//! its `ShuffleStore`) and by the public `run_unit` primitive (inputs decoded from Stage
-//! Artifacts). A unit reads its inputs through [`UnitSource`], hands derived artifacts to
-//! [`UnitSink`], streams its serving KVs into a [`ChunkCommitSender`], and returns a
-//! [`UnitTally`] that becomes its Unit Receipt once every chunk committed.
+//! its `ShuffleStore`) and by the public `emit_shard` / `emit_tree_top` / `emit_records`
+//! primitives (inputs decoded from plain row shuffles and typed boundary tokens). A unit reads
+//! its inputs through [`UnitSource`], hands derived outputs to [`UnitSink`], streams its
+//! serving KVs into a [`ChunkCommitSender`], and returns a [`UnitTally`] that becomes its Unit
+//! Receipt once every chunk committed.
 //!
 //! Every attempt of one unit writes the same KV set with the same bytes: keys come from the
 //! Shard Map's bit-partitioned key slices, and every algorithm here is deterministic under
@@ -645,7 +646,7 @@ impl<B: Backend> ChunkCommitPipeline<B> {
 // ============================================================================
 
 /// Typed inputs of `EmitShard` and `EmitTreeTop` Build Units: the local driver's
-/// `ShuffleStore` or decoded Stage Artifacts.
+/// `ShuffleStore` or decoded plain row shuffles / [`ShardUpper`](crate::bulk::ShardUpper) tokens.
 pub(crate) trait UnitSource: Sync {
     /// Moves destination `shard`'s routed rows out of the source (`EmitShard`).
     fn take_shard_rows(&self, shard: u32) -> Result<ShardRows>;
@@ -1401,7 +1402,6 @@ mod tests {
         };
         let plan = BuildPlan::new(
             &manifest,
-            3,
             BulkBuildOptions::new(),
             1 << 20,
             1,

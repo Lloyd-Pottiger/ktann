@@ -346,7 +346,7 @@ pub(super) fn decode_index_name_entry(decoder: &mut Decoder) -> Result<IndexName
 }
 
 /// Serializes the index configuration in canonical field order.
-pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManifest) -> Result<()> {
+pub(crate) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManifest) -> Result<()> {
     encode_index_manifest_parts(
         encoder,
         manifest.lifecycle,
@@ -391,7 +391,9 @@ fn encode_index_manifest_parts(
 }
 
 /// Reconstructs and validates the persisted configuration and identity.
-pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManifest> {
+pub(crate) fn decode_index_manifest<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+) -> Result<IndexManifest> {
     let format_version = decoder.u16()?;
     if format_version != FORMAT_VERSION {
         return Err(Error::new(ErrorKind::UnsupportedFormat));
@@ -410,8 +412,9 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
     }
     let mut fields = Vec::with_capacity(field_count);
     for _ in 0..field_count {
-        let name_bytes = decoder.sized_u8_bytes()?;
-        let name = std::str::from_utf8(&name_bytes).map_err(|_| corrupt())?;
+        let name = std::str::from_utf8(decoder.sized_u8_bytes()?)
+            .map_err(|_| corrupt())?
+            .to_owned();
         let data_type = decode_data_type(decoder.u8()?)?;
         let nullable = decoder.bool()?;
         let mut field = FieldSchema::new(name, data_type).map_err(|_| corrupt())?;

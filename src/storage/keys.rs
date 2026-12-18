@@ -111,7 +111,7 @@ pub enum LogicalKey {
     IndexNameDirectory(IndexName),
     /// The Index Manifest of one Logical Index.
     Manifest(LogicalIndexId),
-    /// Bulk Build request identity, claimed epoch, Shard Map binding, and unit count.
+    /// Bulk Build claimed epoch, `map_epoch`, Shard Map binding, unit count, and `total_items`.
     BuildState(LogicalIndexId),
     /// The index-scoped monotonic `TreeId` / `PartitionKey` allocator high-water mark.
     KeyAllocator(LogicalIndexId),
