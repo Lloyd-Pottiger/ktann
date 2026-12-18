@@ -240,6 +240,7 @@ impl CoarsePlan {
             || (plan_buckets as usize) > MAX_TOTAL_SHARDS
             || (scatter_units == 0 && plan_buckets != 0)
             || (plan_buckets == 0 && (target_sample_rows != 0 || sample_threshold != 0))
+            || (plan_buckets > 0 && (target_sample_rows == 0 || sample_threshold == 0))
         {
             return Err(corrupt());
         }
@@ -919,8 +920,9 @@ where
             bucket_owners.push((tree_idx, local_sc));
         }
 
-        // Global Stage 0b sample needed so this tree receives `k * 128` rows in expectation.
-        let tree_need = (k as u128).saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD as u128);
+        // Global Stage 0b sample needed so this tree receives `full_need` rows in expectation.
+        let tree_need = (build_options.sample_items as u128)
+            .max((k as u128).saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD as u128));
         let tree_global_need = tree_need
             .saturating_mul(total_items as u128)
             .div_ceil(cand.est_rows.max(1) as u128)
@@ -1142,7 +1144,8 @@ where
 
 /// Stage 0b reduce (stateless worker): trains `sub_k` quantized `i8` coarse centers (with
 /// collapse/overload salting) for one Stage 0b bucket from plain concatenable sample row
-/// chunks, bounded by `worker_memory_bytes / 2` and independent of row arrival order.
+/// chunks, bounded by `coarse.memory_bytes() / 2` (checked against `worker_memory_bytes`)
+/// and independent of row arrival order.
 pub(crate) fn train_plan_bucket_stream<I>(
     manifest: &IndexManifest,
     coarse: &CoarsePlan,
@@ -1169,14 +1172,19 @@ where
     let sub_k = bucket_sub_ks[local_sc] as usize;
     let dim = manifest.config().dimension();
     let row_bytes = dim.saturating_mul(4).saturating_add(64);
-    if worker_memory_bytes < row_bytes.saturating_mul(16) {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    let mem_cap = (worker_memory_bytes / 2 / row_bytes.max(1)).max(2);
+    let pinned_mem = usize::try_from(coarse.memory_bytes()).unwrap_or(usize::MAX);
+    let pinned_mem_cap = (pinned_mem / 2 / row_bytes.max(1)).max(2);
+    // Reservoir cap is pinned by `coarse.memory_bytes()` so heterogeneous workers produce
+    // byte-identical `PlanBucket`s; a worker whose own `worker_memory_bytes` cannot hold the
+    // pinned working set fails with `LimitExceeded` instead of silently diverging.
     let bucket_cap = sub_k
         .saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD)
         .max(coarse.options().sample_items)
-        .min(mem_cap);
+        .min(pinned_mem_cap);
+    let worker_mem_cap = (worker_memory_bytes / 2 / row_bytes.max(1)).max(2);
+    if worker_memory_bytes < row_bytes.saturating_mul(16) || worker_mem_cap < bucket_cap {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
 
     let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
     let mut vec_slab: Vec<f32> = Vec::new();
@@ -1189,17 +1197,21 @@ where
         }
         let mut r = Decoder::unbounded(chunk.as_ref());
         while r.remaining() > 0 {
-            let id = r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?;
-            let hash = xxh3_128_with_seed(&id, SAMPLE_SEED);
+            let id_slice = r.sized_slice_range(1, MAX_RECORD_ID_BYTES)?;
+            let hash = xxh3_128_with_seed(id_slice, SAMPLE_SEED);
             let evict = if heap.len() < bucket_cap {
                 false
-            } else if heap.peek().is_some_and(|max| (hash, &id) < (max.0, &max.1)) {
+            } else if heap
+                .peek()
+                .is_some_and(|max| (hash, id_slice) < (max.0, max.1.as_ref()))
+            {
                 true
             } else {
                 // Validate rejected rows' vectors fail-closed without allocating.
                 r.validate_canonical_f32s(dim)?;
                 continue;
             };
+            let id = Bytes::copy_from_slice(id_slice);
             scratch_vec.clear();
             r.canonical_f32s_extend(dim, &mut scratch_vec)?;
             let slot = if evict {
@@ -1234,16 +1246,32 @@ where
         .collect();
     kept.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-    let mut flat_train = Vec::with_capacity(kept.len().saturating_mul(dim));
-    for (_, slot) in kept {
-        flat_train.extend_from_slice(&vec_slab[slot * dim..(slot + 1) * dim]);
+    // Reorder `vec_slab` into ascending Record-ID order in place (via cycle permutation using
+    // `scratch_vec`) so peak vector RAM stays bounded by a single slab.
+    let mut perm: Vec<usize> = kept.into_iter().map(|(_, slot)| slot).collect();
+    for start in 0..perm.len() {
+        if perm[start] == start {
+            continue;
+        }
+        scratch_vec.clear();
+        scratch_vec.extend_from_slice(&vec_slab[start * dim..(start + 1) * dim]);
+        let mut dst = start;
+        loop {
+            let src = perm[dst];
+            perm[dst] = dst;
+            if src == start {
+                vec_slab[dst * dim..(dst + 1) * dim].copy_from_slice(&scratch_vec);
+                break;
+            }
+            vec_slab.copy_within(src * dim..(src + 1) * dim, dst * dim);
+            dst = src;
+        }
     }
-    drop(vec_slab);
 
     let kernel = manifest.vector_kernel()?;
     let plan_parallelism = parallelism.clamp(1, 8);
     let (centers, spans, _) =
-        train_and_finalize_i8_spans(kernel, &flat_train, sub_k, 8, plan_parallelism, &|| Ok(()))?;
+        train_and_finalize_i8_spans(kernel, &vec_slab, sub_k, 8, plan_parallelism, &|| Ok(()))?;
     PlanBucket::new(coarse.digest(), bucket, sub_k as u32, &centers, &spans)
 }
 
@@ -1337,10 +1365,13 @@ pub(crate) fn finish_coarse_plan(
                 {
                     (PackedI8Centers::empty(dim), Vec::new())
                 } else {
-                    let min_super = (centers.len() as f64).sqrt().ceil() as usize;
-                    if super_centers.len() >= min_super && super_centers.len() <= centers.len() {
-                        // Reuse Stage 0a's `i8` super-centers directly with zero `f32`
-                        // dequantization on the driver.
+                    // Reuse Stage 0a's `i8` super-centers whenever they remain at least half
+                    // the `sqrt(centers)` fanout (and `>= 2`), avoiding driver-side `f32`
+                    // dequantization on small Stage 0a collapses or high dimensions (`D >= 4096`).
+                    let min_reuse = ((centers.len() as f64).sqrt().ceil() as usize)
+                        .div_ceil(2)
+                        .max(2);
+                    if super_centers.len() >= min_reuse && super_centers.len() <= centers.len() {
                         let mut children =
                             assign_super_children(kernel, &centers, super_centers, &|| Ok(()))?;
                         for list in &mut children {
@@ -1765,13 +1796,17 @@ mod tests {
         let skew_coarse = spec_skew
             .plan_coarse(
                 skew_recs.iter().step_by(4).cloned().map(Ok),
-                Some(2_000_000),
+                Some(3_000_000),
                 1,
                 BulkBuildOptions::new().with_sample_items(16).unwrap(),
                 &skew_worker,
             )
             .unwrap();
-        assert!(skew_coarse.plan_buckets() >= 1);
+        assert!(
+            skew_coarse.plan_buckets() >= 2,
+            "expected multi-bucket Stage 0b plan, got {}",
+            skew_coarse.plan_buckets()
+        );
         let mut skew_routed: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         spec_skew
             .route_plan_sample(&skew_coarse, skew_recs.iter().cloned().map(Ok), |b, row| {
@@ -1815,6 +1850,79 @@ mod tests {
             "skewed max_shard={max_shard}, avg={avg:.1}, total_shards={}",
             bound_skew.total_shards
         );
+
+        // 5. `finish_plan` reuses Stage 0a `i8` super-centers even when `super_centers.len()`
+        //    is below `ceil(sqrt(centers.len()))` (as long as `>= ceil(sqrt(centers.len()) / 2)`),
+        //    avoiding driver-side `f32` dequantization on slight Stage 0a collapses or `D >= 4096`.
+        let cfg_reuse = IndexConfig::new(8, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(2, 4)
+            .unwrap();
+        let spec_reuse = building_spec(cfg_reuse, 5, 19);
+        // 640 Stage 0a rows -> `k1 = min(ceil(sqrt(260))=17, 640/64=10) = 10 >= ceil(17/2) = 9`.
+        let reuse_0a: Vec<Record> = (0..640_u64)
+            .map(|i| {
+                let v: Vec<f32> = (0..8_u64)
+                    .map(|d| (((i.wrapping_mul(2654435761) + d * 40503) % 997) as f32) - 498.0)
+                    .collect();
+                make_record(i, v, vec![])
+            })
+            .collect();
+        let reuse_worker = BulkWorkerOptions::new()
+            .with_memory_bytes(64 << 20)
+            .unwrap()
+            .with_parallelism(2)
+            .unwrap();
+        let reuse_coarse = spec_reuse
+            .plan_coarse(
+                reuse_0a.iter().cloned().map(Ok),
+                Some(4_260_000), // 260 shards -> `ceil(sqrt(260)) = 17`
+                1,
+                BulkBuildOptions::new().with_sample_items(16).unwrap(),
+                &reuse_worker,
+            )
+            .unwrap();
+        let reuse_k1 = reuse_coarse.plan_buckets();
+        assert!(
+            (9..17).contains(&reuse_k1),
+            "expected Stage 0a k1 in 9..17, got {reuse_k1}"
+        );
+        let reuse_0b: Vec<Record> = (0..4_000_u64)
+            .map(|i| {
+                let v: Vec<f32> = (0..8_u64)
+                    .map(|d| (((i.wrapping_mul(1103515245) + d * 12345) % 997) as f32) - 498.0)
+                    .collect();
+                make_record(i, v, vec![])
+            })
+            .collect();
+        let mut reuse_routed: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        spec_reuse
+            .route_plan_sample(&reuse_coarse, reuse_0b.into_iter().map(Ok), |b, row| {
+                reuse_routed.entry(b).or_default().extend_from_slice(row);
+                Ok(())
+            })
+            .unwrap();
+        let mut reuse_buckets = Vec::new();
+        for b in 0..reuse_k1 {
+            let buf = reuse_routed.remove(&b).unwrap_or_default();
+            reuse_buckets.push(
+                spec_reuse
+                    .train_plan_bucket(
+                        &reuse_coarse,
+                        b,
+                        std::iter::once(Ok(Bytes::from(buf))),
+                        &reuse_worker,
+                    )
+                    .unwrap(),
+            );
+        }
+        let reuse_plan = spec_reuse
+            .finish_plan(&reuse_coarse, &reuse_buckets)
+            .unwrap();
+        let bound_reuse = reuse_plan.bind(spec_reuse.manifest()).unwrap();
+        let h_reuse = &bound_reuse.heavy_trees[0];
+        assert!(h_reuse.centers.len() >= SUPER_INDEX_MIN_CENTERS);
+        assert_eq!(h_reuse.super_centers.len(), reuse_k1 as usize);
     }
 
     /// Validates `Send + Sync`, `Debug` redaction, wire corruption / version / kind / foreign
@@ -1952,8 +2060,37 @@ mod tests {
             ErrorKind::Corruption
         );
 
+        // Heterogeneous workers with larger `memory_bytes` produce byte-identical `PlanBucket`s,
+        // while an undersized worker below the pinned `coarse.memory_bytes()` working set fails
+        // cleanly with `LimitExceeded` rather than silently producing conflicting bytes.
+        let bigger_worker = BulkWorkerOptions::new()
+            .with_memory_bytes(32 << 20)
+            .unwrap()
+            .with_parallelism(4)
+            .unwrap();
+        let pb0_bigger = spec
+            .train_plan_bucket(
+                &coarse,
+                0,
+                std::iter::once(Ok(Bytes::from(b0_rows.clone()))),
+                &bigger_worker,
+            )
+            .unwrap();
+        assert_eq!(pb0_bigger.to_bytes(), pb0_real.to_bytes());
+        assert_eq!(
+            spec.train_plan_bucket(
+                &coarse,
+                0,
+                std::iter::once(Ok(Bytes::from(b0_rows.clone()))),
+                &BulkWorkerOptions::new().with_memory_bytes(4_096).unwrap(),
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::LimitExceeded
+        );
+
         // Truncated and NaN/`-0.0` sample rows fail closed as `Corruption`, including rows
-        // rejected by a tight reservoir cap.
+        // rejected by a tight pinned reservoir cap.
         let mut truncated = b0_rows.clone();
         truncated.pop();
         assert_eq!(
@@ -1967,7 +2104,25 @@ mod tests {
             .kind(),
             ErrorKind::Corruption
         );
-        let mut bad_rows = b0_rows;
+        let tight_worker = BulkWorkerOptions::new().with_memory_bytes(4_096).unwrap();
+        let tight_coarse = spec
+            .plan_coarse(
+                recs.iter().take(16).cloned().map(Ok),
+                Some(50_000),
+                2,
+                BulkBuildOptions::new().with_sample_items(16).unwrap(),
+                &tight_worker,
+            )
+            .unwrap();
+        assert!(tight_coarse.plan_buckets() >= 1);
+        let mut tight_rows = Vec::new();
+        spec.route_plan_sample(&tight_coarse, recs.iter().cloned().map(Ok), |b, row| {
+            if b == 0 {
+                tight_rows.extend_from_slice(row);
+            }
+            Ok(())
+        })
+        .unwrap();
         for bad_f32 in [f32::NAN, -0.0_f32] {
             let mut w_enc = Encoder::with_capacity(64);
             w_enc.sized_u32_bytes(b"zzz-bad-row").unwrap();
@@ -1975,21 +2130,40 @@ mod tests {
             for _ in 1..4 {
                 w_enc.bytes(&1.0_f32.to_le_bytes());
             }
-            let mut combined = bad_rows.clone();
+            let mut combined = tight_rows.clone();
             combined.extend_from_slice(w_enc.as_bytes());
             assert_eq!(
                 spec.train_plan_bucket(
-                    &coarse,
+                    &tight_coarse,
                     0,
                     std::iter::once(Ok(Bytes::from(combined))),
-                    &BulkWorkerOptions::new().with_memory_bytes(4_096).unwrap(),
+                    &tight_worker,
                 )
                 .unwrap_err()
                 .kind(),
                 ErrorKind::Corruption
             );
         }
-        let _ = &mut bad_rows;
+
+        // Noncanonical `CoarsePlan` header (`plan_buckets > 0` with zero `target_sample_rows`
+        // or zero `sample_threshold`) fails closed as `Corruption`.
+        for (target_rows, thresh) in [(0_u64, 1_u128), (10_u64, 0_u128)] {
+            let bad_coarse = build_frame(KIND_COARSE_PLAN, |w| {
+                w.u64(spec.logical_index_id().get());
+                encode_build_options(w, BulkBuildOptions::new());
+                w.u64(8 << 20);
+                w.u32(1);
+                w.u32(1); // plan_buckets > 0
+                w.u64(target_rows);
+                w.bytes(&thresh.to_be_bytes());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                CoarsePlan::from_bytes(bad_coarse).unwrap_err().kind(),
+                ErrorKind::Corruption
+            );
+        }
 
         // Noncanonical `PlanBucket` (all-1s salted flag or wrong `sub_k`) fails closed.
         let good_center = PackedI8Centers::from_flat_f32(4, &[1.0, 2.0, 3.0, 4.0]).unwrap();

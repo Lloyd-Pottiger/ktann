@@ -2111,12 +2111,17 @@ async fn distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards() {
     };
 
     let stage0a: Vec<Record> = records.iter().step_by(4).cloned().collect();
-    // Scale `estimated_items` to trigger a multi-bucket Stage 0b plan (`plan_buckets >= 2`).
+    // Scale `estimated_items` above `128 * 16_384` to trigger a multi-bucket Stage 0b plan
+    // (`plan_buckets >= 2`) exercising L1 `i8` routing and cross-bucket `finish_plan` assembly.
     let (coarse, mut prepared) = engine
-        .prepare_two_stage(&stage0a, Some(1_000_000))
+        .prepare_two_stage(&stage0a, Some(3_000_000))
         .await
         .unwrap();
-    assert!(coarse.plan_buckets() >= 1);
+    assert!(
+        coarse.plan_buckets() >= 2,
+        "expected multi-bucket Stage 0b plan, got {}",
+        coarse.plan_buckets()
+    );
     assert!(
         prepared
             .map
@@ -2244,10 +2249,14 @@ async fn distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards() {
     };
     let m_stage0a: Vec<Record> = multi_recs.iter().step_by(2).cloned().collect();
     let (m_coarse, mut m_prep) = m_engine
-        .prepare_two_stage(&m_stage0a, Some(2_000_000))
+        .prepare_two_stage(&m_stage0a, Some(3_000_000))
         .await
         .unwrap();
-    assert!(m_coarse.plan_buckets() >= 1);
+    assert!(
+        m_coarse.plan_buckets() >= 2,
+        "expected multi-bucket Stage 0b plan for heavy tenant, got {}",
+        m_coarse.plan_buckets()
+    );
     let m_grant = mjob.claim(&m_prep.map).await.unwrap();
     let m_receipts = m_engine
         .run_units(&mut m_prep, &m_grant, Faults::default())

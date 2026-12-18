@@ -496,34 +496,45 @@ pub(crate) fn compute_shard_remap(
         let norm_sqs = heavy.centers.norm_sqs();
         let center_of = heavy.shard_to_center_map();
         while let Some(under) = active.iter().position(|&c| c > 0 && c < floor) {
-            dots.resize(heavy.centers.len(), 0);
             let origin_c = center_of[under];
-            let origin = heavy.centers.code_ref(origin_c);
-            dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
-            let mut best_target = None;
-            let mut best_d = f64::INFINITY;
-            for (other, &count) in active.iter().enumerate() {
-                if other == under || count == 0 {
-                    continue;
-                }
-                let other_c = center_of[other];
-                let d = if other_c == origin_c {
-                    // Sibling shards sharing one salted center coalesce with each other first.
-                    f64::NEG_INFINITY
-                } else {
-                    CentroidDot::argmin_score_with_scales(
+            // Sibling shards sharing one salted center coalesce with each other first, always
+            // choosing the lightest active sibling so many underfull salted shards pack into
+            // balanced `~[floor, 2*floor)` groups instead of piling onto one shard.
+            let best_sibling = active
+                .iter()
+                .enumerate()
+                .filter(|&(other, &count)| {
+                    other != under && count > 0 && center_of[other] == origin_c
+                })
+                .min_by_key(|&(other, &count)| (count, other))
+                .map(|(other, _)| other);
+            let best_target = if let Some(sibling) = best_sibling {
+                Some(sibling)
+            } else {
+                dots.resize(heavy.centers.len(), 0);
+                let origin = heavy.centers.code_ref(origin_c);
+                dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
+                let mut best_target = None;
+                let mut best_d = f64::INFINITY;
+                for (other, &count) in active.iter().enumerate() {
+                    if other == under || count == 0 {
+                        continue;
+                    }
+                    let other_c = center_of[other];
+                    let d = CentroidDot::argmin_score_with_scales(
                         l2,
                         origin.scale,
                         scales[other_c],
                         norm_sqs[other_c],
                         dots[other_c],
-                    )
-                };
-                if best_target.is_none() || compare_finite(d, best_d).is_lt() {
-                    best_d = d;
-                    best_target = Some(other);
+                    );
+                    if best_target.is_none() || compare_finite(d, best_d).is_lt() {
+                        best_d = d;
+                        best_target = Some(other);
+                    }
                 }
-            }
+                best_target
+            };
             let Some(target) = best_target else {
                 break;
             };

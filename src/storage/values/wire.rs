@@ -329,13 +329,20 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         self.take(length)
     }
 
-    /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` into a freshly copied [`Bytes`].
-    pub(crate) fn copy_sized_bytes(&mut self, minimum: usize, maximum: usize) -> Result<Bytes> {
+    /// Borrows a `u32`-length-prefixed byte slice in `[minimum, maximum]` without allocating.
+    pub(crate) fn sized_slice_range(&mut self, minimum: usize, maximum: usize) -> Result<&[u8]> {
         let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
         if length < minimum || length > maximum {
             return Err(corrupt());
         }
-        Ok(Bytes::copy_from_slice(self.take(length)?))
+        self.take(length)
+    }
+
+    /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` into a freshly copied [`Bytes`].
+    pub(crate) fn copy_sized_bytes(&mut self, minimum: usize, maximum: usize) -> Result<Bytes> {
+        Ok(Bytes::copy_from_slice(
+            self.sized_slice_range(minimum, maximum)?,
+        ))
     }
 
     pub(crate) fn finish(self) -> Result<()> {

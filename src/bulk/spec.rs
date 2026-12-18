@@ -2,7 +2,11 @@
 //!
 //! A driver exports [`BuildSpec`] from its [`BulkBuildJob`](crate::api::BulkBuildJob) and
 //! ships its bytes (`to_bytes` / `from_bytes`) to stateless workers (Spark, Ray, Kubernetes
-//! jobs) that run [`plan_from_sample`](BuildSpec::plan_from_sample),
+//! jobs) that run single-driver [`plan_from_sample`](BuildSpec::plan_from_sample) or
+//! distributed two-stage [`plan_coarse`](BuildSpec::plan_coarse) /
+//! [`route_plan_sample`](BuildSpec::route_plan_sample) /
+//! [`train_plan_bucket`](BuildSpec::train_plan_bucket) /
+//! [`finish_plan`](BuildSpec::finish_plan), plus
 //! [`scatter_records`](BuildSpec::scatter_records),
 //! [`merge_summaries`](BuildSpec::merge_summaries), and
 //! [`shard_map`](BuildSpec::shard_map) synchronously with zero `Runtime` or storage-adapter
@@ -36,7 +40,7 @@ use super::stage::{
 /// Self-contained, backend-free descriptor of one `Building` Logical Index.
 ///
 /// Carries the immutable `Building` Index Manifest and the target backend's stable
-/// [`HardLimits`] so stateless workers can execute all four pure Bulk Build stages
+/// [`HardLimits`] so stateless workers can execute every pure Bulk Build stage
 /// synchronously without instantiating a `Runtime` or linking a storage adapter.
 #[derive(Clone, PartialEq)]
 pub struct BuildSpec {
@@ -240,13 +244,13 @@ impl BuildSpec {
     /// emitted by [`Self::route_plan_sample`].
     ///
     /// Input chunks may be concatenated and delivered in any order; bounded reservoir
-    /// sampling and ascending Record-ID sorting keep memory within `worker_options.memory_bytes / 2`
-    /// and results byte-deterministic.
+    /// sampling pinned by `coarse`'s `memory_bytes` and in-place ascending Record-ID sorting
+    /// keep memory bounded and outputs byte-deterministic across heterogeneous workers.
     ///
     /// # Errors
     /// `InvalidArgument` for a foreign [`CoarsePlan`], out-of-range `bucket`, or invalid
     /// `worker_options`; `LimitExceeded` if `worker_options.memory_bytes` cannot hold the
-    /// minimum bucket working set; `Corruption` for malformed plan or sample row bytes.
+    /// pinned bucket working set; `Corruption` for malformed plan or sample row bytes.
     pub fn train_plan_bucket<I>(
         &self,
         coarse: &CoarsePlan,

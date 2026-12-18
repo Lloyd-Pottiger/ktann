@@ -1,9 +1,9 @@
 //! Shared `FORMAT_VERSION`-tagged, `xxh3_64`-checksummed `KTANNBF` framing for
 //! Bulk Build descriptors, barriers, upper centroids, grants, and receipts.
 //!
-//! Every framed boundary token (`BuildSpec`, `BuildPlan`, `ScatterSummary`,
-//! `ShardMap`, `ShardUpper`, `WriterGrant`, and `UnitReceipt`) shares one header
-//! and trailing checksum (see `docs/design/storage.md` §6.3): a version mismatch
+//! Every framed boundary token (`BuildSpec`, `CoarsePlan`, `PlanBucket`, `BuildPlan`,
+//! `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, and `UnitReceipt`) shares one
+//! header and trailing checksum (see `docs/design/storage.md` §6.3): a version mismatch
 //! is `UnsupportedFormat`, and a bad checksum, unknown or wrong kind, truncation,
 //! or trailing bytes are `Corruption`.
 

@@ -8,6 +8,7 @@
 //! optional two-level `super_index` when `k >= SUPER_INDEX_MIN_CENTERS`, plus contiguous
 //! quantile light Tree Key bounds).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt;
 
@@ -426,7 +427,7 @@ pub(super) fn spans_to_offsets(spans: &[u32], shard_count: u32) -> Result<Vec<u3
 }
 
 /// Allocates `total_shards >= counts.len()` positive shard spans proportionally to `counts`
-/// so every center gets `>= 1` shard and `sum(spans) == total_shards`.
+/// so every center gets `>= 1` shard and `sum(spans) == total_shards`, in `O(K log K)` time.
 pub(super) fn allocate_spans(counts: &[usize], total_shards: usize) -> Vec<u32> {
     debug_assert!(!counts.is_empty() && counts.len() <= total_shards);
     if counts.len() == total_shards {
@@ -442,37 +443,92 @@ pub(super) fn allocate_spans(counts: &[usize], total_shards: usize) -> Vec<u32> 
             .collect()
     };
     let mut current: usize = spans.iter().sum();
-    while current > total_shards {
-        let Some(idx) = spans
+
+    if current > total_shards {
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct ShrinkKey {
+            idx: usize,
+            count: usize,
+            span: usize,
+        }
+
+        impl Ord for ShrinkKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                let lhs = (self.count as u128) * (other.span as u128);
+                let rhs = (other.count as u128) * (self.span as u128);
+                rhs.cmp(&lhs)
+                    .then_with(|| self.span.cmp(&other.span))
+                    .then_with(|| self.idx.cmp(&other.idx))
+            }
+        }
+
+        impl PartialOrd for ShrinkKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap: BinaryHeap<ShrinkKey> = spans
             .iter()
             .enumerate()
             .filter(|&(_, &s)| s > 1)
-            .min_by(|&(i, &si), &(j, &sj)| {
-                let lhs = (counts[i] as u128) * (sj as u128);
-                let rhs = (counts[j] as u128) * (si as u128);
-                lhs.cmp(&rhs)
-                    .then_with(|| sj.cmp(&si))
-                    .then_with(|| j.cmp(&i))
+            .map(|(idx, &span)| ShrinkKey {
+                idx,
+                count: counts[idx],
+                span,
             })
-            .map(|(i, _)| i)
-        else {
-            break;
-        };
-        spans[idx] -= 1;
-        current -= 1;
-    }
-    while current < total_shards {
-        let idx = (0..spans.len())
-            .max_by(|&i, &j| {
-                let lhs = (counts[i] as u128) * ((spans[j] + 1) as u128);
-                let rhs = (counts[j] as u128) * ((spans[i] + 1) as u128);
+            .collect();
+        while current > total_shards {
+            let Some(mut entry) = heap.pop() else {
+                break;
+            };
+            entry.span -= 1;
+            spans[entry.idx] = entry.span;
+            current -= 1;
+            if entry.span > 1 {
+                heap.push(entry);
+            }
+        }
+    } else if current < total_shards {
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct GrowKey {
+            idx: usize,
+            count: usize,
+            span: usize,
+        }
+
+        impl Ord for GrowKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                let lhs = (self.count as u128) * ((other.span + 1) as u128);
+                let rhs = (other.count as u128) * ((self.span + 1) as u128);
                 lhs.cmp(&rhs)
-                    .then_with(|| counts[i].cmp(&counts[j]))
-                    .then_with(|| j.cmp(&i))
+                    .then_with(|| self.count.cmp(&other.count))
+                    .then_with(|| other.idx.cmp(&self.idx))
+            }
+        }
+
+        impl PartialOrd for GrowKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut heap: BinaryHeap<GrowKey> = spans
+            .iter()
+            .enumerate()
+            .map(|(idx, &span)| GrowKey {
+                idx,
+                count: counts[idx],
+                span,
             })
-            .expect("non-empty spans");
-        spans[idx] += 1;
-        current += 1;
+            .collect();
+        while current < total_shards {
+            let mut entry = heap.pop().expect("non-empty spans");
+            entry.span += 1;
+            spans[entry.idx] = entry.span;
+            current += 1;
+            heap.push(entry);
+        }
     }
     spans.into_iter().map(|s| s as u32).collect()
 }
@@ -742,7 +798,7 @@ impl ShardSizing {
 
     #[inline]
     pub(super) fn scale_floor(&self, total_items: u64) -> usize {
-        total_items.div_ceil(MAX_TOTAL_SHARDS as u64) as usize
+        usize::try_from(total_items.div_ceil(MAX_TOTAL_SHARDS as u64)).unwrap_or(usize::MAX)
     }
 
     #[inline]
@@ -1450,6 +1506,15 @@ pub(super) fn train_and_finalize_i8_spans(
     let n = flat_train.len() / dim;
     debug_assert!(n > 0 && k_budget > 0);
 
+    // Fast path: 100% identical training rows collapse to one `i8` center spanning all
+    // `k_budget` shards in `O(n * dim)` without invoking hierarchical K-means.
+    let first = &flat_train[..dim];
+    if flat_train[dim..].chunks_exact(dim).all(|row| row == first) {
+        let centroid = kernel.centroid_mean(std::iter::once(first), 2)?;
+        let one = PackedI8Centers::from_flat_f32(dim, centroid.components())?;
+        return Ok((one, vec![k_budget as u32], None));
+    }
+
     let train_k = k_budget.min(n);
     let centers_f32 = if train_k == 1 {
         let centroid = kernel.centroid_mean(flat_train.chunks_exact(dim), 2)?;
@@ -1531,44 +1596,31 @@ pub(super) fn train_and_finalize_i8_spans(
     }
 
     // Overload path: split each overloaded center (`>= 4x` average) geometrically when its
-    // members separate in `i8`, or salt across `want` shards when collapsed/identical; give
-    // the remaining rows a fresh `k_rem`-center fit so healthy shards stay balanced.
+    // members separate in `i8`, or salt across its allocated shard budget when collapsed /
+    // identical; give the remaining rows a fresh fit so healthy shards stay balanced.
     let mut heavy_indices: Vec<usize> = Vec::new();
-    let mut is_heavy = vec![false; centers.len()];
+    let mut group_counts: Vec<usize> = Vec::new();
     for (c, &count) in counts.iter().enumerate() {
         if count >= overload_thresh {
-            is_heavy[c] = true;
             heavy_indices.push(c);
+            group_counts.push(count);
         }
     }
-    let heavy_row_total: usize = heavy_indices.iter().map(|&c| counts[c]).sum();
-    let has_normal_rows = heavy_row_total < n;
-    let max_heavy_budget = if has_normal_rows {
-        k_budget.saturating_sub(1).max(1)
-    } else {
-        k_budget
-    };
-    let mut heavy_wants: Vec<usize> = heavy_indices
-        .iter()
-        .map(|&c| {
-            let numer = (counts[c] as u128) * (k_budget as u128) + (n as u128 / 2);
-            (numer / (n as u128)).max(2) as usize
-        })
-        .collect();
-    let mut heavy_want_sum: usize = heavy_wants.iter().sum();
-    while heavy_want_sum > max_heavy_budget {
-        let Some(pos) = heavy_wants
-            .iter()
-            .enumerate()
-            .filter(|&(_, &w)| w > 1)
-            .max_by_key(|&(i, &w)| (w, counts[heavy_indices[i]]))
-            .map(|(i, _)| i)
-        else {
-            break;
-        };
-        heavy_wants[pos] -= 1;
-        heavy_want_sum -= 1;
+    let heavy_row_total: usize = group_counts.iter().sum();
+    let normal_row_total = n.saturating_sub(heavy_row_total);
+    let has_normal_rows = normal_row_total > 0;
+    if has_normal_rows {
+        group_counts.push(normal_row_total);
     }
+    // Allocate budgets proportionally via `allocate_spans` so every group gets `>= 1` shard
+    // and the total always equals `k_budget` exactly (both with and without normal rows).
+    let group_budgets = allocate_spans(&group_counts, k_budget);
+    let heavy_budgets = &group_budgets[..heavy_indices.len()];
+    let normal_budget = if has_normal_rows {
+        group_budgets[heavy_indices.len()] as usize
+    } else {
+        0
+    };
 
     // Group row indices per overloaded center plus the non-heavy remainder.
     let mut heavy_slot = vec![usize::MAX; centers.len()];
@@ -1681,15 +1733,14 @@ pub(super) fn train_and_finalize_i8_spans(
 
     for ((&orig_c, &want), rows_buf) in heavy_indices
         .iter()
-        .zip(&heavy_wants)
+        .zip(heavy_budgets)
         .zip(&heavy_member_rows)
     {
         check()?;
-        push_subset(rows_buf, Some(centers.code_ref(orig_c)), want)?;
+        push_subset(rows_buf, Some(centers.code_ref(orig_c)), want as usize)?;
     }
     if has_normal_rows {
-        let k_rem = k_budget.saturating_sub(heavy_want_sum);
-        push_subset(&normal_rows, None, k_rem)?;
+        push_subset(&normal_rows, None, normal_budget)?;
     }
 
     let (final_centers, final_spans) = dedup_i8_centers_with_spans(&out_centers, &out_spans)?;
@@ -1751,6 +1802,11 @@ fn train_centers_hierarchical_flat(
     if n == 0 || k == 0 {
         return Ok(Vec::new());
     }
+    let first = &flat_vecs[..dim];
+    if flat_vecs[dim..].chunks_exact(dim).all(|row| row == first) {
+        let centroid = kernel.centroid_mean(std::iter::once(first), 2)?;
+        return Ok(centroid.components().to_vec());
+    }
     if k <= 64 || n <= k {
         return train_centers_flat(kernel, flat_vecs, k, max_iters, parallelism, check);
     }
@@ -1802,6 +1858,54 @@ fn train_centers_hierarchical_flat(
     if buckets.is_empty() || total_entries == 0 {
         return Ok(super_centers);
     }
+    if buckets.len() == 1 {
+        // Every point collapsed into one super-bucket (e.g., an exact-duplicate majority spike
+        // or tightly clustered near-duplicates). Peel off any >= 50% exact mode in `O(n * dim)`
+        // and recurse on the remainder; otherwise bound flat clustering at `<= 64` centers so
+        // post-`i8` collapse salting finishes in `O(n * dim)` without an `O(n * k * dim)` stall.
+        let mut cand = 0_usize;
+        let mut votes = 1_usize;
+        for i in 1..n {
+            if flat_vecs[i * dim..(i + 1) * dim] == flat_vecs[cand * dim..(cand + 1) * dim] {
+                votes += 1;
+            } else if votes == 0 {
+                cand = i;
+                votes = 1;
+            } else {
+                votes -= 1;
+            }
+        }
+        let cand_row = &flat_vecs[cand * dim..(cand + 1) * dim];
+        let matches = flat_vecs
+            .chunks_exact(dim)
+            .filter(|&row| row == cand_row)
+            .count();
+        if matches >= n / 2 && matches < n {
+            let mut out = kernel
+                .centroid_mean(std::iter::once(cand_row), 2)?
+                .components()
+                .to_vec();
+            if k > 1 {
+                let mut rest = Vec::with_capacity((n - matches).saturating_mul(dim));
+                for row in flat_vecs.chunks_exact(dim) {
+                    if row != cand_row {
+                        rest.extend_from_slice(row);
+                    }
+                }
+                let sub = train_centers_hierarchical_flat(
+                    kernel,
+                    &rest,
+                    (k - 1).min(n - matches),
+                    max_iters,
+                    parallelism,
+                    check,
+                )?;
+                out.extend_from_slice(&sub);
+            }
+            return Ok(out);
+        }
+        return train_centers_flat(kernel, flat_vecs, k.min(64), max_iters, parallelism, check);
+    }
 
     // Allocate sub-cluster counts `>= 1` proportionally so `sum(sub_k) == k`.
     let mut sub_ks: Vec<usize> = buckets
@@ -1841,11 +1945,19 @@ fn train_centers_hierarchical_flat(
     for (bucket, sub_k) in buckets.into_iter().zip(sub_ks) {
         check()?;
         let start_center = flat_centers.len() / dim;
-        if sub_k == 1 {
-            let centroid = kernel.centroid_mean(
-                bucket.iter().map(|&i| &flat_vecs[i * dim..(i + 1) * dim]),
-                2,
-            )?;
+        let first_b = &flat_vecs[bucket[0] * dim..(bucket[0] + 1) * dim];
+        let bucket_identical = bucket[1..]
+            .iter()
+            .all(|&i| &flat_vecs[i * dim..(i + 1) * dim] == first_b);
+        if sub_k == 1 || bucket_identical {
+            let centroid = if bucket_identical {
+                kernel.centroid_mean(std::iter::once(first_b), 2)?
+            } else {
+                kernel.centroid_mean(
+                    bucket.iter().map(|&i| &flat_vecs[i * dim..(i + 1) * dim]),
+                    2,
+                )?
+            };
             flat_centers.extend_from_slice(centroid.components());
         } else {
             bucket_vecs.clear();
@@ -1853,16 +1965,34 @@ fn train_centers_hierarchical_flat(
             for &i in &bucket {
                 bucket_vecs.extend_from_slice(&flat_vecs[i * dim..(i + 1) * dim]);
             }
-            let sub =
-                train_centers_flat(kernel, &bucket_vecs, sub_k, max_iters, parallelism, check)?;
+            // Recurse when a skewed super-bucket still needs `> 64` centers (`sub_k < k`
+            // strictly since `buckets.len() >= 2`), keeping work `O(N * sqrt(k) * dim)`.
+            let sub = if sub_k > 64 && bucket.len() > sub_k {
+                train_centers_hierarchical_flat(
+                    kernel,
+                    &bucket_vecs,
+                    sub_k,
+                    max_iters,
+                    parallelism,
+                    check,
+                )?
+            } else {
+                train_centers_flat(kernel, &bucket_vecs, sub_k, max_iters, parallelism, check)?
+            };
             flat_centers.extend_from_slice(&sub);
         }
         let end_center = flat_centers.len() / dim;
         bucket_center_ranges.push(start_center..end_center);
     }
 
-    // Refine hierarchical centers across bucket boundaries with 2 global Lloyd passes.
+    // Refine hierarchical centers across bucket boundaries with 2 global Lloyd passes when
+    // every bucket's candidate list stays bounded (`<= 1,024`).
     let actual_k = flat_centers.len() / dim;
+    let max_bucket_centers = bucket_center_ranges
+        .iter()
+        .map(std::ops::Range::len)
+        .max()
+        .unwrap_or(0);
     if actual_k <= EXACT_GLOBAL_LLOYD_MAX_K {
         run_lloyd_passes_flat(
             kernel,
@@ -1876,7 +2006,7 @@ fn train_centers_hierarchical_flat(
             },
             check,
         )?;
-    } else {
+    } else if max_bucket_centers <= 1_024 {
         run_super_lloyd_passes_flat(
             kernel,
             flat_vecs,
@@ -4471,5 +4601,99 @@ mod tests {
             10_000,
         );
         assert_eq!(remap, vec![0, 2, 2]);
+
+        // Many underfull salted siblings of the same center pack into balanced `~[floor, 2*floor)`
+        // groups (lightest-sibling-first) rather than piling into a single shard.
+        let pack_centers = PackedI8Centers::from_flat_f32(4, &[0.0, 0.0, 0.0, 0.0]).unwrap();
+        let pack_plan = ShardPlan {
+            id_bounds: vec![Bytes::from_static(b"m")],
+            heavy_trees: vec![HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: 10,
+                centers: pack_centers,
+                shard_offsets: vec![0, 10],
+                super_centers: PackedI8Centers::empty(4),
+                super_children: Vec::new(),
+            }],
+            light_pool: None,
+            total_shards: 10,
+            ..ShardPlan::default()
+        };
+        let pack_remap = compute_shard_remap(
+            test_manifest(4, Metric::L2, 29).vector_kernel().unwrap(),
+            &pack_plan,
+            &[13; 10],
+            30,
+            64,
+            4,
+            10_000,
+        );
+        let mut packed_totals = [0_u64; 10];
+        for (src, &dst) in pack_remap.iter().enumerate() {
+            let _ = src;
+            packed_totals[dst as usize] += 13;
+        }
+        let surviving: Vec<u64> = packed_totals.into_iter().filter(|&c| c > 0).collect();
+        assert!(
+            surviving.len() >= 3,
+            "expected balanced groups, got {surviving:?}"
+        );
+        assert!(
+            surviving.iter().all(|&c| (30..=65).contains(&c)),
+            "expected each surviving salted group in 30..=65, got {surviving:?}"
+        );
+
+        // 5. All-overloaded clusters (`!has_normal_rows`) whose rounded proportional shares fall
+        //    below `k_budget` still allocate exact spans summing to `k_budget` (regression for
+        //    under-allocation Corruption on 4x544 / k=17 and [433,433,434] / k=13).
+        for &(k_case, cluster_sizes) in &[
+            (17_usize, &[544_usize, 544, 544, 544][..]),
+            (13_usize, &[433_usize, 433, 434][..]),
+        ] {
+            let mut multi_spike = Vec::new();
+            for (ci, &ct) in cluster_sizes.iter().enumerate() {
+                let mut v = vec![0.0_f32; dim];
+                v[ci % dim] = ((ci + 1) as f32) * 1000.0;
+                for _ in 0..ct {
+                    multi_spike.extend_from_slice(&v);
+                }
+            }
+            let tr = train_and_finalize_heavy_tree(kernel, &multi_spike, k_case, 8, 2, &|| Ok(()))
+                .unwrap();
+            assert_eq!(tr.centers.len(), cluster_sizes.len());
+            assert_eq!(tr.shard_offsets.len(), cluster_sizes.len() + 1);
+            assert_eq!(*tr.shard_offsets.last().unwrap(), k_case as u32);
+        }
+
+        // 6. Large duplicate spike at high `k` (`k = 4_096`) finishes rapidly without `O(N * K * D)`
+        //    flat K-means blowup, and `allocate_spans` handles `65,536` skewed shards in O(K log K).
+        let big_k = 4_096_usize;
+        let big_n = 8_192_usize;
+        let mut spike_half = Vec::with_capacity(big_n * dim);
+        for i in 0..big_n {
+            if i < big_n / 2 {
+                spike_half.extend(std::iter::repeat_n(0.0_f32, dim));
+            } else {
+                for d in 0..dim {
+                    spike_half.push(((i * 2654435761 + d * 40503) % 1000) as f32 - 500.0);
+                }
+            }
+        }
+        let big_tr =
+            train_and_finalize_heavy_tree(kernel, &spike_half, big_k, 4, 2, &|| Ok(())).unwrap();
+        assert!(!big_tr.shard_offsets.is_empty());
+        assert_eq!(*big_tr.shard_offsets.last().unwrap(), big_k as u32);
+
+        let mut skewed_counts = vec![1_usize; 32_768];
+        skewed_counts[0] = 1_000_000;
+        skewed_counts[1] = 500_000;
+        let spans_65k = allocate_spans(&skewed_counts, MAX_TOTAL_SHARDS);
+        assert_eq!(spans_65k.len(), 32_768);
+        assert_eq!(
+            spans_65k.iter().map(|&s| s as usize).sum::<usize>(),
+            MAX_TOTAL_SHARDS
+        );
+        assert!(spans_65k[0] > spans_65k[1] && spans_65k[1] > spans_65k[2]);
     }
 }

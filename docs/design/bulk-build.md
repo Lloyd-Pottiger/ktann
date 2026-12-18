@@ -143,22 +143,24 @@ that holds the full sample.
     center, ~4x smaller than `f32`) in `BuildPlan`. After quantization, exact
     `i8`-identical centers (from exact duplicate spikes or tangential
     near-duplicates collapsing within `1/127` of the scale) are deduplicated and
-    their shard budgets summed; any center whose post-quantization training mass
-    still exceeds `2x` its fair per-shard share (`2 * n_train / k`) recursively
-    sub-splits distinct points (filtering stray `< 1 / (4 * budget)` clusters)
-    or receives a multi-shard **salted span** (`shard_span > 1`, stored as
-    optional `shard_offsets` in `BuildPlan`). During Scatter, a center with
+    their shard budgets summed; when `k >= 2` and `n_train >= 8 * k`, any center
+    whose post-quantization training mass reaches `max(4 * n_train / k, 64)`
+    recursively sub-splits distinct points (filtering stray `< 1 / (4 * budget)`
+    clusters) or receives a multi-shard **salted span** (`shard_span > 1`,
+    allocated proportionally with `allocate_spans` and stored as optional
+    `shard_offsets` in `BuildPlan`). During Scatter, a center with
     `shard_span > 1` routes records uniformly across its `shard_span` Coarse
-    Shards via `xxh3_64(record_id, SAMPLE_SEED) % shard_span` in one Scatter
+    Shards via `xxh3_64(record_id, SHARD_SALT_SEED) % shard_span` in one Scatter
     pass with no extra shuffle wave; centers with `shard_span == 1` pay zero
-    overhead. Scatter scores `k < 256` directly in 64-row batches with the
-    shared `i8` centroid SIMD dot kernel (`AVX-512 VNNI` / `AVX2` / `ARM64 NEON
-    sdot` / portable) under `clustering_metric` (zero-allocation per-row query
-    quantization); for `k >= 256`, a two-level `super_index` (`ceil(sqrt(k))`
-    quantized super-centers with strictly ascending 3-nearest candidate lists,
-    probing top 2, merge-deduplicating their lists, and scoring via the 4-way
-    indexed `i8` dot kernel) keeps routing at $O(\sqrt{k} \cdot D)$ with exact
-    cross-ISA integer dots.
+    overhead. Scatter scores `centers.len() < 256` directly in 64-row batches
+    with the shared `i8` centroid SIMD dot kernel (`AVX-512 VNNI` / `AVX2` /
+    `ARM64 NEON sdot` / portable) under `clustering_metric` (zero-allocation
+    per-row query quantization); for `centers.len() >= 256`, a two-level
+    `super_index` (`ceil(sqrt(centers.len()))` quantized super-centers with
+    strictly ascending 3-nearest candidate lists, probing top 2,
+    merge-deduplicating their lists, and scoring via the 4-way indexed `i8` dot
+    kernel) keeps routing at $O(\sqrt{k} \cdot D)$ with exact cross-ISA integer
+    dots.
   - *Distributed two-stage planning* (`plan_coarse` -> `route_plan_sample` ->
     `train_plan_bucket` -> `finish_plan`) removes the single-driver `128 * k`
     sample-memory bottleneck at `1B–10B` scale while outputting the exact same
@@ -178,19 +180,23 @@ that holds the full sample.
       `route_plan_sample`, emitting plain self-delimiting `(record_id,
       rotated_vector)` rows per global L1 bucket `0..plan_buckets` in $O(1)$
       scratch memory; reduce workers run `train_plan_bucket` per bucket,
-      bounding memory to `min(memory_bytes / 2, max(128 * sub_k, 1,024))` rows
-      via deterministic `xxh3_128(id, SAMPLE_SEED)` reservoir sampling, sorting
-      by `Record ID` for arrival-order independence, training `sub_k[g]`
-      quantized `i8` coarse centers (with the same post-`i8` collapse/overload
-      salting, skipping global super-Lloyd passes), and returning one compact
-      `PlanBucket`.
+      pinning the reservoir cap from `coarse`'s `memory_bytes`
+      (`min(pinned_memory_bytes / 2 / row_bytes, max(128 * sub_k, sample_items))`
+      and returning `LimitExceeded` if the calling worker's `memory_bytes`
+      cannot hold it) via deterministic `xxh3_128(id, SAMPLE_SEED)` reservoir
+      sampling, sorting by `Record ID` in place for arrival-order independence,
+      training `sub_k[g]` quantized `i8` coarse centers (with the same post-`i8`
+      collapse/overload salting, skipping global super-Lloyd passes), and
+      returning one compact `PlanBucket`.
     - **Stage 0c (`finish_plan`, driver)**: validates complete bucket coverage
       (collapsing byte-identical speculative duplicates and rejecting conflicts
       as `Corruption`), concatenates each two-stage heavy tree's centers and
       salted spans, reuses Stage 0a's `i8` super-centers for `super_index`
-      candidate lists when `k >= 256` and `super_centers.len() >= 2` (or builds
-      a fresh `super_index` if `K_1 == 1`), and outputs a standard `BuildPlan`.
-      When `coarse.plan_buckets() == 0`, Stage 0b is skipped and
+      candidate lists when `centers.len() >= 256` and
+      `super_centers.len() >= max(2, ceil(sqrt(centers.len()) / 2))` (building a
+      fresh `super_index` only when Stage 0a super-centers fall below that
+      threshold), and outputs a standard `BuildPlan`. When
+      `coarse.plan_buckets() == 0`, Stage 0b is skipped and
       `finish_plan(&coarse, &[])` returns `BuildPlan` directly.
   - *Light Tree Keys* partition across shared contiguous light Coarse Shards
     via row-weighted quantile light Tree Key splitters over the sampled light
@@ -226,8 +232,9 @@ cut into primitives, artifacts, and units.
    `total_rows = 0`), otherwise deterministically classifies each heavy tree
    against the 3-level row threshold `max_internal * max(max_leaf / 2, min_leaf)`,
    remaps underfull heavy-tree shards into their nearest sibling center (over
-   the plan's quantized `i8` centers under `clustering_metric`, coalescing
-   sibling shards sharing one salted center first) using floor
+   the plan's quantized `i8` centers under `clustering_metric`, coalescing into
+   the lightest active sibling sharing the same salted center first so underfull
+   salted siblings pack into balanced groups) using floor
    `min_internal * max_leaf` for 3+-level heavy trees (guaranteeing
    `>= min_internal` leaves per surviving shard so shard-local level-2 nodes
    never underflow) and `min_leaf` otherwise, copies `BulkBuildOptions` from
