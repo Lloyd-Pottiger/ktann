@@ -3,11 +3,14 @@
 Bulk Build constructs one new Logical Index from finite, source-agnostic record
 streams. It does not replace an existing `Active` index. The build is a fixed
 graph of deterministic **stage primitives**: pure stages (`BuildSpec::plan_from_sample`,
-`BuildSpec::scatter_records`, `BuildSpec::merge_summaries`, `BuildSpec::shard_map`)
+or the distributed two-stage planning primitives `BuildSpec::plan_coarse` /
+`BuildSpec::route_plan_sample` / `BuildSpec::train_plan_bucket` /
+`BuildSpec::finish_plan`, plus `BuildSpec::scatter_records`,
+`BuildSpec::merge_summaries`, `BuildSpec::shard_map`)
 run synchronously on stateless workers from a serialized `BuildSpec` without a
 `Runtime` or backend connection, streaming plain self-delimiting rows to the
-engine's shuffle and exchanging compact framed boundary tokens (`BuildPlan`,
-`ScatterSummary`, `ShardMap`); the deterministic **Shard Map**
+engine's shuffle and exchanging compact framed boundary tokens (`CoarsePlan`,
+`PlanBucket`, `BuildPlan`, `ScatterSummary`, `ShardMap`); the deterministic **Shard Map**
 partitions serving emission into two waves of Build Units with disjoint
 bit-partitioned Partition Key and `Light` `TreeId` slices plus contiguous
 quantile light Tree Key intervals; a claimed epoch fences every unit's
@@ -48,13 +51,15 @@ A build runs in three phases:
 
 1. **Pure stages** (§2.2, §3.1): `BulkBuildJob::build_spec()` exports a
    self-contained, serializable `BuildSpec` (`IndexManifest` + `HardLimits`).
-   `BuildSpec::plan_from_sample`, `BuildSpec::scatter_records`,
-   `BuildSpec::merge_summaries`, and `BuildSpec::shard_map` run synchronously
-   with no `Runtime` or backend connection, streaming plain self-delimiting
-   scatter rows into the caller's shuffle and returning typed framed tokens
-   (`BuildPlan`, `ScatterSummary`, `ShardMap`). They never write the backend, do
-   not depend on any epoch, and are byte-deterministic (§3.2), so their outputs
-   stay reusable across epochs and drivers.
+   `BuildSpec::plan_from_sample` (or distributed two-stage `plan_coarse` ->
+   `route_plan_sample` -> `train_plan_bucket` -> `finish_plan`),
+   `BuildSpec::scatter_records`, `BuildSpec::merge_summaries`, and
+   `BuildSpec::shard_map` run synchronously with no `Runtime` or backend
+   connection, streaming plain self-delimiting rows into the caller's shuffle
+   and returning typed framed tokens (`CoarsePlan`, `PlanBucket`, `BuildPlan`,
+   `ScatterSummary`, `ShardMap`). They never write the backend, do not depend on
+   any epoch, and are byte-deterministic (§3.2), so their outputs stay reusable
+   across epochs and drivers.
 2. **Epoch, attempts, and emission** (§3.3, §3.4): `claim(shard_map)` installs
    a fresh monotonic writer-fencing `epoch` bound to `(map_epoch, shard_map,
    units, total_items)` (preserving `map_epoch` and completed units on same-map
@@ -135,15 +140,64 @@ that holds the full sample.
     returned centroid is an exact `f64` mean.
   - Trained heavy-tree coarse centers and optional `super_index` centers are
     quantized into canonical `i8` codes (`CentroidFormat::I8`, `8 + D` bytes per
-    center, ~4x smaller than `f32`) in `BuildPlan`. Scatter scores `k < 256`
-    directly in 64-row batches with the shared `i8` centroid SIMD dot kernel
-    (`AVX-512 VNNI` / `AVX2` / `ARM64 NEON sdot` / portable) under
-    `clustering_metric` (zero-allocation per-row query quantization); for
-    `k >= 256`, a two-level `super_index` (`ceil(sqrt(k))` quantized
-    super-centers with strictly ascending 3-nearest candidate lists, probing top
-    2, merge-deduplicating their lists, and scoring via the 4-way indexed `i8`
-    dot kernel) keeps routing at $O(\sqrt{k} \cdot D)$ with exact cross-ISA
-    integer dots.
+    center, ~4x smaller than `f32`) in `BuildPlan`. After quantization, exact
+    `i8`-identical centers (from exact duplicate spikes or tangential
+    near-duplicates collapsing within `1/127` of the scale) are deduplicated and
+    their shard budgets summed; when `k >= 2` and `n_train >= 8 * k`, any center
+    whose post-quantization training mass reaches `max(4 * n_train / k, 64)`
+    recursively sub-splits distinct points (filtering stray `< 1 / (4 * budget)`
+    clusters) or receives a multi-shard **salted span** (`shard_span > 1`,
+    allocated proportionally with `allocate_spans` and stored as optional
+    `shard_offsets` in `BuildPlan`). During Scatter, a center with
+    `shard_span > 1` routes records uniformly across its `shard_span` Coarse
+    Shards via `xxh3_64(record_id, SHARD_SALT_SEED) % shard_span` in one Scatter
+    pass with no extra shuffle wave; centers with `shard_span == 1` pay zero
+    overhead. Scatter scores `centers.len() < 256` directly in 64-row batches
+    with the shared `i8` centroid SIMD dot kernel (`AVX-512 VNNI` / `AVX2` /
+    `ARM64 NEON sdot` / portable) under `clustering_metric` (zero-allocation
+    per-row query quantization); for `centers.len() >= 256`, a two-level
+    `super_index` (`ceil(sqrt(centers.len()))` quantized super-centers with
+    strictly ascending 3-nearest candidate lists, probing top 2,
+    merge-deduplicating their lists, and scoring via the 4-way indexed `i8` dot
+    kernel) keeps routing at $O(\sqrt{k} \cdot D)$ with exact cross-ISA integer
+    dots.
+  - *Distributed two-stage planning* (`plan_coarse` -> `route_plan_sample` ->
+    `train_plan_bucket` -> `finish_plan`) removes the single-driver `128 * k`
+    sample-memory bottleneck at `1B–10B` scale while outputting the exact same
+    `BuildPlan` contract:
+    - **Stage 0a (`plan_coarse`, driver)**: retains at most `min(65,536,
+      clamp(256 MiB / row_bytes, 256, 65,536), memory_bytes / 2 / row_bytes)`
+      rows (`<= 256 MiB` at `768D`), builds `id_bounds`, `light_pool`, and any
+      heavy tree already holding `>= max(sample_items, 128 * k)` Stage 0a rows
+      directly, and for every larger heavy tree trains `K_1 =
+      clamp(min(ceil(sqrt(k)), stage0a_rows / 64, k / 2), 1, 256)` (`1` when
+      `k <= 128`) quantized `i8` L1 super-centers with density-proportional
+      per-bucket shard budgets `sub_k[g] >= 1` (`sum == k`), returning a compact
+      `CoarsePlan` (plus `should_sample_id`, a deterministic `~2x`-oversampled
+      hash predicate over `xxh3_128(id, SAMPLE_SEED)` for split scanning).
+    - **Stage 0b (`route_plan_sample` -> `train_plan_bucket`, parallel
+      workers)**: map workers stream a representative distributed sample through
+      `route_plan_sample`, emitting plain self-delimiting `(record_id,
+      rotated_vector)` rows per global L1 bucket `0..plan_buckets` in $O(1)$
+      scratch memory; reduce workers run `train_plan_bucket` per bucket,
+      pinning the reservoir cap from `coarse`'s `memory_bytes`
+      (`min(pinned_memory_bytes / 2 / row_bytes, max(128 * sub_k, sample_items))`
+      and returning `LimitExceeded` if the calling worker's `memory_bytes`
+      cannot hold it) via deterministic `xxh3_128(id, SAMPLE_SEED)` reservoir
+      sampling, sorting by `Record ID` in place for arrival-order independence,
+      training `sub_k[g]` quantized `i8` coarse centers (with the same post-`i8`
+      collapse/overload salting, skipping global super-Lloyd passes), and
+      returning one compact `PlanBucket`.
+    - **Stage 0c (`finish_plan`, driver)**: validates complete bucket coverage
+      (collapsing byte-identical speculative duplicates and rejecting conflicts
+      as `Corruption`), concatenates each two-stage heavy tree's centers and
+      salted spans, reuses Stage 0a's `i8` super-centers for `super_index`
+      candidate lists when `centers.len() >= 256` and
+      `super_centers.len() >= max(2, ceil(sqrt(centers.len()) / 2))` (building a
+      fresh `super_index` only when Stage 0a super-centers fall below that
+      threshold), and outputs a standard `BuildPlan`. When
+      `coarse.plan_buckets() == 0`, Stage 0b is skipped and
+      `finish_plan(&coarse, &[])` returns `BuildPlan` directly.
   - *Light Tree Keys* partition across shared contiguous light Coarse Shards
     via row-weighted quantile light Tree Key splitters over the sampled light
     trees (including any heavy candidates demoted by shard-budget allocation),
@@ -156,9 +210,11 @@ that holds the full sample.
 The pipeline's algorithms are shared by every driver; §3 defines how they are
 cut into primitives, artifacts, and units.
 
-1. **Plan** (`BuildSpec::plan_from_sample`): builds `ShardPlan` (§2.1) from a
-   sample stream and optional `estimated_items`, and embeds `scatter_units`,
-   `BulkBuildOptions`, `memory_bytes`, and `id_bounds` into `BuildPlan`.
+1. **Plan** (`BuildSpec::plan_from_sample`, or distributed two-stage
+   `plan_coarse` -> `route_plan_sample` -> `train_plan_bucket` -> `finish_plan`):
+   builds `ShardPlan` (§2.1) from a sample stream and optional
+   `estimated_items`, and embeds `scatter_units`, `BulkBuildOptions`,
+   `memory_bytes`, and `id_bounds` into `BuildPlan`.
 2. **Scatter** (`BuildSpec::scatter_records`, one call per split
    `0..scatter_units`): validates each `Record` against schema and `HardLimits`,
    projects Tree Keys, counts per-bucket Record IDs, batches rotated vectors (64
@@ -176,7 +232,9 @@ cut into primitives, artifacts, and units.
    `total_rows = 0`), otherwise deterministically classifies each heavy tree
    against the 3-level row threshold `max_internal * max(max_leaf / 2, min_leaf)`,
    remaps underfull heavy-tree shards into their nearest sibling center (over
-   the plan's quantized `i8` centers under `clustering_metric`) using floor
+   the plan's quantized `i8` centers under `clustering_metric`, coalescing into
+   the lightest active sibling sharing the same salted center first so underfull
+   salted siblings pack into balanced groups) using floor
    `min_internal * max_leaf` for 3+-level heavy trees (guaranteeing
    `>= min_internal` leaves per surviving shard so shard-local level-2 nodes
    never underflow) and `min_leaf` otherwise, copies `BulkBuildOptions` from
@@ -317,21 +375,24 @@ and retains runtime admission until exit.
 
 Stage primitives split exchange data into two layers:
 
-- **Typed framed boundary tokens (`KTANNBF`)**: `BuildSpec`, `BuildPlan`,
-  `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, and `UnitReceipt`.
-  Each exposes `to_bytes` / `from_bytes`, carries a `KTANNBF` header (format
-  version, kind) and trailing `xxh3_64` checksum (`BuildPlan`, `ScatterSummary`,
-  `ShardMap`, and `ShardUpper` also bind the `BuildPlan` digest). Layouts are
-  not a public contract and change freely with `storage::FORMAT_VERSION`.
-  Decoding rejects a version mismatch with `UnsupportedFormat`, a bad checksum,
-  unknown kind, truncation, trailing bytes, or noncanonical content with
-  `Corruption`, and a token belonging to another plan or unit with
-  `InvalidArgument`.
-- **Plain self-delimiting row shuffles**: `ScatterRows` (emitted row-by-row by
+- **Typed framed boundary tokens (`KTANNBF`)**: `BuildSpec`, `CoarsePlan`,
+  `PlanBucket`, `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`,
+  `WriterGrant`, and `UnitReceipt`. Each exposes `to_bytes` / `from_bytes`,
+  carries a `KTANNBF` header (format version, kind) and trailing `xxh3_64`
+  checksum (`PlanBucket` binds the `CoarsePlan` digest; `BuildPlan`,
+  `ScatterSummary`, `ShardMap`, and `ShardUpper` bind the `BuildPlan` digest).
+  Layouts are not a public contract and change freely with
+  `storage::FORMAT_VERSION`. Decoding rejects a version mismatch with
+  `UnsupportedFormat`, a bad checksum, unknown kind, truncation, trailing bytes,
+  or noncanonical content with `Corruption`, and a token belonging to another
+  plan or unit with `InvalidArgument`.
+- **Plain self-delimiting row shuffles**: `PlanSampleRows` (emitted row-by-row
+  by `BuildSpec::route_plan_sample`, consumed as an iterator of `Bytes` chunks
+  by `BuildSpec::train_plan_bucket`), `ScatterRows` (emitted row-by-row by
   `BuildSpec::scatter_records`, consumed as an iterator of `Bytes` chunks by
-  `BulkBuildJob::emit_shard`) and `ShardLocations` (returned as per-bucket
+  `BulkBuildJob::emit_shard`), and `ShardLocations` (returned as per-bucket
   `(bucket, Bytes)` slices in `ShardOutput::locations`, consumed as an iterator
-  of `Bytes` chunks by `BulkBuildJob::emit_records`). Both streams have no
+  of `Bytes` chunks by `BulkBuildJob::emit_records`). All three streams have no
   framing headers, count prefixes, or trailing checksums: engines concatenate
   or re-chunk rows freely across shuffle partitions on whole-row boundaries
   (splitting a row mid-record fails decoding with `Corruption`), while
@@ -342,7 +403,10 @@ Stage primitives split exchange data into two layers:
 | Producer | Exchange value | Content | Consumer |
 | --- | --- | --- | --- |
 | `BulkBuildJob::build_spec` | `BuildSpec` (token) | `IndexManifest` + `HardLimits` | Stateless pure-stage workers |
-| `BuildSpec::plan_from_sample` | `BuildPlan` (token) | `ShardPlan`, `scatter_units`, `BulkBuildOptions`, `id_bounds`, pinned `memory_bytes` | `scatter_records`, `merge_summaries`, `shard_map` |
+| `BuildSpec::plan_coarse` | `CoarsePlan` (token) | Stage 0a `id_bounds`, `light_pool`, ready heavy trees, two-stage L1 `i8` super-centers & `sub_k` budgets, `should_sample_id` threshold | `route_plan_sample`, `train_plan_bucket`, `finish_plan` |
+| `BuildSpec::route_plan_sample` | `PlanSampleRows` (plain stream) | self-delimiting `(record_id, rotated_vector)` rows tagged with `bucket` | `train_plan_bucket(bucket)` |
+| `BuildSpec::train_plan_bucket(g)` | `PlanBucket` (token) | bucket `g`'s quantized `i8` coarse centers and optional salted spans | `finish_plan` |
+| `BuildSpec::plan_from_sample` or `finish_plan` | `BuildPlan` (token) | `ShardPlan`, `scatter_units`, `BulkBuildOptions`, `id_bounds`, pinned `memory_bytes` | `scatter_records`, `merge_summaries`, `shard_map` |
 | `BuildSpec::scatter_records(i)` | `ScatterRows` (plain stream) | self-delimiting rotated rows tagged with `source_shard` | `emit_shard(dst)` via `ShardMap::remap_shard` / `shard_unit` |
 | `BuildSpec::scatter_records(i)` | `ScatterSummary` (token) | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
 | `BuildSpec::shard_map` | `ShardMap` (token) | remap, heavy-tree roles, light Tree Key splitters, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
@@ -707,7 +771,11 @@ metadata:
 
 | Call | Working set |
 | --- | --- |
-| `plan_from_sample` | Sample of `128` rows per Coarse Shard (`<= memory_bytes / 2`); up to `65,536` Coarse Shards, ID-bucket splitters, and light Tree Key splitters |
+| `plan_from_sample` | Single-driver sample of `128` rows per Coarse Shard (`<= memory_bytes / 2`); up to `65,536` Coarse Shards, ID-bucket splitters, and light Tree Key splitters (`~1.26 GiB` at `10^9` zero-Tree-Key `768D`, `~25 GiB` at `10^10` if run single-driver) |
+| `plan_coarse` (Stage 0a) | Bounded driver sample `<= min(65,536 rows, 256 MiB, memory_bytes / 2)`; trains `<= 256` `i8` L1 super-centers per two-stage heavy tree (`~200 MiB` at `768D`, independent of $N$) |
+| `route_plan_sample` (Stage 0b map) | $O(1)$ scratch memory (`64`-row `i8` scoring batch) over one split's sampled rows |
+| `train_plan_bucket` (Stage 0b reduce) | One L1 bucket's bounded reservoir (`128 * sub_k` rows, `<= memory_bytes / 2`; `~32k` rows / `~100 MiB` per bucket at `10^10`, `K_1 = 256`, `768D`) |
+| `finish_plan` (Stage 0c) | Assembles up to `65,536` `i8` centers (`~48.5 MiB` at `768D`) and Stage 0a `super_index` into `BuildPlan` (`<= ~150 MiB` peak driver RAM) |
 | `scatter_records` | One engine split's rows |
 | `shard_map` | Per-shard row counts, per-bucket ID counts, heavy-tree metadata, ID-bucket splitters, and light Tree Key splitters (`<= 65,536` shards) |
 | `EmitShard` | One shard's rows, leaves, refinement scratch (`~12 MiB` per `~152k`-row shard), local level-2 nodes, and bounded transaction-sized KV chunk buffers |
@@ -729,23 +797,34 @@ via `ShardMap::tree_top_unit`, and repartition/sort source records natively by
 `ShardMap::id_bucket`.
 
 Coarse Shards are the exception to memory-bounded calls: once `N` exceeds
-`65,536 x 16,384` rows, shards grow as `N / 65,536` (about `152k` rows on
-average at `10^10`). The largest shard is a few times the average with the full
-`128`-row-per-center sample; when `memory_bytes / 2` cannot hold that sample
-(about `25 GiB` at `65,536` 768-dimensional centers), fewer samples per center
-widen that spread.
+`65,536 x 16,384` rows, shards grow as `N / 65,536` (about `152k` rows /
+`~550 MiB` in `EmitShard` on average at `10^10`, keeping `MAX_TOTAL_SHARDS =
+65,536` so `BuildPlan` stays `~49.5 MiB`, `EmitTreeTop` stays `~200 MiB`, and
+shard-local level-2 nodes remain well above `min_internal`). Distributed
+two-stage planning (`plan_coarse` -> `route_plan_sample` -> `train_plan_bucket`
+-> `finish_plan`) supplies the full `128`-row-per-center training sample at
+`10^10` across up to `256` parallel workers (`~100 MiB`/worker, `<= 256 MiB`
+driver RAM) without requiring a `25 GiB` single-driver sample, while
+plan-time post-`i8` collapse/overload salting spreads duplicate and tangential
+near-duplicate spikes across multiple Coarse Shards in one Scatter pass so
+worker memory stays bounded even under extreme data skew.
 
 ## 6. Verification
 
-- `src/bulk/{artifact,spec,stage,plan,sharded,receipt,spill}.rs` unit tests:
-  `BuildSpec`, boundary token, and receipt codecs (tamper, version, and
+- `src/bulk/{artifact,spec,stage,plan,plan_two_stage,sharded,receipt,spill}.rs`
+  unit tests: `BuildSpec`, boundary token (`CoarsePlan`, `PlanBucket`,
+  `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`,
+  `UnitReceipt`), and receipt codecs (tamper, version, redaction, and
   noncanonical rejection), stateless `BuildSpec` pure stages including
   filtered-empty normalization, unknown-`N` threshold reservoir sampling parity,
-  concatenable plain row/location chunk decoding and truncation rejection, every
-  publication equation against forged receipt sets, and unified 2-level
-  `ShuffleStore` (`<= 64` direct, `<= 4,096` 2-level, `> 4,096` rejection,
-  cross-group remapping, peak open FDs `<= 64`, `SortedSpillRecords` sorted
-  streaming, and `ScratchQuota` enforcement and release).
+  zero-Tree-Key 1B `sample_cap_for` sizing, 1B/10B two-stage plan sizing and
+  memory bounds, two-stage arrival-order determinism and Stage 0a/0b fallbacks,
+  post-`i8` exact/tangential-near-duplicate collapse salting and sibling-first
+  shard remap, concatenable plain row/location chunk decoding and truncation
+  rejection, every publication equation against forged receipt sets, and unified
+  2-level `ShuffleStore` (`<= 64` direct, `<= 4,096` 2-level, `> 4,096`
+  rejection, cross-group remapping, peak open FDs `<= 64`, `SortedSpillRecords`
+  sorted streaming, and `ScratchQuota` enforcement and release).
 - `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:
   Scatter and `EmitRecords` (direct and spill-frame) fingerprints agree and
   change with the vector, a Tree Key or leaf field, or payload presence or
@@ -771,8 +850,12 @@ widen that spread.
   `HeavySingleShard`, keyed `Light` with an interior heavy tree, zero-Tree-Key
   `Light`, `EmitTreeTop`, `EmitRecords`) without touching siblings; tight-budget
   multi-transaction chunked clearing with mid-clear preemption; `publish`
-  `protect_range` write-skew abort against a concurrent unit retry; and
-  same-map re-claim reuse plus `M -> M' -> M` ABA rejection.
+  `protect_range` write-skew abort against a concurrent unit retry;
+  same-map re-claim reuse plus `M -> M' -> M` ABA rejection; and
+  `distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards`
+  exercising end-to-end distributed two-stage planning (`Engine::prepare_two_stage`)
+  with speculative duplicates, interrupted retries, `Index::verify`, and
+  bounded salted shard distribution under 50% exact + 25% tangential near-duplicate skew.
 - `tests/bulk_build/` (`parity.rs`, `complete.rs`, `load.rs`, `mips.rs`,
   `routing.rs`): direct activation, resident vs. 2-level spill layout parity,
   multi-level single-pass shard-local level-2 trees, writer fencing and

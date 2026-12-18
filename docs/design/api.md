@@ -401,6 +401,39 @@ impl BuildSpec {
     ) -> Result<BuildPlan>
     where
         I: IntoIterator<Item = Result<Record>>;
+    pub fn plan_coarse<I>(
+        &self,
+        sample: I,
+        estimated_items: Option<u64>,
+        scatter_units: u32,
+        build_options: BulkBuildOptions,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<CoarsePlan>
+    where
+        I: IntoIterator<Item = Result<Record>>;
+    pub fn route_plan_sample<I, F>(
+        &self,
+        coarse: &CoarsePlan,
+        sample: I,
+        emit_row: F,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = Result<Record>>,
+        F: FnMut(u32, &[u8]) -> Result<()>;
+    pub fn train_plan_bucket<I>(
+        &self,
+        coarse: &CoarsePlan,
+        bucket: u32,
+        rows: I,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<PlanBucket>
+    where
+        I: IntoIterator<Item = Result<Bytes>>;
+    pub fn finish_plan(
+        &self,
+        coarse: &CoarsePlan,
+        buckets: &[PlanBucket],
+    ) -> Result<BuildPlan>;
     pub fn scatter_records<I, F>(
         &self,
         plan: &BuildPlan,
@@ -485,6 +518,21 @@ impl<B: Backend> BulkBuildJob<B> {
 }
 
 /// Barrier and upper-centroid tokens share one versioned, checksummed `to_bytes`/`from_bytes` frame.
+impl CoarsePlan {
+    pub fn digest(&self) -> [u8; 32];
+    pub fn scatter_units(&self) -> u32;
+    pub fn options(&self) -> BulkBuildOptions;
+    pub fn plan_buckets(&self) -> u32;
+    pub fn target_sample_rows(&self) -> u64;
+    pub fn should_sample_id(&self, record_id: &[u8]) -> bool;
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>;
+}
+impl PlanBucket {
+    pub fn bucket(&self) -> u32;
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>;
+}
 impl BuildPlan {
     pub fn digest(&self) -> [u8; 32];
     pub fn scatter_units(&self) -> u32;
@@ -577,15 +625,15 @@ missing or extra inputs) return `InvalidArgument` and are never persisted.
   `0` disables intra-shard balanced Lloyd refinement).
 - **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
   driver or primitive call, with validated consuming builders and read-only
-  getters. `plan_from_sample` pins `memory_bytes` into the Build Plan; later
-  unit calls use the pinned value and stream serving KVs directly through
-  transaction-budget chunk buffers:
+  getters. `plan_from_sample` and `plan_coarse` pin `memory_bytes` into the
+  plan; later unit calls use the pinned value and stream serving KVs directly
+  through transaction-budget chunk buffers:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
 | `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
 | `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan_from_sample` and `complete`; sizes samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode selection |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; pinned by `plan_from_sample`, `plan_coarse`, and `complete` to size samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode; `train_plan_bucket` checks it as a worker ceiling against the pinned bucket working set (`LimitExceeded` if insufficient) |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 

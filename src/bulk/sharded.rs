@@ -238,6 +238,7 @@ fn route_records_stream(
                     kernel,
                     h_idx,
                     batch_vecs,
+                    |i| batch_meta[i].0.id.as_ref(),
                     &mut batch_shards[..n],
                     route_scratch,
                 )?;
@@ -271,7 +272,14 @@ fn route_records_stream(
                     }
                 }
                 sub_shards.resize(sub_pos.len(), 0);
-                plan.route_heavy_batch(kernel, h_idx, sub_vecs, sub_shards, route_scratch)?;
+                plan.route_heavy_batch(
+                    kernel,
+                    h_idx,
+                    sub_vecs,
+                    |i| batch_meta[sub_pos[i]].0.id.as_ref(),
+                    sub_shards,
+                    route_scratch,
+                )?;
                 for (&pos, &s) in sub_pos.iter().zip(sub_shards.iter()) {
                     batch_shards[pos] = s;
                 }
@@ -486,28 +494,47 @@ pub(crate) fn compute_shard_remap(
         let codes = heavy.centers.codes();
         let scales = heavy.centers.scales();
         let norm_sqs = heavy.centers.norm_sqs();
+        let center_of = heavy.shard_to_center_map();
         while let Some(under) = active.iter().position(|&c| c > 0 && c < floor) {
-            dots.resize(heavy.centers.len(), 0);
-            let origin = heavy.centers.code_ref(under);
-            dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
-            let mut best_target = None;
-            let mut best_d = f64::INFINITY;
-            for (other, &count) in active.iter().enumerate() {
-                if other == under || count == 0 {
-                    continue;
+            let origin_c = center_of[under];
+            // Sibling shards sharing one salted center coalesce with each other first, always
+            // choosing the lightest active sibling so many underfull salted shards pack into
+            // balanced `~[floor, 2*floor)` groups instead of piling onto one shard.
+            let best_sibling = active
+                .iter()
+                .enumerate()
+                .filter(|&(other, &count)| {
+                    other != under && count > 0 && center_of[other] == origin_c
+                })
+                .min_by_key(|&(other, &count)| (count, other))
+                .map(|(other, _)| other);
+            let best_target = if let Some(sibling) = best_sibling {
+                Some(sibling)
+            } else {
+                dots.resize(heavy.centers.len(), 0);
+                let origin = heavy.centers.code_ref(origin_c);
+                dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
+                let mut best_target = None;
+                let mut best_d = f64::INFINITY;
+                for (other, &count) in active.iter().enumerate() {
+                    if other == under || count == 0 {
+                        continue;
+                    }
+                    let other_c = center_of[other];
+                    let d = CentroidDot::argmin_score_with_scales(
+                        l2,
+                        origin.scale,
+                        scales[other_c],
+                        norm_sqs[other_c],
+                        dots[other_c],
+                    );
+                    if best_target.is_none() || compare_finite(d, best_d).is_lt() {
+                        best_d = d;
+                        best_target = Some(other);
+                    }
                 }
-                let d = CentroidDot::argmin_score_with_scales(
-                    l2,
-                    origin.scale,
-                    scales[other],
-                    norm_sqs[other],
-                    dots[other],
-                );
-                if best_target.is_none() || compare_finite(d, best_d).is_lt() {
-                    best_d = d;
-                    best_target = Some(other);
-                }
-            }
+                best_target
+            };
             let Some(target) = best_target else {
                 break;
             };

@@ -20,7 +20,8 @@ index does not account for.
 ## Decision
 
 1. **Consume source-agnostic record streams and emit serving KVs directly.**
-   External engines pass native record streams directly into `plan_from_sample`,
+   External engines pass native record streams directly into `plan_from_sample`
+   (or distributed two-stage `plan_coarse` / `route_plan_sample`),
    `scatter_records`, and `emit_records` without staging or mounting a POSIX
    snapshot directory. The local driver accepts a re-iterable record source and
    runs zero-disk when resident or through a 2-level bounded-FD `ShuffleStore`
@@ -30,23 +31,32 @@ index does not account for.
 2. **Expose the pipeline as backend-free pure stages plus typed Build Unit
    primitives, not a scheduler.** A driver exports a compact, serializable
    `BuildSpec` (`IndexManifest` + `HardLimits`) so stateless external workers
-   (Spark, Ray, Kubernetes jobs) run all four pure stages (`plan_from_sample`,
-   `scatter_records`, `merge_summaries`, `shard_map`) synchronously with zero
-   `Runtime` or storage-adapter dependency. `BuildPlan` stores coarse centers
-   and optional super-centers as canonical `i8` centroid codes (~4x smaller than
-   `f32`) and routes scatter batches with the shared exact-integer SIMD centroid
-   dot kernel. `scatter_records` streams plain self-delimiting, concatenable
-   rows in O(1) scratch memory, and `emit_shard` returns plain concatenable
-   per-bucket location slices plus an optional `ShardUpper`, eliminating
-   hundreds of millions of per-`(shard, bucket)` / per-`(split, shard)` framed
-   artifacts at 10B scale while compact barrier and upper-centroid tokens
-   (`BuildSpec`, `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`,
-   `WriterGrant`, `UnitReceipt`) share one versioned, checksummed
-   `to_bytes`/`from_bytes` frame whose layout is not a public contract. External
-   engines schedule and shuffle rows by `ShardMap`'s typed routing accessors
-   (`remap_shard`, `shard_unit`, `tree_top_unit`, `records_unit`) and
-   repartition/sort source records natively by `ShardMap::id_bucket`. KTANN
-   keeps no scheduler, lease protocol, or shared-filesystem workspace.
+   (Spark, Ray, Kubernetes jobs) run all pure stages (`plan_from_sample` or
+   two-stage `plan_coarse` / `route_plan_sample` / `train_plan_bucket` /
+   `finish_plan`, plus `scatter_records`, `merge_summaries`, `shard_map`)
+   synchronously with zero `Runtime` or storage-adapter dependency. At `1B–10B`
+   scale (`<= 65,536` Coarse Shards), two-stage planning splits the `128 * k`
+   training sample across up to `256` parallel L1 bucket workers (`~100 MiB`
+   worker RAM, `<= 256 MiB` driver RAM) and still emits one standard `BuildPlan`
+   without altering downstream stages. `BuildPlan` stores coarse centers and
+   optional super-centers as canonical `i8` centroid codes (~4x smaller than
+   `f32`), handles exact and tangential `i8`-collapsing duplicate spikes at plan
+   time via multi-shard Record-ID hash salting (`shard_offsets`) in a single
+   Scatter pass rather than a post-Scatter sub-scatter wave, and routes scatter
+   batches with the shared exact-integer SIMD centroid dot kernel.
+   `route_plan_sample` and `scatter_records` stream plain self-delimiting,
+   concatenable rows in O(1) scratch memory, and `emit_shard` returns plain
+   concatenable per-bucket location slices plus an optional `ShardUpper`,
+   eliminating hundreds of millions of per-`(shard, bucket)` /
+   per-`(split, shard)` framed artifacts at 10B scale while compact barrier and
+   upper-centroid tokens (`BuildSpec`, `CoarsePlan`, `PlanBucket`, `BuildPlan`,
+   `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, `UnitReceipt`)
+   share one versioned, checksummed `to_bytes`/`from_bytes` frame whose layout
+   is not a public contract. External engines schedule and shuffle rows by
+   `ShardMap`'s typed routing accessors (`remap_shard`, `shard_unit`,
+   `tree_top_unit`, `records_unit`) and repartition/sort source records natively
+   by `ShardMap::id_bucket`. KTANN keeps no scheduler, lease protocol, or
+   shared-filesystem workspace.
 3. **Fix work with a deterministic Shard Map and bit-partitioned keys.**
    Record-ID buckets, Coarse Shards, `BulkBuildOptions`, contiguous quantile
    light Tree Key intervals, per-shard `Light` `TreeId` slices

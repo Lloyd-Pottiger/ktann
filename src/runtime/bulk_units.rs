@@ -1474,6 +1474,7 @@ mod tests {
                 shard_start: 0,
                 shard_count: 2,
                 centers: PackedI8Centers::from_flat_f32(2, &[0.0, 0.0, 10.0, 0.0]).unwrap(),
+                shard_offsets: Vec::new(),
                 super_centers: PackedI8Centers::empty(2),
                 super_children: Vec::new(),
             }],

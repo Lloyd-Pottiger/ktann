@@ -296,7 +296,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     }
 
     /// Validates a contiguous little-endian vector's canonical finite bits in place without allocating.
-    pub(super) fn validate_canonical_f32s(&mut self, count: usize) -> Result<()> {
+    pub(crate) fn validate_canonical_f32s(&mut self, count: usize) -> Result<()> {
         let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let invalid = chunks.iter().fold(false, |inv, bytes| {
@@ -329,13 +329,20 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         self.take(length)
     }
 
-    /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` into a freshly copied [`Bytes`].
-    pub(crate) fn copy_sized_bytes(&mut self, minimum: usize, maximum: usize) -> Result<Bytes> {
+    /// Borrows a `u32`-length-prefixed byte slice in `[minimum, maximum]` without allocating.
+    pub(crate) fn sized_slice_range(&mut self, minimum: usize, maximum: usize) -> Result<&[u8]> {
         let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
         if length < minimum || length > maximum {
             return Err(corrupt());
         }
-        Ok(Bytes::copy_from_slice(self.take(length)?))
+        self.take(length)
+    }
+
+    /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` into a freshly copied [`Bytes`].
+    pub(crate) fn copy_sized_bytes(&mut self, minimum: usize, maximum: usize) -> Result<Bytes> {
+        Ok(Bytes::copy_from_slice(
+            self.sized_slice_range(minimum, maximum)?,
+        ))
     }
 
     pub(crate) fn finish(self) -> Result<()> {

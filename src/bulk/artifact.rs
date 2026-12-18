@@ -1,9 +1,9 @@
 //! Shared `FORMAT_VERSION`-tagged, `xxh3_64`-checksummed `KTANNBF` framing for
 //! Bulk Build descriptors, barriers, upper centroids, grants, and receipts.
 //!
-//! Every framed boundary token (`BuildSpec`, `BuildPlan`, `ScatterSummary`,
-//! `ShardMap`, `ShardUpper`, `WriterGrant`, and `UnitReceipt`) shares one header
-//! and trailing checksum (see `docs/design/storage.md` §6.3): a version mismatch
+//! Every framed boundary token (`BuildSpec`, `CoarsePlan`, `PlanBucket`, `BuildPlan`,
+//! `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, and `UnitReceipt`) shares one
+//! header and trailing checksum (see `docs/design/storage.md` §6.3): a version mismatch
 //! is `UnsupportedFormat`, and a bad checksum, unknown or wrong kind, truncation,
 //! or trailing bytes are `Corruption`.
 
@@ -25,6 +25,8 @@ pub(crate) const KIND_SHARD_MAP: u8 = 4;
 pub(crate) const KIND_SHARD_UPPER: u8 = 5;
 pub(crate) const KIND_GRANT: u8 = 6;
 pub(crate) const KIND_RECEIPT: u8 = 7;
+pub(crate) const KIND_COARSE_PLAN: u8 = 8;
+pub(crate) const KIND_PLAN_BUCKET: u8 = 9;
 
 /// Starts a checksummed frame of `kind`; the writer already holds the frame prefix.
 pub(crate) fn frame_writer(kind: u8) -> Encoder {
