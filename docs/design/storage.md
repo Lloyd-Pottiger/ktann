@@ -363,17 +363,24 @@ Bulk Build boundary tokens use `storage::FORMAT_VERSION = 1`:
   `IndexManifest` + `HardLimits`), `BuildPlan` (kind `2`), `ScatterSummary`
   (kind `3`, carrying 32B `BuildPlan` digest), `ShardMap` (kind `4`, carrying
   32B `BuildPlan` digest), `ShardUpper` (kind `5`, carrying 32B `BuildPlan`
-  digest + `(tree, shard)`), `WriterGrant` (kind `6`), and `UnitReceipt` (kind
-  `7`) share one frame: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte,
-  canonical body, and trailing 8-byte big-endian `xxh3_64` over everything
-  before it. Bodies are internal and change with `FORMAT_VERSION`; decoding
-  follows the [token rules](bulk-build.md#31-boundary-tokens-and-plain-row-shuffles).
-- **Plain row shuffles**: `ScatterRows` (emitted by `BuildSpec::scatter_records`,
-  consumed by `emit_shard`) and `ShardLocations` (emitted by `emit_shard`,
-  consumed by `emit_records`) carry no per-chunk frame header, count prefix, or
-  checksum: each row is self-delimiting so chunks concatenate arbitrarily across
-  splits and shards. The local driver's process-private spill files under
-  `ktann-bulk-*` reuse the exact same self-delimiting row codecs.
+  digest + `(tree, shard)`), `WriterGrant` (kind `6`), `UnitReceipt` (kind
+  `7`), `CoarsePlan` (kind `8`: Stage 0a `id_bounds`, `light_pool`, ready heavy
+  trees, and two-stage L1 `i8` super-centers / `sub_k` budgets), and
+  `PlanBucket` (kind `9`, carrying 32B `CoarsePlan` digest + `(bucket, sub_k)`
+  + quantized `i8` coarse centers and optional salted spans) share one frame:
+  `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte, canonical body, and
+  trailing 8-byte big-endian `xxh3_64` over everything before it. Bodies are
+  internal and change with `FORMAT_VERSION`; decoding follows the
+  [token rules](bulk-build.md#31-boundary-tokens-and-plain-row-shuffles).
+- **Plain row shuffles**: `PlanSampleRows` (emitted by
+  `BuildSpec::route_plan_sample`, consumed by `BuildSpec::train_plan_bucket`:
+  self-delimiting `(record_id, rotated_vector)` rows), `ScatterRows` (emitted
+  by `BuildSpec::scatter_records`, consumed by `emit_shard`), and
+  `ShardLocations` (emitted by `emit_shard`, consumed by `emit_records`) carry
+  no per-chunk frame header, count prefix, or checksum: each row is
+  self-delimiting so chunks concatenate arbitrarily across splits and shards.
+  The local driver's process-private spill files under `ktann-bulk-*` reuse the
+  exact same self-delimiting row codecs.
 - **Writer Grant and Unit Receipt**: kind bytes `6` and `7` with canonical
   big-endian bodies. A `WriterGrant` carries `(epoch,
   map_epoch, shard_map)` (rejecting `epoch == 0`, `map_epoch == 0`,

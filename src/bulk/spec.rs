@@ -24,6 +24,10 @@ use crate::storage::values::{
 
 use super::artifact::{KIND_BUILD_SPEC, build_frame, decode_frame_kind};
 use super::plan::ShardPlan;
+use super::plan_two_stage::{
+    CoarsePlan, PlanBucket, build_coarse_plan, finish_coarse_plan, route_plan_sample_stream,
+    train_plan_bucket_stream,
+};
 use super::sharded::scatter_records_stream;
 use super::stage::{
     BuildPlan, MAX_SCATTER_UNITS, ScatterSummary, ScatterSummaryData, ShardMap, ShardMapData,
@@ -64,6 +68,12 @@ impl BuildSpec {
     #[must_use]
     pub const fn hard_limits(&self) -> HardLimits {
         self.hard_limits
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn manifest(&self) -> &IndexManifest {
+        &self.manifest
     }
 
     /// Canonical versioned, checksummed encoding for shipping to stateless workers.
@@ -157,6 +167,118 @@ impl BuildSpec {
             scatter_units,
             shard,
         )
+    }
+
+    /// Runs Stage 0a of distributed two-stage planning on the driver from a bounded sample
+    /// (retaining at most `65,536` rows / `256 MiB`), returning a compact [`CoarsePlan`].
+    /// Pure: performs no backend I/O.
+    ///
+    /// Small heavy trees that already have `>= 128` sample rows per shard are finalized
+    /// directly in Stage 0a; large heavy trees train up to `256` quantized `i8` L1
+    /// super-centers and density-proportional per-bucket shard budgets for parallel Stage 0b
+    /// training via [`Self::route_plan_sample`], [`Self::train_plan_bucket`], and
+    /// [`Self::finish_plan`]. When `coarse.plan_buckets() == 0`, Stage 0b requires no work
+    /// and `finish_plan(&coarse, &[])` produces the final [`BuildPlan`] directly.
+    ///
+    /// `worker_options.memory_bytes` sizes the resulting index's Coarse Shards and Record-ID
+    /// buckets while the Stage 0a driver sample stays bounded by `min(256 MiB, memory_bytes / 2)`.
+    ///
+    /// # Errors
+    /// `InvalidArgument` for invalid options, invalid `scatter_units`, or invalid sample
+    /// records; `LimitExceeded` if `worker_options.memory_bytes` cannot hold the minimum
+    /// planning working set.
+    pub fn plan_coarse<I>(
+        &self,
+        sample: I,
+        estimated_items: Option<u64>,
+        scatter_units: u32,
+        build_options: BulkBuildOptions,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<CoarsePlan>
+    where
+        I: IntoIterator<Item = Result<Record>>,
+    {
+        build_options.validate()?;
+        worker_options.validate()?;
+        build_coarse_plan(
+            sample,
+            estimated_items,
+            scatter_units,
+            &self.manifest,
+            build_options,
+            worker_options,
+            &|| Ok(()),
+        )
+    }
+
+    /// Runs Stage 0b map on a stateless worker, routing a distributed sample split against
+    /// `coarse`'s L1 `i8` super-centers into self-delimiting plain `(record_id, rotated_vector)`
+    /// row bytes delivered to `emit_row(bucket, row_bytes)` in O(1) scratch memory.
+    ///
+    /// Records belonging to light trees or heavy trees already finalized in Stage 0a are
+    /// validated and skipped. Returns the number of routed sample rows emitted.
+    ///
+    /// # Errors
+    /// `InvalidArgument` for a foreign [`CoarsePlan`] or invalid record; `Corruption` for a
+    /// malformed [`CoarsePlan`]; or any error returned by `sample` or `emit_row`.
+    pub fn route_plan_sample<I, F>(
+        &self,
+        coarse: &CoarsePlan,
+        sample: I,
+        emit_row: F,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = Result<Record>>,
+        F: FnMut(u32, &[u8]) -> Result<()>,
+    {
+        route_plan_sample_stream(&self.manifest, coarse, sample, emit_row)
+    }
+
+    /// Runs Stage 0b reduce on a stateless worker for one global L1 `bucket`
+    /// (`0..coarse.plan_buckets()`), training its density-proportional `i8` coarse centers
+    /// (with post-quantization collapse/overload salting) from plain concatenable row chunks
+    /// emitted by [`Self::route_plan_sample`].
+    ///
+    /// Input chunks may be concatenated and delivered in any order; bounded reservoir
+    /// sampling and ascending Record-ID sorting keep memory within `worker_options.memory_bytes / 2`
+    /// and results byte-deterministic.
+    ///
+    /// # Errors
+    /// `InvalidArgument` for a foreign [`CoarsePlan`], out-of-range `bucket`, or invalid
+    /// `worker_options`; `LimitExceeded` if `worker_options.memory_bytes` cannot hold the
+    /// minimum bucket working set; `Corruption` for malformed plan or sample row bytes.
+    pub fn train_plan_bucket<I>(
+        &self,
+        coarse: &CoarsePlan,
+        bucket: u32,
+        rows: I,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<PlanBucket>
+    where
+        I: IntoIterator<Item = Result<Bytes>>,
+    {
+        worker_options.validate()?;
+        train_plan_bucket_stream(
+            &self.manifest,
+            coarse,
+            bucket,
+            rows,
+            worker_options.memory_bytes,
+            worker_options.parallelism.max(1),
+        )
+    }
+
+    /// Runs Stage 0c on the driver, validating a complete set of [`PlanBucket`] outputs
+    /// (collapsing byte-identical speculative duplicates and rejecting conflicts) and
+    /// assembling the final [`BuildPlan`] consumed by [`Self::scatter_records`] and
+    /// [`Self::shard_map`].
+    ///
+    /// # Errors
+    /// `InvalidArgument` for a foreign [`CoarsePlan`] or [`PlanBucket`], missing buckets, or
+    /// unexpected buckets when `coarse.plan_buckets() == 0`; `Corruption` for conflicting or
+    /// malformed bucket payloads.
+    pub fn finish_plan(&self, coarse: &CoarsePlan, buckets: &[PlanBucket]) -> Result<BuildPlan> {
+        finish_coarse_plan(&self.manifest, coarse, buckets)
     }
 
     /// Streams one split (`scatter_unit`) of source records into self-delimiting plain row

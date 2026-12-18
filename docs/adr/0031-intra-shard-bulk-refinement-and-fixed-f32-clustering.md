@@ -19,10 +19,11 @@ ISA-dependent rounding differences.
    accumulators with fail-closed eight-chain `f64` fallback on overflow or
    subnormal-risk magnitudes, this kernel guarantees bit-identical results
    across x86 and ARM ISAs for Bulk Build clustering and split training over
-   `f32` centroids. Persisted routing centroids and `BuildPlan` coarse centers
-   (plus optional super-centers) are quantized `i8`/`u4` codes (`u4` for level-2
-   `ChildEntry`s when `D > 256`, `i8` for `D <= 256`, upper internal levels
-   `level >= 3`, and `BuildPlan` coarse centers) scored with exact integer dots
+   `f32` centroids. Persisted routing centroids, `CoarsePlan` L1 super-centers,
+   `PlanBucket` shard centers, and `BuildPlan` coarse centers (plus optional
+   super-centers) are quantized `i8`/`u4` codes (`u4` for level-2 `ChildEntry`s
+   when `D > 256`, `i8` for `D <= 256`, upper internal levels `level >= 3`, and
+   planning coarse/super centers) scored with exact integer dots
    ([Search](../design/search.md#1-vector-and-distance-semantics)), which are
    bit-identical by construction and 4x–8x smaller to read, broadcast, cache,
    and scan than `f32` centroids. Cosine normalization, preprocessing, RaBitQ

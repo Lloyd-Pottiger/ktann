@@ -33,6 +33,7 @@ use super::artifact::{
 };
 use super::plan::{
     HeavyTreePlan, LightPool, LightShardBounds, MAX_TOTAL_SHARDS, PackedI8Centers, ShardPlan,
+    spans_to_offsets,
 };
 use super::sharded::{compute_shard_remap, decode_shard_upper, write_shard_upper};
 
@@ -112,7 +113,7 @@ fn invalid() -> Error {
     Error::invalid_argument()
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
@@ -293,7 +294,7 @@ impl fmt::Debug for BuildPlan {
 }
 
 /// Writes length-prefixed canonical `CentroidFormat::I8` centroid codes (`8 + D` bytes each).
-fn write_i8_centers(w: &mut Encoder, centers: &PackedI8Centers) -> Result<()> {
+pub(super) fn write_i8_centers(w: &mut Encoder, centers: &PackedI8Centers) -> Result<()> {
     w.len_u32(centers.len())?;
     for i in 0..centers.len() {
         centers
@@ -304,7 +305,7 @@ fn write_i8_centers(w: &mut Encoder, centers: &PackedI8Centers) -> Result<()> {
     Ok(())
 }
 
-fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
+pub(super) fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
     w.len_u32(values.len())?;
     for &v in values {
         w.u32(v);
@@ -315,7 +316,7 @@ fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
 /// Decodes and validates length-prefixed canonical `CentroidFormat::I8` centroid codes
 /// directly into a contiguous [`PackedI8Centers`] SoA buffer, enforcing `min_count..=max_count`
 /// before reserving.
-fn read_i8_centers<B: AsRef<[u8]>>(
+pub(super) fn read_i8_centers<B: AsRef<[u8]>>(
     r: &mut Decoder<B>,
     dim: usize,
     min_count: usize,
@@ -343,7 +344,7 @@ fn read_i8_centers<B: AsRef<[u8]>>(
     PackedI8Centers::from_validated_parts(dim, scales, code_norms, codes)
 }
 
-fn read_u32s<B: AsRef<[u8]>>(
+pub(super) fn read_u32s<B: AsRef<[u8]>>(
     r: &mut Decoder<B>,
     min_len: usize,
     max_len: usize,
@@ -361,18 +362,18 @@ fn read_u32s<B: AsRef<[u8]>>(
     Ok(out)
 }
 
-fn read_tree_key(r: &mut Decoder<Bytes>, manifest: &IndexManifest) -> Result<TreeKey> {
+pub(super) fn read_tree_key(r: &mut Decoder<Bytes>, manifest: &IndexManifest) -> Result<TreeKey> {
     let (types, count) = manifest.tree_key_types();
     TreeKey::from_encoded(&types[..count], r.slice_sized_bytes(0, MAX_TREE_KEY_BYTES)?)
         .map_err(|_| corrupt())
 }
 
-fn encode_build_options(w: &mut Encoder, options: BulkBuildOptions) {
+pub(super) fn encode_build_options(w: &mut Encoder, options: BulkBuildOptions) {
     w.u64(options.sample_items as u64);
     w.u8(options.refinement_rounds);
 }
 
-fn decode_build_options<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<BulkBuildOptions> {
+pub(super) fn decode_build_options<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<BulkBuildOptions> {
     let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
     let refinement_rounds = r.u8()?;
     let options = BulkBuildOptions {
@@ -400,7 +401,7 @@ fn read_u64s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-fn encode_sorted_bounds(w: &mut Encoder, bounds: &[Bytes]) -> Result<()> {
+pub(super) fn encode_sorted_bounds(w: &mut Encoder, bounds: &[Bytes]) -> Result<()> {
     w.len_u32(bounds.len())?;
     for bound in bounds {
         w.sized_u32_bytes(bound)?;
@@ -408,7 +409,7 @@ fn encode_sorted_bounds(w: &mut Encoder, bounds: &[Bytes]) -> Result<()> {
     Ok(())
 }
 
-fn decode_sorted_bounds(
+pub(super) fn decode_sorted_bounds(
     r: &mut Decoder<Bytes>,
     min_len: usize,
     max_len: usize,
@@ -429,18 +430,103 @@ fn decode_sorted_bounds(
     Ok(bounds)
 }
 
+/// Encodes one [`HeavyTreePlan`] (reused by both `BuildPlan` and `CoarsePlan`).
+pub(super) fn encode_heavy_tree_plan(w: &mut Encoder, h: &HeavyTreePlan) -> Result<()> {
+    w.sized_u32_bytes(h.tree_key.as_bytes())?;
+    w.u32(h.shard_start);
+    w.u32(h.shard_count);
+    write_i8_centers(w, &h.centers)?;
+    if h.has_salted_spans() {
+        w.bool(true);
+        for win in h.shard_offsets.windows(2) {
+            w.u32(win[1] - win[0]);
+        }
+    } else {
+        w.bool(false);
+    }
+    write_i8_centers(w, &h.super_centers)?;
+    w.len_u32(h.super_children.len())?;
+    for children in &h.super_children {
+        write_u32s(w, children)?;
+    }
+    Ok(())
+}
+
+/// Decodes and validates one [`HeavyTreePlan`] (reused by both `BuildPlan` and `CoarsePlan`).
+pub(super) fn decode_heavy_tree_plan(
+    r: &mut Decoder<Bytes>,
+    manifest: &IndexManifest,
+    expected_shard_start: u32,
+) -> Result<HeavyTreePlan> {
+    let dim = manifest.config().dimension();
+    let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+    let tree_key = read_tree_key(r, manifest)?;
+    let (shard_start, shard_count) = (r.u32()?, r.u32()?);
+    let next_end = expected_shard_start
+        .checked_add(shard_count)
+        .ok_or_else(corrupt)?;
+    if shard_start != expected_shard_start
+        || shard_count == 0
+        || (next_end as usize) > MAX_TOTAL_SHARDS
+    {
+        return Err(corrupt());
+    }
+    let shard_count_usize = shard_count as usize;
+    let centers = read_i8_centers(r, dim, 1, shard_count_usize)?;
+    let center_count = centers.len();
+    let shard_offsets = if r.bool()? {
+        if center_count >= shard_count_usize || r.remaining() < center_count.saturating_mul(4) {
+            return Err(corrupt());
+        }
+        let mut spans = Vec::new();
+        spans.try_reserve_exact(center_count).map_err(limit)?;
+        for _ in 0..center_count {
+            spans.push(r.u32()?);
+        }
+        let offsets = spans_to_offsets(&spans, shard_count)?;
+        if offsets.is_empty() {
+            return Err(corrupt());
+        }
+        offsets
+    } else {
+        if center_count != shard_count_usize {
+            return Err(corrupt());
+        }
+        Vec::new()
+    };
+    let super_centers = read_i8_centers(r, dim, 0, center_count)?;
+    // Each non-empty `super_children` list occupies at least `4 + 4 = 8` wire bytes.
+    let m = r.count(8)?;
+    if m != super_centers.len() {
+        return Err(corrupt());
+    }
+    let mut super_children = Vec::new();
+    super_children.try_reserve_exact(m).map_err(limit)?;
+    let center_count_u32 = center_count as u32;
+    for _ in 0..m {
+        let children = read_u32s(r, 1, center_count)?;
+        if children.iter().any(|&c| c >= center_count_u32)
+            || children.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(corrupt());
+        }
+        super_children.push(children);
+    }
+    Ok(HeavyTreePlan {
+        tree_key,
+        shard_start,
+        shard_count,
+        centers,
+        shard_offsets,
+        super_centers,
+        super_children,
+    })
+}
+
 fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
     w.len_u32(plan.heavy_trees.len())?;
     for h in &plan.heavy_trees {
-        w.sized_u32_bytes(h.tree_key.as_bytes())?;
-        w.u32(h.shard_start);
-        w.u32(h.shard_count);
-        write_i8_centers(w, &h.centers)?;
-        write_i8_centers(w, &h.super_centers)?;
-        w.len_u32(h.super_children.len())?;
-        for children in &h.super_children {
-            write_u32s(w, children)?;
-        }
+        encode_heavy_tree_plan(w, h)?;
     }
     match &plan.light_pool {
         None => w.bool(false),
@@ -462,8 +548,8 @@ fn decode_shard_plan_body(
     let entry_len = CentroidFormat::I8.encoded_len(dim).map_err(|_| corrupt())?;
     // Minimum wire bytes for one HeavyTreePlan with `shard_count >= 1`:
     // 4 (tree_key len) + 4 (shard_start) + 4 (shard_count) + 4 (centers len)
-    // + entry_len (1 center) + 4 (super_centers len) + 4 (super_children len).
-    let min_heavy_bytes = 24_usize.saturating_add(entry_len);
+    // + entry_len (1 center) + 1 (has_salted_spans) + 4 (super_centers len) + 4 (super_children len).
+    let min_heavy_bytes = 25_usize.saturating_add(entry_len);
     let n = r.count(min_heavy_bytes)?;
     if n > MAX_TOTAL_SHARDS {
         return Err(corrupt());
@@ -473,46 +559,17 @@ fn decode_shard_plan_body(
     heavy_trees.try_reserve_exact(n).map_err(limit)?;
     let mut next_shard = 0_u32;
     for _ in 0..n {
-        let tree_key = read_tree_key(r, manifest)?;
-        let (shard_start, shard_count) = (r.u32()?, r.u32()?);
-        let next_end = next_shard.checked_add(shard_count).ok_or_else(corrupt)?;
-        if shard_start != next_shard
-            || shard_count == 0
-            || (next_end as usize) > MAX_TOTAL_SHARDS
-            || heavy_trees
-                .last()
-                .is_some_and(|prev| prev.tree_key.as_bytes() >= tree_key.as_bytes())
+        let heavy = decode_heavy_tree_plan(r, manifest, next_shard)?;
+        if heavy_trees
+            .last()
+            .is_some_and(|prev| prev.tree_key.as_bytes() >= heavy.tree_key.as_bytes())
         {
             return Err(corrupt());
         }
-        let shard_count_usize = shard_count as usize;
-        let centers = read_i8_centers(r, dim, shard_count_usize, shard_count_usize)?;
-        let super_centers = read_i8_centers(r, dim, 0, shard_count_usize)?;
-        // Each non-empty `super_children` list occupies at least `4 + 4 = 8` wire bytes.
-        let m = r.count(8)?;
-        if m != super_centers.len() {
-            return Err(corrupt());
-        }
-        let mut super_children = Vec::new();
-        super_children.try_reserve_exact(m).map_err(limit)?;
-        for _ in 0..m {
-            let children = read_u32s(r, 1, shard_count_usize)?;
-            if children.iter().any(|&c| c >= shard_count)
-                || children.windows(2).any(|w| w[0] >= w[1])
-            {
-                return Err(corrupt());
-            }
-            super_children.push(children);
-        }
-        next_shard = next_end;
-        heavy_trees.push(HeavyTreePlan {
-            tree_key,
-            shard_start,
-            shard_count,
-            centers,
-            super_centers,
-            super_children,
-        });
+        next_shard = next_shard
+            .checked_add(heavy.shard_count)
+            .ok_or_else(corrupt)?;
+        heavy_trees.push(heavy);
     }
     let light_pool = if r.bool()? {
         let splitters = decode_sorted_bounds(r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
@@ -1976,6 +2033,7 @@ mod tests {
             shard_start: 0,
             shard_count: 2,
             centers: PackedI8Centers::from_flat_f32(2, &[0.0, 0.0, 1.0, 0.0]).unwrap(),
+            shard_offsets: Vec::new(),
             super_centers: PackedI8Centers::empty(2),
             super_children: Vec::new(),
         };
@@ -2082,6 +2140,7 @@ mod tests {
                 shard_start: 0,
                 shard_count: k as u32,
                 centers,
+                shard_offsets: Vec::new(),
                 super_centers,
                 super_children: vec![(0..32_u32).collect(), (32..64_u32).collect()],
             }],
@@ -2117,6 +2176,7 @@ mod tests {
                     shard_start: 0,
                     shard_count: 3,
                     centers: PackedI8Centers::from_flat_f32(dim, &flat[..3 * dim]).unwrap(),
+                    shard_offsets: Vec::new(),
                     super_centers: PackedI8Centers::from_flat_f32(dim, &flat[..2 * dim]).unwrap(),
                     super_children: bad_children,
                 }],
@@ -2169,6 +2229,7 @@ mod tests {
                 w.u32(shard_count);
                 w.u32(center_count);
                 w.bytes(center_bytes);
+                w.bool(false); // unsalted spans
                 w.u32(super_count);
                 for _ in 0..super_count {
                     w.bytes(&raw_center);
@@ -2219,6 +2280,80 @@ mod tests {
         ] {
             assert_eq!(
                 bad_plan.bind(&small_manifest).err().unwrap().kind(),
+                ErrorKind::Corruption
+            );
+        }
+
+        // Salted spans round-trip canonically and fail closed on noncanonical/corrupt spans.
+        let salted_centers =
+            PackedI8Centers::from_flat_f32(4, &[0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0]).unwrap();
+        let salted_shard = ShardPlan {
+            heavy_trees: vec![HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: 5,
+                centers: salted_centers,
+                shard_offsets: vec![0, 3, 5],
+                super_centers: PackedI8Centers::empty(4),
+                super_children: Vec::new(),
+            }],
+            total_shards: 5,
+            ..ShardPlan::default()
+        };
+        let salted_plan = BuildPlan::new(
+            &small_manifest,
+            BulkBuildOptions::new(),
+            1 << 20,
+            1,
+            salted_shard,
+        )
+        .unwrap();
+        let decoded_salted = BuildPlan::from_bytes(salted_plan.to_bytes())
+            .unwrap()
+            .bind(&small_manifest)
+            .unwrap();
+        assert_eq!(decoded_salted.heavy_trees[0].shard_count, 5);
+        assert_eq!(decoded_salted.heavy_trees[0].centers.len(), 2);
+        assert_eq!(decoded_salted.heavy_trees[0].shard_offsets, vec![0, 3, 5]);
+
+        let mut two_centers = Vec::new();
+        two_centers.extend_from_slice(&raw_center);
+        two_centers.extend_from_slice(&raw_center);
+        // Reject: zero span, wrong sum, and noncanonical all-1s (`has_salted_spans = true`).
+        for (shard_count, spans) in [
+            (3_u32, vec![0_u32, 3]),
+            (4_u32, vec![1_u32, 2]),
+            (2_u32, vec![1_u32, 1]),
+        ] {
+            let bytes = build_frame(KIND_BUILD_PLAN, |w| {
+                w.u64(small_manifest.logical_index_id().get());
+                encode_build_options(w, BulkBuildOptions::new());
+                w.u64(1 << 20);
+                w.u32(1);
+                encode_sorted_bounds(w, &[])?;
+                w.u32(1);
+                w.sized_u32_bytes(&[])?;
+                w.u32(0);
+                w.u32(shard_count);
+                w.u32(2);
+                w.bytes(&two_centers);
+                w.bool(true);
+                for s in spans {
+                    w.u32(s);
+                }
+                w.u32(0);
+                w.u32(0);
+                w.bool(false);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                BuildPlan::from_bytes(bytes)
+                    .unwrap()
+                    .bind(&small_manifest)
+                    .err()
+                    .unwrap()
+                    .kind(),
                 ErrorKind::Corruption
             );
         }

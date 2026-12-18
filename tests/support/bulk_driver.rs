@@ -18,7 +18,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use ktann::api::{BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, ErrorKind, Record, Result};
 use ktann::bulk::{
-    BuildPlan, BuildSpec, ScatterSummary, ShardMap, ShardUpper, UnitKind, UnitReceipt, WriterGrant,
+    BuildPlan, BuildSpec, CoarsePlan, PlanBucket, ScatterSummary, ShardMap, ShardUpper, UnitKind,
+    UnitReceipt, WriterGrant,
 };
 use ktann::storage::backend::Backend;
 use tokio::task::JoinSet;
@@ -205,6 +206,92 @@ impl<B: Backend> Engine<B> {
             .await
     }
 
+    /// Runs distributed two-stage planning (`plan_coarse -> route_plan_sample ->
+    /// train_plan_bucket -> finish_plan`) followed by Scatter and Shard Map on stateless
+    /// workers using only serialized `BuildSpec`, `CoarsePlan`, `PlanBucket`, and `BuildPlan`
+    /// bytes.
+    pub async fn prepare_two_stage(
+        &self,
+        stage0a_sample: &[Record],
+        estimated_items: Option<u64>,
+    ) -> Result<(CoarsePlan, Prepared)> {
+        let (driver, options) = self.worker(0);
+        let spec_bytes = driver.build_spec().to_bytes()?;
+        let spec = BuildSpec::from_bytes(&spec_bytes)?;
+        let splits = self.scatter_units();
+        let coarse = CoarsePlan::from_bytes(
+            spec.plan_coarse(
+                stage0a_sample.iter().cloned().map(Ok),
+                estimated_items,
+                splits,
+                self.build_options,
+                &options,
+            )?
+            .to_bytes(),
+        )?;
+        let coarse_bytes = coarse.to_bytes();
+
+        // Stage 0b map across splits on stateless workers.
+        let mut by_bucket: BTreeMap<u32, Vec<Bytes>> = BTreeMap::new();
+        if coarse.plan_buckets() > 0 {
+            let mut map_tasks = JoinSet::new();
+            for unit in 0..splits {
+                let spec_bytes = spec_bytes.clone();
+                let coarse_bytes = coarse_bytes.clone();
+                let batch: Vec<Result<Record>> = self
+                    .split_records(unit, splits)
+                    .into_iter()
+                    .map(Ok)
+                    .collect();
+                map_tasks.spawn_blocking(move || -> Result<BTreeMap<u32, Vec<u8>>> {
+                    let spec = BuildSpec::from_bytes(&spec_bytes)?;
+                    let coarse = CoarsePlan::from_bytes(Bytes::copy_from_slice(&coarse_bytes))?;
+                    let mut local: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+                    spec.route_plan_sample(&coarse, batch, |b, row| {
+                        local.entry(b).or_default().extend_from_slice(row);
+                        Ok(())
+                    })?;
+                    Ok(local)
+                });
+            }
+            for joined in map_tasks.join_all().await {
+                for (b, buf) in joined? {
+                    by_bucket.entry(b).or_default().push(Bytes::from(buf));
+                }
+            }
+        }
+
+        // Stage 0b reduce per bucket on stateless workers with differing parallelism.
+        let mut plan_buckets = Vec::with_capacity(coarse.plan_buckets() as usize);
+        if coarse.plan_buckets() > 0 {
+            let mut reduce_tasks = JoinSet::new();
+            for b in 0..coarse.plan_buckets() {
+                let spec_bytes = spec_bytes.clone();
+                let coarse_bytes = coarse_bytes.clone();
+                let chunks = by_bucket.remove(&b).unwrap_or_default();
+                let opts = self.worker(b as usize).1;
+                reduce_tasks.spawn_blocking(move || -> Result<Bytes> {
+                    let spec = BuildSpec::from_bytes(&spec_bytes)?;
+                    let coarse = CoarsePlan::from_bytes(Bytes::copy_from_slice(&coarse_bytes))?;
+                    let pb =
+                        spec.train_plan_bucket(&coarse, b, chunks.into_iter().map(Ok), &opts)?;
+                    Ok(pb.to_bytes())
+                });
+            }
+            for joined in reduce_tasks.join_all().await {
+                let bytes = joined?;
+                plan_buckets.push(PlanBucket::from_bytes(Bytes::copy_from_slice(&bytes))?);
+            }
+        }
+
+        // Stage 0c driver assembly.
+        let plan = BuildPlan::from_bytes(spec.finish_plan(&coarse, &plan_buckets)?.to_bytes())?;
+        let prepared = self
+            .scatter_and_map_with_plan(spec_bytes, spec, splits, plan)
+            .await?;
+        Ok((coarse, prepared))
+    }
+
     async fn prepare_with_sample_and_estimate(
         &self,
         sample: &[Record],
@@ -222,8 +309,19 @@ impl<B: Backend> Engine<B> {
             self.build_options,
             &options,
         )?;
+        let plan = BuildPlan::from_bytes(Bytes::copy_from_slice(&plan.to_bytes()))?;
+        self.scatter_and_map_with_plan(spec_bytes, spec, splits, plan)
+            .await
+    }
+
+    async fn scatter_and_map_with_plan(
+        &self,
+        spec_bytes: Bytes,
+        spec: BuildSpec,
+        splits: u32,
+        plan: BuildPlan,
+    ) -> Result<Prepared> {
         let plan_bytes = plan.to_bytes();
-        let plan = BuildPlan::from_bytes(Bytes::copy_from_slice(&plan_bytes))?;
         let mut store = Store::default();
 
         let mut tasks = JoinSet::new();

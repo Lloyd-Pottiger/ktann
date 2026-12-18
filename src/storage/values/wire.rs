@@ -296,7 +296,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     }
 
     /// Validates a contiguous little-endian vector's canonical finite bits in place without allocating.
-    pub(super) fn validate_canonical_f32s(&mut self, count: usize) -> Result<()> {
+    pub(crate) fn validate_canonical_f32s(&mut self, count: usize) -> Result<()> {
         let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let invalid = chunks.iter().fold(false, |inv, bytes| {

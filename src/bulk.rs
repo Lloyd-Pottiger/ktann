@@ -10,6 +10,7 @@
 pub(crate) mod artifact;
 pub(crate) mod clustering;
 pub(crate) mod plan;
+pub(crate) mod plan_two_stage;
 pub(crate) mod receipt;
 pub(crate) mod sharded;
 pub(crate) mod spec;
@@ -17,6 +18,7 @@ pub(crate) mod spill;
 pub(crate) mod stage;
 
 pub(crate) use plan::ShardPlan;
+pub use plan_two_stage::{CoarsePlan, PlanBucket};
 pub use receipt::{UnitReceipt, WriterGrant};
 pub use spec::BuildSpec;
 pub use stage::{BuildPlan, ScatterSummary, ShardMap, ShardUpper, UnitKind, UnitSpec};

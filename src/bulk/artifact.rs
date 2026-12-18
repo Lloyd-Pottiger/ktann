@@ -25,6 +25,8 @@ pub(crate) const KIND_SHARD_MAP: u8 = 4;
 pub(crate) const KIND_SHARD_UPPER: u8 = 5;
 pub(crate) const KIND_GRANT: u8 = 6;
 pub(crate) const KIND_RECEIPT: u8 = 7;
+pub(crate) const KIND_COARSE_PLAN: u8 = 8;
+pub(crate) const KIND_PLAN_BUCKET: u8 = 9;
 
 /// Starts a checksummed frame of `kind`; the writer already holds the frame prefix.
 pub(crate) fn frame_writer(kind: u8) -> Encoder {

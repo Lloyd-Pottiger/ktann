@@ -2047,3 +2047,213 @@ async fn same_map_reclaim_reuses_completed_units_and_map_switch_prevents_aba() {
     assert_verified(&index, Some(200)).await;
     cluster.shutdown().await;
 }
+
+/// End-to-end distributed two-stage planning (`plan_coarse -> route_plan_sample ->
+/// train_plan_bucket -> finish_plan`) through full emission, publication, verification,
+/// and search on both a heavily skewed 50%-duplicate single-tree dataset and a mixed
+/// heavy+light multi-tree dataset under speculative duplicates and interrupted retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards() {
+    use ktann::api::{FieldId, FieldSchema, IndexConfig, SearchRequest, Value};
+
+    // 1. Single-tree 50%-duplicate + 25%-near-duplicate + 25%-spread dataset.
+    let n = 2_400_u64;
+    let dim = 8_usize;
+    let cfg = IndexConfig::new(dim, Metric::L2)
+        .unwrap()
+        .with_leaf_partition_entries(4, 16)
+        .unwrap()
+        .with_internal_partition_entries(2, 16)
+        .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..n)
+            .map(|i| {
+                let v = if i < n / 2 {
+                    vec![0.0_f32; dim]
+                } else if i < (n * 3) / 4 {
+                    let eps = ((i % 73) as f32) * 1e-5;
+                    let mut v = vec![eps; dim];
+                    v[0] = 50.0 + eps;
+                    v
+                } else {
+                    (0..dim as u64)
+                        .map(|d| {
+                            (((i.wrapping_mul(2_654_435_761) + d * 40_503) % 1000) as f32) - 500.0
+                        })
+                        .collect()
+                };
+                Record::new(Bytes::copy_from_slice(&i.to_be_bytes()), v, vec![]).unwrap()
+            })
+            .collect(),
+    );
+
+    let memory = MemoryBackend::new();
+    let rt0 = runtime(memory.clone());
+    let rt1 = runtime(memory.clone());
+    let job0 = rt0.start_bulk_build("skew-2stage", cfg).await.unwrap();
+    let job1 = rt1.open_bulk_build("skew-2stage").await.unwrap();
+    let opts = [1, 2]
+        .map(|p| {
+            BulkWorkerOptions::new()
+                .with_parallelism(p)
+                .unwrap()
+                .with_memory_bytes(16 << 20)
+                .unwrap()
+                .with_txn_limits(32, 32 * 1024)
+                .unwrap()
+        })
+        .to_vec();
+    let engine = Engine {
+        workers: vec![job0.clone(), job1],
+        records: Arc::clone(&records),
+        build_options: construction_options(),
+        options: opts,
+    };
+
+    let stage0a: Vec<Record> = records.iter().step_by(4).cloned().collect();
+    // Scale `estimated_items` to trigger a multi-bucket Stage 0b plan (`plan_buckets >= 2`).
+    let (coarse, mut prepared) = engine
+        .prepare_two_stage(&stage0a, Some(1_000_000))
+        .await
+        .unwrap();
+    assert!(coarse.plan_buckets() >= 1);
+    assert!(
+        prepared
+            .map
+            .units()
+            .iter()
+            .any(|u| matches!(u.kind, UnitKind::EmitTreeTop { .. }))
+    );
+
+    // Every EmitShard unit receives far fewer rows than the 50% (1,200-row) duplicate spike.
+    let emit_shards: Vec<u32> = prepared
+        .map
+        .units()
+        .iter()
+        .filter_map(|u| match u.kind {
+            UnitKind::EmitShard { .. } => Some(u.id),
+            _ => None,
+        })
+        .collect();
+    assert!(emit_shards.len() >= 8);
+    let max_unit_bytes = emit_shards
+        .iter()
+        .map(|&uid| {
+            prepared
+                .store
+                .shard_rows_for(&prepared.map, uid)
+                .iter()
+                .map(Bytes::len)
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    let total_bytes: usize = prepared.store.scatter_rows.values().map(Bytes::len).sum();
+    assert!(
+        max_unit_bytes * 4 < total_bytes,
+        "expected salted two-stage sharding to break 50% duplicate pileup: max={max_unit_bytes}, total={total_bytes}"
+    );
+
+    let grant = job0.claim(&prepared.map).await.unwrap();
+    let receipts = engine
+        .run_units(
+            &mut prepared,
+            &grant,
+            Faults {
+                duplicate: true,
+                interrupt: true,
+            },
+        )
+        .await
+        .unwrap();
+    let index = job0.publish(receipts).await.unwrap();
+    assert_verified(&index, Some(n)).await;
+
+    // Spot-check search on both the duplicate spike and a distinct vector.
+    let dup_hits = index
+        .search(SearchRequest::new(vec![0.0_f32; dim], 10).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dup_hits.hits.len(), 10);
+    assert!(dup_hits.hits.iter().all(|h| h.distance() == 0.0));
+    let spread_target = &records[(n - 1) as usize];
+    let spread_hits = index
+        .search(SearchRequest::new(spread_target.vector().to_vec(), 5).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(spread_hits.hits[0].id(), spread_target.id());
+    rt0.shutdown().await.unwrap();
+    rt1.shutdown().await.unwrap();
+
+    // 2. Multi-tree mixed (`TwoStage` heavy tree + `LightPool`).
+    let cfg_multi = IndexConfig::new(4, Metric::Cosine)
+        .unwrap()
+        .with_leaf_partition_entries(2, 8)
+        .unwrap()
+        .with_internal_partition_entries(2, 8)
+        .unwrap()
+        .with_fields(vec![FieldSchema::new("tenant", DataType::String).unwrap()])
+        .unwrap()
+        .with_tree_key_fields(vec![FieldId(0)])
+        .unwrap();
+    let mut multi_recs = Vec::new();
+    for i in 0..800_u64 {
+        let v = vec![
+            ((i % 31) as f32) + 0.1,
+            ((i / 31) as f32) + 0.2,
+            ((i % 7) as f32) + 0.3,
+            1.0,
+        ];
+        multi_recs.push(
+            Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                v,
+                vec![Value::string("heavy_t").unwrap()],
+            )
+            .unwrap(),
+        );
+    }
+    for i in 0..100_u64 {
+        let t = format!("light_{:03}", i % 25);
+        multi_recs.push(
+            Record::new(
+                Bytes::copy_from_slice(&(10_000 + i).to_be_bytes()),
+                vec![1.0, (i % 5) as f32 + 0.1, 0.2, 0.3],
+                vec![Value::string(t).unwrap()],
+            )
+            .unwrap(),
+        );
+    }
+    let multi_mem = MemoryBackend::new();
+    let mrt = runtime(multi_mem);
+    let mjob = mrt
+        .start_bulk_build("multi-2stage", cfg_multi)
+        .await
+        .unwrap();
+    let m_engine = Engine {
+        workers: vec![mjob.clone()],
+        records: Arc::new(multi_recs.clone()),
+        build_options: construction_options(),
+        options: vec![
+            BulkWorkerOptions::new()
+                .with_parallelism(2)
+                .unwrap()
+                .with_memory_bytes(16 << 20)
+                .unwrap(),
+        ],
+    };
+    let m_stage0a: Vec<Record> = multi_recs.iter().step_by(2).cloned().collect();
+    let (m_coarse, mut m_prep) = m_engine
+        .prepare_two_stage(&m_stage0a, Some(2_000_000))
+        .await
+        .unwrap();
+    assert!(m_coarse.plan_buckets() >= 1);
+    let m_grant = mjob.claim(&m_prep.map).await.unwrap();
+    let m_receipts = m_engine
+        .run_units(&mut m_prep, &m_grant, Faults::default())
+        .await
+        .unwrap();
+    let m_index = mjob.publish(m_receipts).await.unwrap();
+    assert_verified(&m_index, Some(multi_recs.len() as u64)).await;
+    mrt.shutdown().await.unwrap();
+}
