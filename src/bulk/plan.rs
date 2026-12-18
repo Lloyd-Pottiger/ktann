@@ -1807,7 +1807,20 @@ fn train_centers_hierarchical_flat(
         let centroid = kernel.centroid_mean(std::iter::once(first), 2)?;
         return Ok(centroid.components().to_vec());
     }
-    if k <= 64 || n <= k {
+    if n <= k {
+        // Every row already forms an exact 0-distortion cluster; return canonical per-row
+        // centroids in `O(n * dim)` instead of running `O(n^2 * dim)` flat Lloyd.
+        let mut out = Vec::with_capacity(flat_vecs.len());
+        for (i, row) in flat_vecs.chunks_exact(dim).enumerate() {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
+            let centroid = kernel.centroid_mean(std::iter::once(row), 2)?;
+            out.extend_from_slice(centroid.components());
+        }
+        return Ok(out);
+    }
+    if k <= 64 {
         return train_centers_flat(kernel, flat_vecs, k, max_iters, parallelism, check);
     }
 
@@ -1967,7 +1980,7 @@ fn train_centers_hierarchical_flat(
             }
             // Recurse when a skewed super-bucket still needs `> 64` centers (`sub_k < k`
             // strictly since `buckets.len() >= 2`), keeping work `O(N * sqrt(k) * dim)`.
-            let sub = if sub_k > 64 && bucket.len() > sub_k {
+            let sub = if sub_k > 64 {
                 train_centers_hierarchical_flat(
                     kernel,
                     &bucket_vecs,
@@ -4630,8 +4643,7 @@ mod tests {
             10_000,
         );
         let mut packed_totals = [0_u64; 10];
-        for (src, &dst) in pack_remap.iter().enumerate() {
-            let _ = src;
+        for &dst in &pack_remap {
             packed_totals[dst as usize] += 13;
         }
         let surviving: Vec<u64> = packed_totals.into_iter().filter(|&c| c > 0).collect();
@@ -4684,6 +4696,25 @@ mod tests {
             train_and_finalize_heavy_tree(kernel, &spike_half, big_k, 4, 2, &|| Ok(())).unwrap();
         assert!(!big_tr.shard_offsets.is_empty());
         assert_eq!(*big_tr.shard_offsets.last().unwrap(), big_k as u32);
+
+        // 85% exact duplicates + 15% distinct rows (`n <= k` after Boyer-Moore peel with
+        // `rest_n = 300 > 64`): completes in `O(n * dim)` with exact total shard span.
+        let peel_n = 2_000_usize;
+        let peel_k = 512_usize;
+        let mut peel_vecs = Vec::with_capacity(peel_n * dim);
+        for i in 0..peel_n {
+            if i < 1_700 {
+                peel_vecs.extend(std::iter::repeat_n(0.0_f32, dim));
+            } else {
+                for d in 0..dim {
+                    peel_vecs.push(((i * 1103515245 + d * 12345) % 997) as f32 - 498.0);
+                }
+            }
+        }
+        let peel_tr =
+            train_and_finalize_heavy_tree(kernel, &peel_vecs, peel_k, 4, 2, &|| Ok(())).unwrap();
+        assert!(!peel_tr.shard_offsets.is_empty());
+        assert_eq!(*peel_tr.shard_offsets.last().unwrap(), peel_k as u32);
 
         let mut skewed_counts = vec![1_usize; 32_768];
         skewed_counts[0] = 1_000_000;
