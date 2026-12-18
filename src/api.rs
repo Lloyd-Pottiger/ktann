@@ -17,8 +17,8 @@ mod search;
 mod verify;
 
 pub use bulk::{
-    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkBuildStatus, BulkWorkerOptions,
-    ShardOutput,
+    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkBuildStatus, BulkSource,
+    BulkWorkerOptions, SampledSource, ShardOutput,
 };
 pub(crate) use config::MAX_DIMENSION;
 pub use config::{IndexConfig, RuntimeConfig};

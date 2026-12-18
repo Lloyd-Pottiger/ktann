@@ -171,6 +171,21 @@ impl ShardRows {
         self.vectors.extend_from_slice(&other.vectors);
         self.rows.extend(other.rows);
     }
+
+    /// Resident heap bytes held by this chunk's rotated vectors and metadata.
+    #[must_use]
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        let vec_bytes = (self.vectors.len() as u64).saturating_mul(size_of::<f32>() as u64);
+        let meta_fixed = (self.rows.len() as u64).saturating_mul(size_of::<CompactMeta>() as u64);
+        let meta_var = self.rows.iter().fold(0_u64, |acc, r| {
+            acc.saturating_add(r.tree_key.as_bytes().len() as u64)
+                .saturating_add(r.id.len() as u64)
+                .saturating_add(r.fields.len() as u64)
+        });
+        vec_bytes
+            .saturating_add(meta_fixed)
+            .saturating_add(meta_var)
+    }
 }
 
 /// Output of scattering one record stream into compact routing shards and per-bucket ID counts.
@@ -178,11 +193,20 @@ pub(crate) struct ScatterIngest {
     pub rows_by_shard: Vec<ShardRows>,
     pub bucket_counts: Vec<u64>,
     pub record_count: u64,
+    /// Sum of per-record variable Wave 1 resident bytes (`estimated_record_bytes + id.len()`).
+    pub wave1_var_bytes: u64,
+}
+
+struct RouteCounts {
+    shard_counts: Vec<u64>,
+    bucket_counts: Vec<u64>,
+    record_count: u64,
+    wave1_var_bytes: u64,
 }
 
 /// Validates and routes one stream of source [`Record`]s in 64-row batches, invoking
-/// `on_routed(shard, meta, rot_vec)` for every routed row and returning
-/// `(shard_counts, bucket_counts, record_count)`.
+/// `on_routed(shard, meta, rot_vec)` for every routed row and returning its routed counts
+/// and Wave 1 variable byte total.
 fn route_records_stream(
     records: impl IntoIterator<Item = Result<Record>>,
     manifest: &IndexManifest,
@@ -191,7 +215,7 @@ fn route_records_stream(
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
     mut on_routed: impl FnMut(usize, CompactMeta, &[f32]) -> Result<()>,
-) -> Result<(Vec<u64>, Vec<u64>, u64)> {
+) -> Result<RouteCounts> {
     let config = manifest.config();
     let dim = config.dimension();
     let num_shards = plan.total_shards as usize;
@@ -209,6 +233,7 @@ fn route_records_stream(
     let mut shard_counts = vec![0_u64; num_shards];
     let mut bucket_counts = vec![0_u64; num_buckets];
     let mut record_count = 0_u64;
+    let mut wave1_var_bytes = 0_u64;
 
     let mut batch_meta: Vec<(CompactMeta, Option<usize>)> = Vec::with_capacity(ROUTE_BATCH_ROWS);
     let mut batch_vecs: Vec<f32> = Vec::with_capacity(ROUTE_BATCH_ROWS.saturating_mul(dim));
@@ -312,7 +337,10 @@ fn route_records_stream(
                 (tk, h)
             }
         };
-        validate_record_limits(manifest, hard_limits, &record, &tree_key)?;
+        let rec_bytes = validate_record_limits(manifest, hard_limits, &record, &tree_key)?;
+        wave1_var_bytes = wave1_var_bytes
+            .saturating_add(rec_bytes as u64)
+            .saturating_add(record.id().len() as u64);
 
         let bucket = plan.id_bucket(record.id()) as usize;
         let count_slot = bucket_counts.get_mut(bucket).ok_or_else(corrupt)?;
@@ -365,7 +393,12 @@ fn route_records_stream(
         &mut route_scratch,
         &mut shard_counts,
     )?;
-    Ok((shard_counts, bucket_counts, record_count))
+    Ok(RouteCounts {
+        shard_counts,
+        bucket_counts,
+        record_count,
+        wave1_var_bytes,
+    })
 }
 
 /// Validates and scatters one stream of source [`Record`]s into resident per-shard
@@ -381,7 +414,7 @@ pub(crate) fn ingest_records(
     let dim = manifest.config().dimension();
     let num_shards = plan.total_shards as usize;
     let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
-    let (_, bucket_counts, record_count) = route_records_stream(
+    let counts = route_records_stream(
         records,
         manifest,
         kernel,
@@ -395,8 +428,9 @@ pub(crate) fn ingest_records(
     )?;
     Ok(ScatterIngest {
         rows_by_shard,
-        bucket_counts,
-        record_count,
+        bucket_counts: counts.bucket_counts,
+        record_count: counts.record_count,
+        wave1_var_bytes: counts.wave1_var_bytes,
     })
 }
 
@@ -414,7 +448,7 @@ pub(crate) fn scatter_records_stream(
     let dim = manifest.config().dimension();
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
     let mut row_buf = Encoder::with_capacity(dim.saturating_mul(4).saturating_add(128));
-    let (shard_counts, bucket_counts, _) = route_records_stream(
+    let counts = route_records_stream(
         records,
         manifest,
         kernel,
@@ -427,7 +461,7 @@ pub(crate) fn scatter_records_stream(
             emit_row(shard as u32, row_buf.as_bytes())
         },
     )?;
-    Ok((shard_counts, bucket_counts))
+    Ok((counts.shard_counts, counts.bucket_counts))
 }
 
 /// Validates and sorts a bucket's `ShardLocations` in strict ascending Record-ID order,
@@ -2263,17 +2297,48 @@ fn read_compact_row(
 }
 
 /// Writes one shard's rows as concatenable self-delimiting compact rows (nothing for empty).
-pub(crate) fn write_shard_rows(
-    w: &mut Encoder,
-    manifest: &IndexManifest,
-    shard: &ShardRows,
-) -> Result<()> {
+#[cfg(test)]
+fn write_shard_rows(w: &mut Encoder, manifest: &IndexManifest, shard: &ShardRows) -> Result<()> {
     if shard.rows.is_empty() {
         return Ok(());
     }
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
     for (row_idx, row) in shard.rows.iter().enumerate() {
         write_compact_row(w, has_leaf_fields, row, shard.vector(row_idx))?;
+    }
+    Ok(())
+}
+
+/// Encodes `shard` as concatenable self-delimiting compact row slices, invoking `emit`
+/// whenever the reusable `buf` reaches `target_frame_bytes` (or at the end) so callers
+/// bound peak encoding and spill-frame memory while remaining cooperatively cancellable.
+pub(crate) fn write_shard_rows_chunked(
+    buf: &mut Encoder,
+    manifest: &IndexManifest,
+    shard: &ShardRows,
+    target_frame_bytes: usize,
+    check: &dyn Fn() -> Result<()>,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    if shard.rows.is_empty() {
+        return Ok(());
+    }
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
+    let flush_at = target_frame_bytes.max(1);
+    buf.clear();
+    for (row_idx, row) in shard.rows.iter().enumerate() {
+        if row_idx.is_multiple_of(256) {
+            check()?;
+        }
+        write_compact_row(buf, has_leaf_fields, row, shard.vector(row_idx))?;
+        if buf.len() >= flush_at {
+            emit(buf.as_bytes())?;
+            buf.clear();
+        }
+    }
+    if !buf.as_bytes().is_empty() {
+        emit(buf.as_bytes())?;
+        buf.clear();
     }
     Ok(())
 }

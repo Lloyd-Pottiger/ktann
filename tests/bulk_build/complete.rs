@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildStatus, BulkWorkerOptions, ErrorKind, GetOptions, Metric, Mutation, PayloadProjection,
-    Record, Result, RuntimeConfig, SearchRequest,
+    BulkBuildStatus, BulkSource, BulkWorkerOptions, ErrorKind, GetOptions, Metric, Mutation,
+    PayloadProjection, Record, Result, RuntimeConfig, SampledSource, SearchRequest,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
@@ -683,4 +683,428 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
             rt.shutdown().await.unwrap();
         }
     }
+}
+
+/// Caller-supplied bounded samples skip Pass 1's full scan (strictly 2 `records()` passes),
+/// reject empty/zero-estimate/malformed samples fail-closed before touching `records()`,
+/// normalize filtered-empty sources, preserve duplicate-ID and Pass 2/3 drift checks, and
+/// short-circuit on already-Active indexes without reading `sample()` or `records()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_supplied_sample_skips_pass_one_and_enforces_validation() {
+    struct ZeroEstimateSource {
+        sample: Arc<Vec<Record>>,
+        record_calls: Arc<AtomicUsize>,
+    }
+
+    impl BulkSource for ZeroEstimateSource {
+        type Records = std::iter::Empty<Result<Record>>;
+        type Sample = std::vec::IntoIter<Result<Record>>;
+
+        fn records(&self) -> Self::Records {
+            self.record_calls.fetch_add(1, Ordering::SeqCst);
+            std::iter::empty()
+        }
+
+        fn sample(&self) -> Option<(Self::Sample, u64)> {
+            let items: Vec<Result<Record>> = self.sample.iter().cloned().map(Ok).collect();
+            Some((items.into_iter(), 0))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = worker_options(&dir);
+
+    // 1. Happy path for both keyed (including Tree Keys absent from sample) and unkeyed builds.
+    for keyed in [true, false] {
+        let rt = runtime(MemoryBackend::new());
+        let records: Arc<Vec<Record>> = Arc::new((0..90).map(record).collect());
+        // Only even IDs (so keyed builds encounter unseen Tree Keys in `records()`).
+        let sample: Arc<Vec<Record>> = Arc::new((0..90).step_by(6).map(record).collect());
+        let record_passes = Arc::new(AtomicUsize::new(0));
+        let sample_passes = Arc::new(AtomicUsize::new(0));
+        let (recs_c, rp_c) = (Arc::clone(&records), Arc::clone(&record_passes));
+        let (samp_c, sp_c) = (Arc::clone(&sample), Arc::clone(&sample_passes));
+        let src = SampledSource::new(
+            move || {
+                rp_c.fetch_add(1, Ordering::SeqCst);
+                let recs = Arc::clone(&recs_c);
+                (0..recs.len()).map(move |i| Ok(recs[i].clone()))
+            },
+            move || {
+                sp_c.fetch_add(1, Ordering::SeqCst);
+                let samp = Arc::clone(&samp_c);
+                (0..samp.len()).map(move |i| Ok(samp[i].clone()))
+            },
+            records.len() as u64,
+        )
+        .unwrap();
+
+        let job = rt
+            .start_bulk_build("sampled", config(Metric::L2, keyed))
+            .await
+            .unwrap();
+        let (index, report) = job
+            .complete_with_report(src, construction_options(), opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(sample_passes.load(Ordering::SeqCst), 1);
+        assert_eq!(record_passes.load(Ordering::SeqCst), 2);
+        assert_eq!(report.records(), 90);
+        assert_verified(&index, Some(90)).await;
+
+        // Already-Active retry must short-circuit without calling `sample()` or `records()`.
+        let touched = Arc::new(AtomicUsize::new(0));
+        let (t1, t2) = (Arc::clone(&touched), Arc::clone(&touched));
+        let noop = SampledSource::new(
+            move || {
+                t1.fetch_add(1, Ordering::SeqCst);
+                std::iter::empty()
+            },
+            move || {
+                t2.fetch_add(1, Ordering::SeqCst);
+                std::iter::empty()
+            },
+            1,
+        )
+        .unwrap();
+        let reused = job
+            .complete(noop, construction_options(), opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(reused.logical_index_id(), index.logical_index_id());
+        assert_eq!(touched.load(Ordering::SeqCst), 0);
+        rt.shutdown().await.unwrap();
+    }
+
+    // 2. Fail-closed sample validation, duplicate IDs, and Pass 2/3 count drift.
+    let rt = runtime(MemoryBackend::new());
+    let records: Arc<Vec<Record>> = Arc::new((0..40).map(record).collect());
+    let valid_sample: Arc<Vec<Record>> = Arc::new((0..10).map(record).collect());
+    let job = rt
+        .start_bulk_build("validation", config(Metric::L2, false))
+        .await
+        .unwrap();
+
+    // 2a. Empty sample fails closed before reading `records()`.
+    let record_calls = Arc::new(AtomicUsize::new(0));
+    let (recs_c, rc) = (Arc::clone(&records), Arc::clone(&record_calls));
+    let empty_sample = SampledSource::new(
+        move || {
+            rc.fetch_add(1, Ordering::SeqCst);
+            let r = Arc::clone(&recs_c);
+            (0..r.len()).map(move |i| Ok(r[i].clone()))
+        },
+        std::iter::empty,
+        40,
+    )
+    .unwrap();
+    assert_eq!(
+        job.complete(empty_sample, construction_options(), opts.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(record_calls.load(Ordering::SeqCst), 0);
+
+    // 2b. Custom `BulkSource` returning `estimated_items == 0` fails closed.
+    let zero_est = ZeroEstimateSource {
+        sample: Arc::clone(&valid_sample),
+        record_calls: Arc::clone(&record_calls),
+    };
+    assert_eq!(
+        job.complete(zero_est, construction_options(), opts.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(record_calls.load(Ordering::SeqCst), 0);
+
+    // 2c. Malformed sample record (wrong vector dimension) fails closed before `records()`.
+    let bad_rec = Record::new(Bytes::from_static(b"bad"), vec![1.0, 2.0], vec![]).unwrap();
+    let rc = Arc::clone(&record_calls);
+    let malformed = SampledSource::new(
+        move || {
+            rc.fetch_add(1, Ordering::SeqCst);
+            std::iter::empty()
+        },
+        move || std::iter::once(Ok(bad_rec.clone())),
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        job.complete(malformed, construction_options(), opts.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(record_calls.load(Ordering::SeqCst), 0);
+
+    // 2d. Sample stream error propagates before `records()`.
+    let rc = Arc::clone(&record_calls);
+    let err_sample = SampledSource::new(
+        move || {
+            rc.fetch_add(1, Ordering::SeqCst);
+            std::iter::empty()
+        },
+        || std::iter::once(Err(ktann::api::Error::new(ErrorKind::Backend))),
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        job.complete(err_sample, construction_options(), opts.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Backend
+    );
+    assert_eq!(record_calls.load(Ordering::SeqCst), 0);
+
+    // 2e. Duplicate Record ID in `records()` fails with `RecordAlreadyExists`.
+    let mut dup_recs = (*records).clone();
+    dup_recs.push(record(5));
+    let dup_recs = Arc::new(dup_recs);
+    let vs = Arc::clone(&valid_sample);
+    let dup_src = SampledSource::new(
+        super::common::record_stream(dup_recs),
+        super::common::record_stream(vs),
+        41,
+    )
+    .unwrap();
+    assert_eq!(
+        job.complete(dup_src, construction_options(), opts.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::RecordAlreadyExists
+    );
+
+    // 2f. Pass 3 count mismatch (both shorter and longer than Pass 2) fails with `InvalidArgument`.
+    for pass3_len in [39_usize, 41_usize] {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (recs_c, p_c) = (Arc::clone(&records), Arc::clone(&passes));
+        let vs = Arc::clone(&valid_sample);
+        let drift_src = SampledSource::new(
+            move || {
+                let pass = p_c.fetch_add(1, Ordering::SeqCst);
+                let len = if pass == 0 { recs_c.len() } else { pass3_len };
+                let recs = Arc::clone(&recs_c);
+                (0..len).map(move |i| {
+                    Ok(if i < recs.len() {
+                        recs[i].clone()
+                    } else {
+                        record(1_000 + i as u64)
+                    })
+                })
+            },
+            super::common::record_stream(vs),
+            40,
+        )
+        .unwrap();
+        assert_eq!(
+            job.complete(drift_src, construction_options(), opts.clone())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument,
+            "Pass 3 len {pass3_len} must fail against 40-row Pass 2"
+        );
+    }
+
+    // 2g. Non-empty sample with an empty `records()` source normalizes to an empty index.
+    let vs = Arc::clone(&valid_sample);
+    let filtered_empty =
+        SampledSource::new(std::iter::empty, super::common::record_stream(vs), 40).unwrap();
+    let (empty_index, empty_report) = job
+        .complete_with_report(filtered_empty, construction_options(), opts)
+        .await
+        .unwrap();
+    assert_eq!((empty_report.records(), empty_report.trees()), (0, 0));
+    assert_verified(&empty_index, Some(0)).await;
+    rt.shutdown().await.unwrap();
+}
+
+/// When a caller-supplied sample underestimates dataset size so `InMemory` is chosen before
+/// Pass 2, exceeding the resident bound promotes to `Spilled` mid-scatter when a workspace is
+/// configured (with zero leaked scratch dirs) and fails fast with `LimitExceeded` otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn underestimated_caller_sample_promotes_to_spill_or_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let records: Arc<Vec<Record>> = Arc::new((0..160).map(record).collect());
+    let sample: Arc<Vec<Record>> = Arc::new((0..4).map(record).collect());
+
+    // 1. With a workspace and tight `memory_bytes` (fits 4 estimated rows, not 160 actual rows),
+    //    Pass 2 promotes in place to `Spilled` without re-reading `records()`.
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("promote", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let tight_ws = worker_options(&dir).with_memory_bytes(24 * 1024).unwrap();
+    let record_passes = Arc::new(AtomicUsize::new(0));
+    let (recs_c, rp_c) = (Arc::clone(&records), Arc::clone(&record_passes));
+    let src = SampledSource::new(
+        move || {
+            rp_c.fetch_add(1, Ordering::SeqCst);
+            let r = Arc::clone(&recs_c);
+            (0..r.len()).map(move |i| Ok(r[i].clone()))
+        },
+        super::common::record_stream(Arc::clone(&sample)),
+        4,
+    )
+    .unwrap();
+    let (index, report) = job
+        .complete_with_report(src, construction_options(), tight_ws.clone())
+        .await
+        .unwrap();
+    assert_eq!(record_passes.load(Ordering::SeqCst), 2);
+    assert!(!report.in_memory_mode());
+    assert!(report.scratch_written_bytes() > 0);
+    assert_eq!(artifact_directories(tight_ws.workspace().unwrap()), 0);
+    assert_verified(&index, Some(160)).await;
+    rt.shutdown().await.unwrap();
+
+    // 2. Without a workspace, the same underestimate fails fast with `LimitExceeded`.
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("no-ws", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let tight_no_ws = BulkWorkerOptions::new()
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(24 * 1024)
+        .unwrap()
+        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+        .unwrap();
+    let src = SampledSource::new(
+        super::common::record_stream(Arc::clone(&records)),
+        super::common::record_stream(Arc::clone(&sample)),
+        4,
+    )
+    .unwrap();
+    assert_eq!(
+        job.complete(src, construction_options(), tight_no_ws)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+    rt.shutdown().await.unwrap();
+
+    // 3. With ample `memory_bytes`, the underestimated build still fits resident with zero disk I/O.
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("resident", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let ample_ws = worker_options(&dir);
+    let src = SampledSource::new(
+        super::common::record_stream(records),
+        super::common::record_stream(sample),
+        4,
+    )
+    .unwrap();
+    let (index, report) = job
+        .complete_with_report(src, construction_options(), ample_ws.clone())
+        .await
+        .unwrap();
+    assert!(report.in_memory_mode());
+    assert_eq!(report.scratch_written_bytes(), 0);
+    assert_eq!(artifact_directories(ample_ws.workspace().unwrap()), 0);
+    assert_verified(&index, Some(160)).await;
+    rt.shutdown().await.unwrap();
+
+    // 4. When row count and `vec` bytes fit resident memory, un-sampled large `OpaquePayload`s
+    //    exceeding Wave 1's resident bound still promote to `Spilled` (or fail without workspace).
+    let zero_payload_sample: Arc<Vec<Record>> = Arc::new((0..80).map(record).collect());
+    let payload_bytes = Bytes::from(vec![0xAB_u8; 1024]);
+    let big_payload_records: Arc<Vec<Record>> = Arc::new(
+        (0..80)
+            .map(|i| record(i).with_payload(payload_bytes.clone()).unwrap())
+            .collect(),
+    );
+    let pay_ws = worker_options(&dir).with_memory_bytes(64 * 1024).unwrap();
+    // Baseline: the same 80 records without payloads stay resident under the same 64 KiB budget.
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("resident-no-payload", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let src = SampledSource::new(
+        super::common::record_stream(Arc::clone(&zero_payload_sample)),
+        super::common::record_stream(Arc::clone(&zero_payload_sample)),
+        80,
+    )
+    .unwrap();
+    let (_, baseline_report) = job
+        .complete_with_report(src, construction_options(), pay_ws.clone())
+        .await
+        .unwrap();
+    assert!(baseline_report.in_memory_mode());
+    rt.shutdown().await.unwrap();
+
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("promote-payload", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let src = SampledSource::new(
+        super::common::record_stream(Arc::clone(&big_payload_records)),
+        super::common::record_stream(Arc::clone(&zero_payload_sample)),
+        80,
+    )
+    .unwrap();
+    let (index, report) = job
+        .complete_with_report(src, construction_options(), pay_ws.clone())
+        .await
+        .unwrap();
+    assert!(!report.in_memory_mode());
+    assert!(report.scratch_written_bytes() > 0);
+    assert_eq!(artifact_directories(pay_ws.workspace().unwrap()), 0);
+    assert_verified(&index, Some(80)).await;
+    let fetched = index
+        .get(
+            big_payload_records[0].id().clone(),
+            GetOptions::default().with_payload(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetched.payload(),
+        &PayloadProjection::Present(payload_bytes)
+    );
+    rt.shutdown().await.unwrap();
+
+    let pay_no_ws = BulkWorkerOptions::new()
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(64 * 1024)
+        .unwrap()
+        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
+        .unwrap();
+    let rt = runtime(MemoryBackend::new());
+    let job = rt
+        .start_bulk_build("promote-payload-no-ws", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let src = SampledSource::new(
+        super::common::record_stream(big_payload_records),
+        super::common::record_stream(zero_payload_sample),
+        80,
+    )
+    .unwrap();
+    assert_eq!(
+        job.complete(src, construction_options(), pay_no_ws)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+    rt.shutdown().await.unwrap();
 }

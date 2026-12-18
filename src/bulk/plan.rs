@@ -888,6 +888,22 @@ pub(super) fn compute_id_bounds<'a>(
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct SampleKey(pub u128, pub Bytes, pub usize);
 
+/// Returns the target uniform sample size that [`ShardPlan::build_from_sample`]
+/// retains for `estimated_items` records under `(config, sample_items, worker_memory_bytes)`.
+pub(crate) fn recommended_sample_items(
+    config: &IndexConfig,
+    estimated_items: u64,
+    sample_items: usize,
+    worker_memory_bytes: usize,
+) -> Result<usize> {
+    let sizing = ShardSizing::new(config, worker_memory_bytes)?;
+    if estimated_items == 0 {
+        return Ok(0);
+    }
+    let cap = sizing.sample_cap_for(estimated_items, sample_items, config);
+    Ok(usize::try_from(estimated_items).map_or(cap, |n| cap.min(n)))
+}
+
 impl ShardPlan {
     /// Builds a deterministic coarse shard and Record-ID-bucket plan from a caller-provided
     /// sample stream of source records, returning `(plan, seen_records)`.

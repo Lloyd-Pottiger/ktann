@@ -408,13 +408,15 @@ fn root_binding_digest(tree_id: TreeId, root: PartitionKey) -> MultisetDigest {
 
 /// Validates that one validated source record's `Record`, optional `OpaquePayload`,
 /// `TreeManifest`, and `TreeReverse` serving KVs fit `hard_limits`, failing fast
-/// during Scatter before any Wave 0 partition emission.
+/// during Scatter before any Wave 0 partition emission. Returns the record's estimated
+/// raw byte footprint (`id.len() + VectorRecord + optional OpaquePayload`), matching
+/// [`source::estimated_record_bytes`].
 pub(crate) fn validate_record_limits(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
     record: &Record,
     tree_key: &TreeKey,
-) -> Result<()> {
+) -> Result<usize> {
     let index_id = manifest.logical_index_id();
     let id = record.id();
     let check_limit = |val_len: usize, key_fn: fn(_, &Bytes) -> Result<Vec<u8>>| -> Result<()> {
@@ -429,12 +431,13 @@ pub(crate) fn validate_record_limits(
     };
     let rec_val_len = source::encoded_vector_record_len(manifest.config(), record)?;
     check_limit(rec_val_len, keys::record_key)?;
-    if let Some(payload) = record.payload() {
-        check_limit(
-            payload.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN),
-            keys::payload_key,
-        )?;
-    }
+    let payload_val_len = if let Some(payload) = record.payload() {
+        let len = payload.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN);
+        check_limit(len, keys::payload_key)?;
+        len
+    } else {
+        0
+    };
     if keys::tree_manifest_key_len(tree_key) > hard_limits.max_key_bytes
         || TreeManifest::ENCODED_LEN > hard_limits.max_value_bytes
         || keys::TREE_REVERSE_KEY_LEN > hard_limits.max_key_bytes
@@ -442,7 +445,10 @@ pub(crate) fn validate_record_limits(
     {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
-    Ok(())
+    Ok(id
+        .len()
+        .saturating_add(rec_val_len)
+        .saturating_add(payload_val_len))
 }
 
 /// Counts, identifier bounds, and conservation digests accumulated by [`TreeBatchEmitter`]
