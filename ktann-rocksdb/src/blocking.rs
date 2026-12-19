@@ -9,7 +9,7 @@
 //! adapter shutdown.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ktann::api::{Error, ErrorKind, Result};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -46,10 +46,9 @@ impl BlockingPool {
         let handle = Handle::try_current()
             .map_err(|source| Error::with_source(ErrorKind::InvalidArgument, source))?;
         let (permit, admitted_at) = match self.permits.try_acquire() {
-            Ok(permit) => {
-                observe::blocking_wait(Duration::ZERO);
-                (permit, Instant::now())
-            }
+            // Uncontended acquire skips `Instant::now()` syscalls and metrics
+            // recording; wait and held durations are recorded under contention.
+            Ok(permit) => (permit, None),
             Err(TryAcquireError::NoPermits) => {
                 let wait_started = Instant::now();
                 let permit = self
@@ -59,7 +58,7 @@ impl BlockingPool {
                     .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
                 let admitted_at = Instant::now();
                 observe::blocking_wait(admitted_at.saturating_duration_since(wait_started));
-                (permit, admitted_at)
+                (permit, Some(admitted_at))
             }
             Err(error) => return Err(Error::with_source(ErrorKind::Backend, error)),
         };
@@ -115,13 +114,15 @@ impl BlockingPool {
 pub(crate) struct BlockingPermit<'a> {
     _permit: SemaphorePermit<'a>,
     pool: &'a BlockingPool,
-    admitted_at: Instant,
+    admitted_at: Option<Instant>,
     flavor: RuntimeFlavor,
 }
 
 impl Drop for BlockingPermit<'_> {
     fn drop(&mut self) {
-        observe::blocking_held(self.admitted_at.elapsed());
+        if let Some(admitted_at) = self.admitted_at {
+            observe::blocking_held(admitted_at.elapsed());
+        }
         self.pool.finish_one();
     }
 }

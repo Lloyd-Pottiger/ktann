@@ -14,7 +14,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ktann::api::Result;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
+    AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage, TxnPriority,
+    WriteMode,
 };
 use ktann::storage::keys::KeyRange;
 use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
@@ -169,10 +170,6 @@ impl Backend for HookBackend {
         self.inner.admission_budget()
     }
 
-    async fn sync_commits(&self) -> Result<()> {
-        self.inner.sync_commits().await
-    }
-
     fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
         self.inner.begin_bulk_run()
     }
@@ -182,20 +179,33 @@ impl Backend for HookBackend {
     }
 
     async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
+        self.begin_read_with(TxnPriority::Normal).await
+    }
+
+    async fn begin_read_with(&self, priority: TxnPriority) -> Result<Self::ReadTxn<'_>> {
         if let Some(hook) = &self.hooks.before_read {
             hook().await?;
         }
         Ok(HookReadTxn {
-            inner: self.inner.begin_read().await?,
+            inner: self.inner.begin_read_with(priority).await?,
             read_op: self.hooks.read_op.clone(),
         })
     }
 
     async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
+        self.begin_write_with(TxnPriority::Normal, WriteMode::Standard)
+            .await
+    }
+
+    async fn begin_write_with(
+        &self,
+        priority: TxnPriority,
+        mode: WriteMode,
+    ) -> Result<Self::WriteTxn<'_>> {
         if let Some(hook) = &self.hooks.before_write {
             hook().await?;
         }
-        let txn = self.inner.begin_write().await?;
+        let txn = self.inner.begin_write_with(priority, mode).await?;
         if let Some(hook) = &self.hooks.after_write {
             hook().await?;
         }

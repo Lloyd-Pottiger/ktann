@@ -46,6 +46,9 @@ pub(crate) const STAGING_DIR_NAME: &str = ".ktann-sst-staging";
 /// finished file for ingestion (`64 MiB`, matching RocksDB `target_file_size_base`).
 pub(crate) const DEFAULT_SST_TARGET_BYTES: u64 = 64 << 20;
 
+/// Entry interval between `SstFileWriter::file_size()` FFI polls during Bulk Build.
+const FILE_SIZE_CHECK_INTERVAL_ENTRIES: usize = 1_024;
+
 /// Monotonic adapter-instance identity so multiple [`crate::RocksDbBackend`]
 /// instances sharing one database never collide on staging filenames or ingest
 /// another backend's staged run.
@@ -140,7 +143,7 @@ pub struct RocksDbBulkRun {
     file: Arc<StagedSstFile>,
     first_logical_key: Bytes,
     last_logical_key: Bytes,
-    physical_range: KeyRange,
+    logical_range: KeyRange,
     entries: usize,
     logical_bytes: usize,
 }
@@ -150,8 +153,8 @@ impl RocksDbBulkRun {
         self.file.owner_id
     }
 
-    pub(crate) fn physical_range(&self) -> &KeyRange {
-        &self.physical_range
+    pub(crate) fn logical_range(&self) -> &KeyRange {
+        &self.logical_range
     }
 
     pub(crate) fn is_claimed(&self) -> bool {
@@ -206,6 +209,7 @@ struct ActiveSst<'backend> {
     first_logical_key: Bytes,
     entries: usize,
     logical_bytes: usize,
+    next_size_check_bytes: usize,
 }
 
 /// Synchronous RocksDB SST builder created by [`crate::RocksDbBackend`].
@@ -258,15 +262,15 @@ impl<'backend> RocksDbBulkRunWriter<'backend> {
         }
         let prefix_len = self.prefix.as_bytes().len();
         let last_logical_key = Bytes::copy_from_slice(&self.physical_key_buf[prefix_len..]);
-        let start = self.prefix.encode_key_vec(&active.first_logical_key)?;
-        let mut end = Vec::with_capacity(self.physical_key_buf.len() + 1);
-        end.extend_from_slice(&self.physical_key_buf);
+        let start = active.first_logical_key.to_vec();
+        let mut end = Vec::with_capacity(last_logical_key.len() + 1);
+        end.extend_from_slice(&last_logical_key);
         end.push(0);
         Ok(Some(RocksDbBulkRun {
             file: Arc::new(active.file),
             first_logical_key: active.first_logical_key,
             last_logical_key,
-            physical_range: KeyRange::new(start, end),
+            logical_range: KeyRange::new(start, end),
             entries: active.entries,
             logical_bytes: active.logical_bytes,
         }))
@@ -310,12 +314,14 @@ impl BulkRunWriter for RocksDbBulkRunWriter<'_> {
                 let file = StagedSstFile::new(path, self.ctx.owner_id());
                 let writer = SstFileWriter::create(&self.ctx.options);
                 writer.open(&file.path).map_err(map_operation_error)?;
+                let target_bytes = usize::try_from(self.ctx.target_sst_bytes).unwrap_or(usize::MAX);
                 self.active.insert(ActiveSst {
                     writer,
                     file,
                     first_logical_key: Bytes::copy_from_slice(key),
                     entries: 0,
                     logical_bytes: 0,
+                    next_size_check_bytes: target_bytes,
                 })
             }
         };
@@ -331,8 +337,19 @@ impl BulkRunWriter for RocksDbBulkRunWriter<'_> {
         active.logical_bytes = next_bytes;
         self.has_prev_key = true;
 
-        if active.writer.file_size() >= self.ctx.target_sst_bytes {
-            return self.finish_active();
+        if active
+            .entries
+            .is_multiple_of(FILE_SIZE_CHECK_INTERVAL_ENTRIES)
+            || active.logical_bytes >= active.next_size_check_bytes
+        {
+            let file_size = active.writer.file_size();
+            if file_size >= self.ctx.target_sst_bytes {
+                return self.finish_active();
+            }
+            let remaining = usize::try_from(self.ctx.target_sst_bytes - file_size)
+                .unwrap_or(usize::MAX)
+                .max(4_096);
+            active.next_size_check_bytes = active.logical_bytes.saturating_add(remaining);
         }
         Ok(None)
     }

@@ -2417,10 +2417,6 @@ impl Backend for StaleCleanupHookBackend {
         self.inner.admission_budget()
     }
 
-    async fn sync_commits(&self) -> ktann::api::Result<()> {
-        self.inner.sync_commits().await
-    }
-
     fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
         self.inner.begin_bulk_run()
     }

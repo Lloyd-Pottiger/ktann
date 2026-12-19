@@ -1896,10 +1896,6 @@ mod tests {
                 test_budget(10_000, 9_000_000)
             }
 
-            async fn sync_commits(&self) -> Result<()> {
-                Ok(())
-            }
-
             fn begin_bulk_run(&self) -> Result<Option<StubWriter>> {
                 Ok(Some(StubWriter {
                     roll_at: self.roll_at,

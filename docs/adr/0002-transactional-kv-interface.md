@@ -29,8 +29,7 @@ or lifetime-erasing unsafe code. Trait async methods return
 capabilities.
 
 RocksDB uses plain `rocksdb::DB` with explicit immutable snapshots, WAL enabled,
-and WAL-synced commits (sorted-run-only Bulk Build commits are synced later by
-`Backend::sync_commits`) rather than `OptimisticTransactionDB` or private worker
+and WAL-synced commits rather than `OptimisticTransactionDB` or private worker
 threads: write transactions stage changes in an in-memory read-your-writes
 overlay, validate protected keys and protected key ranges (including cleared
 ranges and ingested bulk-run bounds) against the adapter's bounded in-process

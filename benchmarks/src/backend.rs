@@ -412,16 +412,20 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
         self.inner.shutdown()
     }
 
-    fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_ {
-        self.inner.sync_commits()
-    }
-
     fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
         self.inner.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
-        let inner = self.inner.begin_read().await?;
+        self.begin_read_with(ktann::storage::backend::TxnPriority::Normal)
+            .await
+    }
+
+    async fn begin_read_with(
+        &self,
+        priority: ktann::storage::backend::TxnPriority,
+    ) -> Result<Self::ReadTxn<'_>> {
+        let inner = self.inner.begin_read_with(priority).await?;
         add(&self.counters.read_transactions, 1);
         Ok(MeasuredTxn {
             inner,
@@ -430,7 +434,19 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
     }
 
     async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
-        let inner = self.inner.begin_write().await?;
+        self.begin_write_with(
+            ktann::storage::backend::TxnPriority::Normal,
+            ktann::storage::backend::WriteMode::Standard,
+        )
+        .await
+    }
+
+    async fn begin_write_with(
+        &self,
+        priority: ktann::storage::backend::TxnPriority,
+        mode: ktann::storage::backend::WriteMode,
+    ) -> Result<Self::WriteTxn<'_>> {
+        let inner = self.inner.begin_write_with(priority, mode).await?;
         add(&self.counters.write_transactions, 1);
         Ok(MeasuredTxn {
             inner,

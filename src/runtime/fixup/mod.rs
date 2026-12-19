@@ -814,10 +814,6 @@ mod tests {
             FailingBackend.admission_budget()
         }
 
-        async fn sync_commits(&self) -> crate::api::Result<()> {
-            Ok(())
-        }
-
         fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
             Ok(None)
         }

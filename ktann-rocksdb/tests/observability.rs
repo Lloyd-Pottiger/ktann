@@ -4,16 +4,16 @@
 //! the `metrics` facade under the `ktann.*` namespace with only the bounded
 //! `backend` and `outcome` labels (design `runtime-operations.md` section 5).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
-use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
+use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
 use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
 
 mod support;
 
-use support::open_database;
+use support::open_database_with;
 
 fn snapshotter() -> &'static Snapshotter {
     static SNAPSHOTTER: OnceLock<Snapshotter> = OnceLock::new();
@@ -43,15 +43,23 @@ fn series(snapshotter: &Snapshotter) -> Vec<(String, Vec<(String, String)>)> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rocksdb_adapter_emits_bounded_backend_metrics() {
     let snapshotter = snapshotter();
     let directory = tempfile::tempdir().expect("temporary database directory");
-    let database = open_database(&directory.path().join("database"));
-    let backend = RocksDbBackend::new(
-        database,
+    let mut options = rocksdb::Options::default();
+    options.create_if_missing(true);
+    let mut table = rocksdb::BlockBasedOptions::default();
+    table.disable_cache();
+    options.set_block_based_table_factory(&table);
+    let database = open_database_with(&directory.path().join("database"), &options);
+    let backend = Arc::new(RocksDbBackend::with_config(
+        database.clone(),
         BackendNamespace::new("ktann-observability").expect("namespace"),
-    );
+        RocksDbConfig::default()
+            .with_blocking_resource_limit(1)
+            .expect("limit 1"),
+    ));
 
     let mut write = backend.begin_write().await.expect("begin write");
     write
@@ -59,15 +67,42 @@ async fn rocksdb_adapter_emits_bounded_backend_metrics() {
         .await
         .expect("put");
     write.commit().await.expect("commit");
-    let mut read = backend.begin_read().await.expect("begin read");
-    assert_eq!(
-        read.get(Bytes::from_static(b"key"))
-            .await
-            .expect("snapshot get"),
-        Some(Bytes::from_static(b"value")),
-    );
-    drop(read);
-    backend.shutdown().await;
+    database.flush().expect("flush");
+
+    // Drive concurrent blocking reads and writes against a 1-permit pool so
+    // `ktann.backend.blocking.wait` (recorded only on contended waits) is
+    // reliably observed alongside `blocking.held` and `commit`.
+    let mut handles = Vec::new();
+    for i in 0..8_u32 {
+        let backend = Arc::clone(&backend);
+        handles.push(tokio::spawn(async move {
+            for round in 0..4_u32 {
+                let mut read = backend.begin_read().await.expect("begin read");
+                assert_eq!(
+                    read.get(Bytes::from_static(b"key"))
+                        .await
+                        .expect("snapshot get"),
+                    Some(Bytes::from_static(b"value")),
+                );
+                drop(read);
+                let mut w = backend.begin_write().await.expect("begin write");
+                w.put(
+                    Bytes::from(format!("w/{i}/{round}")),
+                    Bytes::from_static(b"v"),
+                )
+                .await
+                .expect("put");
+                w.commit().await.expect("commit");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("task completes");
+    }
+    Arc::try_unwrap(backend)
+        .expect("sole owner")
+        .shutdown()
+        .await;
 
     let series = series(snapshotter);
     let expected: &[(&str, &[(&str, &str)])] = &[

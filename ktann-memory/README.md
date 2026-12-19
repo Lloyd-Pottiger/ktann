@@ -86,14 +86,14 @@ ktann-memory = { path = "../ktann-memory", features = ["test-support"] }
 ```
 
 `MemoryBackend::with_test_config(TestConfig)` accepts simulated hard limits,
-admission budgets, scan/batch ceilings, and database capacity.
+admission budgets, and scan/batch ceilings.
 `MemoryBackend::new()` keeps the production limits even when the feature is
 enabled. The `test_support` module exports the configuration and fault/history
 types.
 
 `push_fault` and `set_fault_plan` resolve commits as normal, definitely aborted,
 unknown-but-applied, or unknown-and-not-applied. An unknown-but-applied step
-still validates conflicts and capacity before publishing. `set_write_fault_plan`
+still validates conflicts before publishing. `set_write_fault_plan`
 injects a bounded sequence of errors before write transaction opening, key
 protection (including the read-and-protect conveniences), or point mutation
 batches; unrelated operations do not consume the plan. Operation counts and

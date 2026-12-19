@@ -6,14 +6,16 @@
 //! 100,000-byte values plus transactional range clear.
 //!
 //! [`FoundationDbReadTxn`] disables native read-your-writes bookkeeping while
-//! retaining its pinned snapshot, and may coalesce adjacent equal-length
-//! `batch_get` keys (such as `Record` and `Location`) into one bounded range
-//! read. [`FoundationDbWriteTxn`] retains read-your-writes, reads at the
-//! snapshot, establishes conflicts only through explicit read-conflict
-//! ranges ([`WriteTxn::protect`] and [`WriteTxn::protect_range`]), collapses
-//! each [`WriteTxn::put_sorted_run`]
+//! retaining its pinned snapshot, and may coalesce up to three adjacent
+//! equal-length `batch_get` keys (such as `Record`, `Location`, and `Payload`)
+//! into one bounded range read. [`FoundationDbWriteTxn`] retains
+//! read-your-writes for [`WriteMode::Standard`] and disables it for
+//! [`WriteMode::BlindBulk`], reads at the snapshot, establishes conflicts only
+//! through explicit read-conflict ranges ([`WriteTxn::protect`] and
+//! [`WriteTxn::protect_range`]), collapses each [`WriteTxn::put_sorted_run`]
 //! into one covering write-conflict range `[first, keyAfter(last))`, applies
-//! adds with the native `ADD` atomic operation, and surfaces native error
+//! adds with the native `ADD` atomic operation, maps
+//! [`TxnPriority::Background`] to `PriorityBatch`, and surfaces native error
 //! `1007` (`transaction_too_old`) as `ErrorKind::Backend` and `2101`
 //! (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
 
@@ -29,7 +31,7 @@ use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, NoBulkRun,
     PhysicalPrefix, PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder,
-    ValidatedSortedRun, WriteTxn,
+    TxnPriority, ValidatedSortedRun, WriteMode, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -58,6 +60,41 @@ fn fdb_budget(prefix: &PhysicalPrefix) -> AdmissionBudget {
     prefix.admission_budget(DEFAULT_MAX_MUTATIONS, DEFAULT_MAX_MUTATION_BYTES)
 }
 
+/// Process-local configuration for [`FoundationDbBackend`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct FoundationDbConfig {
+    use_grv_cache: bool,
+}
+
+impl FoundationDbConfig {
+    /// Controls whether read transactions enable FoundationDB's client-side
+    /// GRV (GetReadVersion) cache (`TransactionOption::UseGrvCache`).
+    ///
+    /// Defaults to `false` so every read transaction fetches a fresh cluster
+    /// read version and preserves strict read-after-write consistency across
+    /// transactions.
+    ///
+    /// # Consistency trade-off
+    ///
+    /// Enabling this option allows FoundationDB's client to reuse a cached
+    /// read version for up to 5 seconds (the native GRV cache window),
+    /// reducing GRV proxy load at the cost of serving snapshots up to 5
+    /// seconds stale relative to concurrent commits. Only enable this when
+    /// up-to-5-second snapshot staleness on read transactions is acceptable.
+    #[must_use]
+    pub const fn with_use_grv_cache(mut self, enabled: bool) -> Self {
+        self.use_grv_cache = enabled;
+        self
+    }
+
+    /// Returns whether read transactions enable FoundationDB's GRV cache.
+    #[must_use]
+    pub const fn use_grv_cache(&self) -> bool {
+        self.use_grv_cache
+    }
+}
+
 /// The FoundationDB adapter for KTANN's backend-neutral transaction seam.
 ///
 /// The caller owns FoundationDB's process-global network lifecycle and passes
@@ -67,20 +104,37 @@ pub struct FoundationDbBackend {
     database: Database,
     namespace: BackendNamespace,
     prefix: PhysicalPrefix,
+    config: FoundationDbConfig,
 }
 
 impl FoundationDbBackend {
-    /// Constructs an adapter over `database` and one Backend Namespace.
+    /// Constructs an adapter over `database` and one Backend Namespace using
+    /// [`FoundationDbConfig::default`].
     ///
     /// FoundationDB's network must already be running and must outlive this
     /// adapter and all transactions opened from it.
     #[must_use]
     pub fn new(database: Database, namespace: BackendNamespace) -> Self {
+        Self::with_config(database, namespace, FoundationDbConfig::default())
+    }
+
+    /// Constructs an adapter over `database` and one Backend Namespace with
+    /// explicit [`FoundationDbConfig`] options.
+    ///
+    /// FoundationDB's network must already be running and must outlive this
+    /// adapter and all transactions opened from it.
+    #[must_use]
+    pub fn with_config(
+        database: Database,
+        namespace: BackendNamespace,
+        config: FoundationDbConfig,
+    ) -> Self {
         let prefix = fdb_prefix(&namespace);
         Self {
             database,
             namespace,
             prefix,
+            config,
         }
     }
 
@@ -90,8 +144,28 @@ impl FoundationDbBackend {
         &self.namespace
     }
 
-    async fn begin_transaction(&self) -> Result<Transaction> {
+    /// Returns this adapter's process-local configuration.
+    #[must_use]
+    pub fn config(&self) -> &FoundationDbConfig {
+        &self.config
+    }
+
+    async fn begin_transaction(
+        &self,
+        priority: TxnPriority,
+        use_grv_cache: bool,
+    ) -> Result<Transaction> {
         let transaction = self.database.create_trx().map_err(map_operation_error)?;
+        if priority == TxnPriority::Background {
+            transaction
+                .set_option(TransactionOption::PriorityBatch)
+                .map_err(map_operation_error)?;
+        }
+        if use_grv_cache {
+            transaction
+                .set_option(TransactionOption::UseGrvCache)
+                .map_err(map_operation_error)?;
+        }
         transaction
             .get_read_version()
             .await
@@ -105,6 +179,7 @@ impl fmt::Debug for FoundationDbBackend {
         formatter
             .debug_struct("FoundationDbBackend")
             .field("namespace", &self.namespace)
+            .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
@@ -160,17 +235,18 @@ impl Backend for FoundationDbBackend {
         fdb_budget(&self.prefix)
     }
 
-    /// FoundationDB acknowledges a commit only once it is durable.
-    async fn sync_commits(&self) -> Result<()> {
-        Ok(())
-    }
-
     fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
         Ok(None)
     }
 
     async fn begin_read(&self) -> Result<FoundationDbReadTxn<'_>> {
-        let transaction = self.begin_transaction().await?;
+        self.begin_read_with(TxnPriority::Normal).await
+    }
+
+    async fn begin_read_with(&self, priority: TxnPriority) -> Result<FoundationDbReadTxn<'_>> {
+        let transaction = self
+            .begin_transaction(priority, self.config.use_grv_cache)
+            .await?;
         // ReadTxn cannot mutate; avoid native read-your-writes bookkeeping.
         // The read version is pinned, but no key reads have started yet.
         transaction
@@ -183,7 +259,21 @@ impl Backend for FoundationDbBackend {
     }
 
     async fn begin_write(&self) -> Result<FoundationDbWriteTxn<'_>> {
-        let transaction = self.begin_transaction().await?;
+        self.begin_write_with(TxnPriority::Normal, WriteMode::Standard)
+            .await
+    }
+
+    async fn begin_write_with(
+        &self,
+        priority: TxnPriority,
+        mode: WriteMode,
+    ) -> Result<FoundationDbWriteTxn<'_>> {
+        let transaction = self.begin_transaction(priority, false).await?;
+        if mode == WriteMode::BlindBulk {
+            transaction
+                .set_option(TransactionOption::ReadYourWritesDisable)
+                .map_err(map_operation_error)?;
+        }
         Ok(FoundationDbWriteTxn {
             transaction,
             prefix: &self.prefix,
@@ -254,13 +344,24 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     /// Adds one native point read-conflict range per key at the pinned read
     /// version, which is exactly the conflict a serializable read would add.
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut max_key_len = 0_usize;
         for key in keys {
-            let begin = self.prefix.encode_key(key)?;
-            let mut end = Vec::with_capacity(begin.len() + 1);
-            end.extend_from_slice(&begin);
-            end.push(0x00);
+            self.prefix.check_key_len(key)?;
+            max_key_len = max_key_len.max(key.len());
+        }
+        let prefix = self.prefix.as_bytes();
+        let mut scratch = Vec::with_capacity(prefix.len() + max_key_len + 1);
+        scratch.extend_from_slice(prefix);
+        for key in keys {
+            scratch.truncate(prefix.len());
+            scratch.extend_from_slice(key);
+            let begin_len = scratch.len();
+            scratch.push(0x00);
             self.transaction
-                .add_conflict_range(&begin, &end, ConflictRangeType::Read)
+                .add_conflict_range(&scratch[..begin_len], &scratch, ConflictRangeType::Read)
                 .map_err(map_operation_error)?;
         }
         Ok(())
@@ -437,19 +538,37 @@ async fn batch_get(
                 .get(1)
                 .map(|&span| key_slice(span))
                 .filter(|second| consecutive_keys(first, second));
-            let count = if second.is_some() { 2 } else { 1 };
+            let third = second.and_then(|second| {
+                remaining
+                    .get(2)
+                    .map(|&span| key_slice(span))
+                    .filter(|third| consecutive_keys(second, third))
+            });
+            let count = match (second, third) {
+                (Some(_), Some(_)) => 3,
+                (Some(_), None) => 2,
+                _ => 1,
+            };
             remaining = &remaining[count..];
             Some(async move {
-                if let Some(second) = second {
-                    read_snapshot_pair(transaction, first, second)
-                        .await
-                        .map(|values| (values, 2))
-                } else {
-                    let value = transaction
-                        .get(first, true)
-                        .await
-                        .map_err(map_operation_error)?;
-                    Ok(([value.map(Bytes::from_owner), None], 1))
+                match (second, third) {
+                    (Some(second), Some(third)) => {
+                        read_snapshot_consecutive(transaction, &[first, second, third])
+                            .await
+                            .map(|values| (values, 3))
+                    }
+                    (Some(second), None) => {
+                        read_snapshot_consecutive(transaction, &[first, second])
+                            .await
+                            .map(|values| (values, 2))
+                    }
+                    _ => {
+                        let value = transaction
+                            .get(first, true)
+                            .await
+                            .map_err(map_operation_error)?;
+                        Ok(([value.map(Bytes::from_owner), None, None], 1))
+                    }
                 }
             })
         });
@@ -461,7 +580,7 @@ async fn batch_get(
 }
 
 /// Only combine equal-length keys with consecutive final bytes. Extensions of
-/// the first key can still intervene; the pair reader handles that boundedly.
+/// an earlier key can still intervene; the range reader handles that boundedly.
 fn consecutive_keys(first: &[u8], second: &[u8]) -> bool {
     let (Some((&left, left_prefix)), Some((&right, right_prefix))) =
         (first.split_last(), second.split_last())
@@ -482,18 +601,24 @@ impl AsRef<[u8]> for RangeValue {
     }
 }
 
-/// Reads two nearby snapshot keys with one native request in the common case.
-/// Fetch at most two rows, ignore intervening keys, and point-read any missing
-/// targets if the page is incomplete. Never add range conflicts to a write read.
-async fn read_snapshot_pair(
+/// Reads two or three consecutive equal-length snapshot keys (such as `Record`,
+/// `Location`, and `Payload`) with one native range request in the common case.
+///
+/// Fetches at most `keys.len()` rows, ignores intervening keys, and point-reads
+/// any missing targets if the page is incomplete. Never adds range conflicts to
+/// a write read.
+async fn read_snapshot_consecutive(
     transaction: &Transaction,
-    first: &[u8],
-    second: &[u8],
-) -> Result<[Option<Bytes>; 2]> {
-    let mut end = second.to_vec();
+    keys: &[&[u8]],
+) -> Result<[Option<Bytes>; 3]> {
+    debug_assert!(matches!(keys.len(), 2 | 3));
+    let first = keys[0];
+    let last = keys[keys.len() - 1];
+    let mut end = Vec::with_capacity(last.len() + 1);
+    end.extend_from_slice(last);
     end.push(0);
     let options = RangeOption {
-        limit: Some(2),
+        limit: Some(keys.len()),
         mode: StreamingMode::WantAll,
         ..RangeOption::from(first..end.as_slice())
     };
@@ -502,20 +627,17 @@ async fn read_snapshot_pair(
         .await
         .map_err(map_operation_error)?;
     let more = rows.more();
-    let mut values = [None, None];
+    let mut values: [Option<Bytes>; 3] = [None, None, None];
     for row in rows {
-        let slot = if row.key() == first {
-            &mut values[0]
-        } else if row.key() == second {
-            &mut values[1]
-        } else {
+        let Some(slot) = keys.iter().position(|&key| row.key() == key) else {
             continue;
         };
-        *slot = Some(Bytes::from_owner(RangeValue(row)));
+        values[slot] = Some(Bytes::from_owner(RangeValue(row)));
     }
     if more {
-        let keys = [first, second];
-        let missing: Vec<_> = (0..2).filter(|&index| values[index].is_none()).collect();
+        let missing: Vec<usize> = (0..keys.len())
+            .filter(|&index| values[index].is_none())
+            .collect();
         let reads = missing
             .iter()
             .map(|&index| transaction.get(keys[index], true));
@@ -562,11 +684,15 @@ async fn scan(
 
     while let Some(batch) = batches.try_next().await.map_err(map_operation_error)? {
         for row in batch {
-            // Detach the short logical key so long-lived keys (such as cached
-            // Tree Keys) never pin the native range buffer, while transferring
-            // the value zero-copy via `Bytes::from_owner`.
-            let logical_key = Bytes::copy_from_slice(prefix.decode_key(row.key())?);
-            if !page.try_push(logical_key, Bytes::from_owner(RangeValue(row)))? {
+            // Pack short logical keys into one contiguous `BytesMut` slab per
+            // page so cached keys never pin the native range buffer, while
+            // transferring values zero-copy via `Bytes::from_owner`.
+            if !page.try_push_key_slice_from(
+                row,
+                |row| prefix.decode_key(row.key()),
+                |row| row.value().len(),
+                |row| Bytes::from_owner(RangeValue(row)),
+            )? {
                 return page.continued(prefix.max_logical_key_bytes());
             }
         }
@@ -765,5 +891,21 @@ mod tests {
                 .kind(),
             ErrorKind::LimitExceeded,
         );
+    }
+
+    #[test]
+    fn foundationdb_config_defaults_grv_cache_off() {
+        let default = FoundationDbConfig::default();
+        assert!(!default.use_grv_cache());
+        assert!(default.with_use_grv_cache(true).use_grv_cache());
+    }
+
+    #[test]
+    fn consecutive_keys_detects_three_key_record_groups_and_rejects_overflow() {
+        assert!(consecutive_keys(b"rec\x00", b"rec\x01"));
+        assert!(consecutive_keys(b"rec\x01", b"rec\x02"));
+        assert!(!consecutive_keys(b"rec\x00", b"rec\x02"));
+        assert!(!consecutive_keys(b"rec\xff", b"rec\x00"));
+        assert!(!consecutive_keys(b"a\x00", b"b\x01"));
     }
 }

@@ -359,9 +359,7 @@ budget). Every chunk or bulk-run commit validates and read-protects
 shard_map)` and the attempt number. A unit always drains its commit lanes
 before returning, reporting the error of a lane that failed first (and so
 stopped the unit) ahead of the unit's own, and returns its receipt only after
-every batch committed and `Backend::sync_commits` made any unsynced sorted-run
-chunks durable (`UnitAttempt`, clear, and bulk-run ingestion commits are
-already durable on return). An unknown commit outcome on an inline chunk
+every batch committed durably. An unknown commit outcome on an inline chunk
 retries the same blind puts (idempotent under its fixed attempt), whereas an
 unknown commit outcome on `ingest_bulk_run` surfaces `CommitOutcomeUnknown` so
 a unit retry bumps `UnitAttempt` and clears rather than reusing a moved SST; an

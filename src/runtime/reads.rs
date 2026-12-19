@@ -25,7 +25,7 @@ use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
     TreeId,
 };
-use crate::storage::backend::{Backend, ReadOps, ScanLimits};
+use crate::storage::backend::{Backend, ReadOps, ScanLimits, TxnPriority};
 use crate::storage::keys::{self, LogicalKey};
 use crate::storage::maintenance_hints::{self, HintedPartitions};
 use crate::storage::values::{
@@ -256,7 +256,7 @@ async fn open_authority_read_inner<'b, 'm, B: Backend>(
     }
     let expected = batch.len();
 
-    let mut raw = backend.begin_read().await?;
+    let mut raw = backend.begin_read_with(TxnPriority::Background).await?;
     let values = raw.batch_get(batch).await?;
     if values.len() != expected {
         return Err(Error::new(ErrorKind::Backend));
@@ -311,7 +311,7 @@ pub(crate) async fn open_validated_hint_scan_page<'b, 'm, B: Backend>(
     Option<LogicalScanCursor>,
 )> {
     let raw_range = range.raw_with_cursor_for(handle_manifest, cursor)?;
-    let mut raw = backend.begin_read().await?;
+    let mut raw = backend.begin_read_with(TxnPriority::Background).await?;
     let (mut manifest_values, mut raw_pages) = raw
         .batch_get_and_scan(
             vec![handle_manifest.manifest_key()],
@@ -367,7 +367,7 @@ pub(crate) async fn confirm_hint_batch<B: Backend>(
     }
     let expected = batch.len();
 
-    let mut raw = backend.begin_read().await?;
+    let mut raw = backend.begin_read_with(TxnPriority::Background).await?;
     let values = raw.batch_get(batch).await?;
     if values.len() != expected {
         return Err(Error::new(ErrorKind::Backend));

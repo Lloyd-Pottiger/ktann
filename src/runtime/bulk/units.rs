@@ -32,7 +32,9 @@ use crate::bulk::stage::{
 };
 use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
-use crate::storage::backend::{AdmissionBudget, Backend, BulkRun, HardLimits, WriteTxn};
+use crate::storage::backend::{
+    AdmissionBudget, Backend, BulkRun, HardLimits, TxnPriority, WriteMode, WriteTxn,
+};
 use crate::storage::bulk_emit::{EmittedBatch, RecordBatchEmitter, TreeBatchEmitter};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -125,10 +127,14 @@ impl<B: Backend> StageEnv<B> {
     async fn open_unit_txn(
         &self,
         unit: u32,
+        write_mode: WriteMode,
     ) -> Result<(WriteLogicalTxn<'_, B::WriteTxn<'_>>, Option<UnitAttempt>)> {
         let id = self.manifest.logical_index_id();
         let attempt_key = LogicalKey::UnitAttempt { index: id, unit };
-        let raw = self.backend.begin_write().await?;
+        let raw = self
+            .backend
+            .begin_write_with(TxnPriority::Background, write_mode)
+            .await?;
         let mut txn = WriteLogicalTxn::for_index(
             raw,
             &self.manifest,
@@ -152,8 +158,9 @@ impl<B: Backend> StageEnv<B> {
         &self,
         unit: u32,
         attempt: UnitAttempt,
+        write_mode: WriteMode,
     ) -> Result<WriteLogicalTxn<'_, B::WriteTxn<'_>>> {
-        let (txn, current) = self.open_unit_txn(unit).await?;
+        let (txn, current) = self.open_unit_txn(unit, write_mode).await?;
         if current != Some(attempt) {
             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
         }
@@ -187,6 +194,7 @@ impl<B: Backend> StageEnv<B> {
         &'a self,
         unit: u32,
         attempt: UnitAttempt,
+        write_mode: WriteMode,
         unknown: UnknownCommit,
         body: F,
     ) -> Result<T>
@@ -196,7 +204,7 @@ impl<B: Backend> StageEnv<B> {
     {
         let body = &body;
         self.retry_write(unknown, || async move {
-            let txn = self.begin_fenced_txn(unit, attempt).await?;
+            let txn = self.begin_fenced_txn(unit, attempt, write_mode).await?;
             body(txn).await
         })
         .await
@@ -213,10 +221,16 @@ impl<B: Backend> StageEnv<B> {
         match item.payload {
             EmittedBatch::Chunk(kvs) => {
                 let chunk_ref = kvs.as_slice();
-                self.retry_fenced_write(unit, attempt, UnknownCommit::Retry, |mut txn| async move {
-                    txn.apply_sorted_blind_puts(chunk_ref).await?;
-                    Ok((txn, ()))
-                })
+                self.retry_fenced_write(
+                    unit,
+                    attempt,
+                    WriteMode::BlindBulk,
+                    UnknownCommit::Retry,
+                    |mut txn| async move {
+                        txn.apply_sorted_blind_puts(chunk_ref).await?;
+                        Ok((txn, ()))
+                    },
+                )
                 .await
             }
             EmittedBatch::BulkRun(run) => {
@@ -224,6 +238,7 @@ impl<B: Backend> StageEnv<B> {
                 self.retry_fenced_write(
                     unit,
                     attempt,
+                    WriteMode::Standard,
                     UnknownCommit::Propagate,
                     |mut txn| async move {
                         txn.ingest_bulk_run(run_ref).await?;
@@ -280,7 +295,7 @@ impl<B: Backend> StageEnv<B> {
         // fit `self.budget` when `attempt > 1`.
         let (attempt, cleared) = self
             .retry_write(UnknownCommit::Retry, || async {
-                let (mut txn, current) = self.open_unit_txn(unit).await?;
+                let (mut txn, current) = self.open_unit_txn(unit, WriteMode::Standard).await?;
                 let next = match current {
                     None => UnitAttempt::FIRST,
                     Some(cur) => cur.next()?,
@@ -319,16 +334,22 @@ impl<B: Backend> StageEnv<B> {
             while cursor < ops_ref.len() {
                 let start = cursor;
                 cursor = self
-                    .retry_fenced_write(unit, attempt, UnknownCommit::Retry, |mut txn| async move {
-                        let mut idx = start;
-                        while idx < ops_ref.len()
-                            && (idx == start || can_apply_clear_op(&txn, &ops_ref[idx]))
-                        {
-                            apply_clear_op(&mut txn, &ops_ref[idx]).await?;
-                            idx += 1;
-                        }
-                        Ok((txn, idx))
-                    })
+                    .retry_fenced_write(
+                        unit,
+                        attempt,
+                        WriteMode::Standard,
+                        UnknownCommit::Retry,
+                        |mut txn| async move {
+                            let mut idx = start;
+                            while idx < ops_ref.len()
+                                && (idx == start || can_apply_clear_op(&txn, &ops_ref[idx]))
+                            {
+                                apply_clear_op(&mut txn, &ops_ref[idx]).await?;
+                                idx += 1;
+                            }
+                            Ok((txn, idx))
+                        },
+                    )
                     .await?;
             }
         }
@@ -603,17 +624,14 @@ impl<B: Backend> UnitChunkSender<B> {
 /// Bounded multi-lane commit pipeline overlapping CPU KV encoding with backend commit RTTs.
 ///
 /// The lanes stop once every [`ChunkCommitSender`] is dropped and the queue drains.
-/// A successful [`finish`](Self::finish) makes every committed chunk durable, so a
-/// unit's receipt never claims writes a crash could still lose.
-pub(crate) struct ChunkCommitPipeline<B: Backend> {
-    backend: Arc<B>,
+pub(crate) struct ChunkCommitPipeline {
     failed: Arc<AtomicBool>,
     workers: tokio::task::JoinSet<Result<()>>,
 }
 
-impl<B: Backend> ChunkCommitPipeline<B> {
+impl ChunkCommitPipeline {
     /// Starts the epoch's writer lanes, returning the pipeline and its producer handle.
-    pub(crate) fn new(env: &StageEnv<B>) -> (Self, ChunkCommitSender<B>) {
+    pub(crate) fn new<B: Backend>(env: &StageEnv<B>) -> (Self, ChunkCommitSender<B>) {
         let lanes = env.writer_lanes;
         let (tx, rx) =
             tokio::sync::mpsc::channel::<CommitItem<B::BulkRun>>(lanes.saturating_mul(2).max(2));
@@ -652,23 +670,13 @@ impl<B: Backend> ChunkCommitPipeline<B> {
             budget: env.budget,
             failed: Arc::clone(&failed),
         };
-        let backend = Arc::clone(&env.backend);
-        (
-            Self {
-                backend,
-                failed,
-                workers,
-            },
-            sender,
-        )
+        (Self { failed, workers }, sender)
     }
 
     /// Drains every lane once the producers finished with `body`, first stopping the lanes
     /// when `body` failed, and returns the first failure, preferring the lane error when a
     /// lane had already failed before `body` finished (`body` may then hold the stand-in
-    /// error that stopped it or a failure of its own), otherwise `body`'s error. On
-    /// success it waits for the backend to make every chunk durable
-    /// ([`Backend::sync_commits`]), since chunk commits may be acknowledged earlier.
+    /// error that stopped it or a failure of its own), otherwise `body`'s error.
     pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
         let lane_failed_first = self.failed.load(Ordering::Acquire);
         if body.is_err() {
@@ -691,10 +699,7 @@ impl<B: Backend> ChunkCommitPipeline<B> {
                 body_err
             }),
             (Err(error), None) | (Ok(_), Some(error)) => Err(error),
-            (Ok(value), None) => {
-                self.backend.sync_commits().await?;
-                Ok(value)
-            }
+            (Ok(value), None) => Ok(value),
         }
     }
 }
@@ -1627,10 +1632,6 @@ mod tests {
 
             fn admission_budget(&self) -> AdmissionBudget {
                 self.budget
-            }
-
-            async fn sync_commits(&self) -> Result<()> {
-                Ok(())
             }
 
             fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {

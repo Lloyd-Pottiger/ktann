@@ -52,5 +52,6 @@ mod backend;
 mod observe;
 
 pub use backend::{
-    BackendNamespace, FoundationDbBackend, FoundationDbReadTxn, FoundationDbWriteTxn,
+    BackendNamespace, FoundationDbBackend, FoundationDbConfig, FoundationDbReadTxn,
+    FoundationDbWriteTxn,
 };

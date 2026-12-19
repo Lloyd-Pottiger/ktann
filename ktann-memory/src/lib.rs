@@ -6,10 +6,6 @@ mod tests;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
-#[cfg(feature = "test-support")]
-use test_support::{
-    CommitFault, CommitOutcome, Control, Diagnostics, HistoryEntry, Lease, WriteFaultPoint,
-};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
@@ -26,6 +22,8 @@ use ktann::storage::backend::{
 };
 use ktann::storage::keys::KeyRange;
 
+use hooks::{CommitDisposition, Diagnostics, Hooks, Lease, Outcome};
+
 // Fixed adapter ceilings keep individual operations and transactions bounded.
 const HARD_LIMITS: HardLimits = HardLimits {
     max_key_bytes: 10_000,
@@ -37,6 +35,284 @@ const BUDGET: AdmissionBudget = AdmissionBudget {
     mutation_key_overhead_bytes: 0,
 };
 
+/// Single zero-cost seam isolating optional `test-support` instrumentation from
+/// the core transaction engine.
+mod hooks {
+    use super::*;
+
+    /// Outcome of consulting any pre-conflict commit fault plan.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        allow(
+            dead_code,
+            reason = "fault variants are constructed only under test-support"
+        )
+    )]
+    pub(crate) enum CommitDisposition {
+        Proceed,
+        Abort,
+        UnknownNotApplied,
+        UnknownApplied,
+    }
+
+    /// Commit outcome category reported to test diagnostics.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        allow(
+            dead_code,
+            reason = "outcome variants are recorded only under test-support"
+        )
+    )]
+    pub(crate) enum Outcome {
+        Committed,
+        Aborted,
+        UnknownApplied,
+        UnknownNotApplied,
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    mod inner {
+        use super::*;
+
+        #[derive(Clone, Default)]
+        pub(crate) struct Hooks;
+
+        pub(crate) struct Lease;
+
+        #[derive(Default)]
+        pub(crate) struct Diagnostics;
+
+        impl Hooks {
+            #[inline(always)]
+            pub(crate) const fn hard_limits(&self) -> HardLimits {
+                HARD_LIMITS
+            }
+
+            #[inline(always)]
+            pub(crate) const fn admission_budget(&self) -> AdmissionBudget {
+                BUDGET
+            }
+
+            #[inline(always)]
+            pub(crate) fn admit(&self) -> Result<Lease> {
+                Ok(Lease)
+            }
+
+            #[inline(always)]
+            pub(crate) fn on_begin_write(&self, _: &MemoryBackend) -> Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub(crate) fn on_protect(&self, _: &MemoryBackend) -> Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub(crate) fn on_batch_mutate(&self, _: &MemoryBackend, _: usize) -> Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub(crate) fn on_clear_range(&self) {}
+
+            #[inline(always)]
+            pub(crate) fn pop_commit_fault(_: &mut Diagnostics) -> CommitDisposition {
+                CommitDisposition::Proceed
+            }
+
+            #[inline(always)]
+            pub(crate) fn record(&self, _: &mut State, _: &MemoryWriteTxn<'_>, _: Outcome) {}
+        }
+
+        impl Lease {
+            #[inline(always)]
+            pub(crate) const fn hard_limits(&self) -> HardLimits {
+                HARD_LIMITS
+            }
+
+            #[inline(always)]
+            pub(crate) fn check_batch(&self, _: usize) -> Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub(crate) const fn scan_limits(&self, limits: ScanLimits) -> ScanLimits {
+                limits
+            }
+
+            #[inline(always)]
+            pub(crate) fn on_get(&self, _: &Bytes) {}
+
+            #[inline(always)]
+            pub(crate) fn on_batch_get(&self, _: &[Bytes]) {}
+
+            #[inline(always)]
+            pub(crate) fn on_scan(&self) {}
+
+            #[inline(always)]
+            pub(crate) fn on_batch_scan(&self, _: usize) -> Result<()> {
+                Ok(())
+            }
+
+            #[inline(always)]
+            pub(crate) fn on_batch_get_and_scan(&self, _: &[Bytes], _: usize) -> Result<()> {
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    mod inner {
+        use super::*;
+        use crate::test_support::{
+            CommitFault, CommitOutcome, Control, HistoryEntry, WriteFaultPoint,
+        };
+
+        pub(crate) use crate::test_support::Diagnostics;
+
+        #[derive(Clone, Default)]
+        pub(crate) struct Hooks(Arc<Control>);
+
+        pub(crate) struct Lease(crate::test_support::Lease);
+
+        impl Hooks {
+            pub(crate) fn from_control(control: Arc<Control>) -> Self {
+                Self(control)
+            }
+
+            pub(crate) fn control(&self) -> &Control {
+                &self.0
+            }
+
+            pub(crate) fn hard_limits(&self) -> HardLimits {
+                self.0.config.hard_limits
+            }
+
+            pub(crate) fn admission_budget(&self) -> AdmissionBudget {
+                self.0.config.admission_budget
+            }
+
+            pub(crate) fn admit(&self) -> Result<Lease> {
+                self.0.admit().map(Lease)
+            }
+
+            pub(crate) fn on_begin_write(&self, backend: &MemoryBackend) -> Result<()> {
+                self.0.count(|c| c.begin_write += 1);
+                backend.check_write_fault(WriteFaultPoint::BeginWrite)
+            }
+
+            pub(crate) fn on_protect(&self, backend: &MemoryBackend) -> Result<()> {
+                self.0.count(|c| c.protect += 1);
+                backend.check_write_fault(WriteFaultPoint::Protect)
+            }
+
+            pub(crate) fn on_batch_mutate(
+                &self,
+                backend: &MemoryBackend,
+                len: usize,
+            ) -> Result<()> {
+                self.0.count(|c| c.batch_mutate += 1);
+                backend.check_write_fault(WriteFaultPoint::BatchMutate)?;
+                self.0.check_batch(len)
+            }
+
+            pub(crate) fn on_clear_range(&self) {
+                self.0.count(|c| c.clear_range += 1);
+            }
+
+            pub(crate) fn pop_commit_fault(diag: &mut Diagnostics) -> CommitDisposition {
+                match diag.faults.pop_front().unwrap_or(CommitFault::Normal) {
+                    CommitFault::Normal => CommitDisposition::Proceed,
+                    CommitFault::Abort => CommitDisposition::Abort,
+                    CommitFault::UnknownNotApplied => CommitDisposition::UnknownNotApplied,
+                    CommitFault::UnknownApplied => CommitDisposition::UnknownApplied,
+                }
+            }
+
+            pub(crate) fn record(
+                &self,
+                state: &mut State,
+                txn: &MemoryWriteTxn<'_>,
+                outcome: Outcome,
+            ) {
+                let outcome = match outcome {
+                    Outcome::Committed => CommitOutcome::Committed,
+                    Outcome::Aborted => CommitOutcome::Aborted,
+                    Outcome::UnknownApplied => CommitOutcome::UnknownApplied,
+                    Outcome::UnknownNotApplied => CommitOutcome::UnknownNotApplied,
+                };
+                state.diagnostics.record(
+                    HistoryEntry {
+                        version: state.conflicts.revision(),
+                        outcome,
+                        mutations: txn.size.mutations(),
+                        mutation_bytes: txn.size.bytes(),
+                        distinct_keys: txn.writes.len() + txn.adds.len(),
+                        fingerprint: crate::test_support::fingerprint(
+                            &txn.clears,
+                            &txn.writes,
+                            &txn.adds,
+                        ),
+                    },
+                    self.0.config.max_history_entries,
+                );
+            }
+        }
+
+        impl Lease {
+            pub(crate) fn hard_limits(&self) -> HardLimits {
+                self.0.0.config.hard_limits
+            }
+
+            pub(crate) fn check_batch(&self, len: usize) -> Result<()> {
+                self.0.0.check_batch(len)
+            }
+
+            pub(crate) fn scan_limits(&self, limits: ScanLimits) -> ScanLimits {
+                self.0.0.scan_limits(limits)
+            }
+
+            pub(crate) fn on_get(&self, key: &Bytes) {
+                self.0.0.count(|c| c.get += 1);
+                self.0.0.log_point_reads(std::slice::from_ref(key));
+            }
+
+            pub(crate) fn on_batch_get(&self, keys: &[Bytes]) {
+                self.0.0.count(|c| c.batch_get += 1);
+                self.0.0.log_point_reads(keys);
+            }
+
+            pub(crate) fn on_scan(&self) {
+                self.0.0.count(|c| c.scan += 1);
+            }
+
+            pub(crate) fn on_batch_scan(&self, len: usize) -> Result<()> {
+                self.0.0.count(|c| {
+                    c.batch_scan += 1;
+                    c.batch_scan_ranges += len;
+                });
+                self.0.0.check_batch(len)
+            }
+
+            pub(crate) fn on_batch_get_and_scan(
+                &self,
+                keys: &[Bytes],
+                range_len: usize,
+            ) -> Result<()> {
+                self.0.0.count(|c| {
+                    c.batch_get_and_scan += 1;
+                    c.batch_scan_ranges += range_len;
+                });
+                self.0.0.log_point_reads(keys);
+                self.0.0.check_batch(range_len)
+            }
+        }
+    }
+
+    pub(crate) use inner::{Diagnostics, Hooks, Lease};
+}
+
 /// An isolated, non-durable transactional keyspace.
 ///
 /// Creation needs no files, namespace prefix, native libraries, or async setup.
@@ -47,8 +323,7 @@ const BUDGET: AdmissionBudget = AdmissionBudget {
 #[derive(Clone, Default)]
 pub struct MemoryBackend {
     state: Arc<RwLock<State>>,
-    #[cfg(feature = "test-support")]
-    control: Arc<Control>,
+    hooks: Hooks,
 }
 
 impl std::fmt::Debug for MemoryBackend {
@@ -62,7 +337,6 @@ impl std::fmt::Debug for MemoryBackend {
 struct State {
     data: OrdMap<Bytes, Bytes>,
     conflicts: ConflictHistory,
-    #[cfg(feature = "test-support")]
     diagnostics: Diagnostics,
 }
 
@@ -96,30 +370,11 @@ impl Backend for MemoryBackend {
     type BulkRunWriter<'a> = NoBulkRun;
 
     fn hard_limits(&self) -> HardLimits {
-        #[cfg(feature = "test-support")]
-        {
-            self.control.config.hard_limits
-        }
-        #[cfg(not(feature = "test-support"))]
-        {
-            HARD_LIMITS
-        }
+        self.hooks.hard_limits()
     }
 
     fn admission_budget(&self) -> AdmissionBudget {
-        #[cfg(feature = "test-support")]
-        {
-            self.control.config.admission_budget
-        }
-        #[cfg(not(feature = "test-support"))]
-        {
-            BUDGET
-        }
-    }
-
-    /// Every commit is visible (the only durability Memory offers) when acknowledged.
-    async fn sync_commits(&self) -> Result<()> {
-        Ok(())
+        self.hooks.admission_budget()
     }
 
     fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
@@ -127,31 +382,24 @@ impl Backend for MemoryBackend {
     }
 
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
-        #[cfg(feature = "test-support")]
-        let lease = self.control.admit()?;
+        let lease = self.hooks.admit()?;
         Ok(MemoryReadTxn {
             data: self.read_state()?.data.clone(),
-            #[cfg(feature = "test-support")]
             lease,
         })
     }
 
     async fn begin_write(&self) -> Result<MemoryWriteTxn<'_>> {
-        #[cfg(feature = "test-support")]
-        {
-            self.control.count(|c| c.begin_write += 1);
-            self.check_write_fault(WriteFaultPoint::BeginWrite)?;
-        }
-        #[cfg(feature = "test-support")]
-        let lease = self.control.admit()?;
+        self.hooks.on_begin_write(self)?;
+        let lease = self.hooks.admit()?;
         let mut state = self.lock()?;
         let revision = state.conflicts.register();
         Ok(MemoryWriteTxn {
             backend: self,
             revision,
+            released: false,
             view: MemoryReadTxn {
                 data: state.data.clone(),
-                #[cfg(feature = "test-support")]
                 lease,
             },
             protected: BTreeSet::new(),
@@ -167,7 +415,6 @@ impl Backend for MemoryBackend {
 /// A consistent immutable read snapshot, released when dropped.
 pub struct MemoryReadTxn {
     data: OrdMap<Bytes, Bytes>,
-    #[cfg(feature = "test-support")]
     lease: Lease,
 }
 
@@ -179,14 +426,7 @@ impl std::fmt::Debug for MemoryReadTxn {
 
 impl MemoryReadTxn {
     fn hard_limits(&self) -> HardLimits {
-        #[cfg(feature = "test-support")]
-        {
-            self.lease.0.config.hard_limits
-        }
-        #[cfg(not(feature = "test-support"))]
-        {
-            HARD_LIMITS
-        }
+        self.lease.hard_limits()
     }
 
     fn validate_key(&self, key: &[u8]) -> Result<()> {
@@ -202,14 +442,12 @@ impl MemoryReadTxn {
     }
 
     fn lookup_batch(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>> {
-        #[cfg(feature = "test-support")]
-        self.lease.0.check_batch(keys.len())?;
+        self.lease.check_batch(keys.len())?;
         keys.iter().map(|key| self.lookup(key)).collect()
     }
 
     fn scan_page(&self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        #[cfg(feature = "test-support")]
-        let limits = self.lease.0.scan_limits(limits);
+        let limits = self.lease.scan_limits(limits);
         let mut page = ScanPageBuilder::new(limits)?;
         if range.is_empty() {
             return Ok(page.terminal());
@@ -230,26 +468,17 @@ impl MemoryReadTxn {
 
 impl ReadOps for MemoryReadTxn {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        #[cfg(feature = "test-support")]
-        {
-            self.lease.0.count(|c| c.get += 1);
-            self.lease.0.log_point_reads(std::slice::from_ref(&key));
-        }
+        self.lease.on_get(&key);
         self.lookup(&key)
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        #[cfg(feature = "test-support")]
-        {
-            self.lease.0.count(|c| c.batch_get += 1);
-            self.lease.0.log_point_reads(&keys);
-        }
+        self.lease.on_batch_get(&keys);
         self.lookup_batch(&keys)
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        #[cfg(feature = "test-support")]
-        self.lease.0.count(|c| c.scan += 1);
+        self.lease.on_scan();
         self.scan_page(range, limits)
     }
 
@@ -258,14 +487,7 @@ impl ReadOps for MemoryReadTxn {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        #[cfg(feature = "test-support")]
-        {
-            self.lease.0.count(|c| {
-                c.batch_scan += 1;
-                c.batch_scan_ranges += ranges.len();
-            });
-            self.lease.0.check_batch(ranges.len())?;
-        }
+        self.lease.on_batch_scan(ranges.len())?;
         limits.validate()?;
         ranges
             .iter()
@@ -279,15 +501,7 @@ impl ReadOps for MemoryReadTxn {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-        #[cfg(feature = "test-support")]
-        {
-            self.lease.0.count(|c| {
-                c.batch_get_and_scan += 1;
-                c.batch_scan_ranges += ranges.len();
-            });
-            self.lease.0.log_point_reads(&keys);
-            self.lease.0.check_batch(ranges.len())?;
-        }
+        self.lease.on_batch_get_and_scan(&keys, ranges.len())?;
         limits.validate()?;
         let values = self.lookup_batch(&keys)?;
         let pages = ranges
@@ -307,6 +521,7 @@ impl ReadTxn for MemoryReadTxn {}
 pub struct MemoryWriteTxn<'a> {
     backend: &'a MemoryBackend,
     revision: u64,
+    released: bool,
     view: MemoryReadTxn,
     protected: BTreeSet<Bytes>,
     protected_ranges: Vec<KeyRange>,
@@ -326,12 +541,21 @@ impl std::fmt::Debug for MemoryWriteTxn<'_> {
     }
 }
 
-impl MemoryWriteTxn<'_> {
-    #[cfg(feature = "test-support")]
-    fn is_pending(&self, key: &Bytes) -> bool {
-        self.writes.contains_key(key) || self.adds.contains_key(key)
+/// Removes all keys in the half-open `[start, end)` range from `map` in
+/// `O(log N)` structural splits rather than per-key removal.
+fn clear_range_from_map(map: &mut OrdMap<Bytes, Bytes>, range: &KeyRange) {
+    if range.is_empty() || map.is_empty() {
+        return;
     }
+    let (left, ge_start) = map.split(range.start());
+    let (_, at_end, mut right) = ge_start.split_lookup(range.end());
+    if let Some(value) = at_end {
+        right.insert(Bytes::copy_from_slice(range.end()), value);
+    }
+    *map = left.union(right);
+}
 
+impl MemoryWriteTxn<'_> {
     /// Checks one point mutation against hard limits and the cumulative write budget.
     fn admit_point(
         &self,
@@ -373,6 +597,15 @@ impl MemoryWriteTxn<'_> {
             self.adds.entry(key).or_default().push(operand);
         }
     }
+
+    /// Releases this transaction's registered snapshot revision under the held
+    /// write lock so `Drop` never re-acquires `RwLock::write()`.
+    fn release_locked(&mut self, state: &mut State) {
+        if !self.released {
+            state.conflicts.release(self.revision);
+            self.released = true;
+        }
+    }
 }
 
 impl ReadOps for MemoryWriteTxn<'_> {
@@ -406,109 +639,39 @@ impl ReadOps for MemoryWriteTxn<'_> {
     }
 }
 
-impl MemoryWriteTxn<'_> {
-    #[cfg(feature = "test-support")]
-    fn check_buffer(&self, added: usize) -> Result<()> {
-        if self.writes.len() + self.adds.len() + self.clears.len() + added
-            > self.backend.control.config.max_mutation_buffer
-        {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        Ok(())
-    }
+impl WriteTxn for MemoryWriteTxn<'_> {
+    type BulkRun = NoBulkRun;
 
-    fn protect_keys(&mut self, keys: &[Bytes]) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        {
-            let used = self.protected.len() + self.protected_ranges.len();
-            let remaining = self
-                .backend
-                .control
-                .config
-                .max_read_set
-                .saturating_sub(used);
-            if keys.len() > remaining
-                && keys
-                    .iter()
-                    .filter(|key| !self.protected.contains(*key))
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    > remaining
-            {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.backend.hooks.on_protect(self.backend)?;
+        for key in keys {
+            self.view.validate_key(key)?;
         }
         self.protected.extend(keys.iter().cloned());
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
-    fn record(&self, state: &mut State, outcome: CommitOutcome) {
-        state.diagnostics.record(
-            HistoryEntry {
-                version: state.conflicts.revision(),
-                outcome,
-                mutations: self.size.mutations(),
-                mutation_bytes: self.size.bytes(),
-                distinct_keys: self.writes.len() + self.adds.len(),
-                fingerprint: test_support::fingerprint(&self.clears, &self.writes, &self.adds),
-            },
-            self.backend.control.config.max_history_entries,
-        );
-    }
-}
-
-impl WriteTxn for MemoryWriteTxn<'_> {
-    type BulkRun = NoBulkRun;
-
-    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        {
-            self.backend.control.count(|c| c.protect += 1);
-            self.backend.check_write_fault(WriteFaultPoint::Protect)?;
-        }
-        for key in keys {
-            self.view.validate_key(key)?;
-        }
-        self.protect_keys(keys)
-    }
-
     fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        {
-            self.backend.control.count(|c| c.protect += 1);
-            self.backend.check_write_fault(WriteFaultPoint::Protect)?;
-        }
+        self.backend.hooks.on_protect(self.backend)?;
         if range.is_empty() {
             return Ok(());
         }
         self.view.validate_key(range.start())?;
         self.view.validate_key(range.end())?;
-        let merged = coalesce_range(&self.protected_ranges, range);
-        #[cfg(feature = "test-support")]
-        if self.protected.len() + merged.len() > self.backend.control.config.max_read_set {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        self.protected_ranges = merged;
+        self.protected_ranges = coalesce_range(&self.protected_ranges, range);
         Ok(())
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        {
-            self.backend.control.count(|c| c.batch_mutate += 1);
-            self.backend
-                .check_write_fault(WriteFaultPoint::BatchMutate)?;
-            self.backend.control.check_batch(mutations.len())?;
-        }
+        self.backend
+            .hooks
+            .on_batch_mutate(self.backend, mutations.len())?;
         let budget = self.backend.admission_budget();
         let mut size = self.size;
         if mutations.len() > budget.max_mutations - self.size.mutations() {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
         // Validate and count the entire batch before changing the private view.
-        #[cfg(feature = "test-support")]
-        let mut added = BTreeSet::new();
         for mutation in &mutations {
             let (key, value_bytes) = match mutation {
                 Mutation::Put { key, value } => (key, value.len()),
@@ -516,13 +679,7 @@ impl WriteTxn for MemoryWriteTxn<'_> {
                 Mutation::Add { key, operand } => (key, operand.len()),
             };
             size = self.admit_point(size, key, value_bytes)?;
-            #[cfg(feature = "test-support")]
-            if !self.is_pending(key) {
-                added.insert(key);
-            }
         }
-        #[cfg(feature = "test-support")]
-        self.check_buffer(added.len())?;
         self.size = size;
         for mutation in mutations {
             match mutation {
@@ -539,100 +696,68 @@ impl WriteTxn for MemoryWriteTxn<'_> {
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        self.backend.control.count(|c| c.clear_range += 1);
+        self.backend.hooks.on_clear_range();
         self.stage_clear(range)
     }
 
     /// Checks conflicts and publishes the buffered write set under one backend lock.
     /// Commit admission and injected outcome handling share this serialized publication boundary.
-    async fn commit_with(self, start: CommitStart) -> Result<()> {
+    async fn commit_with(mut self, start: CommitStart) -> Result<()> {
         let mut state = self.backend.lock()?;
         // No await follows this claim: fault resolution and publication are one
         // serialized native commit operation.
-        start.begin()?;
-        #[cfg(feature = "test-support")]
-        let fault = state
-            .diagnostics
-            .faults
-            .pop_front()
-            .unwrap_or(CommitFault::Normal);
-        #[cfg(feature = "test-support")]
-        match fault {
-            CommitFault::Abort => {
-                self.record(&mut state, CommitOutcome::Aborted);
+        if let Err(error) = start.begin() {
+            self.release_locked(&mut state);
+            return Err(error);
+        }
+        let disposition = Hooks::pop_commit_fault(&mut state.diagnostics);
+        match disposition {
+            CommitDisposition::Abort => {
+                self.release_locked(&mut state);
+                self.backend
+                    .hooks
+                    .record(&mut state, &self, Outcome::Aborted);
                 return Err(Error::new(ErrorKind::RetryableAbort));
             }
-            CommitFault::UnknownNotApplied => {
-                self.record(&mut state, CommitOutcome::UnknownNotApplied);
+            CommitDisposition::UnknownNotApplied => {
+                self.release_locked(&mut state);
+                self.backend
+                    .hooks
+                    .record(&mut state, &self, Outcome::UnknownNotApplied);
                 return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
             }
-            _ => {}
+            CommitDisposition::Proceed | CommitDisposition::UnknownApplied => {}
         }
         let conflict =
             state
                 .conflicts
                 .has_conflict(self.revision, &self.protected, &self.protected_ranges);
+        // Release this writer before recording so `ConflictHistory::record`
+        // short-circuits with zero HashMap churn when no older live writer
+        // remains, and `Drop` never re-acquires `RwLock::write()`.
+        self.release_locked(&mut state);
         if conflict {
-            #[cfg(feature = "test-support")]
-            self.record(&mut state, CommitOutcome::Aborted);
+            self.backend
+                .hooks
+                .record(&mut state, &self, Outcome::Aborted);
             return Err(Error::new(ErrorKind::RetryableAbort));
         }
         // Apply to the latest root, preserving unrelated concurrent commits.
         let mut data = state.data.clone();
-        #[cfg(feature = "test-support")]
-        let mut db_bytes = state.diagnostics.db_bytes;
         for range in &self.clears {
-            let keys: Vec<_> = data
-                .range::<_, [u8]>((Included(range.start()), Excluded(range.end())))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in keys {
-                let value = data.remove(&key).expect("range member");
-                #[cfg(feature = "test-support")]
-                {
-                    db_bytes -= key.len() + value.len();
-                }
-                #[cfg(not(feature = "test-support"))]
-                let _ = value;
-            }
+            clear_range_from_map(&mut data, range);
         }
         for (key, value) in &self.writes {
-            #[cfg(feature = "test-support")]
-            if let Some(previous) = data.get(key) {
-                db_bytes -= key.len() + previous.len();
-            }
             if let Some(value) = value {
                 data.insert(key.clone(), value.clone());
-                #[cfg(feature = "test-support")]
-                {
-                    db_bytes += key.len() + value.len();
-                }
             } else {
                 data.remove(key);
             }
         }
         for (key, operands) in &self.adds {
             let previous = data.get(key).cloned();
-            #[cfg(feature = "test-support")]
-            if let Some(previous) = &previous {
-                db_bytes -= key.len() + previous.len();
-            }
             let sum = fold_adds(previous.as_deref(), operands);
-            #[cfg(feature = "test-support")]
-            {
-                db_bytes += key.len() + sum.len();
-            }
             data.insert(key.clone(), sum);
-        }
-        #[cfg(feature = "test-support")]
-        {
-            let config = &self.backend.control.config;
-            if data.len() > config.max_db_keys || db_bytes > config.max_db_bytes {
-                self.record(&mut state, CommitOutcome::LimitExceeded);
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-            state.diagnostics.db_bytes = db_bytes;
         }
         state.conflicts.record(
             self.writes
@@ -643,14 +768,15 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             self.clears.clone(),
         );
         state.data = data;
-        #[cfg(feature = "test-support")]
-        {
-            if fault == CommitFault::UnknownApplied {
-                self.record(&mut state, CommitOutcome::UnknownApplied);
-                return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
-            }
-            self.record(&mut state, CommitOutcome::Committed);
+        if matches!(disposition, CommitDisposition::UnknownApplied) {
+            self.backend
+                .hooks
+                .record(&mut state, &self, Outcome::UnknownApplied);
+            return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
         }
+        self.backend
+            .hooks
+            .record(&mut state, &self, Outcome::Committed);
         Ok(())
     }
 
@@ -668,30 +794,10 @@ impl MemoryWriteTxn<'_> {
         let clears = coalesce_range(&self.clears, range);
         let bytes = range.start().len() + range.end().len();
         let budget = self.backend.admission_budget();
-        #[cfg(feature = "test-support")]
-        {
-            let retained = self
-                .writes
-                .keys()
-                .chain(self.adds.keys())
-                .filter(|key| !range.contains(key))
-                .count();
-            if retained + clears.len() > self.backend.control.config.max_mutation_buffer {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-        }
         self.size = self.size.with_charge(1, bytes, budget)?;
         self.writes.retain(|key, _| !range.contains(key));
         self.adds.retain(|key, _| !range.contains(key));
-        let keys: Vec<_> = self
-            .view
-            .data
-            .range::<_, [u8]>((Included(range.start()), Excluded(range.end())))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            self.view.data.remove(&key);
-        }
+        clear_range_from_map(&mut self.view.data, range);
         self.clears = clears;
         Ok(())
     }
@@ -699,6 +805,9 @@ impl MemoryWriteTxn<'_> {
 
 impl Drop for MemoryWriteTxn<'_> {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         if let Ok(mut state) = self.backend.state.write() {
             state.conflicts.release(self.revision);
         }
