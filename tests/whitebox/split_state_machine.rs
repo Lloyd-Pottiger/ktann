@@ -813,14 +813,14 @@ async fn finalize_recovers_from_every_commit_outcome() {
         drain_to_zero(&backend, &manifest, &key, pk(1)).await;
         backend.push_fault(fault).expect("push fault");
         let mut txn = write_txn(&backend, &manifest).await;
-        topology::finalize_split(&mut txn, tree_id, pk(1))
+        topology::finalize_split(&mut txn, tree_id, pk(1), &[])
             .await
             .expect("finalize op");
         let error = txn.commit().await.expect_err("injected fault");
         assert_fault_kind(fault, &error);
 
         let mut retry_txn = write_txn(&backend, &manifest).await;
-        let redriven = topology::finalize_split(&mut retry_txn, tree_id, pk(1))
+        let redriven = topology::finalize_split(&mut retry_txn, tree_id, pk(1), &[])
             .await
             .expect("redriven finalize");
         match fault {
@@ -1106,7 +1106,7 @@ async fn completion_hints_a_promoted_target_whose_mark_a_concurrent_cleanup_dele
 
     // Completion observes PK 4 within bounds (3 of at most 4 entries).
     let mut finalize = write_txn(&backend, &manifest).await;
-    topology::finalize_split(&mut finalize, tree_id, pk(2))
+    topology::finalize_split(&mut finalize, tree_id, pk(2), &[])
         .await
         .expect("finalize");
 
@@ -1165,7 +1165,7 @@ async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
         .expect("delete edge");
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
-    let error = topology::finalize_split(&mut txn, tree_id, pk(2))
+    let error = topology::finalize_split(&mut txn, tree_id, pk(2), &[])
         .await
         .expect_err("missing incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1173,46 +1173,58 @@ async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
 
     // Stale hint: the fixture rises one level so the parent level holds two
     // bodies, root PK 1 at level 3 over internals PK 6 and PK 7, and the
-    // source's edge moves to PK 6 while its hint still names PK 1. Completion
-    // resolves the edge by the exact level walk (unique ownership is audited
-    // by `Index::verify`, not on this path).
-    let tree_id = seed_completable_non_root_split(&backend, &manifest, &key).await;
-    let k = TreeKeys::new(&manifest, tree_id);
-    let mut txn = write_txn(&backend, &manifest).await;
-    put_entries(
-        &mut txn,
-        [
-            k.ready_header(pk(1), 3, 2),
-            k.ready_header(pk(6), 2, 2),
-            k.ready_header(pk(7), 2, 1),
-            k.edge(pk(1), pk(6), 0.0),
-            k.edge(pk(1), pk(7), 10.0),
-            k.edge(pk(6), pk(2), 0.0),
-            k.edge(pk(6), pk(3), 10.0),
-        ],
-    )
-    .await;
-    // The source's original level-2 parent edges are replaced by the depth-3 shape.
-    txn.delete_bytes(k.edge_key(pk(1), pk(2)))
-        .await
-        .expect("delete level-2 edge");
-    txn.delete_bytes(k.edge_key(pk(1), pk(3)))
-        .await
-        .expect("delete level-2 sibling edge");
-    txn.commit().await.expect("commit depth-3 shape");
-    let mut txn = write_txn(&backend, &manifest).await;
-    let outcome = topology::finalize_split(&mut txn, tree_id, pk(2))
-        .await
-        .expect("stale hint resolves through the level walk");
-    assert!(
-        matches!(
-            outcome,
-            topology::FinalizeOutcome::Finalized { updated_parent: (parent, ..), .. }
-                if parent == pk(6)
-        ),
-        "{outcome:?}"
-    );
-    txn.commit().await.expect("completion commits");
+    // source's edge moves to PK 6 while its hint still names PK 1. Verify both
+    // the candidate fast path (skipping the level walk) and the exact level-walk
+    // fallback.
+    for candidates in [&[pk(6)][..], &[][..]] {
+        let tree_id = seed_completable_non_root_split(&backend, &manifest, &key).await;
+        let k = TreeKeys::new(&manifest, tree_id);
+        let mut txn = write_txn(&backend, &manifest).await;
+        put_entries(
+            &mut txn,
+            [
+                k.ready_header(pk(1), 3, 2),
+                k.ready_header(pk(6), 2, 2),
+                k.ready_header(pk(7), 2, 1),
+                k.edge(pk(1), pk(6), 0.0),
+                k.edge(pk(1), pk(7), 10.0),
+                k.edge(pk(6), pk(2), 0.0),
+                k.edge(pk(6), pk(3), 10.0),
+            ],
+        )
+        .await;
+        // The source's original level-2 parent edges are replaced by the depth-3 shape.
+        txn.delete_bytes(k.edge_key(pk(1), pk(2)))
+            .await
+            .expect("delete level-2 edge");
+        txn.delete_bytes(k.edge_key(pk(1), pk(3)))
+            .await
+            .expect("delete level-2 sibling edge");
+        txn.commit().await.expect("commit depth-3 shape");
+
+        backend.reset_operation_counts();
+        let mut txn = write_txn(&backend, &manifest).await;
+        let outcome = topology::finalize_split(&mut txn, tree_id, pk(2), candidates)
+            .await
+            .expect("stale hint resolves");
+        assert!(
+            matches!(
+                outcome,
+                topology::FinalizeOutcome::Finalized { updated_parent: (parent, ..), .. }
+                    if parent == pk(6)
+            ),
+            "{outcome:?}"
+        );
+        txn.commit().await.expect("completion commits");
+        let counts = backend.operation_counts();
+        let scans_used = counts.scan + counts.batch_scan_ranges;
+        if !candidates.is_empty() {
+            // Only the 1-item zero-count entry probe ran; no level-3 ChildEntry scan.
+            assert_eq!(scans_used, 1, "candidate fast path skips full-level walk");
+        } else {
+            assert!(scans_used > 1, "empty candidates fall back to level walk");
+        }
+    }
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1242,7 +1254,7 @@ async fn finalize_requires_exact_zero_count_and_draining_state() {
     .await;
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
-    let outcome = topology::finalize_split(&mut txn, tree_id, pk(2))
+    let outcome = topology::finalize_split(&mut txn, tree_id, pk(2), &[])
         .await
         .expect("finalize");
     assert_eq!(outcome, topology::FinalizeOutcome::NotDrained);
@@ -1250,7 +1262,7 @@ async fn finalize_requires_exact_zero_count_and_draining_state() {
 
     // A non-Draining source has nothing to complete.
     let mut txn = write_txn(&backend, &manifest).await;
-    let outcome = topology::finalize_split(&mut txn, tree_id, pk(3))
+    let outcome = topology::finalize_split(&mut txn, tree_id, pk(3), &[])
         .await
         .expect("finalize a Ready partition");
     assert_eq!(outcome, topology::FinalizeOutcome::NotDraining);
@@ -1493,7 +1505,7 @@ async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
             .push_fault(CommitFault::UnknownApplied)
             .expect("push fault");
         let mut txn = write_txn(&backend, &manifest).await;
-        let completed = topology::finalize_split(&mut txn, tree_id, pk(2))
+        let completed = topology::finalize_split(&mut txn, tree_id, pk(2), &[])
             .await
             .expect("finalize op");
         assert!(matches!(
@@ -1506,7 +1518,7 @@ async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
         // Re-driving observes the removed source and reports completion
         // instead of failing or repeating the topology switch.
         let mut retry_txn = write_txn(&backend, &manifest).await;
-        let redriven = topology::finalize_split(&mut retry_txn, tree_id, pk(2))
+        let redriven = topology::finalize_split(&mut retry_txn, tree_id, pk(2), &[])
             .await
             .expect("redriven finalize");
         assert_eq!(redriven, topology::FinalizeOutcome::AlreadyCompleted);

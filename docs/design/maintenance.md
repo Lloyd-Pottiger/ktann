@@ -366,11 +366,12 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
 ### 4.3 Complete
 
 Exact source count `0`, read with the source's `LeafCounter` protected for a
-leaf, is the proof that draining is complete; no entry rescan runs. The same
-round trip probes one item of the source's Leaf Entry range, and a zero count
-with an entry still present fails closed as `Corruption` instead of
-range-clearing it (a count drifted by pre-existing corruption, ADR 0019); the
-probe needs no protection because a draining source gains no entries.
+leaf, is the proof that draining is complete; no entry rescan runs. The target
+warm round trip probes one item of the source's entry range (`LeafEntry` for a
+leaf, `ChildEntry` for an internal), and a zero count with an entry still
+present fails closed as `Corruption` instead of range-clearing it (a count
+drifted by pre-existing corruption, ADR 0019); the probe needs no protection
+because a draining source gains no entries.
 Because exposed root splits already installed the new level `L + 1` root and
 demoted the former root into a non-root child, every split completion runs the
 exact same non-root path: it promotes both targets to `Ready` (protecting and
@@ -392,11 +393,10 @@ and merges never rewrite children's advisory `parent_hint` fields
 Every transition that edits a non-root partition's incoming edge resolves it in
 `storage::topology::discovery`: one batched read of
 `[Header(p), ChildEntry(p, child)]` for the advisory `parent_hint` and any
-caller-supplied candidate parents, taking the first live edge. After an
-ancestor split or merge, every moved child's hint names a retired or wrong
-parent, so in trees of three or more levels stale leaf hints are routine
-rather than exceptional. Leaf splits and merges
-(`split_or_expose`, `atomic_merge`) therefore first call
+caller-supplied candidate parents, taking the first live edge. After an ancestor split or merge, every moved child's hint names a retired or
+wrong parent, so in trees of three or more levels stale leaf hints are routine
+rather than exceptional. Leaf splits, split completions, and merges
+(`split_or_expose`, `finalize_split`, `atomic_merge`) therefore first call
 `routing::stale_leaf_parent_candidates` inside the same write transaction:
 it reads `Header(L)`, `LeafCounter(L)`, and the hint edge plainly into the
 transaction's read cache (so a live hint costs no extra round trip), and on a
@@ -423,7 +423,7 @@ Every leaf and internal merge executes in a single atomic transaction
 ([ADR 0008](../adr/0008-reselect-merge-targets.md)). Index configuration
 validation caps `min_leaf_partition_entries` and
 `min_internal_partition_entries` against the index's worst-case schema byte
-footprint (`<= 2 MiB` physical bytes, `<= 8 MiB` affected bytes, `<= 10,000`
+footprint (`<= 4 MiB` physical bytes, `<= 8 MiB` affected bytes, `<= 10,000`
 mutations for `min - 1` entries) so every eligible undersized source fits one
 transaction on all production backends.
 

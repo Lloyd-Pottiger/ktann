@@ -64,6 +64,14 @@ impl ChildEntry {
         self.model.components()
     }
 
+    /// Returns the worst-case encoded byte length of a `ChildEntry` across all
+    /// internal levels (`I8` centroid code + 1-byte tag + 8-byte dispersion).
+    pub(crate) fn worst_case_encoded_len(dimension: usize) -> Result<usize> {
+        rabitq::centroid_encoded_len(dimension, CentroidFormat::I8)?
+            .checked_add(1 + 8)
+            .ok_or_else(Error::invalid_argument)
+    }
+
     /// Returns the unframed `PartitionCentroid` payload slice inside an encoded
     /// `ChildEntry`, enforcing the exact format required for a parent internal
     /// partition at `parent_level` fail-closed as `Corruption`.

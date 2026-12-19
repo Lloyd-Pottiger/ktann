@@ -910,6 +910,7 @@ pub async fn complete_split<B: Backend>(
         manifest,
         tree_id,
         source,
+        None,
         StepContext::standalone(retry),
     )
     .await
@@ -920,6 +921,7 @@ async fn complete_split_txn<B: Backend>(
     manifest: &IndexManifest,
     tree_id: TreeId,
     source: PartitionKey,
+    source_header: Option<PartitionHeader>,
     ctx: StepContext<'_, B>,
 ) -> Result<topology::FinalizeOutcome> {
     writes::run_write_step(
@@ -930,7 +932,22 @@ async fn complete_split_txn<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                topology::finalize_split(txn, tree_id, source)
+                let parent_candidates = match source_header {
+                    Some(header) => {
+                        routing::stale_leaf_parent_candidates(
+                            txn,
+                            manifest,
+                            tree_id,
+                            source,
+                            header,
+                            ctx.cache(),
+                            ctx.cancel(),
+                        )
+                        .await?
+                    }
+                    None => Vec::new(),
+                };
+                topology::finalize_split(txn, tree_id, source, &parent_candidates)
                     .await
                     .map(writes::StepControl::Commit)
             })
@@ -1154,8 +1171,15 @@ pub(crate) async fn advance_observed<B: Backend>(
                     moved,
                     remaining: 0,
                 } => {
-                    let finalize =
-                        complete_split_txn(backend, manifest, tree_id, partition, ctx).await;
+                    let finalize = complete_split_txn(
+                        backend,
+                        manifest,
+                        tree_id,
+                        partition,
+                        Some(header),
+                        ctx,
+                    )
+                    .await;
                     resolve_split_finalize(manifest.config(), left, right, moved, finalize)
                 }
                 DrainOutcome::Drained { moved, remaining } => {

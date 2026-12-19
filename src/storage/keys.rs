@@ -814,6 +814,14 @@ pub(crate) const PARTITION_CHILD_KEY_LEN: usize = PARTITION_METADATA_KEY_LEN + P
 pub(crate) const MAINTENANCE_HINT_KEY_LEN: usize =
     INDEX_PREFIX_BYTES + 1 + 2 + TREE_ID_BYTES + PARTITION_KEY_BYTES;
 
+/// The worst-case encoded length of a `RecordGroup` key (`RecordLocation` / `VectorRecord` /
+/// `OpaquePayload`) when every Record ID byte is `0x00` and requires escaping.
+pub(crate) const MAX_RECORD_GROUP_KEY_LEN: usize =
+    INDEX_PREFIX_BYTES + 1 + 2 * MAX_RECORD_ID_BYTES + 2 + 1;
+
+/// The worst-case encoded length of a `LeafEntry` key (`27 + MAX_RECORD_ID_BYTES`).
+pub(crate) const MAX_LEAF_ENTRY_KEY_LEN: usize = PARTITION_METADATA_KEY_LEN + MAX_RECORD_ID_BYTES;
+
 /// The leaf counter key `[ index prefix ][ 0x02 ][ tree id ][ partition key ]`.
 #[must_use]
 pub fn leaf_counter_key(
@@ -1839,6 +1847,17 @@ mod tests {
         );
         assert_eq!(tree_reverse_key(index, tree_id).len(), TREE_REVERSE_KEY_LEN);
         assert_eq!(unit_attempt_key(index, 7).len(), UNIT_ATTEMPT_KEY_LEN);
+        let max_zero_id = Bytes::from(vec![0_u8; MAX_RECORD_ID_BYTES]);
+        assert_eq!(
+            location_key(index, &max_zero_id).unwrap().len(),
+            MAX_RECORD_GROUP_KEY_LEN
+        );
+        assert_eq!(
+            leaf_entry_key(index, tree_id, partition, &max_zero_id)
+                .unwrap()
+                .len(),
+            MAX_LEAF_ENTRY_KEY_LEN
+        );
     }
 
     #[test]
