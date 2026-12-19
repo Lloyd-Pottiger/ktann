@@ -238,11 +238,6 @@ Why KTANN pulls ahead on Cohere 1M:
   effective-leaf beam instead of exhausting a fixed `nprobe` budget (keeping
   `int99p` recall at `0.9518` vs `IVF_RABITQ`'s `0.7351`).
 
-**Online updates (`ktann-mutable-tree cohere-1m 65536 8`):** 8 rounds × 19,659
-upsert/delete/reinsert mutations (`beam=256`, initial import/settle `112.94 s`):
-**549.5–580.1 mut/s**, Recall@100 `0.9613–0.9646` (initial `0.9544`, rebuild
-`0.9537`), p50/p95 `3.07–4.30 / 4.72–6.59 ms`, `3.02 GiB` peak RSS.
-
 The [documentation guide](docs/README.md) links the module designs and architectural
 decisions. [CONTEXT.md](CONTEXT.md) defines domain terminology and system invariants.
 
