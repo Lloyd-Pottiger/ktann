@@ -12,8 +12,7 @@
 //! (`Ready → DrainingSplit →` completed, with `ReceivingSplit` targets promoted
 //! to `Ready` at completion), which internal splits (`level > 1`) always use.
 //!
-//! Two-phase dynamic draining, key warming, and `remaining == 0` finalization
-//! chaining live in `super::drain`.
+//! Two-phase dynamic draining and key warming live in `super::drain`.
 
 use std::sync::Arc;
 
@@ -22,7 +21,8 @@ use bytes::Bytes;
 #[cfg(feature = "test-support")]
 use crate::api::OperationOptions;
 use crate::api::{Error, ErrorKind, IndexConfig, PartitionKey, Result, TreeId};
-use crate::observe::labels::Operation;
+use crate::observe::labels::{FixupKind, Operation};
+use crate::observe::metrics;
 #[cfg(feature = "test-support")]
 use crate::runtime::{RetryPolicy, Runtime};
 use crate::runtime::{reads, writes};
@@ -35,7 +35,7 @@ use crate::storage::values::{
 };
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
 
-use super::drain::{self, DrainBatch, DrainOutcome, FinalizeStep, WarmCandidates};
+use super::drain::{self, DrainBatch, WarmCandidates};
 use super::fixup::{StepContext, StepOutcome, StepResult, StepStatus};
 use super::routing;
 use super::training;
@@ -650,8 +650,9 @@ async fn drain_observed<B: Backend>(
                 },
             )
             .await?;
+            let mut query = CentroidQuery::new_reusable(dim)?;
             for routing in routings.chunks_exact(dim) {
-                let query = CentroidQuery::new(routing)?;
+                query.reload(routing)?;
                 let left_distance = kernel.placement_distance_code(&query, left_code);
                 let right_distance = kernel.placement_distance_code(&query, right_code);
                 distances.push((left_distance, right_distance));
@@ -660,12 +661,10 @@ async fn drain_observed<B: Backend>(
                 ids,
                 distances,
                 routings,
+                centers: [left_center, right_center],
             }
         }
-        DrainBatch::Child {
-            children,
-            flat_centroids,
-        } => {
+        DrainBatch::Child(child_batch) => {
             let [left_centroid, right_centroid] = topology::read_split_target_centroids(
                 &mut read,
                 manifest,
@@ -682,18 +681,19 @@ async fn drain_observed<B: Backend>(
                 left_centroid.code().code_ref(),
                 right_centroid.code().code_ref(),
             );
-            let mut candidates = Vec::with_capacity(children.len());
-            for (child, centroid) in children.into_iter().zip(flat_centroids.chunks_exact(dim)) {
-                let query = CentroidQuery::new(centroid)?;
+            let count = child_batch.children().len();
+            let mut distances = Vec::with_capacity(count);
+            let mut query = CentroidQuery::new_reusable(dim)?;
+            for index in 0..count {
+                query.reload_code(child_batch.code_ref(index))?;
                 let left_distance = kernel.placement_distance_code(&query, left_code);
                 let right_distance = kernel.placement_distance_code(&query, right_code);
-                candidates.push(SplitChildCandidate {
-                    child,
-                    left_distance,
-                    right_distance,
-                });
+                distances.push((left_distance, right_distance));
             }
-            SplitDrainBatch::Child(candidates)
+            SplitDrainBatch::Child {
+                keys: child_batch.into_children(),
+                distances,
+            }
         }
     };
     drop(read);
@@ -719,15 +719,28 @@ async fn drain_observed<B: Backend>(
         },
     )
     .await?;
-    drain::observe_committed_batch(&outcome);
+    if let DrainOutcome::Drained { moved, .. } = outcome
+        && moved > 0
+    {
+        metrics::fixup_drain_step(FixupKind::Split, moved);
+    }
     Ok(outcome)
 }
 
-/// One pre-scored internal child candidate.
-struct SplitChildCandidate {
-    child: PartitionKey,
-    left_distance: f64,
-    right_distance: f64,
+/// Outcome of one bounded split drain attempt.
+enum DrainOutcome {
+    /// A drain batch committed `moved > 0` entries, or the source was already
+    /// at exact count zero (`moved == 0`).
+    Drained { moved: usize, remaining: u32 },
+    /// The source left `DrainingSplit` concurrently (e.g., finalized by a peer).
+    SourceAdvanced,
+}
+
+/// Computes the exact remaining source entry count after moving `moved` entries.
+fn checked_remaining(source_count: u32, moved: usize) -> Result<u32> {
+    source_count
+        .checked_sub(u32::try_from(moved).map_err(|_| Error::new(ErrorKind::Corruption))?)
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))
 }
 
 enum SplitDrainBatch {
@@ -737,8 +750,14 @@ enum SplitDrainBatch {
         /// Row-major snapshot routing vectors aligned with `ids`, used to
         /// re-encode each moved entry against its target's `LeafCenter`.
         routings: Vec<f32>,
+        /// Immutable target `LeafCenter`s `[left, right]` loaded once in the
+        /// read snapshot so write attempts read zero `LeafCenter` keys.
+        centers: [Arc<LeafCenter>; 2],
     },
-    Child(Vec<SplitChildCandidate>),
+    Child {
+        keys: Vec<PartitionKey>,
+        distances: Vec<(f64, f64)>,
+    },
 }
 
 /// One fixed drain batch with snapshot-computed target distances so write
@@ -770,15 +789,14 @@ async fn drain_attempt<T: WriteTxn>(
             )
             .await?;
         }
-        SplitDrainBatch::Child(candidates) => {
-            let child_keys: Vec<PartitionKey> = candidates.iter().map(|c| c.child).collect();
+        SplitDrainBatch::Child { keys, .. } => {
             drain::warm_drain_keys(
                 txn,
                 manifest,
                 tree_id,
                 source,
                 [plan.left, plan.right],
-                WarmCandidates::Child(&child_keys),
+                WarmCandidates::Child(keys),
             )
             .await?;
         }
@@ -827,6 +845,7 @@ async fn drain_attempt<T: WriteTxn>(
             ids,
             distances,
             routings,
+            centers,
         } => {
             let raw_entries =
                 topology::read_raw_leaf_drain_candidates(txn, tree_id, source, ids).await?;
@@ -849,28 +868,35 @@ async fn drain_attempt<T: WriteTxn>(
                     });
                 }
             }
-            topology::relocate_raw_leaf_entries(txn, tree_id, &targets, &entries).await?
+            let target_centers = [
+                (plan.left, centers[0].as_ref()),
+                (plan.right, centers[1].as_ref()),
+            ];
+            topology::relocate_raw_leaf_entries_with_centers(
+                txn,
+                tree_id,
+                &targets,
+                &entries,
+                &target_centers,
+            )
+            .await?
         }
-        SplitDrainBatch::Child(candidates) => {
-            let child_keys: Vec<PartitionKey> = candidates.iter().map(|c| c.child).collect();
-            let entries =
-                topology::read_child_drain_candidates(txn, tree_id, source, &child_keys).await?;
+        SplitDrainBatch::Child { keys, distances } => {
+            let entries = topology::read_child_drain_candidates(txn, tree_id, source, keys).await?;
             let mut moves = Vec::with_capacity(entries.len());
-            for (candidate, maybe_entry) in candidates.iter().zip(entries) {
+            for ((&child, &(left_distance, right_distance)), maybe_entry) in
+                keys.iter().zip(distances).zip(entries)
+            {
                 if let Some(entry) = maybe_entry {
-                    let target = balance.choose(
-                        plan.left,
-                        candidate.left_distance,
-                        plan.right,
-                        candidate.right_distance,
-                    )?;
-                    moves.push((candidate.child, entry, target));
+                    let target =
+                        balance.choose(plan.left, left_distance, plan.right, right_distance)?;
+                    moves.push((child, entry, target));
                 }
             }
             topology::relocate_child_entries(txn, tree_id, &targets, moves).await?
         }
     };
-    let remaining = drain::checked_remaining(source_header.entry_count(), moved)?;
+    let remaining = checked_remaining(source_header.entry_count(), moved)?;
     Ok(DrainOutcome::Drained { moved, remaining })
 }
 
@@ -1128,37 +1154,89 @@ pub(crate) async fn advance_observed<B: Backend>(
                 split_cache,
             )
             .await?;
-            // `parent` is `None` when a competing worker completed the split.
-            let completed = move |parent: Option<PartitionKey>, finalized| StepOutcome {
-                status: StepStatus::TopologyCompleted {
-                    split: Some((left, right, parent)),
-                },
-                followups: split_followups(manifest.config(), left, right, finalized),
-                confirm_hints: split_confirm_hints(manifest.config(), left, right, finalized),
-            };
-            drain::finish_drain_step(
-                drain,
-                || completed(None, None),
-                || async {
-                    match complete_split_txn(backend, manifest, tree_id, partition, ctx).await? {
-                        topology::FinalizeOutcome::Finalized {
-                            targets,
-                            updated_parent,
-                        } => Ok(FinalizeStep::Completed(completed(
-                            Some(updated_parent.0),
-                            Some((targets, Some(updated_parent))),
-                        ))),
-                        topology::FinalizeOutcome::AlreadyCompleted
-                        | topology::FinalizeOutcome::NotDraining => {
-                            Ok(FinalizeStep::Completed(completed(None, None)))
-                        }
-                        topology::FinalizeOutcome::NotDrained => Ok(FinalizeStep::NotDrained),
-                    }
-                },
-            )
-            .await
+            match drain {
+                DrainOutcome::Drained {
+                    moved,
+                    remaining: 0,
+                } => {
+                    let finalize =
+                        complete_split_txn(backend, manifest, tree_id, partition, ctx).await;
+                    resolve_split_finalize(manifest.config(), left, right, moved, finalize)
+                }
+                DrainOutcome::Drained { moved, remaining } => {
+                    Ok(StepOutcome::status(StepStatus::Drained {
+                        moved,
+                        remaining,
+                    }))
+                }
+                DrainOutcome::SourceAdvanced => Ok(split_completed_outcome(
+                    manifest.config(),
+                    left,
+                    right,
+                    None,
+                    None,
+                )),
+            }
         }
         PartitionTransition::ReceivingSplit { .. } => Ok(StepOutcome::status(StepStatus::Idle)),
+    }
+}
+
+/// Builds the completed split [`StepOutcome`]; `parent` is `None` when a
+/// competing worker completed the split.
+fn split_completed_outcome(
+    config: &IndexConfig,
+    left: PartitionKey,
+    right: PartitionKey,
+    parent: Option<PartitionKey>,
+    finalized: Option<FinalizedSplitHeaders>,
+) -> StepOutcome {
+    StepOutcome {
+        status: StepStatus::TopologyCompleted {
+            split: Some((left, right, parent)),
+        },
+        followups: split_followups(config, left, right, finalized),
+        confirm_hints: split_confirm_hints(config, left, right, finalized),
+    }
+}
+
+/// Resolves the `remaining == 0` finalization result for a split drain step.
+///
+/// When finalization fails with a non-ambiguous error after this step's drain
+/// batch committed (`moved > 0`), the step still reports `Drained`, so the
+/// caller sees the commit and retries finalization on the next step.
+/// `CommitOutcomeUnknown` always propagates because finalization may have
+/// committed and retired the source without returning promoted targets.
+fn resolve_split_finalize(
+    config: &IndexConfig,
+    left: PartitionKey,
+    right: PartitionKey,
+    moved: usize,
+    finalize: Result<topology::FinalizeOutcome>,
+) -> StepResult {
+    let drained = StepStatus::Drained {
+        moved,
+        remaining: 0,
+    };
+    match finalize {
+        Ok(topology::FinalizeOutcome::Finalized {
+            targets,
+            updated_parent,
+        }) => Ok(split_completed_outcome(
+            config,
+            left,
+            right,
+            Some(updated_parent.0),
+            Some((targets, Some(updated_parent))),
+        )),
+        Ok(
+            topology::FinalizeOutcome::AlreadyCompleted | topology::FinalizeOutcome::NotDraining,
+        ) => Ok(split_completed_outcome(config, left, right, None, None)),
+        Ok(topology::FinalizeOutcome::NotDrained) => Ok(StepOutcome::status(drained)),
+        Err(error) if moved > 0 && error.kind() != ErrorKind::CommitOutcomeUnknown => {
+            Ok(StepOutcome::status(drained))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1374,5 +1452,35 @@ mod tests {
         // Δepoch = 3 != Δcount = 2 -> rejected.
         let mut c5 = make_cache();
         assert!(!c5.verify_for_drain(header(12, 103)));
+    }
+
+    /// A finalization failure after a committed drain batch still reports the
+    /// batch (`Drained`); without a committed batch it fails.
+    #[test]
+    fn failed_finalize_after_a_committed_batch_reports_the_batch() {
+        let config = IndexConfig::new(2, crate::api::Metric::L2).expect("config");
+        let left = partition(2);
+        let right = partition(3);
+        let contention = || Err(Error::new(ErrorKind::ContentionExhausted));
+
+        let step = resolve_split_finalize(&config, left, right, 3, contention()).unwrap();
+        assert_eq!(
+            step.status,
+            StepStatus::Drained {
+                moved: 3,
+                remaining: 0
+            }
+        );
+        assert!(step.followups.is_empty());
+
+        let error = resolve_split_finalize(&config, left, right, 0, contention()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
+
+        // `CommitOutcomeUnknown` from finalize must propagate even when `moved > 0`,
+        // because finalize may have committed and retired the source without
+        // returning promoted targets or waking same-tree stalled merges.
+        let unknown = Err(Error::new(ErrorKind::CommitOutcomeUnknown));
+        let error = resolve_split_finalize(&config, left, right, 3, unknown).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
     }
 }

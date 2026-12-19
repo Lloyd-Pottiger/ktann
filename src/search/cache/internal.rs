@@ -326,7 +326,7 @@ impl InternalBody {
     /// removed key is not live, an added key collides with a live key, or the
     /// dimension, format, or count disagrees; callers compare the result
     /// against the snapshot Header.
-    pub(crate) fn merge_delta<'a>(
+    fn merge_delta<'a>(
         dimension: usize,
         format: CentroidFormat,
         live: impl IntoIterator<Item = (PartitionKey, CodeRef<'a>, f64)>,
@@ -376,11 +376,7 @@ impl InternalBody {
 
     /// Fails closed with `Corruption` unless this body holds exactly
     /// `expected_count` children with homomorphic digest `expected_digest`.
-    pub(crate) fn check_membership(
-        &self,
-        expected_count: usize,
-        expected_digest: [u8; 16],
-    ) -> Result<()> {
+    fn check_membership(&self, expected_count: usize, expected_digest: [u8; 16]) -> Result<()> {
         if self.len() != expected_count || self.child_digest != expected_digest {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -742,11 +738,27 @@ impl CachedBody {
             && self.internal_level() == Some(header.level())
     }
 
-    /// Returns the contiguous `Arc<InternalBody>` of all live children.
-    pub(crate) fn compact_internal_body(&self) -> Result<Arc<InternalBody>> {
+    /// Returns the validated contiguous `Arc<InternalBody>` matching `header`
+    /// and `dimension`, failing closed with `Corruption` on mismatch.
+    pub(crate) fn internal_body_arc(
+        &self,
+        header: PartitionHeader,
+        dimension: usize,
+    ) -> Result<Arc<InternalBody>> {
+        if !self.matches_internal_header(header) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
         match &self.entries {
-            BodyEntries::Internal { body, .. } => Ok(Arc::clone(body)),
-            BodyEntries::Leaf { .. } => Err(Error::new(ErrorKind::Corruption)),
+            BodyEntries::Internal { body, .. }
+                if body.dimension() == dimension
+                    && body.format()
+                        == CentroidFormat::for_child_level(dimension, header.level()) =>
+            {
+                Ok(Arc::clone(body))
+            }
+            BodyEntries::Internal { .. } | BodyEntries::Leaf { .. } => {
+                Err(Error::new(ErrorKind::Corruption))
+            }
         }
     }
 

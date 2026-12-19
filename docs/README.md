@@ -37,8 +37,8 @@ are the single source of truth for current contracts and constants.
 | 0005 | [Keep exact filter projections in Leaf Entries without leaf synopses](adr/0005-strong-leaf-prefilter.md) |
 | 0006 | [Maintain topology through searchable incremental states](adr/0006-incremental-searchable-topology.md) |
 | 0007 | [Keep exact child membership without authoritative reverse parent pointers](adr/0007-exact-internal-membership-without-parent-pointers.md) |
-| 0008 | [Reselect merge targets through bounded same-level routing](adr/0008-reselect-merge-targets.md) |
-| 0009 | [Use center-relative 1-bit RaBitQ leaves with certified exact reranking](adr/0009-rabitq-with-exact-reranking.md) |
+| 0008 | [Atomic single-transaction merges with bounded same-level routing](adr/0008-reselect-merge-targets.md) |
+| 0009 | [Use center-relative dimension-adaptive RaBitQ leaves with certified exact reranking](adr/0009-rabitq-with-exact-reranking.md) |
 | 0010 | [Cache decoded search bodies with snapshot validation](adr/0010-snapshot-validated-partition-cache.md) |
 | 0011 | [Expose bounded approximate search](adr/0011-bounded-deterministic-approximate-search.md) |
 | 0012 | [Retry whole mutations without record revisions](adr/0012-retry-whole-mutations-without-record-revisions.md) |
@@ -55,7 +55,7 @@ are the single source of truth for current contracts and constants.
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |
 | 0027 | [Private spill scratch and receipt-verified Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
 | 0030 | [Sharded Bulk Build as deterministic stage primitives](adr/0030-sharded-bulk-build-stage-primitives.md) |
-| 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
+| 0031 | [Intra-shard Bulk Build refinement and fixed-order `f32` clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
 | 0032 | [Protect structure, update aggregates commutatively](adr/0032-protect-structure-add-aggregates.md) |
 
 ## Development and validation

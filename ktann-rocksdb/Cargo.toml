@@ -20,6 +20,5 @@ metrics-util = "0.20"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "time"] }
 
-[lints.rust]
-missing_docs = "deny"
-unsafe_code = "deny"
+[lints]
+workspace = true

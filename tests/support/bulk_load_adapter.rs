@@ -97,11 +97,7 @@ async fn exercise_mode<B: Backend>(
             .collect(),
     );
     let tree = BulkBuildOptions::new().with_sample_items(16).unwrap();
-    let runtime = Runtime::new(
-        backend(),
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-    )
-    .unwrap();
+    let runtime = Runtime::new(backend(), RuntimeConfig::read_only()).unwrap();
     let job = runtime
         .start_bulk_build("bulk-loader", config)
         .await
@@ -135,11 +131,7 @@ async fn exercise_mode<B: Backend>(
     let (prepared, grant, receipts) = engine.load(bulk_driver::Faults::default()).await.unwrap();
     runtime.shutdown().await.unwrap();
 
-    let runtime = Runtime::new(
-        backend(),
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-    )
-    .unwrap();
+    let runtime = Runtime::new(backend(), RuntimeConfig::read_only()).unwrap();
     let reopened = runtime.open_bulk_build("bulk-loader").await.unwrap();
     assert_eq!(reopened.logical_index_id(), id);
     assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Building);
@@ -380,7 +372,7 @@ async fn exercise_child_delta_updates<B: Backend>(
     // advance root pk(1)'s `cache_epoch` via `ChildDelta`s under fault injection.
     let mut temp_ids = Vec::new();
     let mut seq = 0_u64;
-    let runtime_config = RuntimeConfig::default().with_maintenance(0, 1).unwrap();
+    let runtime_config = RuntimeConfig::read_only();
     let retry = RetryPolicy::for_fixup(&runtime_config);
 
     let advance_under_fault = |pk: PartitionKey, phase: &'static str, attempt: usize| {

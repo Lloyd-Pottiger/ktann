@@ -7,8 +7,9 @@
 //! lists, doubly linked queue pointers, and sparse-arena compaction.
 //!
 //! [`ShardedClock`] instantiates `N` cache-line-aligned shards (`N = 1` for
-//! `Internal`, `N = 16` for `Leaf` and `Record`), tracking exact tier bytes in
-//! one `AtomicU64` and never holding more than one shard lock at a time.
+//! `Internal`, `N = 16` for `Leaf`, `Record`, `LeafCenter`, `RootHint`, and
+//! `TreeKey`), tracking exact tier bytes in one `AtomicU64` and never holding
+//! more than one shard lock at a time.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -513,7 +514,7 @@ pub(super) struct InstallSummary {
 }
 
 /// Byte-accounted `N`-way sharded 2-bit Clock tier (`N = 1` for `Internal`,
-/// `N = 16` for `Leaf` and `Record`).
+/// `N = 16` for `Leaf`, `Record`, `LeafCenter`, `RootHint`, and `TreeKey`).
 pub(super) struct ShardedClock<K, V, const N: usize> {
     used_bytes: AtomicU64,
     evict_cursor: AtomicUsize,

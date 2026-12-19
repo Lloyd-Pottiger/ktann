@@ -9,7 +9,6 @@ use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 
 use super::ValueKind;
-use super::corrupt;
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
 
@@ -146,19 +145,19 @@ impl TreeManifest {
         let tree_manifest = decode_tree_manifest(&mut decoder)?;
         decoder.finish()?;
         if !manifest.allows_tree_id(tree_manifest.tree_id) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(tree_manifest)
     }
 }
 
-/// The immutable reverse binding stored at `0x04 / [tree_id]` mapping one
-/// tree's numeric `TreeId` back to its canonical `TreeKey`.
+/// The immutable reverse binding mapping one tree's numeric `TreeId` back to
+/// its canonical `TreeKey`.
 ///
-/// Sorts in its own index-scoped family directly after `TreeManifest` (`0x03`)
-/// and before `Partition` (`0x05`), so maintenance root splits, stale-parent
-/// discovery, and streaming verification resolve `TreeId -> TreeKey` with one
-/// point read.
+/// Sorts in its own index-scoped family directly after `TreeManifest` and
+/// before `Partition` (see `docs/design/storage.md`), so maintenance root
+/// splits, stale-parent discovery, and streaming verification resolve
+/// `TreeId -> TreeKey` with one point read.
 #[derive(Clone, Eq, PartialEq)]
 pub struct TreeReverse {
     tree_key: TreeKey,
@@ -202,9 +201,9 @@ impl fmt::Debug for TreeReverse {
 /// The index-scoped monotonic allocator high-water mark shared by never-reused
 /// `TreeId`s and `PartitionKey`s.
 ///
-/// Persisted once per Logical Index at `0x01 / index_id / 0x07` (`u64 BE`,
-/// 9 bytes framed). Every allocated `TreeId` and `PartitionKey` is strictly
-/// `<= high_water` and never reused.
+/// Persisted once per Logical Index in the `KeyAllocator` family (`u64 BE`,
+/// 9 bytes framed; see `docs/design/storage.md`). Every allocated `TreeId` and
+/// `PartitionKey` is strictly `<= high_water` and never reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyAllocator {
     high_water: NonZeroU64,
@@ -405,25 +404,25 @@ impl PartitionHeader {
     /// `partition` itself.
     pub(crate) fn validate_for_partition(self, partition: PartitionKey) -> Result<()> {
         if self.parent_hint == Some(partition) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         if self.parent_hint.is_none() {
             return if self.transition == PartitionTransition::Ready {
                 Ok(())
             } else {
-                Err(corrupt())
+                Err(Error::corruption())
             };
         }
         match self.transition {
             PartitionTransition::Ready => {}
             PartitionTransition::ReceivingSplit { source } => {
                 if source == partition {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
             }
             PartitionTransition::DrainingSplit { left, right } => {
                 if left == partition || right == partition {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
             }
         }
@@ -442,7 +441,7 @@ impl PartitionHeader {
             self.transition,
             self.child_digest,
         )
-        .map_err(|_| corrupt())
+        .map_err(|_| Error::corruption())
     }
 
     /// Applies one atomic internal membership commit: adjusts `entry_count`,
@@ -456,14 +455,17 @@ impl PartitionHeader {
         digest_removed: MultisetDigest,
     ) -> Result<Self> {
         if self.level <= 1 || (added_count == 0 && removed_count == 0) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let entry_count = self
             .entry_count
             .checked_sub(removed_count)
             .and_then(|remaining| remaining.checked_add(added_count))
-            .ok_or_else(corrupt)?;
-        let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
+        let cache_epoch = self
+            .cache_epoch
+            .checked_add(1)
+            .ok_or_else(Error::corruption)?;
         let child_digest = (MultisetDigest::from_be_bytes(self.child_digest) + digest_added
             - digest_removed)
             .to_be_bytes();
@@ -500,7 +502,7 @@ impl PartitionHeader {
     fn leaf_header(self) -> Result<LeafHeader> {
         match self.into_stored() {
             (StoredHeader::Leaf(header), _) => Ok(header),
-            (StoredHeader::Internal(_), _) => Err(corrupt()),
+            (StoredHeader::Internal(_), _) => Err(Error::corruption()),
         }
     }
 
@@ -572,7 +574,7 @@ impl StoredHeader {
         match (self, counter) {
             (Self::Leaf(header), Some(counter)) => header.with_counter(counter),
             (Self::Internal(header), None) => Ok(header),
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         }
     }
 
@@ -638,6 +640,7 @@ impl LeafHeader {
     }
 
     /// Returns the inline durable lifecycle transition.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn transition(self) -> PartitionTransition {
         self.transition
@@ -645,7 +648,7 @@ impl LeafHeader {
 
     /// Combines this structure with its Leaf Counter into the complete view.
     pub fn with_counter(self, counter: LeafCounter) -> Result<PartitionHeader> {
-        let entry_count = u32::try_from(counter.entry_count).map_err(|_| corrupt())?;
+        let entry_count = u32::try_from(counter.entry_count).map_err(|_| Error::corruption())?;
         PartitionHeader::new(
             1,
             entry_count,
@@ -653,7 +656,7 @@ impl LeafHeader {
             self.parent_hint,
             self.transition,
         )
-        .map_err(|_| corrupt())
+        .map_err(|_| Error::corruption())
     }
 }
 
@@ -688,6 +691,7 @@ impl LeafCounter {
     }
 
     /// Returns the cache-validation epoch.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn cache_epoch(self) -> u64 {
         self.cache_epoch
@@ -720,11 +724,11 @@ impl LeafCounter {
             .entry_count
             .checked_add(delta.added)
             .and_then(|count| count.checked_sub(delta.removed))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         let cache_epoch = self
             .cache_epoch
             .checked_add(delta.epoch)
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         Ok(Self::new(entry_count, cache_epoch))
     }
 }
@@ -765,12 +769,18 @@ impl LeafCounterDelta {
 
     /// Accumulates `other` into this delta.
     pub(crate) fn merge(&mut self, other: Self) -> Result<()> {
-        self.added = self.added.checked_add(other.added).ok_or_else(corrupt)?;
+        self.added = self
+            .added
+            .checked_add(other.added)
+            .ok_or_else(Error::corruption)?;
         self.removed = self
             .removed
             .checked_add(other.removed)
-            .ok_or_else(corrupt)?;
-        self.epoch = self.epoch.checked_add(other.epoch).ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
+        self.epoch = self
+            .epoch
+            .checked_add(other.epoch)
+            .ok_or_else(Error::corruption)?;
         Ok(())
     }
 
@@ -807,6 +817,7 @@ impl PartitionCentroid {
     /// Quantizes a finite routing-space centroid into an uncorrected `i8`
     /// routing model, used for upper internal partitions and untrained
     /// fixtures.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(components: &[f32]) -> Result<Self> {
         Self::with_dispersion(components, 0.0)
     }
@@ -814,6 +825,7 @@ impl PartitionCentroid {
     /// Quantizes a finite routing-space centroid into an `i8` model with a
     /// training snapshot's dispersion. The statistic is immutable after
     /// partition creation, not a live membership aggregate.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_dispersion(components: &[f32], dispersion: f64) -> Result<Self> {
         Self::from_code(CentroidCode::quantize_i8(components)?, dispersion)
     }
@@ -874,6 +886,7 @@ impl PartitionCentroid {
     }
 
     /// Dequantized centroid components (`scale * code_i` as `f32`).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn components(&self) -> Box<[f32]> {
         self.code.dequantize()
@@ -1084,6 +1097,7 @@ impl ChildDelta {
 
     /// Returns the inline routing projections aligned with [`Self::added`], or
     /// `None` for a key-only delta.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn added_centroids(&self) -> Option<&[PartitionCentroid]> {
         self.added_centroids.as_deref()
@@ -1239,7 +1253,7 @@ pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
         CHILD_DELTA_MODE_KEY_ONLY => {
             let added = decode_partition_key_list(decoder)?;
             let removed = decode_partition_key_list(decoder)?;
-            ChildDelta::new(added, removed).map_err(|_| corrupt())
+            ChildDelta::new(added, removed).map_err(|_| Error::corruption())
         }
         CHILD_DELTA_MODE_INLINE_ADDED_I8 => {
             decode_inline_child_delta(decoder, manifest, CentroidFormat::I8)
@@ -1247,7 +1261,7 @@ pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
         CHILD_DELTA_MODE_INLINE_ADDED_U4 => {
             decode_inline_child_delta(decoder, manifest, CentroidFormat::U4)
         }
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -1258,12 +1272,12 @@ fn decode_inline_child_delta<B: AsRef<[u8]>>(
 ) -> Result<ChildDelta> {
     let dimension = manifest.config().dimension();
     if !format.is_valid_for_dimension(dimension) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
-    let entry_len = inline_added_entry_len(dimension, format).ok_or_else(corrupt)?;
+    let entry_len = inline_added_entry_len(dimension, format).ok_or_else(Error::corruption)?;
     let count = decoder.count(entry_len)?;
     if count == 0 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut keys = Vec::with_capacity(count);
     let mut centroids = Vec::with_capacity(count);
@@ -1277,7 +1291,7 @@ fn decode_inline_child_delta<B: AsRef<[u8]>>(
         centroids.into_boxed_slice(),
         removed,
     )
-    .map_err(|_| corrupt())
+    .map_err(|_| Error::corruption())
 }
 
 fn decode_partition_key_list<B: AsRef<[u8]>>(
@@ -1287,7 +1301,7 @@ fn decode_partition_key_list<B: AsRef<[u8]>>(
     let raw = decoder.take(count * CHILD_DELTA_CHILD_ENCODED_LEN)?;
     let mut keys = Vec::with_capacity(count);
     for chunk in raw.as_chunks::<8>().0 {
-        let key = PartitionKey::new(u64::from_be_bytes(*chunk)).map_err(|_| corrupt())?;
+        let key = PartitionKey::new(u64::from_be_bytes(*chunk)).map_err(|_| Error::corruption())?;
         keys.push(key);
     }
     Ok(keys.into_boxed_slice())
@@ -1335,7 +1349,7 @@ pub(super) fn encode_key_allocator(encoder: &mut Encoder, allocator: KeyAllocato
 }
 
 pub(super) fn decode_key_allocator(decoder: &mut Decoder) -> Result<KeyAllocator> {
-    KeyAllocator::new(decoder.u64()?).map_err(|_| corrupt())
+    KeyAllocator::new(decoder.u64()?).map_err(|_| Error::corruption())
 }
 
 pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeader) -> Result<()> {
@@ -1371,7 +1385,7 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
     let parent_hint = if raw_parent_hint == 0 {
         None
     } else {
-        Some(PartitionKey::new(raw_parent_hint).map_err(|_| corrupt())?)
+        Some(PartitionKey::new(raw_parent_hint).map_err(|_| Error::corruption())?)
     };
     let kind = decode_state_kind(decoder.u8()?)?;
     let transition = match kind {
@@ -1384,11 +1398,11 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
             right: decoder.partition_key()?,
         },
     };
-    validate_transition(transition).map_err(|_| corrupt())?;
+    validate_transition(transition).map_err(|_| Error::corruption())?;
     match level {
-        0 => Err(corrupt()),
+        0 => Err(Error::corruption()),
         1 => Ok(StoredHeader::Leaf(
-            LeafHeader::new(parent_hint, transition).map_err(|_| corrupt())?,
+            LeafHeader::new(parent_hint, transition).map_err(|_| Error::corruption())?,
         )),
         _ => {
             let entry_count = decoder.u32()?;
@@ -1403,7 +1417,7 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
                 child_digest,
             )
             .map(StoredHeader::Internal)
-            .map_err(|_| corrupt())
+            .map_err(|_| Error::corruption())
         }
     }
 }
@@ -1437,35 +1451,40 @@ pub(super) fn encode_partition_centroid(
     Ok(())
 }
 
+/// Infers a `ChildEntry`'s persistent [`CentroidFormat`] from its remaining
+/// unframed byte length (`D > ceil(D / 2)` for every `D >= 257`; `D <= 256`
+/// accepts `I8` only), failing closed as `Corruption` on any other length.
+pub(super) fn infer_centroid_format(
+    dimension: usize,
+    remaining_bytes: usize,
+) -> Result<CentroidFormat> {
+    let i8_len = rabitq::centroid_encoded_len(dimension, CentroidFormat::I8)
+        .map_err(|_| Error::corruption())?
+        .checked_add(8)
+        .ok_or_else(Error::corruption)?;
+    if remaining_bytes == i8_len {
+        return Ok(CentroidFormat::I8);
+    }
+    if CentroidFormat::U4.is_valid_for_dimension(dimension) {
+        let u4_len = rabitq::centroid_encoded_len(dimension, CentroidFormat::U4)
+            .map_err(|_| Error::corruption())?
+            .checked_add(8)
+            .ok_or_else(Error::corruption)?;
+        if remaining_bytes == u4_len {
+            return Ok(CentroidFormat::U4);
+        }
+    }
+    Err(Error::corruption())
+}
+
 /// Decodes one `PartitionCentroid` occupying the remainder of a framed
-/// `ChildEntry` buffer, selecting `I8` vs `U4` unambiguously by exact byte
-/// length (`D > ceil(D / 2)` for every `D >= 257`; `D <= 256` accepts `I8`
-/// only).
+/// `ChildEntry` buffer, selecting `I8` vs `U4` unambiguously via
+/// [`infer_centroid_format`].
 pub(super) fn decode_partition_centroid<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
     manifest: &IndexManifest,
 ) -> Result<PartitionCentroid> {
-    let dimension = manifest.config().dimension();
-    let i8_len = rabitq::centroid_encoded_len(dimension, CentroidFormat::I8)
-        .map_err(|_| corrupt())?
-        .checked_add(8)
-        .ok_or_else(corrupt)?;
-    let remaining = decoder.remaining();
-    let format = if remaining == i8_len {
-        CentroidFormat::I8
-    } else if CentroidFormat::U4.is_valid_for_dimension(dimension) {
-        let u4_len = rabitq::centroid_encoded_len(dimension, CentroidFormat::U4)
-            .map_err(|_| corrupt())?
-            .checked_add(8)
-            .ok_or_else(corrupt)?;
-        if remaining == u4_len {
-            CentroidFormat::U4
-        } else {
-            return Err(corrupt());
-        }
-    } else {
-        return Err(corrupt());
-    };
+    let format = infer_centroid_format(manifest.config().dimension(), decoder.remaining())?;
     decode_partition_centroid_format(decoder, manifest, format)
 }
 
@@ -1479,13 +1498,14 @@ pub(super) fn decode_partition_centroid_format<B: AsRef<[u8]>>(
 ) -> Result<PartitionCentroid> {
     let dimension = manifest.config().dimension();
     if !format.is_valid_for_dimension(dimension) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
-    let expected = rabitq::centroid_encoded_len(dimension, format).map_err(|_| corrupt())?;
+    let expected =
+        rabitq::centroid_encoded_len(dimension, format).map_err(|_| Error::corruption())?;
     let code = CentroidCode::decode_format(decoder.take(expected)?, dimension, format)
-        .map_err(|_| corrupt())?;
+        .map_err(|_| Error::corruption())?;
     let dispersion = decoder.canonical_f64()?;
-    PartitionCentroid::from_code(code, dispersion).map_err(|_| corrupt())
+    PartitionCentroid::from_code(code, dispersion).map_err(|_| Error::corruption())
 }
 
 fn validate_transition(transition: PartitionTransition) -> Result<()> {
@@ -1510,6 +1530,6 @@ fn decode_state_kind(tag: u8) -> Result<PartitionState> {
         0 => Ok(PartitionState::Ready),
         1 => Ok(PartitionState::ReceivingSplit),
         2 => Ok(PartitionState::DrainingSplit),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }

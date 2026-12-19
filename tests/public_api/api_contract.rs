@@ -473,7 +473,7 @@ fn owned_public_values_are_send_and_sync() {
 }
 
 #[test]
-fn independent_partition_capacity_bounds_and_recovery_age() {
+fn independent_partition_capacity_bounds_and_recovery_probe_interval() {
     let config = IndexConfig::new(2, Metric::L2).unwrap();
     assert_eq!(
         (
@@ -527,13 +527,22 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
         .unwrap()
         .validate()
         .unwrap();
-    // Adding 16 wide String fields tightens the schema-aware leaf minimum cap.
+    // Adding 16 wide String fields tightens the schema-aware leaf minimum cap,
+    // both immediately in `with_leaf_partition_entries` and when `with_fields`
+    // is applied afterward and checked by `validate`.
     assert_invalid(
         IndexConfig::new(768, Metric::L2)
             .unwrap()
-            .with_fields(wide_fields)
+            .with_fields(wide_fields.clone())
+            .unwrap()
+            .with_leaf_partition_entries(500, 1_024),
+    );
+    assert_invalid(
+        IndexConfig::new(768, Metric::L2)
             .unwrap()
             .with_leaf_partition_entries(500, 1_024)
+            .unwrap()
+            .with_fields(wide_fields)
             .unwrap()
             .validate(),
     );

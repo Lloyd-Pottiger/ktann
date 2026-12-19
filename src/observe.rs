@@ -5,8 +5,8 @@
 //! bounded labels, counts, and error kinds. Raw caller data
 //! and adapter error sources are never recorded.
 //!
-//! Series use the `ktann.*` namespace. Durations are seconds, sizes are bytes,
-//! and ratios are in `0.0..=1.0`. Names and span nesting are internal details.
+//! Series use the `ktann.*` namespace. Durations are seconds and sizes are
+//! bytes. Names and span nesting are internal details.
 //!
 //! See `docs/design/runtime-operations.md` section 5 for the authoritative
 //! `ktann.*` metric inventory, label allowlist, and redaction contract;

@@ -679,20 +679,13 @@ fn check_unique_ids(entries: &[Pending], ids: &[u8]) -> Result<()> {
     }
     // Lower 17 bits store `idx + 1` (1..=131_071, 0 = empty), upper 15 bits
     // store a hash fingerprint tag so non-duplicate probes skip slice compares.
+    // `select()` trims to `cap <= max(MAX_CERTIFIED_CANDIDATES, MAX_K)` first.
     const MAX_TAGGED_ENTRIES: usize = 0x0001_FFFF;
-    if entries.len() > MAX_TAGGED_ENTRIES {
-        let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_unstable_by(|&left, &right| {
-            ids[entries[left].id()].cmp(&ids[entries[right].id()])
-        });
-        if order
-            .windows(2)
-            .any(|pair| ids[entries[pair[0]].id()] == ids[entries[pair[1]].id()])
-        {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        return Ok(());
-    }
+    const _: () = {
+        assert!(MAX_CERTIFIED_CANDIDATES <= MAX_TAGGED_ENTRIES);
+        assert!(MAX_K <= MAX_TAGGED_ENTRIES);
+    };
+    debug_assert!(entries.len() <= MAX_TAGGED_ENTRIES);
     let table_len = (entries.len() * 2).next_power_of_two().max(16);
     let seed = dedup_seed();
     if table_len <= 256 {

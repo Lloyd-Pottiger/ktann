@@ -26,7 +26,7 @@ use ktann::api::{
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
-use ktann_benchmarks::load_large;
+use ktann_benchmarks::{exact_distance, load_large};
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
 use rocksdb::Options;
 use serde_json::{Value as Json, json};
@@ -68,18 +68,9 @@ fn fields_for(i: usize, tenants: u64) -> (i64, i64) {
     (tenant.min(tenants - 1) as i64, bucket as i64)
 }
 
-fn l2(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| {
-            let d = f64::from(*x) - f64::from(*y);
-            d * d
-        })
-        .sum()
-}
-
 /// Brute-force top-`k` Record IDs among eligible rows for every query.
 fn ground_truth(
+    metric: Metric,
     base: &[Arc<[f32]>],
     ids: &[Bytes],
     eligible: &[bool],
@@ -99,7 +90,7 @@ fn ground_truth(
                                 .iter()
                                 .enumerate()
                                 .filter(|(i, _)| eligible[*i])
-                                .map(|(i, v)| (l2(q, v), i))
+                                .map(|(i, v)| (exact_distance(metric, q, v), i))
                                 .collect();
                             let k = k.min(all.len());
                             if k > 0 {
@@ -261,6 +252,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let beams = env_list("BEAMS", "16,32,64,128,192");
 
     let data = load_large(&args[0])?;
+    let metric = if args[0] == "cohere-1m" {
+        Metric::Cosine
+    } else {
+        Metric::L2
+    };
     let queries = data.queries[..query_count.min(data.queries.len())].to_vec();
     let rows: Vec<(i64, i64)> = (0..data.base.len())
         .map(|i| fields_for(i, tenants))
@@ -277,7 +273,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let index = if reuse {
         runtime.open_index(INDEX_NAME).await?
     } else {
-        let mut config = IndexConfig::new(data.base[0].len(), Metric::L2)?
+        let mut config = IndexConfig::new(data.base[0].len(), metric)?
             .with_fields(vec![
                 FieldSchema::new("tenant", DataType::I64)?,
                 FieldSchema::new("u", DataType::I64)?,
@@ -349,7 +345,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|&(t, u)| chosen.contains(&t) && (pct >= 100 || u < i64::from(pct)))
                 .collect();
             let eligible_rows = eligible.iter().filter(|&&e| e).count();
-            let truth = ground_truth(&data.base, &data.ids, &eligible, &queries, k);
+            let truth = ground_truth(metric, &data.base, &data.ids, &eligible, &queries, k);
             let pred = predicate(&chosen, pct);
             for &beam in &beams {
                 // Warm the Partition Cache for this workload before measuring.

@@ -23,8 +23,8 @@ use crate::storage::values::{
 use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn};
 
 use super::{
-    Fence, corrupt, header_for_update, read_headers, stage_child_delta, stage_header,
-    stage_leaf_delta, stage_marked_leaf_delta,
+    Fence, header_for_update, read_headers, stage_child_delta, stage_header, stage_leaf_delta,
+    stage_marked_leaf_delta,
 };
 
 /// The structure-protected source and validated `[left, right]` targets of one
@@ -161,7 +161,7 @@ pub async fn read_routing_vector<T: WriteTxn>(
         })
         .await?;
     let Some(PersistentValue::VectorRecord(record)) = value else {
-        return Err(corrupt());
+        return Err(Error::corruption());
     };
     manifest.vector_kernel()?.preprocess(record.vector())
 }
@@ -186,7 +186,7 @@ pub async fn leaf_entry_for<T: WriteTxn>(
     )
     .await?
     .remove(&leaf)
-    .ok_or_else(corrupt)?;
+    .ok_or_else(Error::corruption)?;
     let routing = manifest.vector_kernel()?.preprocess(vector)?;
     Ok(crate::storage::values::LeafEntry::new_validated(
         fields,
@@ -202,11 +202,11 @@ fn reencode_leaf_entry(
     routing: &[f32],
     center: &LeafCenter,
 ) -> Result<Bytes> {
-    let code = ValidatedRaBitQ::encode(routing, center).map_err(|_| corrupt())?;
+    let code = ValidatedRaBitQ::encode(routing, center).map_err(|_| Error::corruption())?;
     let prefix = raw_leaf_entry
         .len()
         .checked_sub(rabitq::encoded_len(manifest.config().dimension())?)
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
     let mut encoded = Vec::with_capacity(raw_leaf_entry.len());
     encoded.extend_from_slice(&raw_leaf_entry[..prefix]);
     encoded.extend_from_slice(code.as_bytes());
@@ -241,7 +241,7 @@ async fn read_leaf_centers<T: WriteTxn>(
             Ok((
                 target,
                 expect_leaf_center(value)?
-                    .ok_or_else(corrupt)?
+                    .ok_or_else(Error::corruption)?
                     .into_center(),
             ))
         })
@@ -303,18 +303,18 @@ pub async fn lock_split_targets<T: WriteTxn>(
     source_header: PartitionHeader,
 ) -> Result<LockedSplitTargets> {
     let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
-        return Err(corrupt());
+        return Err(Error::corruption());
     };
     let index = txn.require_manifest()?.logical_index_id();
     let mut locked = [(left, source_header), (right, source_header)];
     for (slot, target) in [left, right].into_iter().enumerate() {
         let header = header_for_update(txn, index, tree_id, target, Fence::Structure)
             .await?
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         if header.level() != source_header.level()
             || header.transition() != (PartitionTransition::ReceivingSplit { source })
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         locked[slot] = (target, header);
     }
@@ -354,7 +354,7 @@ pub(super) async fn read_ready_targets<R: LogicalReader>(
             return Ok(None);
         };
         if header.level() != source_header.level() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         if header.state() != PartitionState::Ready {
             return Ok(None);
@@ -384,6 +384,7 @@ pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
         tree_id,
         MoveTargets::Merge(targets),
         moves,
+        &[],
         false,
     )
     .await
@@ -404,6 +405,7 @@ async fn stage_leaf_moves<T: WriteTxn>(
     tree_id: TreeId,
     targets: MoveTargets<'_>,
     moves: &[RawLeafDrainEntry<'_>],
+    preloaded_centers: &[(PartitionKey, &LeafCenter)],
     delete_source_entries: bool,
 ) -> Result<(Vec<PartitionKey>, Vec<PartitionKey>)> {
     let manifest = txn.require_manifest()?;
@@ -412,14 +414,27 @@ async fn stage_leaf_moves<T: WriteTxn>(
     let mut moved: BTreeMap<PartitionKey, u64> = BTreeMap::new();
     for entry in moves {
         if entry.target == source || targets.header(entry.target).is_none() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         *moved.entry(entry.target).or_default() += 1;
     }
     // Every moved code is re-encoded against its target's `LeafCenter`.
-    let centers = read_leaf_centers(txn, index, tree_id, moved.keys().copied()).await?;
+    let missing: Vec<PartitionKey> = moved
+        .keys()
+        .copied()
+        .filter(|pk| !preloaded_centers.iter().any(|(target, _)| target == pk))
+        .collect();
+    let fetched_centers = if missing.is_empty() {
+        BTreeMap::new()
+    } else {
+        read_leaf_centers(txn, index, tree_id, missing.into_iter()).await?
+    };
     for entry in moves {
-        let center = centers.get(&entry.target).ok_or_else(corrupt)?;
+        let center = preloaded_centers
+            .iter()
+            .find_map(|&(target, center)| (target == entry.target).then_some(center))
+            .or_else(|| fetched_centers.get(&entry.target))
+            .ok_or_else(Error::corruption)?;
         stage_raw_leaf_move(
             mutations,
             manifest,
@@ -439,7 +454,7 @@ async fn stage_leaf_moves<T: WriteTxn>(
             stage_marked_leaf_delta(mutations, index, tree_id, target, delta)?;
             let after = targets
                 .header(target)
-                .ok_or_else(corrupt)?
+                .ok_or_else(Error::corruption)?
                 .with_leaf_delta(delta)?;
             if maintenance_hints::is_actionable(manifest.config(), after) {
                 followups.push(target);
@@ -521,9 +536,10 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
         let Some(location_bytes) = raw_locations.next() else {
             return Err(Error::new(ErrorKind::Backend));
         };
-        let location = codec.decode_record_location(location_bytes.ok_or_else(corrupt)?)?;
+        let location =
+            codec.decode_record_location(location_bytes.ok_or_else(Error::corruption)?)?;
         if location.tree_id() != tree_id || location.leaf() != source {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
     Ok(slots)
@@ -538,30 +554,45 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
 /// gains its share without hint marks), so concurrent foreground writes to the
 /// same leaves never conflict with the batch. Returns the number of entries
 /// moved.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
     targets: &LockedSplitTargets,
     moves: &[RawLeafDrainEntry<'_>],
 ) -> Result<usize> {
+    relocate_raw_leaf_entries_with_centers(txn, tree_id, targets, moves, &[]).await
+}
+
+/// Atomically relocates pre-validated raw `LeafEntry` bytes from the locked
+/// level-1 `DrainingSplit` source of `targets` into its locked split targets,
+/// reusing caller-loaded target `LeafCenter`s to avoid redundant KV reads
+/// across retries.
+pub(crate) async fn relocate_raw_leaf_entries_with_centers<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_id: TreeId,
+    targets: &LockedSplitTargets,
+    moves: &[RawLeafDrainEntry<'_>],
+    target_centers: &[(PartitionKey, &LeafCenter)],
+) -> Result<usize> {
     if moves.is_empty() {
         return Ok(0);
     }
     if targets.source_header.level() != 1 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let index = txn.require_manifest()?.logical_index_id();
 
     let mut seen_ids = BTreeSet::new();
     for entry in moves {
         if !seen_ids.insert(entry.record_id.as_ref()) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
     drop(seen_ids);
 
     let moved = moves.len();
-    let moved_count = u64::try_from(moved).map_err(|_| corrupt())?;
+    let moved_count = u64::try_from(moved).map_err(|_| Error::corruption())?;
     let mut mutations = txn.mutations();
     stage_leaf_delta(
         &mut mutations,
@@ -576,6 +607,7 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
         tree_id,
         MoveTargets::Split(targets),
         moves,
+        target_centers,
         true,
     )
     .await?;
@@ -653,7 +685,7 @@ fn stage_child_moves(
     let source = targets.source();
     let source_header = targets.source_header();
     if source_header.level() <= 1 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let index = manifest.logical_index_id();
     let dim = manifest.config().dimension();
@@ -669,7 +701,7 @@ fn stage_child_moves(
             || entry.model().dimension() != dim
             || entry.model().format() != expected_format
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
     drop(seen_children);
@@ -714,16 +746,16 @@ fn stage_child_moves(
 
     let mut followups = Vec::new();
     for (target, (mut added, digest_added)) in target_deltas {
-        let initial = targets.header(target).ok_or_else(corrupt)?;
+        let initial = targets.header(target).ok_or_else(Error::corruption)?;
         added.sort_unstable();
-        let added_u32 = u32::try_from(added.len()).map_err(|_| corrupt())?;
+        let added_u32 = u32::try_from(added.len()).map_err(|_| Error::corruption())?;
         let updated = initial.apply_internal_membership_commit(
             added_u32,
             0,
             digest_added,
             MultisetDigest::ZERO,
         )?;
-        let target_delta = ChildDelta::new(added, Vec::new()).map_err(|_| corrupt())?;
+        let target_delta = ChildDelta::new(added, Vec::new()).map_err(|_| Error::corruption())?;
         stage_child_delta(
             mutations,
             index,
@@ -771,7 +803,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let moved = moves.len();
-    let moved_u32 = u32::try_from(moved).map_err(|_| corrupt())?;
+    let moved_u32 = u32::try_from(moved).map_err(|_| Error::corruption())?;
     let mut mutations = txn.mutations();
     let (source_removed, source_digest_removed, _) = stage_child_moves(
         &mut mutations,
@@ -788,7 +820,8 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         MultisetDigest::ZERO,
         source_digest_removed,
     )?;
-    let source_delta = ChildDelta::new(Vec::new(), source_removed).map_err(|_| corrupt())?;
+    let source_delta =
+        ChildDelta::new(Vec::new(), source_removed).map_err(|_| Error::corruption())?;
     stage_child_delta(
         &mut mutations,
         index,

@@ -257,7 +257,7 @@ async fn every_unit_syncs_its_commits_before_returning_a_receipt() {
             memory: MemoryBackend::new(),
             gate: gate.clone(),
         },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        RuntimeConfig::read_only(),
     )
     .unwrap();
     let (job, records) = reservation(&rt, 73).await;
@@ -298,7 +298,7 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
             memory: memory.clone(),
             gate: gate.clone(),
         },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        RuntimeConfig::read_only(),
     )
     .unwrap();
     let (job, records) = reservation(&rt, 19).await;
@@ -391,7 +391,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
                 memory: memory.clone(),
                 gate: gate.clone(),
             },
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+            RuntimeConfig::read_only(),
         )
         .unwrap();
         let (job, records) = reservation(&rt, 40).await;

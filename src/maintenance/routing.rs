@@ -17,7 +17,7 @@
 //!
 //! - **Empty-root growth.** A foreground write route lazily installs the
 //!   tree's Tree Manifest and initial leaf root through
-//!   [`tree_manifest::create_tree`]; concurrent first inserts race through the
+//!   [`tree_manifest::create_tree_with_id`]; concurrent first inserts race through the
 //!   unique directory insertion, and the loser retries and observes the
 //!   winner's tree. Reads never create a tree and route an absent tree to
 //!   `None`.
@@ -65,19 +65,20 @@
 //!   centroid is Corruption; malformed caller vectors are InvalidArgument.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
-use crate::search::cache::{PartitionCache, visit_internal_bodies};
+use crate::api::{Error, ErrorKind, LogicalIndexId, Metric, PartitionKey, Result, TreeId};
+use crate::search::cache::{BODY_SCAN_LIMITS, InternalCodes, PartitionCache, load_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
 use crate::search::rabitq::{CentroidQuery, LeafCenter};
 #[cfg(any(test, feature = "test-support"))]
 use crate::storage::ReadLogicalTxn;
 #[cfg(any(test, feature = "test-support"))]
 use crate::storage::backend::ReadOps;
-use crate::storage::backend::{ScanLimits, WriteTxn};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::backend::WriteTxn;
+use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::topology::TargetUse;
 use crate::storage::values::{
     IndexManifest, PartitionHeader, PartitionState, PartitionTransition, expect_leaf_center,
@@ -88,9 +89,6 @@ use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 /// Supplies a never-reused `TreeId` for lazily creating a keyed tree, or
 /// `None` when the caller must reserve more IDs outside this transaction.
 pub(crate) type NextTreeId<'a> = &'a mut (dyn FnMut() -> Option<TreeId> + Send);
-
-/// The number of Child Entry candidates scanned per page during descent.
-const CHILD_SCAN_PAGE: usize = 256;
 
 /// Bounded per-vector top-`K` candidate width for O(log N) merge target
 /// selection (ADR 0008).
@@ -518,6 +516,10 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
     write_beam_size: u32,
     cache: Option<&PartitionCache>,
 ) -> Result<BeamDescent> {
+    let queries = routings
+        .iter()
+        .map(|routing| CentroidQuery::new(routing))
+        .collect::<Result<Vec<_>>>()?;
     let mut routes: Vec<Option<(f64, Route)>> = vec![None; routings.len()];
     let mut pending: BTreeMap<PartitionKey, Vec<PendingBeamMember>> = BTreeMap::from([(
         root,
@@ -552,6 +554,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
             expected_level,
             wave,
             routings,
+            &queries,
             write_beam_size,
             cache,
             &mut routes,
@@ -577,7 +580,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 root,
                 &bodies,
                 &body_members,
-                routings,
+                &queries,
                 None,
                 cache,
                 None,
@@ -673,6 +676,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
     expected_level: Option<u32>,
     mut wave: BTreeMap<PartitionKey, Vec<PendingBeamMember>>,
     routings: &[&[f32]],
+    queries: &[CentroidQuery],
     write_beam_size: u32,
     cache: Option<&PartitionCache>,
     routes: &mut [Option<(f64, Route)>],
@@ -711,6 +715,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
             partition,
             expected_level,
             header,
+            cache,
         )
         .await?
         {
@@ -727,7 +732,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
             Hop::DrainRedirect { left, right } => {
                 for member in members {
                     let (distance, target) =
-                        nearer_redirect_target(kernel, routings[member.member], &left, &right)?;
+                        nearer_redirect_target(kernel, &queries[member.member], &left, &right)?;
                     consider_write_route(
                         routes,
                         member.member,
@@ -922,7 +927,7 @@ enum Hop {
 /// One draining leaf's redirect target with its immutable `LeafCenter`.
 struct DrainTarget {
     partition: PartitionKey,
-    center: LeafCenter,
+    center: Arc<LeafCenter>,
 }
 
 /// Resolves one split-aware hop from an authoritative Header already read by
@@ -932,6 +937,10 @@ struct DrainTarget {
 /// Split-family resolution stays within one level: a `ReceivingSplit`
 /// internal partition hops sideways to its source's family at most once,
 /// because targets cannot themselves split until their source drains.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "split-aware hop resolution binds reader, manifest, tree, root, partition, level, header, and optional cache"
+)]
 async fn resolve_hop<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -940,6 +949,7 @@ async fn resolve_hop<R: LogicalReader>(
     partition: PartitionKey,
     expected_level: Option<u32>,
     header: PartitionHeader,
+    cache: Option<&PartitionCache>,
 ) -> Result<Hop> {
     let state = header.transition();
     check_level(&header, expected_level)?;
@@ -956,7 +966,8 @@ async fn resolve_hop<R: LogicalReader>(
         }
         PartitionTransition::DrainingSplit { left, right } => {
             if header.level() == 1 {
-                return drain_redirect(reader, manifest, tree_id, partition, left, right).await;
+                return drain_redirect(reader, manifest, tree_id, partition, left, right, cache)
+                    .await;
             }
             // The exact union of the source body and both targets covers the
             // source's original children.
@@ -990,9 +1001,9 @@ async fn resolve_hop<R: LogicalReader>(
     })
 }
 
-/// Resolves one draining leaf's redirect, reading both targets' immutable
-/// `LeafCenter`s and Headers in one batched call and validating the complete
-/// split family.
+/// Resolves one draining leaf's redirect, checking `PartitionCache` for both
+/// targets' immutable `LeafCenter`s and reading only uncached centers alongside
+/// both target Headers in one batched call.
 async fn drain_redirect<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -1000,43 +1011,68 @@ async fn drain_redirect<R: LogicalReader>(
     source: PartitionKey,
     left: PartitionKey,
     right: PartitionKey,
+    cache: Option<&PartitionCache>,
 ) -> Result<Hop> {
     let index = manifest.logical_index_id();
-    let mut values = reader
-        .batch_get(vec![
-            LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition: left,
-            },
-            LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition: right,
-            },
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition: left,
-            },
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition: right,
-            },
-        ])
-        .await?
-        .into_iter();
-    let (Some(left_center), Some(right_center), Some(left_header), Some(right_header)) =
-        (values.next(), values.next(), values.next(), values.next())
-    else {
-        // The typed batch read returns exactly one value per input key.
+    let cached_left = cache.and_then(|c| c.lookup_leaf_center(index, tree_id, left));
+    let cached_right = cache.and_then(|c| c.lookup_leaf_center(index, tree_id, right));
+
+    let mut batch_keys = Vec::with_capacity(4);
+    batch_keys.push(LogicalKey::Header {
+        index,
+        tree_id,
+        partition: left,
+    });
+    batch_keys.push(LogicalKey::Header {
+        index,
+        tree_id,
+        partition: right,
+    });
+    if cached_left.is_none() {
+        batch_keys.push(LogicalKey::LeafCenter {
+            index,
+            tree_id,
+            partition: left,
+        });
+    }
+    if cached_right.is_none() {
+        batch_keys.push(LogicalKey::LeafCenter {
+            index,
+            tree_id,
+            partition: right,
+        });
+    }
+    let mut values = reader.batch_get(batch_keys).await?.into_iter();
+    let (Some(left_header), Some(right_header)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let read_target = |partition, center, header| -> Result<DrainTarget> {
-        let center = expect_leaf_center(center)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-            .into_center();
+    let left_center = match cached_left {
+        Some(center) => center,
+        None => {
+            let raw = values
+                .next()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            Arc::new(
+                expect_leaf_center(raw)?
+                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                    .into_center(),
+            )
+        }
+    };
+    let right_center = match cached_right {
+        Some(center) => center,
+        None => {
+            let raw = values
+                .next()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            Arc::new(
+                expect_leaf_center(raw)?
+                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                    .into_center(),
+            )
+        }
+    };
+    let validate_target = |partition, center: Arc<LeafCenter>, header| -> Result<DrainTarget> {
         // Only the structure is checked, so the `Header` alone suffices.
         let header =
             expect_stored_header(header)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
@@ -1051,8 +1087,8 @@ async fn drain_redirect<R: LogicalReader>(
         Ok(DrainTarget { partition, center })
     };
     Ok(Hop::DrainRedirect {
-        left: read_target(left, left_center, left_header)?,
-        right: read_target(right, right_center, right_header)?,
+        left: validate_target(left, left_center, left_header)?,
+        right: validate_target(right, right_center, right_header)?,
     })
 }
 
@@ -1064,17 +1100,16 @@ async fn drain_redirect<R: LogicalReader>(
 /// membership (ADR 0014).
 fn nearer_redirect_target<'a>(
     kernel: &VectorKernel,
-    routing: &[f32],
+    query: &CentroidQuery,
     left: &'a DrainTarget,
     right: &'a DrainTarget,
 ) -> Result<(f64, &'a DrainTarget)> {
     let dim = kernel.dimension();
-    if routing.len() != dim || left.center.dimension() != dim || right.center.dimension() != dim {
+    if left.center.dimension() != dim || right.center.dimension() != dim {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let query = CentroidQuery::new(routing)?;
-    let left_distance = kernel.placement_distance_code(&query, left.center.code_ref());
-    let right_distance = kernel.placement_distance_code(&query, right.center.code_ref());
+    let left_distance = kernel.placement_distance_code(query, left.center.code_ref());
+    let right_distance = kernel.placement_distance_code(query, right.center.code_ref());
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1151,13 +1186,13 @@ pub(crate) fn nearer_of_two(
 }
 
 /// Scores one wave of internal bodies across all requesting members via
-/// cached/exact lockstep scans.
+/// cached/exact lockstep scans and 64-child tiled `i8`/`u4` SIMD dots.
 ///
 /// Optionally skips `exclude_child` during candidate selection while still
 /// validating unique parent ownership for every observed child.
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared wave scoring binds reader, manifest, kernel, tree, wave bodies/members, optional exclusion, cache/cancellation, and accumulators"
+    reason = "shared wave scoring binds reader, manifest, kernel, tree, wave bodies/members, pre-quantized queries, optional exclusion, cache/cancellation, and accumulators"
 )]
 async fn score_wave_bodies<R: LogicalReader>(
     reader: &mut R,
@@ -1167,7 +1202,7 @@ async fn score_wave_bodies<R: LogicalReader>(
     root: PartitionKey,
     bodies: &[(PartitionKey, PartitionHeader)],
     body_members: &[Vec<usize>],
-    routings: &[&[f32]],
+    queries: &[CentroidQuery],
     exclude_child: Option<PartitionKey>,
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
@@ -1181,11 +1216,6 @@ async fn score_wave_bodies<R: LogicalReader>(
     // under one parent is unique by KV structure; checking only
     // `child == root || child == body` skips populating `incoming_owners`.
     let skip_owners = bodies.len() == 1 && incoming_owners.is_empty();
-    // Quantize every routing vector once for all bodies of this wave.
-    let queries = routings
-        .iter()
-        .map(|routing| CentroidQuery::new(routing))
-        .collect::<Result<Vec<_>>>()?;
     let check = || {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             Err(Error::new(ErrorKind::Cancelled))
@@ -1193,40 +1223,83 @@ async fn score_wave_bodies<R: LogicalReader>(
             Ok(())
         }
     };
-    super::cancellable(
+    let resolved = super::cancellable(
         cancel,
-        visit_internal_bodies(
+        load_internal_bodies(
             reader,
             manifest,
             tree_id,
             bodies,
             cache,
-            child_scan_limits(manifest.config().dimension())?,
+            BODY_SCAN_LIMITS,
             &check,
-            &mut |index, child, centroid| {
-                let (body, _) = bodies[index];
-                if child == root || child == body {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                if !skip_owners
-                    && incoming_owners
-                        .insert(child, body)
-                        .is_some_and(|owner| owner != body)
-                {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                if exclude_child == Some(child) {
-                    return Ok(());
-                }
-                for &member in &body_members[index] {
-                    let distance = kernel.placement_distance_code(&queries[member], centroid);
-                    nearest[member].consider(distance, child);
-                }
-                Ok(())
-            },
         ),
     )
-    .await
+    .await?;
+
+    const DOT_TILE: usize = 64;
+    let is_l2 = matches!(kernel.clustering_metric(), Metric::L2);
+    let mut dots = [0_i32; DOT_TILE];
+    for (body_idx, (flat, &(body_pk, _))) in resolved.iter().zip(bodies).enumerate() {
+        check()?;
+        let keys = flat.keys();
+        for &child in keys {
+            if child == root || child == body_pk {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            if !skip_owners
+                && incoming_owners
+                    .insert(child, body_pk)
+                    .is_some_and(|owner| owner != body_pk)
+            {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+        }
+        let n = keys.len();
+        if n == 0 {
+            continue;
+        }
+        let dim = flat.dimension();
+        let codes = flat.codes();
+        let scales = flat.scales();
+        let norms = flat.code_norms();
+        for &member in &body_members[body_idx] {
+            let query = &queries[member];
+            let slot = &mut nearest[member];
+            let mut start = 0_usize;
+            while start < n {
+                if start > 0 {
+                    check()?;
+                }
+                let end = (start + DOT_TILE).min(n);
+                let count = end - start;
+                match codes {
+                    InternalCodes::I8(i8_codes) => {
+                        query.dot_batch_i8(&i8_codes[start * dim..end * dim], &mut dots[..count]);
+                    }
+                    InternalCodes::U4(packed) => {
+                        let stride = dim.div_ceil(2);
+                        query.dot_batch_u4(
+                            &packed[start * stride..end * stride],
+                            &norms[start..end],
+                            &mut dots[..count],
+                        );
+                    }
+                }
+                for (j, &dot) in dots[..count].iter().enumerate() {
+                    let idx = start + j;
+                    let child = keys[idx];
+                    if exclude_child == Some(child) {
+                        continue;
+                    }
+                    let distance = query.distance_from_dot(is_l2, scales[idx], norms[idx], dot);
+                    slot.consider(distance, child);
+                }
+                start = end;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Selects one same-level peer (`!= exclude_source`) that `target_use` admits
@@ -1269,6 +1342,14 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     if root_header.level() <= target_level {
         return Err(Error::new(ErrorKind::Corruption));
     }
+    let dim = manifest.config().dimension();
+    if routings.iter().any(|routing| routing.len() != dim) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let queries = routings
+        .iter()
+        .map(|routing| CentroidQuery::new(routing))
+        .collect::<Result<Vec<_>>>()?;
     let per_member = descend_top_k(
         reader,
         manifest,
@@ -1277,7 +1358,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         (root, root_header),
         target_level,
         Some(exclude_source),
-        routings,
+        &queries,
         MERGE_TARGET_TOP_K,
         cache,
         cancel,
@@ -1337,25 +1418,25 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         tree_id,
         target_level,
         exclude_source,
-        routings,
+        &queries,
         target_use,
         selected,
     )
     .await
 }
 
-/// Returns, per vector in `routings`, its nearest `top_k` partitions at
+/// Returns, per query in `queries`, its nearest `top_k` partitions at
 /// `target_level` (never `exclude`), nearest first, by bounded O(log N)
 /// cached descent from the validated `root` (whose level must exceed
 /// `target_level`).
 ///
 /// Intermediate levels keep a beam of [`MERGE_INTERMEDIATE_BEAM`] children per
-/// vector; split families are descended through their exact union. Internal
-/// bodies come from `cache` when warm. A vector's list is empty when every
+/// query; split families are descended through their exact union. Internal
+/// bodies come from `cache` when warm. A query's list is empty when every
 /// descent path empties.
 #[expect(
     clippy::too_many_arguments,
-    reason = "bounded descent binds reader, manifest, kernel, tree, validated root, target level, exclusion, vectors, width, and cache/cancellation"
+    reason = "bounded descent binds reader, manifest, kernel, tree, validated root, target level, exclusion, pre-quantized queries, width, and cache/cancellation"
 )]
 async fn descend_top_k<R: LogicalReader>(
     reader: &mut R,
@@ -1365,19 +1446,15 @@ async fn descend_top_k<R: LogicalReader>(
     (root, root_header): (PartitionKey, PartitionHeader),
     target_level: u32,
     exclude: Option<PartitionKey>,
-    routings: &[&[f32]],
+    queries: &[CentroidQuery],
     top_k: usize,
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<Vec<(f64, PartitionKey)>>> {
-    let dim = manifest.config().dimension();
-    if routings.iter().any(|routing| routing.len() != dim) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
     let index = manifest.logical_index_id();
     let mut current_level = root_header.level();
     let mut wave: BTreeMap<PartitionKey, Vec<usize>> =
-        BTreeMap::from([(root, (0..routings.len()).collect())]);
+        BTreeMap::from([(root, (0..queries.len()).collect())]);
     let mut incoming_owners: HashMap<PartitionKey, PartitionKey> = HashMap::new();
     let mut cached_root = Some(root_header);
 
@@ -1437,7 +1514,7 @@ async fn descend_top_k<R: LogicalReader>(
             MERGE_INTERMEDIATE_BEAM
         };
         let exclude_child = if is_target_level { exclude } else { None };
-        let mut nearest = vec![NearestChildren::new(beam); routings.len()];
+        let mut nearest = vec![NearestChildren::new(beam); queries.len()];
 
         score_wave_bodies(
             reader,
@@ -1447,7 +1524,7 @@ async fn descend_top_k<R: LogicalReader>(
             root,
             &bodies_vec,
             &body_members,
-            routings,
+            queries,
             exclude_child,
             cache,
             cancel,
@@ -1470,7 +1547,7 @@ async fn descend_top_k<R: LogicalReader>(
             }
         }
         if next_wave.is_empty() {
-            return Ok(vec![Vec::new(); routings.len()]);
+            return Ok(vec![Vec::new(); queries.len()]);
         }
         wave = next_wave;
         current_level = next_level;
@@ -1505,8 +1582,8 @@ pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
         return Ok(Vec::new());
     }
     let index = manifest.logical_index_id();
-    let center = match cache.and_then(|cache| cache.lookup_leaf_center(index, tree_id, source)) {
-        Some(center) => center.dequantize(),
+    let query = match cache.and_then(|cache| cache.lookup_leaf_center(index, tree_id, source)) {
+        Some(center) => CentroidQuery::from_i8_center(center.i8_ref()),
         None => {
             let key = LogicalKey::LeafCenter {
                 index,
@@ -1514,7 +1591,7 @@ pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
                 partition: source,
             };
             match expect_leaf_center(txn.get(key).await?)? {
-                Some(value) => value.into_center().dequantize(),
+                Some(value) => CentroidQuery::from_i8_center(value.center().i8_ref()),
                 // The leaf retired since `header`; the transition reports it.
                 None => return Ok(Vec::new()),
             }
@@ -1537,7 +1614,7 @@ pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
                 (root, root_header),
                 2,
                 None,
-                &[&center],
+                &[query],
                 PARENT_CANDIDATE_TOP_K,
                 cache,
                 cancel,
@@ -1556,7 +1633,7 @@ pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
 /// returning `Ok(None)` when no admitted peer exists at `target_level`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "fallback resolution binds reader, manifest, kernel, tree, level, exclusion, vectors, target use, and partial selections"
+    reason = "fallback resolution binds reader, manifest, kernel, tree, level, exclusion, pre-quantized queries, target use, and partial selections"
 )]
 async fn resolve_merge_fallback<R: LogicalReader>(
     reader: &mut R,
@@ -1565,7 +1642,7 @@ async fn resolve_merge_fallback<R: LogicalReader>(
     tree_id: TreeId,
     target_level: u32,
     exclude_source: PartitionKey,
-    routings: &[&[f32]],
+    queries: &[CentroidQuery],
     target_use: TargetUse,
     mut selected: Vec<Option<MergeTarget>>,
 ) -> Result<Option<Vec<MergeTarget>>> {
@@ -1587,8 +1664,7 @@ async fn resolve_merge_fallback<R: LogicalReader>(
     }
     for (member, slot) in selected.iter_mut().enumerate() {
         if slot.is_none() {
-            let query = CentroidQuery::new(routings[member])?;
-            let distance = kernel.placement_distance_code(&query, fallback_code);
+            let distance = kernel.placement_distance_code(&queries[member], fallback_code);
             *slot = Some(MergeTarget {
                 partition: fallback.partition(),
                 header: *fallback.header(),
@@ -1601,28 +1677,6 @@ async fn resolve_merge_fallback<R: LogicalReader>(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| Error::new(ErrorKind::Backend))?;
     Ok(Some(resolved))
-}
-
-/// Builds the page bounds for a Child Entry scan during descent.
-///
-/// The byte limit covers one page of worst-case entries at the index
-/// dimension — the fixed 35-byte `ChildEntry` key plus the `8 + dimension`
-/// centroid code, dispersion, and value framing per entry — so a legal page is
-/// never byte-truncated before its item limit.
-fn child_scan_limits(dimension: usize) -> Result<ScanLimits> {
-    let vector_bytes = crate::search::rabitq::center_encoded_len(dimension)
-        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let per_item = keys::PARTITION_CHILD_KEY_LEN
-        .checked_add(32)
-        .and_then(|bytes| bytes.checked_add(vector_bytes))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let byte_limit = per_item
-        .checked_mul(CHILD_SCAN_PAGE)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    Ok(ScanLimits {
-        item_limit: CHILD_SCAN_PAGE,
-        byte_limit,
-    })
 }
 
 /// Collects distinct internal bodies across a wave's hops and builds sorted,
@@ -1721,17 +1775,16 @@ async fn read_routing_header_batch<R: LogicalReader>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio_util::sync::CancellationToken;
 
     use crate::api::{
-        Error, ErrorKind, IndexConfig, LogicalIndexId, MAX_DIMENSION, Metric, PartitionKey, Result,
-        TreeId,
+        ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, Result, TreeId,
     };
-    use crate::search::cache::{
-        BodyKind, CacheKey, CachedBody, InternalBody, PartitionCache, visit_internal_bodies,
-    };
+    use crate::search::cache::{BodyKind, CacheKey, CachedBody, InternalBody, PartitionCache};
+    use crate::search::rabitq::CentroidQuery;
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, LogicalKey, TreeKey};
     use crate::storage::test_support::{MockReadTxn, pk};
@@ -1741,26 +1794,16 @@ mod tests {
     };
 
     use super::{
-        BeamDescent, CHILD_SCAN_PAGE, GroupedDescent, child_scan_limits, descend_grouped_with_beam,
+        BeamDescent, GroupedDescent, NearestChildren, descend_grouped_with_beam, score_wave_bodies,
     };
 
-    #[test]
-    fn child_scan_limits_covers_all_supported_dimensions() {
-        for dimension in [1, 128, 768, 1_536, MAX_DIMENSION] {
-            let limits = child_scan_limits(dimension).expect("valid scan limits");
-            assert_eq!(limits.item_limit, CHILD_SCAN_PAGE);
-            assert_eq!(CHILD_SCAN_PAGE, 256);
-            let min_per_item = keys::PARTITION_CHILD_KEY_LEN + 32 + 8 + dimension;
-            assert_eq!(limits.byte_limit, min_per_item * CHILD_SCAN_PAGE);
-        }
-    }
-
     #[tokio::test]
-    async fn visit_internal_bodies_checks_cancellation_on_cached_body_every_64_entries() {
+    async fn score_wave_bodies_checks_cancellation_on_cached_body() {
         let index = LogicalIndexId::new(7).expect("nonzero index");
         let config = IndexConfig::new(1, Metric::L2).expect("valid config");
         let manifest =
             IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
+        let kernel = manifest.vector_kernel().expect("kernel");
         let tree_id = TreeId::INITIAL;
         let cache = PartitionCache::new(1 << 20);
         let entries: Vec<(crate::api::PartitionKey, ChildEntry)> = (0..130_u64)
@@ -1782,32 +1825,29 @@ mod tests {
         );
 
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(BTreeMap::new()), &manifest);
-        let limits = child_scan_limits(1).expect("limits");
-        let checks = AtomicUsize::new(0);
-        let mut visited = 0_usize;
-        let error = visit_internal_bodies(
+        let queries = vec![CentroidQuery::new(&[0.0_f32]).unwrap()];
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut owners = HashMap::new();
+        let mut nearest = vec![NearestChildren::new(4)];
+        let error = score_wave_bodies(
             &mut reader,
             &manifest,
+            kernel,
             tree_id,
+            pk(1),
             &[(pk(1), header)],
+            &[vec![0]],
+            &queries,
+            None,
             Some(&cache),
-            limits,
-            &|| {
-                if checks.fetch_add(1, Ordering::Relaxed) >= 1 {
-                    Err(Error::new(ErrorKind::Cancelled))
-                } else {
-                    Ok(())
-                }
-            },
-            &mut |_, _, _| {
-                visited += 1;
-                Ok(())
-            },
+            Some(&cancel),
+            &mut owners,
+            &mut nearest,
         )
         .await
-        .expect_err("second checkpoint at entry 64 must cancel cached scan");
+        .expect_err("cancelled token must abort cached body scoring");
         assert_eq!(error.kind(), ErrorKind::Cancelled);
-        assert_eq!(visited, 64);
 
         // Even an empty cached body checks cancellation once.
         let empty_header =
@@ -1820,18 +1860,23 @@ mod tests {
                 InternalBody::try_from_child_entries(&Vec::new(), 1, &|| Ok(())).unwrap(),
             )),
         );
-        let error = visit_internal_bodies(
+        let error = score_wave_bodies(
             &mut reader,
             &manifest,
+            kernel,
             tree_id,
+            pk(1),
             &[(pk(99), empty_header)],
+            &[vec![0]],
+            &queries,
+            None,
             Some(&cache),
-            limits,
-            &|| Err(Error::new(ErrorKind::Cancelled)),
-            &mut |_, _, _| Ok(()),
+            Some(&cancel),
+            &mut owners,
+            &mut nearest,
         )
         .await
-        .expect_err("empty cached body must still poll check");
+        .expect_err("empty cached body must still poll cancel");
         assert_eq!(error.kind(), ErrorKind::Cancelled);
     }
 
@@ -2614,7 +2659,7 @@ mod tests {
             );
         }
 
-        let query = kernel.preprocess(&[9.5]).unwrap();
+        let queries = [CentroidQuery::new(&kernel.preprocess(&[9.5]).unwrap()).unwrap()];
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
         let mut incoming_owners = std::collections::HashMap::new();
         let mut nearest = vec![super::NearestChildren::new(2)];
@@ -2626,7 +2671,7 @@ mod tests {
             pk(1),
             &[(pk(1), root_header)],
             &[vec![0]],
-            &[&query],
+            &queries,
             None,
             None,
             None,
@@ -2671,7 +2716,7 @@ mod tests {
             pk(1),
             &[(pk(1), cyclic_header)],
             &[vec![0]],
-            &[&query],
+            &queries,
             None,
             None,
             None,

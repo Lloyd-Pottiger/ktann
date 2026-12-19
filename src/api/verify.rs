@@ -242,12 +242,12 @@ pub struct VerifyReport {
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum VerifyShardRange {
-    /// Audits namespace and index allocators, Manifest (`0x00`), Tree
-    /// Manifests (`0x03`), `TreeReverse` (`0x04`), `BuildState` (`0x06`) and
-    /// `UnitAttempt` (`0x09`) absence, `MaintenanceHint`s (`0x08`), and
-    /// unassigned key families.
+    /// Audits namespace and index allocators, `Manifest`, `TreeManifest`,
+    /// `TreeReverse`, `BuildState` and `UnitAttempt` absence,
+    /// `MaintenanceHint`, and unassigned key families (see
+    /// `docs/design/storage.md`).
     Metadata,
-    /// Audits `RecordGroup` (`0x01`) for Record IDs in the half-open interval
+    /// Audits `RecordGroup` keys for Record IDs in the half-open interval
     /// `[start, end)`.
     Records {
         /// Inclusive lower Record ID bound, or `None` for the family start.
@@ -255,7 +255,7 @@ pub enum VerifyShardRange {
         /// Exclusive upper Record ID bound, or `None` for the family end.
         end: Option<Bytes>,
     },
-    /// Audits `Partition` (`0x05`) merged with `LeafCounter` (`0x02`) for
+    /// Audits `Partition` keys merged with `LeafCounter` keys for
     /// `(TreeId, PartitionKey)` pairs in the half-open interval `[start, end)`.
     Partitions {
         /// Inclusive lower `(TreeId, PartitionKey)` bound, or `None` for the
@@ -348,6 +348,7 @@ impl fmt::Debug for VerifyShardRange {
 /// fixed-size commutative `u128` conservation digests reduced by
 /// [`merge_verify_shards`].
 #[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct VerifyShardSummary {
     logical_index_id: LogicalIndexId,
     manifest_digest: [u8; 32],

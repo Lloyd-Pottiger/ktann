@@ -37,11 +37,14 @@ mod transitions;
 pub(crate) use discovery::{
     TargetUse, find_first_ready_peer, parent_hint_is_live, read_split_target_centroids,
 };
+pub(crate) use relocation::relocate_raw_leaf_entries_with_centers;
 #[cfg(any(test, feature = "test-support"))]
-pub use relocation::{LockedSplitTargets, leaf_entry_for, read_routing_vector};
+pub use relocation::{
+    LockedSplitTargets, leaf_entry_for, read_routing_vector, relocate_raw_leaf_entries,
+};
 pub use relocation::{
     RawLeafDrainEntry, lock_split_targets, read_child_drain_candidates,
-    read_raw_leaf_drain_candidates, relocate_child_entries, relocate_raw_leaf_entries,
+    read_raw_leaf_drain_candidates, relocate_child_entries,
 };
 pub use transitions::{
     AtomicLeafSplitPlan, AtomicMergeOutcome, AtomicMergePlan, CollapseRootOutcome, ExposeOutcome,
@@ -136,7 +139,7 @@ pub fn compose_header(
     match expect_stored_header(header)? {
         Some(header) => header.with_counter(counter).map(Some),
         None if counter.is_none() => Ok(None),
-        None => Err(corrupt()),
+        None => Err(Error::corruption()),
     }
 }
 
@@ -209,7 +212,7 @@ pub(crate) async fn read_header<R: LogicalReader>(
 ) -> Result<PartitionHeader> {
     read_header_opt(reader, index, tree_id, partition)
         .await?
-        .ok_or_else(corrupt)
+        .ok_or_else(Error::corruption)
 }
 
 /// Reads one partition's complete [`PartitionHeader`] view and protects it
@@ -354,10 +357,6 @@ pub(super) fn stage_child_delta(
         },
         PersistentValue::ChildDelta(delta),
     )
-}
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
 }
 
 #[cfg(test)]

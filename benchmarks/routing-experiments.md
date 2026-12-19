@@ -41,7 +41,7 @@ leaf layouts across runs.
 
 | Field | Default | Meaning |
 | --- | ---: | --- |
-| `routing_working_bytes` | `268435456` | Per-operation routing memory admission |
+| `routing_working_bytes` | `536870912` | Per-operation routing memory admission |
 | `sample_items` | `1024` | Construction training sample size |
 | `build_memory_bytes` | `1073741824` | Per-worker Bulk Build memory budget |
 | `build_scratch_bytes` | `68719476736` | Bulk Build workspace disk-scratch ceiling |
@@ -72,7 +72,7 @@ Each round rotates update/delete windows, updates 10% from reserved rows,
 deletes 10%, settles maintenance, reinserts that count with fresh IDs, and
 settles again. One hundred held-out queries (`offset 100`) run at the first
 beam in `8/16/32/64/128/256` that reaches `>= 92%` mean recall@100 on a 50-query
-calibration window (`offset 0`), keeping the exact-rerank pool fixed at `125`.
+calibration window (`offset 0`), using KTANN's engine-sized certified exact-rerank pool.
 
 `report.json` records initial, per-round, and fresh-rebuild recall@100 against
 exact ground truth, latency/CPU/RSS, uncached topology verification, attempted

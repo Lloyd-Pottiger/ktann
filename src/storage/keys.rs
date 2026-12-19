@@ -80,23 +80,17 @@ pub(super) fn index_key_family(key: &[u8]) -> Option<u8> {
         .flatten()
 }
 
-const RECORD_VALUE: u8 = 0x00;
-const RECORD_LOCATION: u8 = 0x01;
-const RECORD_PAYLOAD: u8 = 0x02;
+pub(super) const RECORD_VALUE: u8 = 0x00;
+pub(super) const RECORD_LOCATION: u8 = 0x01;
+pub(super) const RECORD_PAYLOAD: u8 = 0x02;
 
 const SUB_HEADER: u8 = 0x00;
 // `LeafCenter` sorts directly before `LeafEntry` so one range read returns
 // a leaf's center followed by its entries.
-const SUB_LEAF_CENTER: u8 = 0x03;
-const SUB_LEAF_ENTRY: u8 = 0x04;
-const SUB_CHILD_ENTRY: u8 = 0x05;
-// Unassigned partition subkinds fail closed as `Corruption`.
-const SUB_CHILD_DELTA: u8 = 0x0A;
-
-/// A storage-corruption error for a malformed or noncanonical decoded key.
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
+const SUB_LEAF_CENTER: u8 = 0x01;
+const SUB_LEAF_ENTRY: u8 = 0x02;
+const SUB_CHILD_ENTRY: u8 = 0x03;
+const SUB_CHILD_DELTA: u8 = 0x04;
 
 /// A fully decoded logical key.
 ///
@@ -445,6 +439,18 @@ impl KeyRange {
     pub fn end(&self) -> &[u8] {
         &self.end
     }
+
+    /// Returns `true` when this half-open range contains no keys (`start >= end`).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+
+    /// Returns `true` when `key` lies within `[start, end)`.
+    #[must_use]
+    pub fn contains(&self, key: &[u8]) -> bool {
+        self.start.as_slice() <= key && key < self.end.as_slice()
+    }
 }
 
 impl fmt::Debug for KeyRange {
@@ -488,27 +494,27 @@ fn check_record_id(id: &[u8]) -> Result<()> {
 
 /// Validates and shares the terminal Record ID starting at `offset` in `key`.
 fn slice_terminal_record_id(key: &Bytes, offset: usize) -> Result<Bytes> {
-    let id = key.get(offset..).ok_or_else(corrupt)?;
+    let id = key.get(offset..).ok_or_else(Error::corruption)?;
     if id.is_empty() || id.len() > MAX_RECORD_ID_BYTES {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(key.slice(offset..))
 }
 
 /// Decodes a nonzero big-endian [`TreeId`] from the start of `bytes`.
 fn decode_tree_id(bytes: &[u8]) -> Result<TreeId> {
-    TreeId::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| corrupt())
+    TreeId::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| Error::corruption())
 }
 
 /// Decodes a nonzero big-endian [`PartitionKey`] from the start of `bytes`.
 fn decode_partition_key_id(bytes: &[u8]) -> Result<PartitionKey> {
-    PartitionKey::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| corrupt())
+    PartitionKey::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| Error::corruption())
 }
 
 /// Decodes a terminal Index Name.
 fn decode_name(bytes: &[u8]) -> Result<IndexName> {
-    let name = std::str::from_utf8(bytes).map_err(|_| corrupt())?;
-    IndexName::new(name).map_err(|_| corrupt())
+    let name = std::str::from_utf8(bytes).map_err(|_| Error::corruption())?;
+    IndexName::new(name).map_err(|_| Error::corruption())
 }
 
 const INDEX_PREFIX_BYTES: usize = 1 + LOGICAL_INDEX_ID_BYTES;
@@ -636,7 +642,37 @@ where
     I: ExactSizeIterator + Clone,
     I::Item: AsRef<[u8]>,
 {
-    let count = ids.len();
+    encode_record_subkinds_slab(index, ids, &[RECORD_VALUE])
+}
+
+/// Encodes every requested Record Group subkind key (`Record`, `Location`, and
+/// optionally `Payload`) for `ids` into one contiguous `BytesMut` slab.
+pub(crate) fn encode_record_group_keys_slab(
+    index: LogicalIndexId,
+    ids: &[Bytes],
+    include_payload: bool,
+) -> Result<Vec<Bytes>> {
+    let subkinds: &[u8] = if include_payload {
+        &[RECORD_VALUE, RECORD_LOCATION, RECORD_PAYLOAD]
+    } else {
+        &[RECORD_VALUE, RECORD_LOCATION]
+    };
+    encode_record_subkinds_slab(index, ids.iter(), subkinds)
+}
+
+fn encode_record_subkinds_slab<I>(
+    index: LogicalIndexId,
+    ids: I,
+    subkinds: &[u8],
+) -> Result<Vec<Bytes>>
+where
+    I: ExactSizeIterator + Clone,
+    I::Item: AsRef<[u8]>,
+{
+    let count = ids
+        .len()
+        .checked_mul(subkinds.len())
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let mut encoded = Vec::new();
     encoded
         .try_reserve_exact(count)
@@ -650,8 +686,11 @@ where
         check_record_id(id)?;
         let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
         let key_len = INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1;
+        let group_bytes = key_len
+            .checked_mul(subkinds.len())
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         slab_bytes = slab_bytes
-            .checked_add(key_len)
+            .checked_add(group_bytes)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
     let mut slab = BytesMut::with_capacity(slab_bytes);
@@ -661,20 +700,12 @@ where
     prefix[INDEX_PREFIX_BYTES] = KIND_RECORD_GROUP;
     for id in ids {
         let id = id.as_ref();
-        slab.extend_from_slice(&prefix);
-        if !id.contains(&0x00) {
-            slab.extend_from_slice(id);
-        } else {
-            for &byte in id {
-                if byte == 0x00 {
-                    slab.extend_from_slice(&[0x00, 0xFF]);
-                } else {
-                    slab.put_u8(byte);
-                }
-            }
+        for &subkind in subkinds {
+            slab.extend_from_slice(&prefix);
+            push_escaped_terminated(&mut slab, id);
+            slab.put_u8(subkind);
+            encoded.push(slab.split().freeze());
         }
-        slab.extend_from_slice(&[0x00, 0x00, RECORD_VALUE]);
-        encoded.push(slab.split().freeze());
     }
     Ok(encoded)
 }
@@ -916,22 +947,22 @@ pub(crate) fn encode_partition_meta_keys_slab(
 /// Validates one raw `ChildEntry` key against its `SUB_CHILD_ENTRY` prefix and
 /// returns the child [`PartitionKey`] without allocating a [`LogicalKey`].
 pub(crate) fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
-    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-    let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
-    PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(Error::corruption)?;
+    let bytes: [u8; 8] = suffix.try_into().map_err(|_| Error::corruption())?;
+    PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| Error::corruption())
 }
 
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
 /// returns the nonzero big-endian `u64` epoch without allocating a [`LogicalKey`].
 pub(crate) fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
-    child_delta_epoch(raw_key.strip_prefix(prefix).ok_or_else(corrupt)?)
+    child_delta_epoch(raw_key.strip_prefix(prefix).ok_or_else(Error::corruption)?)
 }
 
 /// Decodes a `ChildDelta` key terminal: exactly one nonzero big-endian `u64` epoch.
 fn child_delta_epoch(terminal: &[u8]) -> Result<u64> {
-    let bytes: [u8; 8] = terminal.try_into().map_err(|_| corrupt())?;
+    let bytes: [u8; 8] = terminal.try_into().map_err(|_| Error::corruption())?;
     match u64::from_be_bytes(bytes) {
-        0 => Err(corrupt()),
+        0 => Err(Error::corruption()),
         epoch => Ok(epoch),
     }
 }
@@ -1129,11 +1160,11 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
 /// numeric identifiers (`TreeId` and `PartitionKey`). Decoding is zero-copy:
 /// decoded Tree Key and Record ID components share `key`'s allocation.
 pub fn decode_key(types: &[DataType], key: &Bytes) -> Result<LogicalKey> {
-    let scope = *key.first().ok_or_else(corrupt)?;
+    let scope = *key.first().ok_or_else(Error::corruption)?;
     match scope {
         SCOPE_NAMESPACE => decode_namespace_key(&key[1..]),
         SCOPE_INDEX => decode_index_key(types, key, 1),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -1144,16 +1175,18 @@ fn decode_namespace_key(body: &[u8]) -> Result<LogicalKey> {
         Some(&NS_INDEX_NAME_DIRECTORY) => {
             Ok(LogicalKey::IndexNameDirectory(decode_name(&body[1..])?))
         }
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
 /// Decodes an index-scope key body starting at `offset` in `key`.
 fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<LogicalKey> {
     let body = &key[offset..];
-    let index =
-        LogicalIndexId::new(u64::from_be_bytes(take_array::<8>(body)?)).map_err(|_| corrupt())?;
-    let kind = *body.get(LOGICAL_INDEX_ID_BYTES).ok_or_else(corrupt)?;
+    let index = LogicalIndexId::new(u64::from_be_bytes(take_array::<8>(body)?))
+        .map_err(|_| Error::corruption())?;
+    let kind = *body
+        .get(LOGICAL_INDEX_ID_BYTES)
+        .ok_or_else(Error::corruption)?;
     let rest = offset + LOGICAL_INDEX_ID_BYTES + 1;
 
     match kind {
@@ -1170,7 +1203,7 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
         KIND_LEAF_COUNTER => {
             let tail = &key[rest..];
             if tail.len() != TREE_ID_BYTES + PARTITION_KEY_BYTES {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let tree_id = decode_tree_id(tail)?;
             let partition = decode_partition_key_id(&tail[TREE_ID_BYTES..])?;
@@ -1187,7 +1220,7 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
         KIND_TREE_REVERSE => {
             let tail = &key[rest..];
             if tail.len() != TREE_ID_BYTES {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let tree_id = decode_tree_id(tail)?;
             Ok(LogicalKey::TreeReverse { index, tree_id })
@@ -1197,17 +1230,17 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
         KIND_UNIT_ATTEMPT => {
             let tail = &key[rest..];
             if tail.len() != UNIT_ID_BYTES {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let unit = u32::from_be_bytes(take_array::<4>(tail)?);
             Ok(LogicalKey::UnitAttempt { index, unit })
         }
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
 fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<LogicalKey> {
-    let body = key.get(offset..).ok_or_else(corrupt)?;
+    let body = key.get(offset..).ok_or_else(Error::corruption)?;
     let scan = scan_escaped_terminated(body, MAX_RECORD_ID_BYTES)?;
     let id = if scan.escaped {
         // An escaped Record ID is not contiguous in the key, so decode it into
@@ -1217,13 +1250,13 @@ fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Res
         key.slice(offset..offset + scan.decoded_len)
     };
     if id.is_empty() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     match key.get(offset + scan.consumed..) {
         Some([RECORD_VALUE]) => Ok(LogicalKey::Record { index, id }),
         Some([RECORD_LOCATION]) => Ok(LogicalKey::Location { index, id }),
         Some([RECORD_PAYLOAD]) => Ok(LogicalKey::Payload { index, id }),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -1232,11 +1265,13 @@ fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Res
 fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<LogicalKey> {
     let tail = &key[offset..];
     let tree_id = decode_tree_id(tail)?;
-    let after_tree = tail.get(TREE_ID_BYTES..).ok_or_else(corrupt)?;
+    let after_tree = tail.get(TREE_ID_BYTES..).ok_or_else(Error::corruption)?;
     let partition = decode_partition_key_id(after_tree)?;
-    let subkind = *after_tree.get(PARTITION_KEY_BYTES).ok_or_else(corrupt)?;
+    let subkind = *after_tree
+        .get(PARTITION_KEY_BYTES)
+        .ok_or_else(Error::corruption)?;
     let terminal_offset = offset + TREE_ID_BYTES + PARTITION_KEY_BYTES + 1;
-    let terminal = key.get(terminal_offset..).ok_or_else(corrupt)?;
+    let terminal = key.get(terminal_offset..).ok_or_else(Error::corruption)?;
 
     match subkind {
         SUB_HEADER if terminal.is_empty() => Ok(LogicalKey::Header {
@@ -1257,7 +1292,7 @@ fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Re
         }),
         SUB_CHILD_ENTRY => {
             if terminal.len() != PARTITION_KEY_BYTES {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let child = decode_partition_key_id(terminal)?;
             Ok(LogicalKey::ChildEntry {
@@ -1273,7 +1308,7 @@ fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Re
             partition,
             epoch: child_delta_epoch(terminal)?,
         }),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -1285,15 +1320,15 @@ fn decode_maintenance_hint_key(
     key: &Bytes,
     offset: usize,
 ) -> Result<LogicalKey> {
-    let tail = key.get(offset..).ok_or_else(corrupt)?;
+    let tail = key.get(offset..).ok_or_else(Error::corruption)?;
     if tail.len() != 2 + TREE_ID_BYTES + PARTITION_KEY_BYTES {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let bucket = u16::from_be_bytes(take_array::<2>(tail)?);
     let tree_id = decode_tree_id(&tail[2..])?;
     let partition = decode_partition_key_id(&tail[2 + TREE_ID_BYTES..])?;
     if bucket != maintenance_hint_bucket(tree_id, partition) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(LogicalKey::MaintenanceHint {
         index,
@@ -1451,6 +1486,7 @@ pub(crate) fn verify_full_segments(index: LogicalIndexId) -> [KeyRange; 3] {
 }
 
 /// The contiguous range of every persistent Structure Maintenance hint in one index.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn maintenance_hint_range(index: LogicalIndexId) -> KeyRange {
     KeyRange::for_prefix(hint_bucket_prefix(index, None))

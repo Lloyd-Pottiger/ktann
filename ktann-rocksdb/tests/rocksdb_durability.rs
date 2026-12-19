@@ -135,13 +135,7 @@ fn crash_runtime(path: &Path) -> (Runtime<RocksDbBackend>, ktann_rocksdb::RocksD
         database.clone(),
         BackendNamespace::new("ktann-bulk-crash").expect("namespace"),
     );
-    let runtime = Runtime::new(
-        backend,
-        RuntimeConfig::default()
-            .with_maintenance(0, 1)
-            .expect("maintenance"),
-    )
-    .expect("runtime");
+    let runtime = Runtime::new(backend, RuntimeConfig::read_only()).expect("runtime");
     (runtime, database)
 }
 

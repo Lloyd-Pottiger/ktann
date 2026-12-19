@@ -22,7 +22,6 @@ use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, source};
 
 use super::clustering::{assign_rows_parallel, train_centers_hierarchical_flat};
-use super::corrupt;
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 pub(super) const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
@@ -124,7 +123,7 @@ impl PackedI8Centers {
     ) -> Result<Self> {
         let count = scales.len();
         if code_norms.len() != count || Some(codes.len()) != count.checked_mul(dim) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut norm_sqs = Vec::new();
         norm_sqs
@@ -183,7 +182,7 @@ impl PackedI8Centers {
     /// Appends one canonical `i8` code into this table.
     pub(crate) fn push_code_ref(&mut self, code: I8CodeRef<'_>) -> Result<()> {
         if code.codes.len() != self.dim {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let s = f64::from(code.scale);
         self.scales.push(code.scale);
@@ -197,7 +196,7 @@ impl PackedI8Centers {
     /// Appends every center from `other` into `self`.
     pub(crate) fn extend_from(&mut self, other: &Self) -> Result<()> {
         if self.dim != other.dim {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
         self.scales.try_reserve(other.len()).map_err(limit)?;
@@ -268,7 +267,9 @@ impl PackedI8Centers {
             );
             if let Some(&slot) = seen.get(&key) {
                 if let Some(spans) = spans {
-                    out_spans[slot] = out_spans[slot].checked_add(spans[i]).ok_or_else(corrupt)?;
+                    out_spans[slot] = out_spans[slot]
+                        .checked_add(spans[i])
+                        .ok_or_else(Error::corruption)?;
                 }
             } else {
                 let slot = kept.len();
@@ -402,19 +403,19 @@ impl HeavyTreePlan {
 /// `HeavyTreePlan::shard_offsets` (empty when every span is `1`, else `len == spans.len() + 1`).
 pub(super) fn spans_to_offsets(spans: &[u32], shard_count: u32) -> Result<Vec<u32>> {
     if spans.is_empty() || spans.len() > shard_count as usize {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut sum = 0_u32;
     let mut any_salted = false;
     for &span in spans {
         if span == 0 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         any_salted |= span > 1;
-        sum = sum.checked_add(span).ok_or_else(corrupt)?;
+        sum = sum.checked_add(span).ok_or_else(Error::corruption)?;
     }
     if sum != shard_count {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if !any_salted {
         return Ok(Vec::new());
@@ -586,15 +587,17 @@ impl LightPool {
     /// within `MAX_TREE_KEY_BYTES` and `shard_start + splitters.len() + 1 <= MAX_TOTAL_SHARDS`.
     pub(crate) fn new(shard_start: u32, splitters: Vec<Bytes>) -> Result<Self> {
         let shard_count =
-            u32::try_from(splitters.len().saturating_add(1)).map_err(|_| corrupt())?;
-        let end = shard_start.checked_add(shard_count).ok_or_else(corrupt)?;
+            u32::try_from(splitters.len().saturating_add(1)).map_err(|_| Error::corruption())?;
+        let end = shard_start
+            .checked_add(shard_count)
+            .ok_or_else(Error::corruption)?;
         if (end as usize) > MAX_TOTAL_SHARDS
             || splitters
                 .iter()
                 .any(|b| b.is_empty() || b.len() > MAX_TREE_KEY_BYTES)
             || splitters.windows(2).any(|w| w[0] >= w[1])
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(Self {
             shard_start,
@@ -634,7 +637,8 @@ impl LightPool {
         if let Some(pool) = pool {
             let (types, count) = manifest.tree_key_types();
             for bound in &pool.splitters {
-                TreeKey::validate_encoded(&types[..count], bound).map_err(|_| corrupt())?;
+                TreeKey::validate_encoded(&types[..count], bound)
+                    .map_err(|_| Error::corruption())?;
             }
         }
         let light_count = pool.map_or(0, Self::shard_count);
@@ -644,7 +648,7 @@ impl LightPool {
             light_count >= 1
         };
         if !valid {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(())
     }
@@ -670,9 +674,11 @@ impl LightPool {
 
     /// Returns the half-open `[lo, hi)` Tree Key byte interval owned by light shard `shard`.
     pub(crate) fn bounds_for_shard(&self, shard: u32) -> Result<LightShardBounds<'_>> {
-        let local = shard.checked_sub(self.shard_start).ok_or_else(corrupt)? as usize;
+        let local = shard
+            .checked_sub(self.shard_start)
+            .ok_or_else(Error::corruption)? as usize;
         if local > self.splitters.len() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let lo = local.checked_sub(1).map(|i| self.splitters[i].as_ref());
         let hi = self.splitters.get(local).map(Bytes::as_ref);
@@ -1070,7 +1076,7 @@ pub(super) fn finish_light_pool(
         .transpose()?;
     let total_shards = next_shard
         .checked_add(light_shard_count)
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
     Ok((light_pool, total_shards))
 }
 
@@ -1384,7 +1390,7 @@ impl ShardPlan {
         self.light_pool
             .as_ref()
             .map(|pool| pool.route(tree_key.as_bytes()))
-            .ok_or_else(corrupt)
+            .ok_or_else(Error::corruption)
     }
 
     /// Routes one preprocessed vector belonging to `heavy_idx` into its global coarse
@@ -2466,7 +2472,7 @@ mod tests {
         let base = 131_072_usize;
         let shards = |rows: u64, target: usize| rows.div_ceil(target as u64);
 
-        // 1B rows: the old target yields 7,630 level-2 nodes (> 4,096, so 4 levels).
+        // 1B rows: the base 131,072-row target yields 7,630 level-2 nodes (> 4,096, so 4 levels).
         let n = 1_000_000_000_u64;
         assert!(shards(n, base) > max_internal);
         let target = three_level_shard_rows(n, base, mem_cap(8 << 30), &config);

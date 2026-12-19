@@ -194,23 +194,20 @@ fn partition_family_golden_bytes() {
         }
     );
     assert!(is_corrupt(&types, &[counter.as_slice(), &[0x00]].concat()));
-    // Unassigned partition subkinds 0x01 and 0x02 fail closed.
-    assert!(is_corrupt(&types, &expected(&[0x01])));
-    assert!(is_corrupt(&types, &expected(&[0x02])));
-    assert_eq!(leaf_center_key(id(1), tree_id, pk(1)), expected(&[0x03]));
+    assert_eq!(leaf_center_key(id(1), tree_id, pk(1)), expected(&[0x01]));
     // A trailing byte after a fixed subkind is not a key.
-    assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
-    // Unassigned partition subkind 0x08 fails closed.
-    assert!(is_corrupt(&types, &expected(&[0x08])));
+    assert!(is_corrupt(&types, &expected(&[0x01, 0x00])));
     assert_eq!(
         leaf_entry_key(id(1), tree_id, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
-        expected(&[0x04, b'x'])
+        expected(&[0x02, b'x'])
     );
     assert_eq!(
         child_entry_key(id(1), tree_id, pk(1), pk(2)),
-        expected(&[0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02])
+        expected(&[0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02])
     );
-    // The unassigned subkind 0x09 must fail closed.
+    // Unassigned partition subkinds >= 0x05 fail closed.
+    assert!(is_corrupt(&types, &expected(&[0x05])));
+    assert!(is_corrupt(&types, &expected(&[0x08])));
     assert!(is_corrupt(&types, &expected(&[0x09])));
     let range = partition_range(id(1), tree_id, pk(1));
     assert!(reverse.as_slice() < range.start());
@@ -1132,7 +1129,7 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
 }
 
 #[test]
-fn key_allocator_and_removed_centroid_subkind() {
+fn key_allocator_and_unassigned_partition_subkind() {
     let index = id(7);
     let encoded = key_allocator_key(index);
     assert_eq!(encoded, b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x07");

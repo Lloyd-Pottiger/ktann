@@ -55,7 +55,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
+use metrics::{Key, Label, Metadata};
 
 use crate::api::{Error, ErrorKind, Result};
 use crate::storage::keys::{self, KeyRange};
@@ -1040,6 +1041,310 @@ pub trait Backend: Send + Sync + 'static {
 
     /// Opens a write transaction over the current consistent snapshot.
     fn begin_write(&self) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_;
+}
+
+/// Result of validating and budgeting a strictly ascending sorted put run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedSortedRun {
+    /// Updated transaction size after charging the run's mutations and physical bytes.
+    pub next_size: TransactionSize,
+    /// Half-open covering physical range `[encode(first), encode(last) || 0x00)`.
+    pub covering_range: KeyRange,
+    /// Longest logical key length in the run, for sizing reusable physical buffers.
+    pub max_key_len: usize,
+}
+
+/// Maps logical keys into one length-delimited physical namespace and enforces
+/// the adapter's physical key-length ceiling.
+#[derive(Clone)]
+pub struct PhysicalPrefix {
+    bytes: Bytes,
+    max_physical_key_bytes: usize,
+}
+
+impl PhysicalPrefix {
+    /// Builds a length-delimited physical prefix `[header][namespace.len()][namespace]`
+    /// bounded by `max_physical_key_bytes`.
+    #[must_use]
+    pub fn new(header: &[u8], namespace: &BackendNamespace, max_physical_key_bytes: usize) -> Self {
+        let namespace = namespace.as_bytes();
+        let mut bytes = Vec::with_capacity(header.len() + 1 + namespace.len());
+        bytes.extend_from_slice(header);
+        bytes.push(namespace.len() as u8);
+        bytes.extend_from_slice(namespace);
+        debug_assert!(max_physical_key_bytes >= bytes.len());
+        Self {
+            bytes: Bytes::from(bytes),
+            max_physical_key_bytes,
+        }
+    }
+
+    /// Returns the raw physical prefix bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Returns the byte length of this physical prefix.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` when this physical prefix is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Returns the maximum logical key length that fits under the physical ceiling.
+    #[must_use]
+    pub fn max_logical_key_bytes(&self) -> usize {
+        self.max_physical_key_bytes.saturating_sub(self.bytes.len())
+    }
+
+    /// Builds an [`AdmissionBudget`] carrying this prefix's per-key byte overhead.
+    #[must_use]
+    pub fn admission_budget(
+        &self,
+        max_mutations: usize,
+        max_mutation_bytes: usize,
+    ) -> AdmissionBudget {
+        AdmissionBudget {
+            max_mutations,
+            max_mutation_bytes,
+            mutation_key_overhead_bytes: self.bytes.len(),
+        }
+    }
+
+    /// Rejects a logical key that would exceed the physical key ceiling.
+    pub fn check_key_len(&self, logical_key: &[u8]) -> Result<()> {
+        if logical_key.len() > self.max_logical_key_bytes() {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
+        Ok(())
+    }
+
+    /// Encodes one logical key into a new physical key vector.
+    pub fn encode_key_vec(&self, logical_key: &[u8]) -> Result<Vec<u8>> {
+        self.check_key_len(logical_key)?;
+        let mut physical_key = Vec::with_capacity(self.bytes.len() + logical_key.len());
+        physical_key.extend_from_slice(&self.bytes);
+        physical_key.extend_from_slice(logical_key);
+        Ok(physical_key)
+    }
+
+    /// Encodes one logical key into owned physical bytes.
+    pub fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
+        self.encode_key_vec(logical_key).map(Bytes::from)
+    }
+
+    /// Packs a batch of logical keys into one contiguous physical-key slab,
+    /// validating every key against the logical key ceiling before writing.
+    pub fn encode_keys_slab(
+        &self,
+        logical_keys: &[Bytes],
+        slab: &mut BytesMut,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        slab.clear();
+        spans.clear();
+        let max_len = self.max_logical_key_bytes();
+        let mut total_bytes = 0_usize;
+        for key in logical_keys {
+            if key.len() > max_len {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            total_bytes = total_bytes
+                .checked_add(self.bytes.len() + key.len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+        slab.reserve(total_bytes);
+        for key in logical_keys {
+            let start = slab.len();
+            slab.extend_from_slice(&self.bytes);
+            slab.extend_from_slice(key);
+            spans.push((start, slab.len()));
+        }
+        Ok(())
+    }
+
+    /// Strips this physical prefix from a backend key, failing closed as
+    /// [`ErrorKind::Corruption`] if the key lies outside this namespace.
+    pub fn decode_key<'a>(&self, physical_key: &'a [u8]) -> Result<&'a [u8]> {
+        physical_key
+            .strip_prefix(self.bytes.as_ref())
+            .ok_or_else(Error::corruption)
+    }
+
+    /// Encodes a logical half-open range into a physical [`KeyRange`].
+    pub fn encode_key_range(&self, range: &KeyRange) -> Result<KeyRange> {
+        Ok(KeyRange::new(
+            self.encode_key_vec(range.start())?,
+            self.encode_key_vec(range.end())?,
+        ))
+    }
+
+    /// Validates strict ascending logical key order, per-entry hard limits,
+    /// and transaction budget for [`WriteTxn::put_sorted_run`], returning the
+    /// updated transaction size and covering physical range
+    /// `[encode(first), encode(last) || 0x00)`. Returns `Ok(None)` when `kvs`
+    /// is empty.
+    pub fn validate_sorted_run(
+        &self,
+        kvs: &[(Bytes, Bytes)],
+        current_size: TransactionSize,
+        budget: AdmissionBudget,
+        max_value_bytes: usize,
+    ) -> Result<Option<ValidatedSortedRun>> {
+        let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
+            return Ok(None);
+        };
+        if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
+            return Err(Error::invalid_argument());
+        }
+        let max_logical_key = self.max_logical_key_bytes();
+        let prefix_len = self.bytes.len();
+        let mut next_size = current_size.with_charge(kvs.len(), 0, budget)?;
+        let mut max_key_len = 0_usize;
+        for (key, value) in kvs {
+            if key.len() > max_logical_key || value.len() > max_value_bytes {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            let charged = prefix_len
+                .checked_add(key.len())
+                .and_then(|n| n.checked_add(value.len()))
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            next_size = next_size.with_charge(0, charged, budget)?;
+            max_key_len = max_key_len.max(key.len());
+        }
+        let start = self.encode_key_vec(first)?;
+        let mut end = Vec::with_capacity(prefix_len + last.len() + 1);
+        end.extend_from_slice(&self.bytes);
+        end.extend_from_slice(last);
+        end.push(0x00);
+        Ok(Some(ValidatedSortedRun {
+            next_size,
+            covering_range: KeyRange::new(start, end),
+            max_key_len,
+        }))
+    }
+}
+
+impl fmt::Debug for PhysicalPrefix {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PhysicalPrefix")
+            .field("len", &self.bytes.len())
+            .field("max_physical_key_bytes", &self.max_physical_key_bytes)
+            .finish()
+    }
+}
+
+/// Metric name for native adapter commit outcomes.
+pub const BACKEND_COMMIT_METRIC: &str = "ktann.backend.commit";
+
+/// Bounded outcome categories for native adapter commits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AdapterCommitOutcome {
+    /// The commit succeeded.
+    Committed,
+    /// The commit aborted with [`ErrorKind::RetryableAbort`].
+    Retryable,
+    /// The commit ended with [`ErrorKind::CommitOutcomeUnknown`].
+    Unknown,
+    /// The commit failed with any other error category.
+    Failed,
+}
+
+impl AdapterCommitOutcome {
+    /// All bounded commit outcomes in canonical slot order.
+    pub const ALL: [Self; 4] = [
+        Self::Committed,
+        Self::Retryable,
+        Self::Unknown,
+        Self::Failed,
+    ];
+
+    /// Classifies one commit result into its bounded outcome label.
+    #[must_use]
+    pub fn from_result(result: &Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Committed,
+            Err(error) => match error.kind() {
+                ErrorKind::RetryableAbort => Self::Retryable,
+                ErrorKind::CommitOutcomeUnknown => Self::Unknown,
+                _ => Self::Failed,
+            },
+        }
+    }
+
+    /// Returns the fixed metric label value for this outcome.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Retryable => "retryable",
+            Self::Unknown => "unknown",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Returns the slot index matching [`adapter_commit_keys`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Committed => 0,
+            Self::Retryable => 1,
+            Self::Unknown => 2,
+            Self::Failed => 3,
+        }
+    }
+}
+
+/// Builds the compile-time static label sets for an adapter's commit counter.
+#[must_use]
+pub const fn adapter_commit_labels(backend: &'static str) -> [[Label; 2]; 4] {
+    [
+        [
+            Label::from_static_parts("backend", backend),
+            Label::from_static_parts("outcome", AdapterCommitOutcome::Committed.as_str()),
+        ],
+        [
+            Label::from_static_parts("backend", backend),
+            Label::from_static_parts("outcome", AdapterCommitOutcome::Retryable.as_str()),
+        ],
+        [
+            Label::from_static_parts("backend", backend),
+            Label::from_static_parts("outcome", AdapterCommitOutcome::Unknown.as_str()),
+        ],
+        [
+            Label::from_static_parts("backend", backend),
+            Label::from_static_parts("outcome", AdapterCommitOutcome::Failed.as_str()),
+        ],
+    ]
+}
+
+/// Builds the compile-time static metric keys for an adapter's commit counter.
+#[must_use]
+pub const fn adapter_commit_keys(labels: &'static [[Label; 2]; 4]) -> [Key; 4] {
+    [
+        Key::from_static_parts(BACKEND_COMMIT_METRIC, &labels[0]),
+        Key::from_static_parts(BACKEND_COMMIT_METRIC, &labels[1]),
+        Key::from_static_parts(BACKEND_COMMIT_METRIC, &labels[2]),
+        Key::from_static_parts(BACKEND_COMMIT_METRIC, &labels[3]),
+    ]
+}
+
+/// Counts one native adapter commit using prebuilt static metric keys.
+pub fn record_adapter_commit(
+    keys: &'static [Key; 4],
+    metadata: &'static Metadata<'static>,
+    result: &Result<()>,
+) {
+    let key = &keys[AdapterCommitOutcome::from_result(result).index()];
+    metrics::with_recorder(|recorder| recorder.register_counter(key, metadata)).increment(1);
 }
 
 #[cfg(test)]

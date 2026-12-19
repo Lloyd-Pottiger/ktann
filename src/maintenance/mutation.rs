@@ -52,7 +52,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{
-    Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result, TreeId, Value,
+    Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result, TreeId,
 };
 use crate::observe::labels::{MutationStage, Operation};
 use crate::observe::metrics;
@@ -674,16 +674,16 @@ fn prepare_all(
 
 /// The snapshot-independent pre-encoded projection of one caller Record: its
 /// Tree Key, preprocessed routing vector, canonical wire bytes for immutable
-/// persistent values, and leaf fields. The Leaf Entry itself is encoded per
-/// attempt once routing fixes the target leaf, because its code is relative
-/// to that leaf's `LeafCenter`.
+/// persistent values, and pre-encoded non-Tree-Key leaf fields. The Leaf Entry
+/// itself is encoded per attempt once routing fixes the target leaf, because
+/// its RaBitQ code is relative to that leaf's `LeafCenter`.
 struct PreparedRecord {
     id: Bytes,
     tree_key: TreeKey,
     routing: Box<[f32]>,
     encoded_record: Bytes,
     encoded_payload: Option<Bytes>,
-    leaf_fields: Box<[Value]>,
+    encoded_leaf_fields: Box<[u8]>,
 }
 
 impl PreparedRecord {
@@ -698,20 +698,22 @@ impl PreparedRecord {
             .payload()
             .map(|payload| codec.encode_opaque_payload_bytes(payload))
             .transpose()?;
+        let encoded_leaf_fields = codec.encode_leaf_fields(&leaf_fields)?.into_boxed_slice();
         Ok(Self {
             id: record.id().clone(),
             tree_key,
             routing,
             encoded_record,
             encoded_payload,
-            leaf_fields,
+            encoded_leaf_fields,
         })
     }
 
     /// Encodes this record's Leaf Entry against the target leaf's center.
     fn encode_entry(&self, manifest: &IndexManifest, center: &LeafCenter) -> Result<Bytes> {
         let code = ValidatedRaBitQ::encode(&self.routing, center)?;
-        ValueCodec::for_index(manifest).encode_leaf_entry_parts(&self.leaf_fields, &code)
+        ValueCodec::for_index(manifest)
+            .encode_leaf_entry_from_fields(&self.encoded_leaf_fields, &code)
     }
 
     fn as_write<'a>(&'a self, encoded_entry: &'a Bytes) -> membership::PreparedWrite<'a> {

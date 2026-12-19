@@ -246,23 +246,23 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         b"\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04\x00"
     );
-    // TreeReverse: 1B tag (0x18) + 4B length + canonical Tree Key bytes.
+    // TreeReverse: 1B tag (0x0f) + 4B length + canonical Tree Key bytes.
     assert_eq!(
         codec
             .encode(&PersistentValue::TreeReverse(TreeReverse::new(
                 empty_tree_key
             )))
             .expect("encode"),
-        b"\x18\x00\x00\x00\x00"
+        b"\x0f\x00\x00\x00\x00"
     );
-    // KeyAllocator: 1B tag (0x17) + 8B index-wide high-water mark.
+    // KeyAllocator: 1B tag (0x0e) + 8B index-wide high-water mark.
     assert_eq!(
         codec
             .encode(&PersistentValue::KeyAllocator(
                 KeyAllocator::new(65_537).expect("nonzero")
             ))
             .expect("encode"),
-        b"\x17\x00\x00\x00\x00\x00\x01\x00\x01"
+        b"\x0e\x00\x00\x00\x00\x00\x01\x00\x01"
     );
     // VectorRecord: no embedded Record ID, no u32 dimension prefix, no u16 field count.
     assert_eq!(
@@ -303,12 +303,12 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         b"\x07\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     );
-    // LeafCounter: tag 0x16 + little-endian count + little-endian epoch.
+    // LeafCounter: tag 0x0d + little-endian count + little-endian epoch.
     assert_eq!(
         codec
             .encode(&PersistentValue::LeafCounter(LeafCounter::new(3, 4)))
             .expect("encode"),
-        b"\x16\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00"
+        b"\x0d\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00"
     );
     // PartitionHeader DrainingSplit with inline targets and advisory parent_hint.
     let mut draining = vec![0x07];
@@ -341,9 +341,9 @@ fn index_value_family_golden_bytes() {
         codec
             .encode(&PersistentValue::ChildEntry(ChildEntry::new([2.0_f32])))
             .expect("encode"),
-        b"\x09\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x08\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
     );
-    // Unassigned value tag 0x08 is rejected fail-closed.
+    // Unassigned value tag 0x11 is rejected fail-closed.
     assert_corrupt(codec.decode(
         &LogicalKey::ChildEntry {
             index: id(1),
@@ -352,12 +352,12 @@ fn index_value_family_golden_bytes() {
             child: pk(2),
         },
         Bytes::from_static(
-            b"\x08\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00",
+            b"\x11\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00",
         ),
     ));
 
     // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 28B RaBitQ sign code at dim=1.
-    let mut leaf = vec![0x0a];
+    let mut leaf = vec![0x09];
     leaf.extend_from_slice(&ZERO_CODE);
     assert_eq!(
         codec
@@ -1036,7 +1036,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let value = PersistentValue::BuildState(Box::new(BuildState::reserved()));
     let key = LogicalKey::BuildState(id(1));
     let bytes = codec.encode(&value).unwrap();
-    let mut expected = vec![0x0d];
+    let mut expected = vec![0x0b];
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&0_u64.to_be_bytes()); // map_epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // shard_map = zero
@@ -1073,7 +1073,7 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
 
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
-    let mut s_golden = vec![0x0d];
+    let mut s_golden = vec![0x0b];
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&3_u64.to_be_bytes()); // epoch
     let map_epoch_offset = s_golden.len();
@@ -1126,13 +1126,13 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
     s_golden.push(0);
     assert_corrupt(codec.decode(&skey, Bytes::from(s_golden)));
 
-    // UnitAttempt: tag 0x19 + 8B nonzero attempt counter.
+    // UnitAttempt: tag 0x10 + 8B nonzero attempt counter.
     let ukey = LogicalKey::UnitAttempt {
         index: id(1),
         unit: 5,
     };
     let uval = PersistentValue::UnitAttempt(UnitAttempt::new(7).unwrap());
-    let u_golden = b"\x19\x00\x00\x00\x00\x00\x00\x00\x07";
+    let u_golden = b"\x10\x00\x00\x00\x00\x00\x00\x00\x07";
     assert_eq!(codec.encode(&uval).unwrap(), u_golden);
     assert_eq!(
         codec.decode(&ukey, Bytes::from_static(u_golden)).unwrap(),
@@ -1144,7 +1144,7 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
     );
     assert_corrupt(codec.decode(
         &ukey,
-        Bytes::from_static(b"\x19\x00\x00\x00\x00\x00\x00\x00\x00"),
+        Bytes::from_static(b"\x10\x00\x00\x00\x00\x00\x00\x00\x00"),
     ));
     for cut in 0..u_golden.len() {
         assert_corrupt(codec.decode(&ukey, Bytes::copy_from_slice(&u_golden[..cut])));
@@ -1246,7 +1246,7 @@ fn leaf_counter_golden_bytes_malformed_framing_and_commutative_deltas() {
     let bytes = codec.encode(&counter).expect("encode leaf counter");
     assert_eq!(
         bytes,
-        b"\x16\x2a\x00\x00\x00\x00\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01"
+        b"\x0d\x2a\x00\x00\x00\x00\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01"
     );
     round_trip(codec, id(7), &counter);
     assert_malformed_framing(codec, id(7), &counter);
@@ -1388,7 +1388,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         epoch: 5,
     };
 
-    // Key-only ChildDelta golden: tag 0x15, mode 0x00, added=[pk(10)], removed=[pk(2)].
+    // Key-only ChildDelta golden: tag 0x0c, mode 0x00, added=[pk(10)], removed=[pk(2)].
     let key_only = ChildDelta::new(vec![pk(10)], vec![pk(2)]).expect("key-only delta");
     assert!(!key_only.is_inline());
     assert!(key_only.added_centroids().is_none());
@@ -1396,7 +1396,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         .encode(&PersistentValue::ChildDelta(key_only.clone()))
         .expect("encode key-only delta");
     let expected_key_only: [u8; 26] = [
-        0x15, // TAG_CHILD_DELTA
+        0x0c, // TAG_CHILD_DELTA
         0x00, // mode = KeyOnly
         0, 0, 0, 1, // added_len = 1
         0, 0, 0, 0, 0, 0, 0, 10, // pk(10)
@@ -1413,7 +1413,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         key_only
     );
 
-    // Inline-added ChildDelta golden: tag 0x15, mode 0x01, added=[(pk(10), c1), (pk(11), c2)], removed=[pk(2)].
+    // Inline-added ChildDelta golden: tag 0x0c, mode 0x01, added=[(pk(10), c1), (pk(11), c2)], removed=[pk(2)].
     let c1 = PartitionCentroid::with_dispersion(&[1.0_f32, 2.0], 0.25).expect("c1");
     let c2 = PartitionCentroid::with_dispersion(&[-3.0_f32, 0.5], 0.0).expect("c2");
     let inline = ChildDelta::new_inline(
@@ -1440,9 +1440,9 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         Some(encoded_inline.len()),
         ChildDelta::inline_encoded_len(2, 1, 2, crate::search::rabitq::CentroidFormat::I8)
     );
-    assert_eq!(encoded_inline[0], 0x15);
+    assert_eq!(encoded_inline[0], 0x0c);
     assert_eq!(encoded_inline[1], 0x01);
-    // Inline centroid bytes match standalone ChildEntry body bytes (after 0x09 tag).
+    // Inline centroid bytes match standalone ChildEntry body bytes (after 0x08 tag).
     let raw_c1 = codec
         .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
             c1.clone(),
@@ -1454,7 +1454,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         )))
         .expect("c2 entry");
     let mut expected_inline = Vec::new();
-    expected_inline.extend_from_slice(&[0x15, 0x01, 0, 0, 0, 2]);
+    expected_inline.extend_from_slice(&[0x0c, 0x01, 0, 0, 0, 2]);
     expected_inline.extend_from_slice(&10_u64.to_be_bytes());
     expected_inline.extend_from_slice(&raw_c1[1..]);
     expected_inline.extend_from_slice(&11_u64.to_be_bytes());
@@ -1507,7 +1507,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     }
 
     // Noncanonical mode 0x01 with added_len == 0 fails closed.
-    let empty_inline_wire: [u8; 18] = [0x15, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
+    let empty_inline_wire: [u8; 18] = [0x0c, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
     assert_corrupt(decode(codec, &key, &empty_inline_wire));
     assert_eq!(
         ChildDelta::decode_raw(&empty_inline_wire, &manifest)
@@ -1517,7 +1517,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     );
 
     // Forged huge added_len fails closed without attempting huge allocation.
-    let forged_count: [u8; 10] = [0x15, 0x01, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+    let forged_count: [u8; 10] = [0x0c, 0x01, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
     assert_corrupt(decode(codec, &key, &forged_count));
 
     // Truncated inline payload and trailing byte fail closed.
@@ -1744,7 +1744,7 @@ fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
         let encoded = codec
             .encode(&PersistentValue::ChildDelta(u4_delta.clone()))
             .expect("encode u4 delta");
-        assert_eq!(encoded[0], 0x15);
+        assert_eq!(encoded[0], 0x0c);
         assert_eq!(encoded[1], 0x02);
         assert_eq!(
             Some(encoded.len()),
@@ -1777,7 +1777,7 @@ fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
         partition: pk(1),
         epoch: 2,
     };
-    let wire_u4_256: [u8; 18] = [0x15, 0x02, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
+    let wire_u4_256: [u8; 18] = [0x0c, 0x02, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
     assert_corrupt(decode(codec_256, &delta_key_256, &wire_u4_256));
 
     // At 768D, U4 inline ChildDelta fits roughly 2x more children under CHILD_DELTA_INLINE_MAX_BYTES.

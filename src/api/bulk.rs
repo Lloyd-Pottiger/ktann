@@ -676,7 +676,7 @@ impl<B: Backend> BulkBuildJob<B> {
                 Operation::RunBulkBuild,
                 control,
                 move |mut ctx| async move {
-                    crate::runtime::bulk_worker::complete(
+                    crate::runtime::bulk::complete(
                         &mut ctx,
                         manifest,
                         source,
@@ -717,8 +717,8 @@ impl<B: Backend> BulkBuildJob<B> {
             Operation::RunBulkBuild,
             control,
             move |mut ctx| async move {
-                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::claim_epoch(&mut bulk, &manifest, &shard_map).await
+                let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
+                crate::runtime::bulk::claim_epoch(&mut bulk, &manifest, &shard_map).await
             },
         )
         .await
@@ -753,8 +753,8 @@ impl<B: Backend> BulkBuildJob<B> {
             Operation::RunBulkBuild,
             control,
             move |mut ctx| async move {
-                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::bulk_primitives::emit_shard(
+                let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
+                crate::runtime::bulk::primitives::emit_shard(
                     &mut bulk, &manifest, grant, shard_map, unit, rows, &options,
                 )
                 .await
@@ -784,8 +784,8 @@ impl<B: Backend> BulkBuildJob<B> {
             Operation::RunBulkBuild,
             control,
             move |mut ctx| async move {
-                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::bulk_primitives::emit_tree_top(
+                let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
+                crate::runtime::bulk::primitives::emit_tree_top(
                     &mut bulk, &manifest, grant, shard_map, unit, uppers, &options,
                 )
                 .await
@@ -838,8 +838,8 @@ impl<B: Backend> BulkBuildJob<B> {
             Operation::RunBulkBuild,
             control,
             move |mut ctx| async move {
-                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::bulk_primitives::emit_records(
+                let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
+                crate::runtime::bulk::primitives::emit_records(
                     &mut bulk, &manifest, grant, shard_map, unit, locations, records, &options,
                 )
                 .await
@@ -870,8 +870,8 @@ impl<B: Backend> BulkBuildJob<B> {
                 Operation::PublishBulkBuild,
                 control,
                 move |mut ctx| async move {
-                    let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                    crate::runtime::bulk_publish::publish_receipts(&mut bulk, &manifest, receipts)
+                    let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
+                    crate::runtime::bulk::publish::publish_receipts(&mut bulk, &manifest, receipts)
                         .await
                         .map(|(active, _)| active)
                 },
@@ -896,9 +896,15 @@ impl<B: Backend> BulkBuildJob<B> {
             Operation::AbortBulkBuild,
             options,
             move |mut ctx| async move {
-                lifecycle::drop_index_bound(&mut ctx, name, retry, Some(id))
-                    .await
-                    .map(|_| ())
+                lifecycle::drop_index_bound(
+                    &mut ctx,
+                    name,
+                    retry,
+                    Some(id),
+                    Operation::AbortBulkBuild,
+                )
+                .await
+                .map(|_| ())
             },
         )
         .await

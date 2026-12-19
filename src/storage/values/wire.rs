@@ -14,7 +14,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::FORMAT_VERSION;
 
-use super::{MAX_VALUE_BYTES, ValueKind, corrupt};
+use super::{MAX_VALUE_BYTES, ValueKind};
 
 /// Magic-tagged, [`FORMAT_VERSION`]-checked, `xxh3_64`-checksummed boundary frame codec.
 ///
@@ -70,14 +70,14 @@ impl ChecksummedFrame {
     /// Validates `magic`, [`FORMAT_VERSION`], and trailing `xxh3_64`, returning `(kind, body)`.
     pub(crate) fn decode(self, bytes: &[u8]) -> Result<(u8, &[u8])> {
         if bytes.len() < Self::PREFIX_BYTES + Self::CHECKSUM_BYTES || &bytes[..7] != self.magic {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         if u16::from_be_bytes([bytes[7], bytes[8]]) != FORMAT_VERSION {
             return Err(Error::new(ErrorKind::UnsupportedFormat));
         }
         let (framed, sum) = bytes.split_at(bytes.len() - Self::CHECKSUM_BYTES);
         if xxh3_64(framed).to_be_bytes() != sum {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok((bytes[9], &framed[Self::PREFIX_BYTES..]))
     }
@@ -86,7 +86,7 @@ impl ChecksummedFrame {
     pub(crate) fn decode_kind(self, bytes: &[u8], expected_kind: u8) -> Result<&[u8]> {
         let (kind, body) = self.decode(bytes)?;
         if kind != expected_kind {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(body)
     }
@@ -251,11 +251,11 @@ pub(crate) struct Decoder<B = Bytes> {
 impl<B: AsRef<[u8]>> Decoder<B> {
     pub(super) fn framed(expected: ValueKind, bytes: B) -> Result<Self> {
         let Some(tag) = expected.tag() else {
-            return Err(corrupt());
+            return Err(Error::corruption());
         };
         let raw = bytes.as_ref();
         if raw.is_empty() || raw.len() > MAX_VALUE_BYTES || raw[0] != tag {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(Self { bytes, position: 1 })
     }
@@ -263,7 +263,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     pub(super) fn raw(bytes: B) -> Result<Self> {
         let raw = bytes.as_ref();
         if raw.is_empty() || raw.len() > MAX_VALUE_BYTES {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(Self { bytes, position: 0 })
     }
@@ -282,9 +282,12 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     }
 
     fn take_range(&mut self, length: usize) -> Result<(usize, usize)> {
-        let end = self.position.checked_add(length).ok_or_else(corrupt)?;
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or_else(Error::corruption)?;
         if end > self.bytes.as_ref().len() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let start = self.position;
         self.position = end;
@@ -302,7 +305,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     }
 
     pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.take(N)?.try_into().map_err(|_| corrupt())
+        self.take(N)?.try_into().map_err(|_| Error::corruption())
     }
 
     pub(crate) fn u8(&mut self) -> Result<u8> {
@@ -313,7 +316,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         }
     }
 
@@ -332,25 +335,25 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     /// Reads a `u32` count whose items occupy at least `min_item_bytes` each,
     /// rejecting counts that exceed the remaining bytes before any allocation.
     pub(crate) fn count(&mut self, min_item_bytes: usize) -> Result<usize> {
-        let n = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
+        let n = usize::try_from(self.u32()?).map_err(|_| Error::corruption())?;
         if n.checked_mul(min_item_bytes.max(1))
             .is_none_or(|min| min > self.remaining())
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(n)
     }
 
     pub(super) fn logical_index_id(&mut self) -> Result<LogicalIndexId> {
-        LogicalIndexId::new(self.u64()?).map_err(|_| corrupt())
+        LogicalIndexId::new(self.u64()?).map_err(|_| Error::corruption())
     }
 
     pub(crate) fn partition_key(&mut self) -> Result<PartitionKey> {
-        PartitionKey::new(self.u64()?).map_err(|_| corrupt())
+        PartitionKey::new(self.u64()?).map_err(|_| Error::corruption())
     }
 
     pub(crate) fn tree_id(&mut self) -> Result<TreeId> {
-        TreeId::new(self.u64()?).map_err(|_| corrupt())
+        TreeId::new(self.u64()?).map_err(|_| Error::corruption())
     }
 
     pub(super) fn i64(&mut self) -> Result<i64> {
@@ -359,9 +362,9 @@ impl<B: AsRef<[u8]>> Decoder<B> {
 
     /// Decodes a contiguous little-endian vector after validating canonical component bits.
     pub(crate) fn canonical_f32s(&mut self, count: usize) -> Result<Box<[f32]>> {
-        let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
+        let byte_count = count.checked_mul(4).ok_or_else(Error::corruption)?;
         if byte_count > self.remaining() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut values = Vec::with_capacity(count);
         self.canonical_f32s_extend(count, &mut values)?;
@@ -371,7 +374,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     /// Reads and validates `count` canonical little-endian `f32` chunks
     /// (rejecting `NaN`, `±Inf`, and `-0.0`).
     fn take_canonical_f32_chunks(&mut self, count: usize) -> Result<&[[u8; 4]]> {
-        let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
+        let byte_count = count.checked_mul(4).ok_or_else(Error::corruption)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let mut invalid = 0_u32;
         for &bytes in chunks {
@@ -380,7 +383,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
                 u32::from((bits & 0x7f80_0000) == 0x7f80_0000) | u32::from(bits == 0x8000_0000);
         }
         if invalid != 0 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(chunks)
     }
@@ -404,7 +407,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         let bits = self.u64()?;
         let value = f64::from_bits(bits);
         if !value.is_finite() || (value == 0.0 && bits != 0) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(value)
     }
@@ -417,9 +420,9 @@ impl<B: AsRef<[u8]>> Decoder<B> {
 
     /// Borrows a `u32`-length-prefixed byte slice in `[minimum, maximum]` without allocating.
     pub(crate) fn sized_slice_range(&mut self, minimum: usize, maximum: usize) -> Result<&[u8]> {
-        let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
+        let length = usize::try_from(self.u32()?).map_err(|_| Error::corruption())?;
         if length < minimum || length > maximum {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         self.take(length)
     }
@@ -433,7 +436,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
 
     pub(crate) fn finish(self) -> Result<()> {
         if self.position != self.bytes.as_ref().len() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(())
     }
@@ -451,9 +454,9 @@ impl Decoder<Bytes> {
 
     /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` as a zero-copy [`Bytes`] slice.
     pub(crate) fn slice_sized_bytes(&mut self, minimum: usize, maximum: usize) -> Result<Bytes> {
-        let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
+        let length = usize::try_from(self.u32()?).map_err(|_| Error::corruption())?;
         if length < minimum || length > maximum {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         self.take_bytes(length)
     }
@@ -461,7 +464,7 @@ impl Decoder<Bytes> {
     pub(super) fn sized_u16_bytes(&mut self, maximum: usize) -> Result<Bytes> {
         let length = usize::from(self.u16()?);
         if length > maximum {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         self.take_bytes(length)
     }

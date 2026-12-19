@@ -3,12 +3,6 @@
 //! ```text
 //! ktann-mutable-tree DATASET NEW_OUTPUT_DIRECTORY [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]
 //! ```
-#[path = "../../../tests/support/oracle.rs"]
-#[expect(
-    dead_code,
-    reason = "benchmark binary only needs oracle::exact_distance"
-)]
-mod oracle;
 use bytes::Bytes;
 use ktann::api::{
     Index, IndexConfig, Metric, Record, RuntimeConfig, SearchBudgets, SearchOptions, SearchRequest,
@@ -17,7 +11,8 @@ use ktann::api::{
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 use ktann_benchmarks::{
-    MeasuredBackend, MetricCapture, ResourceSnapshot, limit_with_query_offset, load, load_large,
+    MeasuredBackend, MetricCapture, ResourceSnapshot, exact_distance, limit_with_query_offset,
+    load, load_large,
 };
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
 use rocksdb::Options;
@@ -79,7 +74,7 @@ fn ground_truth(metric: Metric, corpus: &Corpus, queries: &[Arc<[f32]>]) -> Vec<
         .map(|query| {
             let mut all: Vec<_> = corpus
                 .iter()
-                .map(|(id, vector)| (id, oracle::exact_distance(metric, query, vector)))
+                .map(|(id, vector)| (id, exact_distance(metric, query, vector)))
                 .collect();
             all.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(b.0)));
             all.into_iter()
@@ -245,7 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let index = runtime.create_index("updates", config.clone()).await?;
     let mut observations = vec![json!({"phase": "configuration", "dataset": data.metadata,
         "metric": format!("{metric:?}"), "synthetic_data_seed": (args[0] == "clustered").then_some(7_u64),
-        "search_bounds": {"scanned_tree_keys": 65536, "visited_partitions": 16384, "rerank_candidates": 125},
+        "search_bounds": {"scanned_tree_keys": 65536, "visited_partitions": 16384, "exact_rerank_candidates": "engine-sized from k"},
         "partition_bounds": {"leaf": [32,64], "internal": [internal_min,internal_max]},
         "maintenance_workers": 2, "fixup_capacity": 1024, "rounds": rounds,
         "query_windows": {"calibration": [0,50], "evaluation": [100,200]},

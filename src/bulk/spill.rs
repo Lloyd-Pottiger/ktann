@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Record, Result};
+use crate::runtime::{lock_mutex, read_rwlock, write_rwlock};
 use crate::search::numeric::TrainedCentroid;
 use crate::storage::values::wire::Encoder;
 use crate::storage::values::{IndexManifest, source};
@@ -29,7 +30,6 @@ use super::sharded::{
     write_shard_locations, write_shard_rows_chunked, write_shard_upper,
 };
 use super::stage::ShardMap;
-use super::{corrupt, lock_mutex, read_rwlock, write_rwlock};
 
 /// Maximum simultaneous open spill file descriptors across any single phase.
 const MAX_OPEN_FDS: usize = 64;
@@ -74,10 +74,10 @@ fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()>
         use std::os::unix::fs::FileExt;
         while !buf.is_empty() {
             match file.read_at(buf, offset) {
-                Ok(0) => return Err(corrupt()),
+                Ok(0) => return Err(Error::corruption()),
                 Ok(n) => {
                     buf = &mut buf[n..];
-                    offset = offset.checked_add(n as u64).ok_or_else(corrupt)?;
+                    offset = offset.checked_add(n as u64).ok_or_else(Error::corruption)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(io_error(e)),
@@ -91,7 +91,7 @@ fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()>
         reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         reader.read_exact(buf).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                corrupt()
+                Error::corruption()
             } else {
                 io_error(e)
             }
@@ -335,7 +335,7 @@ impl ScratchQuota {
         let actual = written?;
         if actual != expected_bytes {
             let _ = fs::remove_file(path);
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         st.files.insert(path.to_path_buf(), actual);
         st.committed = st.committed.saturating_add(actual);
@@ -432,7 +432,11 @@ fn read_frame_header(r: &mut impl Read) -> Result<Option<(u32, usize)>> {
     while read < FRAME_HEADER_BYTES {
         match r.read(&mut header[read..]) {
             Ok(0) => {
-                return if read == 0 { Ok(None) } else { Err(corrupt()) };
+                return if read == 0 {
+                    Ok(None)
+                } else {
+                    Err(Error::corruption())
+                };
             }
             Ok(n) => read += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -442,9 +446,9 @@ fn read_frame_header(r: &mut impl Read) -> Result<Option<(u32, usize)>> {
     let partition = u32::from_be_bytes(header[0..4].try_into().expect("4 bytes"));
     let len_u64 = u64::from_be_bytes(header[4..12].try_into().expect("8 bytes"));
     if len_u64 == 0 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
-    let len = usize::try_from(len_u64).map_err(|_| corrupt())?;
+    let len = usize::try_from(len_u64).map_err(|_| Error::corruption())?;
     Ok(Some((partition, len)))
 }
 
@@ -467,10 +471,12 @@ fn stream_frames(
         frames += 1;
         let frame_bytes = (FRAME_HEADER_BYTES as u64)
             .checked_add(len as u64)
-            .ok_or_else(corrupt)?;
-        consumed = consumed.checked_add(frame_bytes).ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
+        consumed = consumed
+            .checked_add(frame_bytes)
+            .ok_or_else(Error::corruption)?;
         if consumed > file_len {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         body.resize(len, 0);
         reader.read_exact(&mut body).map_err(io_error)?;
@@ -517,7 +523,7 @@ impl SpillFileWriter {
                 self.writer = Some(BufWriter::with_capacity(SPILL_WRITE_BUF_BYTES, file));
                 self.created = true;
             }
-            let writer = self.writer.as_mut().ok_or_else(corrupt)?;
+            let writer = self.writer.as_mut().ok_or_else(Error::corruption)?;
             write_frame(writer, partition, body)
         })();
         quota.finish_append(&self.path, frame_bytes, write_res.is_ok());
@@ -575,7 +581,7 @@ impl WriterPool {
         body: &[u8],
         quota: &ScratchQuota,
     ) -> Result<()> {
-        let writer = self.writers.get_mut(slot).ok_or_else(corrupt)?;
+        let writer = self.writers.get_mut(slot).ok_or_else(Error::corruption)?;
         if !writer.is_open() {
             while self.open.len() >= self.max_open {
                 let Some(evict) = self.open.pop_front() else {
@@ -637,7 +643,7 @@ impl SpillWriters {
         quota: &ScratchQuota,
     ) -> Result<()> {
         match self {
-            Self::Direct(slots) => lock_mutex(slots.get(group).ok_or_else(corrupt)?)
+            Self::Direct(slots) => lock_mutex(slots.get(group).ok_or_else(Error::corruption)?)
                 .append_frame(partition, body, quota),
             Self::Pooled(pool) => lock_mutex(pool).append(group, partition, body, quota),
         }
@@ -745,7 +751,7 @@ impl SpilledShuffle {
             return Ok(());
         }
         if partition >= self.num_partitions {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         check()?;
         let group = (partition / self.l0_span) as usize;
@@ -767,7 +773,7 @@ impl SpilledShuffle {
             && (map.len() != self.num_partitions as usize
                 || map.iter().any(|&dst| dst >= self.num_partitions))
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let l0_paths = self.writers.into_created_paths()?;
         if self.num_partitions == 0 {
@@ -807,7 +813,7 @@ impl SpilledShuffle {
                     continue;
                 }
                 stream_frames(&path, &self.fds, check, |orig, body| {
-                    let dst = *map.get(orig as usize).ok_or_else(corrupt)?;
+                    let dst = *map.get(orig as usize).ok_or_else(Error::corruption)?;
                     let dst_g = (dst / self.l0_span) as usize;
                     rm_pool.append(dst_g, orig, body, &self.quota)
                 })?;
@@ -853,8 +859,11 @@ impl SpillBatch {
     fn files_for(&self, partition: u32) -> Result<&[PathBuf]> {
         let idx = partition
             .checked_sub(self.range.start)
-            .ok_or_else(corrupt)? as usize;
-        self.files.get(idx).map(Vec::as_slice).ok_or_else(corrupt)
+            .ok_or_else(Error::corruption)? as usize;
+        self.files
+            .get(idx)
+            .map(Vec::as_slice)
+            .ok_or_else(Error::corruption)
     }
 
     /// Streams every frame of `partition` sequentially and immediately unlinks its spill files.
@@ -903,12 +912,12 @@ impl SpillBatch {
                 seen += 1;
                 let body_offset = offset
                     .checked_add(FRAME_HEADER_BYTES as u64)
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(Error::corruption)?;
                 let next_offset = body_offset
                     .checked_add(body_len as u64)
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(Error::corruption)?;
                 if next_offset > file_len {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 let id = source::peek_record_id(&mut tracked.file)?;
                 reader.entries.push((id, file_idx, body_offset, body_len));
@@ -996,11 +1005,13 @@ impl SpillBatchIter {
                 for input in &inputs {
                     stream_frames(input, fds, check, |raw_part, body| {
                         let dst = match remap.as_deref() {
-                            Some(map) => *map.get(raw_part as usize).ok_or_else(corrupt)?,
+                            Some(map) => {
+                                *map.get(raw_part as usize).ok_or_else(Error::corruption)?
+                            }
                             None => raw_part,
                         };
                         if dst < range.start || dst >= range.end {
-                            return Err(corrupt());
+                            return Err(Error::corruption());
                         }
                         pool.append((dst - range.start) as usize, dst, body, quota)
                     })?;
@@ -1072,7 +1083,7 @@ enum ShuffleBackend {
         quota: Arc<ScratchQuota>,
         vec_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
         loc_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
-        rec_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
+        rec_shuffle: Mutex<Option<SpilledShuffle>>,
     },
 }
 
@@ -1106,7 +1117,7 @@ impl ShuffleBackend {
             quota,
             vec_shuffle: RwLock::new(Some(Box::new(vec_shuffle))),
             loc_shuffle: RwLock::new(Some(Box::new(loc_shuffle))),
-            rec_shuffle: RwLock::new(None),
+            rec_shuffle: Mutex::new(None),
         })
     }
 }
@@ -1208,9 +1219,9 @@ impl ShuffleStore {
             return Err(Error::new(kind));
         }
         let attempt = || -> Result<(ScratchDir, ShuffleBackend)> {
-            let fb = spill_fallback.as_ref().ok_or_else(corrupt)?;
-            let total_shards = u32::try_from(vec_shards.len()).map_err(|_| corrupt())?;
-            let id_buckets = u32::try_from(loc_buckets.len()).map_err(|_| corrupt())?;
+            let fb = spill_fallback.as_ref().ok_or_else(Error::corruption)?;
+            let total_shards = u32::try_from(vec_shards.len()).map_err(|_| Error::corruption())?;
+            let id_buckets = u32::try_from(loc_buckets.len()).map_err(|_| Error::corruption())?;
             if total_shards > MAX_LOCAL_PARTITIONS || id_buckets > MAX_LOCAL_PARTITIONS {
                 return Err(Error::new(ErrorKind::LimitExceeded));
             }
@@ -1219,17 +1230,17 @@ impl ShuffleStore {
                 .as_deref()
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             let scratch = ScratchDir::create(root, fb.index_id)?;
-            let dir = scratch.path().ok_or_else(corrupt)?.to_path_buf();
+            let dir = scratch.path().ok_or_else(Error::corruption)?.to_path_buf();
             let build_spilled = || -> Result<ShuffleBackend> {
                 let spilled =
                     ShuffleBackend::new_spilled(dir, fb.scratch_bytes, total_shards, id_buckets)?;
                 let ShuffleBackend::Spilled { vec_shuffle, .. } = &spilled else {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 };
                 let mut buf = Encoder::raw();
                 {
                     let shuffle_guard = read_rwlock(vec_shuffle);
-                    let shuffle = shuffle_guard.as_ref().ok_or_else(corrupt)?;
+                    let shuffle = shuffle_guard.as_ref().ok_or_else(Error::corruption)?;
                     for (s, slot) in vec_shards.iter().enumerate() {
                         let rows = lock_mutex(slot);
                         if rows.rows.is_empty() {
@@ -1329,7 +1340,8 @@ impl ShuffleStore {
                     }
                     for (s, rows) in rows_by_shard.into_iter().enumerate() {
                         if !rows.rows.is_empty() {
-                            lock_mutex(vec_shards.get(s).ok_or_else(corrupt)?).append(rows);
+                            lock_mutex(vec_shards.get(s).ok_or_else(Error::corruption)?)
+                                .append(rows);
                         }
                     }
                     return Ok(());
@@ -1337,7 +1349,7 @@ impl ShuffleStore {
                 ShuffleBackend::Spilled { vec_shuffle, .. } => {
                     let mut buf = Encoder::raw();
                     let guard = read_rwlock(vec_shuffle);
-                    let shuffle = guard.as_ref().ok_or_else(corrupt)?;
+                    let shuffle = guard.as_ref().ok_or_else(Error::corruption)?;
                     for (s, rows) in rows_by_shard.into_iter().enumerate() {
                         if rows.rows.is_empty() {
                             continue;
@@ -1385,7 +1397,9 @@ impl ShuffleStore {
                 ))))
             }
             ShuffleBackend::Spilled { vec_shuffle, .. } => {
-                let shuffle = write_rwlock(vec_shuffle).take().ok_or_else(corrupt)?;
+                let shuffle = write_rwlock(vec_shuffle)
+                    .take()
+                    .ok_or_else(Error::corruption)?;
                 Ok(VecShuffleCursor(VecShuffleCursorKind::Spilled(
                     shuffle.into_batches(Some(remap), check)?,
                 )))
@@ -1413,7 +1427,8 @@ impl ShuffleStore {
             ShuffleBackend::InMemory { loc_buckets, .. } => {
                 for (b, mut list) in by_bucket.into_iter().enumerate() {
                     if !list.is_empty() {
-                        lock_mutex(loc_buckets.get(b).ok_or_else(corrupt)?).append(&mut list);
+                        lock_mutex(loc_buckets.get(b).ok_or_else(Error::corruption)?)
+                            .append(&mut list);
                     }
                 }
                 Ok(())
@@ -1421,7 +1436,7 @@ impl ShuffleStore {
             ShuffleBackend::Spilled { loc_shuffle, .. } => {
                 let mut buf = Encoder::raw();
                 let guard = read_rwlock(loc_shuffle);
-                let shuffle = guard.as_ref().ok_or_else(corrupt)?;
+                let shuffle = guard.as_ref().ok_or_else(Error::corruption)?;
                 for (b, list) in by_bucket.into_iter().enumerate() {
                     if list.is_empty() {
                         continue;
@@ -1467,7 +1482,7 @@ impl ShuffleStore {
         match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { shard_upper, .. } => lock_mutex(shard_upper)
                 .remove(&(tree, shard))
-                .ok_or_else(corrupt),
+                .ok_or_else(Error::corruption),
             ShuffleBackend::Spilled { dir, quota, .. } => {
                 let path = dir.join(format!("upper-{tree:06}-{shard:06}.bin"));
                 let raw = read_scratch_bytes(&path)?;
@@ -1524,7 +1539,10 @@ impl ShuffleStore {
                     // `emit_records_body` validates each record as it encodes it.
                     let record = item?;
                     let b = map.id_bucket(record.id()) as usize;
-                    buckets.get_mut(b).ok_or_else(corrupt)?.push(record);
+                    buckets
+                        .get_mut(b)
+                        .ok_or_else(Error::corruption)?
+                        .push(record);
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -1559,7 +1577,7 @@ impl ShuffleStore {
                         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 }
                 shuffle.flush_and_close()?;
-                *write_rwlock(rec_shuffle) = Some(Box::new(shuffle));
+                *lock_mutex(rec_shuffle) = Some(shuffle);
                 Ok(count)
             }
         }
@@ -1580,8 +1598,12 @@ impl ShuffleStore {
                 rec_shuffle,
                 ..
             } => {
-                let rec = write_rwlock(rec_shuffle).take().ok_or_else(corrupt)?;
-                let loc = write_rwlock(loc_shuffle).take().ok_or_else(corrupt)?;
+                let rec = lock_mutex(rec_shuffle)
+                    .take()
+                    .ok_or_else(Error::corruption)?;
+                let loc = write_rwlock(loc_shuffle)
+                    .take()
+                    .ok_or_else(Error::corruption)?;
                 Ok(RecordShuffleCursor(RecordShuffleCursorKind::Spilled(
                     Box::new((
                         rec.into_batches(None, check)?,
@@ -1644,10 +1666,13 @@ impl VecShuffleBatch {
                 VecShuffleBatchKind::InMemory(src_by_dst),
                 ShuffleBackend::InMemory { vec_shards, .. },
             ) => {
-                for &src in src_by_dst.get(shard as usize).ok_or_else(corrupt)? {
+                for &src in src_by_dst
+                    .get(shard as usize)
+                    .ok_or_else(Error::corruption)?
+                {
                     let taken = {
                         let mut guard =
-                            lock_mutex(vec_shards.get(src as usize).ok_or_else(corrupt)?);
+                            lock_mutex(vec_shards.get(src as usize).ok_or_else(Error::corruption)?);
                         std::mem::replace(&mut *guard, ShardRows::new(dim))
                     };
                     rows.append(taken);
@@ -1660,7 +1685,7 @@ impl VecShuffleBatch {
                 })?;
                 Ok(rows)
             }
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         }
     }
 }
@@ -1726,7 +1751,9 @@ impl RecordShuffleBatch {
         match (&self.0, &*backend) {
             (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
                 out.append(&mut lock_mutex(
-                    loc_buckets.get(bucket as usize).ok_or_else(corrupt)?,
+                    loc_buckets
+                        .get(bucket as usize)
+                        .ok_or_else(Error::corruption)?,
                 ));
                 Ok(())
             }
@@ -1734,7 +1761,7 @@ impl RecordShuffleBatch {
                 .consume_frames(bucket, quota, check, |raw| {
                     decode_shard_locations(raw, manifest, out, None, check)
                 }),
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         }
     }
 
@@ -1748,7 +1775,11 @@ impl RecordShuffleBatch {
         match (&self.0, &*backend) {
             (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { rec_buckets, .. }) => {
                 let mut guard = lock_mutex(rec_buckets);
-                let mut recs = std::mem::take(guard.get_mut(bucket as usize).ok_or_else(corrupt)?);
+                let mut recs = std::mem::take(
+                    guard
+                        .get_mut(bucket as usize)
+                        .ok_or_else(Error::corruption)?,
+                );
                 recs.sort_unstable_by(|a, b| a.id().cmp(b.id()));
                 Ok(BucketRecords::InMemory(recs))
             }
@@ -1759,7 +1790,7 @@ impl RecordShuffleBatch {
                     check,
                 )?))
             }
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         }
     }
 }
@@ -1788,7 +1819,7 @@ impl RecordShuffleCursor {
                         RecordShuffleBatchKind::Spilled(r, l),
                     ))),
                     (None, None) => Ok(None),
-                    _ => Err(corrupt()),
+                    _ => Err(Error::corruption()),
                 }
             }
         }

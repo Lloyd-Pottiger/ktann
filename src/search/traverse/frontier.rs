@@ -311,7 +311,7 @@ impl Frontier {
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
         self.check_retained(context, n, cap)?;
         #[cfg(feature = "benchmark")]
-        ::metrics::counter!("ktann.routing.distances").increment(n as u64);
+        crate::observe::metrics::record_routing_distances(n as u64);
         if n == 0 {
             return Ok(());
         }

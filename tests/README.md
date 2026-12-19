@@ -16,7 +16,7 @@ coverage even when their setup looks similar.
 | `tests/observability.rs` | Privacy-safe metrics/tracing redaction and metric contracts (isolated process for global recorder) |
 | `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines |
 | `tests/model_history.rs` | Seeded crash/recovery and interleaved mutation/maintenance history replay (pinned by nightly CI) |
-| `tests/adapter_contract.rs` | Shared adapter `ChildDelta`-update contract and real-dataset ground-truth cross-check |
+| `tests/adapter_contract.rs` | Shared adapter Bulk Build load/update recovery contract and real-dataset ground-truth cross-check |
 | `tests/e2e/` | Parallel data-driven corpus (`tests/datadriven/*.kddt`); `KTANN_REWRITE=1 cargo test --test e2e` |
 
 ## Shared helpers

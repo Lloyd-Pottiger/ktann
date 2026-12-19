@@ -19,6 +19,7 @@ pub mod bridge;
 pub use backend::MeasuredBackend;
 pub use dataset::{limit_with_query_offset, load, load_large};
 pub use metrics::MetricCapture;
+pub use oracle::exact_distance;
 pub use resource::ResourceSnapshot;
 
 #[path = "../../tests/support/oracle.rs"]

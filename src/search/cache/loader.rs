@@ -448,9 +448,9 @@ struct PlannedLeg<'c> {
 /// Returns whether a caller paging with `(limits, cap)` may lead a cold
 /// internal scan without stalling concurrent full-speed search readers.
 ///
-/// Callers with smaller page limits (such as 256-item write routing or tight
-/// `working_byte_limit` searches) still follow an active leader, and only lead
-/// when the partition fits in one page of their own limits.
+/// Callers with smaller page limits (such as tight `working_byte_limit`
+/// searches) still follow an active leader, and only lead when the partition
+/// fits in one page of their own limits.
 fn can_lead_internal_scan(
     header: &PartitionHeader,
     dimension: usize,
@@ -1250,13 +1250,15 @@ pub(crate) async fn load_bodies_lockstep<R: LogicalReader>(
     Ok(bodies)
 }
 
-/// Resolves the current bodies of internal partitions `bodies` of one tree in
-/// request order: exact cache hits are reused and the rest load through
-/// [`load_bodies_lockstep`] under `limits`, installing into `cache` when given.
+/// Resolves the validated contiguous `Arc<InternalBody>` of every internal
+/// partition in `bodies` for `tree_id` in request order: exact cache hits are
+/// reused and misses load through [`load_bodies_lockstep`] under `limits`,
+/// installing into `cache` when given.
 ///
 /// Every returned body matches its Header's level, `cache_epoch`, entry count,
-/// and `child_digest`; a leaf Header is `Corruption`.
-async fn resolve_internal_bodies<R: LogicalReader>(
+/// `child_digest`, dimension, and level centroid format; a leaf Header is
+/// `Corruption`.
+pub(crate) async fn load_internal_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_id: TreeId,
@@ -1264,7 +1266,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<Vec<Arc<CachedBody>>> {
+) -> Result<Vec<Arc<InternalBody>>> {
     if bodies.iter().any(|(_, header)| header.level() <= 1) {
         return Err(Error::new(ErrorKind::Corruption));
     }
@@ -1299,17 +1301,21 @@ async fn resolve_internal_bodies<R: LogicalReader>(
     let mut loaded = load_bodies_lockstep(reader, manifest, scans, cache, limits, check)
         .await?
         .into_iter();
+    let dimension = manifest.config().dimension();
     resolved
         .into_iter()
-        .map(|hit| {
-            hit.or_else(|| loaded.next())
-                .ok_or_else(|| Error::new(ErrorKind::Backend))
+        .zip(bodies)
+        .map(|(hit, &(_, header))| {
+            let cached = hit
+                .or_else(|| loaded.next())
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            cached.internal_body_arc(header, dimension)
         })
         .collect()
 }
 
 /// Loads one internal partition's contiguous `Arc<InternalBody>` for
-/// maintenance training through [`resolve_internal_bodies`].
+/// maintenance training through [`load_internal_bodies`].
 #[expect(
     clippy::too_many_arguments,
     reason = "shared single-partition internal body loader with cache catch-up and scan limits"
@@ -1325,46 +1331,8 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Arc<InternalBody>> {
     let bodies = [(partition, header)];
-    resolve_internal_bodies(reader, manifest, tree_id, &bodies, cache, limits, check)
+    load_internal_bodies(reader, manifest, tree_id, &bodies, cache, limits, check)
         .await?
         .pop()
-        .ok_or_else(|| Error::new(ErrorKind::Backend))?
-        .compact_internal_body()
-}
-
-/// Visits every live child `(PartitionKey, centroid)` of a wave of internal
-/// partition bodies resolved through [`resolve_internal_bodies`], passing each
-/// body's index in `bodies`.
-///
-/// Bodies are visited in `bodies` order, each in ascending `PartitionKey`
-/// order; `check` is polled before each body and every 64 children so cached
-/// and scanned loops stay cooperatively cancellable.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "wave reader binds logical reader, manifest, tree id, body headers, optional cache, scan limits, control check, and visitor callback"
-)]
-pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
-    reader: &mut R,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    bodies: &[(PartitionKey, PartitionHeader)],
-    cache: Option<&PartitionCache>,
-    limits: ScanLimits,
-    check: &(impl Fn() -> Result<()> + Sync),
-    visit: &mut impl FnMut(usize, PartitionKey, CodeRef<'_>) -> Result<()>,
-) -> Result<()> {
-    let resolved =
-        resolve_internal_bodies(reader, manifest, tree_id, bodies, cache, limits, check).await?;
-    let dimension = manifest.config().dimension();
-    for (index, (body, &(_, header))) in resolved.iter().zip(bodies).enumerate() {
-        let flat = body.internal_body(header, dimension)?;
-        check()?;
-        for (ordinal, (child, centroid, _)) in flat.iter().enumerate() {
-            if ordinal > 0 && ordinal % 64 == 0 {
-                check()?;
-            }
-            visit(index, child, centroid)?;
-        }
-    }
-    Ok(())
+        .ok_or_else(|| Error::new(ErrorKind::Backend))
 }

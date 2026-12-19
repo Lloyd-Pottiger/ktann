@@ -1,10 +1,11 @@
 //! Atomic Tree Manifest creation and index-wide `TreeId` / `PartitionKey` allocation.
 //!
-//! Creation installs one `TreeManifest` (`0x03 / [tree_key] -> (tree_id, root)`),
-//! its immutable `TreeReverse` binding (`0x04 / [tree_id] -> tree_key`),
+//! Creation installs one `TreeManifest` (`tree_key -> (tree_id, root)`),
+//! its immutable `TreeReverse` binding (`tree_id -> tree_key`),
 //! and the initial level-1 leaf root (`PartitionKey::INITIAL_ROOT`) in one atomic
 //! transaction. Update-protected reservations advance the index-wide `KeyAllocator`
-//! (`0x07`) high-water mark shared by never-reused `TreeId`s and `PartitionKey`s.
+//! high-water mark shared by never-reused `TreeId`s and `PartitionKey`s (see
+//! `docs/design/storage.md`).
 
 use std::num::NonZeroU64;
 
@@ -267,7 +268,7 @@ pub(crate) async fn create_tree_with_id<T: WriteTxn>(
 }
 
 /// Reserves exactly the next `count` index-local IDs (`TreeId` /
-/// `PartitionKey`) from the index-wide `KeyAllocator` (`0x07`).
+/// `PartitionKey`) from the index-wide `KeyAllocator`.
 ///
 /// The update-protected high-water mark read serializes reservations across
 /// the Logical Index: the returned range starts strictly after the previously

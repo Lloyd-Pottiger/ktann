@@ -111,10 +111,7 @@ impl RecordConservation {
 
     /// Encodes the canonical `KTANNVF` record-conservation wire fields.
     pub(crate) fn encode(&self, w: &mut Encoder) {
-        w.u64(self.membership.lhs.count);
-        w.u64(self.membership.rhs.count);
-        w.bytes(&self.membership.lhs.sum.to_be_bytes());
-        w.bytes(&self.membership.rhs.sum.to_be_bytes());
+        self.membership.encode(w);
         w.bytes(&self.record_projection_sum.to_be_bytes());
         w.bytes(&self.leaf_projection_sum.to_be_bytes());
         w.bool(self.projection_check_valid);
@@ -122,27 +119,11 @@ impl RecordConservation {
 
     /// Decodes the canonical `KTANNVF` record-conservation wire fields.
     pub(crate) fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
-        let record_count = r.u64()?;
-        let leaf_count = r.u64()?;
-        let record_membership_sum = MultisetDigest::from_be_bytes(r.array()?);
-        let leaf_membership_sum = MultisetDigest::from_be_bytes(r.array()?);
-        let record_projection_sum = MultisetDigest::from_be_bytes(r.array()?);
-        let leaf_projection_sum = MultisetDigest::from_be_bytes(r.array()?);
-        let projection_check_valid = r.bool()?;
         Ok(Self {
-            membership: ConservationPair {
-                lhs: super::DigestCount {
-                    count: record_count,
-                    sum: record_membership_sum,
-                },
-                rhs: super::DigestCount {
-                    count: leaf_count,
-                    sum: leaf_membership_sum,
-                },
-            },
-            record_projection_sum,
-            leaf_projection_sum,
-            projection_check_valid,
+            membership: ConservationPair::decode(r)?,
+            record_projection_sum: MultisetDigest::from_be_bytes(r.array()?),
+            leaf_projection_sum: MultisetDigest::from_be_bytes(r.array()?),
+            projection_check_valid: r.bool()?,
         })
     }
 }

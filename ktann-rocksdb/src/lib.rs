@@ -58,8 +58,6 @@
 //! # }
 //! ```
 
-#![forbid(unsafe_code)]
-
 mod backend;
 mod blocking;
 mod bulk_ingest;

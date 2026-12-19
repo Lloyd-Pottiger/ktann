@@ -20,7 +20,7 @@ use crate::storage::backend::{Backend, ScanLimits};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue};
 
-use super::bulk_worker::{self, BuildView, BulkContext, UnknownCommit, corrupt, retry_ctx_write};
+use super::{BuildView, BulkContext, UnknownCommit, manifest, read_build_view, retry_ctx_write};
 
 /// Bounded scan page for the `0x09` `UnitAttempt` verification sweep inside publication.
 const UNIT_ATTEMPT_SCAN_LIMITS: ScanLimits = ScanLimits {
@@ -37,7 +37,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
     receipts: Vec<UnitReceipt>,
 ) -> Result<(IndexManifest, ReceiptTotals)> {
     bulk.checkpoint()?;
-    let state = match bulk_worker::read_build_view(bulk, index).await? {
+    let state = match read_build_view(bulk, index).await? {
         BuildView::Active(m) => return Ok((m, ReceiptTotals::default())),
         BuildView::Building(state) => state,
     };
@@ -76,7 +76,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
         |mut txn| async move {
             txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
                 .await?;
-            let current = bulk_worker::manifest(&mut txn, index_ref).await?;
+            let current = manifest(&mut txn, index_ref).await?;
             match current.lifecycle() {
                 IndexLifecycle::Active => {
                     txn.rollback().await;
@@ -86,13 +86,13 @@ pub(crate) async fn publish_receipts<B: Backend>(
             }
             let current = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) => *s,
-                _ => return Err(corrupt()),
+                _ => return Err(Error::corruption()),
             };
             if current.map_epoch != binding.map_epoch || current.shard_map != binding.shard_map {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
             if current.units != binding.units || current.total_items != binding.items {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             // Protect the entire `0x09` `UnitAttempt` family so any concurrent attempt
             // bump (which clears that unit's slice) aborts publication via write-skew
@@ -114,10 +114,10 @@ pub(crate) async fn publish_receipts<B: Backend>(
                         PersistentValue::UnitAttempt(actual),
                     ) = (item.key(), item.value())
                     else {
-                        return Err(corrupt());
+                        return Err(Error::corruption());
                     };
                     if *unit >= binding.units || *unit < expected_unit {
-                        return Err(corrupt());
+                        return Err(Error::corruption());
                     }
                     if *unit > expected_unit {
                         return Err(Error::invalid_argument());
@@ -129,7 +129,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
                         }
                         Ordering::Less => return Err(Error::invalid_argument()),
                     }
-                    expected_unit = expected_unit.checked_add(1).ok_or_else(corrupt)?;
+                    expected_unit = expected_unit.checked_add(1).ok_or_else(Error::corruption)?;
                 }
                 match page.into_next_cursor() {
                     Some(next) => cursor = Some(next),

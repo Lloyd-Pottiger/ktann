@@ -23,7 +23,7 @@ mod worker;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -35,7 +35,7 @@ use crate::storage::backend::Backend;
 use crate::storage::values::IndexManifest;
 
 use self::scanner::ScannerControl;
-use super::RuntimeInner;
+use super::{RuntimeInner, lock_mutex as lock};
 
 /// One unit of demand-driven Structure Maintenance: one partition of one tree
 /// of one Logical Index.
@@ -332,12 +332,6 @@ impl FixupMaintenance {
             scanner_deferred: AtomicU64::new(0),
         }
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Owns one maintenance task's lifecycle activity from spawn until exit.

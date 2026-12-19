@@ -77,11 +77,7 @@ pub(crate) fn construction_options() -> BulkBuildOptions {
 }
 
 pub(crate) fn runtime(backend: MemoryBackend) -> Runtime<MemoryBackend> {
-    Runtime::new(
-        backend,
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-    )
-    .unwrap()
+    Runtime::new(backend, RuntimeConfig::read_only()).unwrap()
 }
 
 pub(crate) async fn assert_verified<B: Backend>(index: &Index<B>, expected_records: Option<u64>) {

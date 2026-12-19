@@ -25,7 +25,7 @@ use super::relocation::{
     stage_raw_leaf_move,
 };
 use super::{
-    Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
+    Fence, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
     stage_created_header, stage_header,
 };
 
@@ -365,7 +365,10 @@ async fn lock_split_source<'c, T: WriteTxn>(
     }
 
     let dim = manifest.config().dimension();
-    let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
+    let parent_level = source_header
+        .level()
+        .checked_add(1)
+        .ok_or_else(Error::corruption)?;
     let expected_format = CentroidFormat::for_child_level(dim, parent_level);
     if centroids
         .iter()
@@ -389,7 +392,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
         let new_root = new_root.ok_or_else(Error::invalid_argument)?;
         let tree_key = if zero_tree_key {
             if tree_id != TreeId::INITIAL {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             TreeKey::encode(&[], &[])?
         } else {
@@ -402,9 +405,9 @@ async fn lock_split_source<'c, T: WriteTxn>(
             })
             .await?,
         )?
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
         if tree_manifest.tree_id() != tree_id || tree_manifest.root() != source {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         SplitParent::NewRoot { new_root, tree_key }
     } else {
@@ -445,7 +448,7 @@ struct SplitTargets<'a> {
 impl SplitTargets<'_> {
     /// The immutable `i8` `LeafCenter`s of level-1 leaf split targets.
     fn leaf_centers(&self) -> Result<[LeafCenter; 2]> {
-        let [left, right] = self.leaf_centers.ok_or_else(corrupt)?;
+        let [left, right] = self.leaf_centers.ok_or_else(Error::corruption)?;
         Ok([left.center().clone(), right.center().clone()])
     }
 
@@ -522,7 +525,7 @@ fn stage_membership_edit<T: WriteTxn>(
         manifest.config().dimension(),
         max_inline,
     )
-    .map_err(|_| corrupt())?;
+    .map_err(|_| Error::corruption())?;
     let is_inline = delta.is_inline();
     let fallback = is_inline.then(|| (delta.added().to_vec(), delta.removed().to_vec()));
     let admitted = match stage_child_delta(
@@ -538,8 +541,9 @@ fn stage_membership_edit<T: WriteTxn>(
         Err(err) => return Err(err),
     };
     if !admitted {
-        let (added_keys, removed_keys) = fallback.ok_or_else(corrupt)?;
-        let key_only = ChildDelta::new(added_keys, removed_keys).map_err(|_| corrupt())?;
+        let (added_keys, removed_keys) = fallback.ok_or_else(Error::corruption)?;
+        let key_only =
+            ChildDelta::new(added_keys, removed_keys).map_err(|_| Error::corruption())?;
         stage_child_delta(
             mutations,
             index,
@@ -573,7 +577,7 @@ fn stage_new_root(
     {
         return Err(Error::invalid_argument());
     }
-    let count = u32::try_from(children.len()).map_err(|_| corrupt())?;
+    let count = u32::try_from(children.len()).map_err(|_| Error::corruption())?;
     let digest = child_entries_digest(children.iter().copied()).to_be_bytes();
     let header = PartitionHeader::new_internal(
         new_level,
@@ -583,7 +587,7 @@ fn stage_new_root(
         PartitionTransition::Ready,
         digest,
     )
-    .map_err(|_| corrupt())?;
+    .map_err(|_| Error::corruption())?;
     for &(child, centroid) in children {
         mutations.put(
             LogicalKey::ChildEntry {
@@ -639,13 +643,15 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         || plan.routings.len() != plan.entries.len() * dimension
         || plan.entries.len() as u64 != u64::from(entry_count)
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let left_count = u32::try_from(plan.assign_left.iter().filter(|&&go_left| go_left).count())
-        .map_err(|_| corrupt())?;
-    let right_count = entry_count.checked_sub(left_count).ok_or_else(corrupt)?;
+        .map_err(|_| Error::corruption())?;
+    let right_count = entry_count
+        .checked_sub(left_count)
+        .ok_or_else(Error::corruption)?;
     if left_count == 0 || right_count == 0 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut mutations = txn.mutations();
     let centers = split.leaf_centers()?;
@@ -660,7 +666,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     {
         let target_header =
             PartitionHeader::new(1, count, 1, target_parent_hint, PartitionTransition::Ready)
-                .map_err(|_| corrupt())?;
+                .map_err(|_| Error::corruption())?;
         stage_created_header(&mut mutations, index, tree_id, target, target_header)?;
         mutations.put(
             LogicalKey::LeafCenter {
@@ -812,7 +818,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 target_parent_hint,
                 PartitionTransition::ReceivingSplit { source },
             )
-            .map_err(|_| corrupt())?,
+            .map_err(|_| Error::corruption())?,
         )?;
         if level == 1 {
             mutations.put(
@@ -822,7 +828,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                     partition: target,
                 },
                 PersistentValue::LeafCenter(LeafCenterValue::new(
-                    centers.as_ref().ok_or_else(corrupt)?[slot].clone(),
+                    centers.as_ref().ok_or_else(Error::corruption)?[slot].clone(),
                 )),
             )?;
         }
@@ -859,14 +865,14 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                     Some(*parent),
                     PartitionTransition::DrainingSplit { left, right },
                 )
-                .map_err(|_| corrupt())?;
+                .map_err(|_| Error::corruption())?;
             (None, Some((*parent, *before, after)), updated_source)
         }
         SplitParent::NewRoot { new_root, tree_key } => {
             let source_centroid = split.source_centroid.ok_or_else(Error::invalid_argument)?;
             let [left_pair, right_pair] = split.pairs();
             let children = [(source, source_centroid), left_pair, right_pair];
-            let new_level = level.checked_add(1).ok_or_else(corrupt)?;
+            let new_level = level.checked_add(1).ok_or_else(Error::corruption)?;
             let root_header = stage_new_root(
                 &mut mutations,
                 manifest,
@@ -881,7 +887,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                     Some(*new_root),
                     PartitionTransition::DrainingSplit { left, right },
                 )
-                .map_err(|_| corrupt())?;
+                .map_err(|_| Error::corruption())?;
             (
                 Some((*new_root, root_header, tree_key.clone())),
                 None,
@@ -943,7 +949,7 @@ pub async fn finalize_split<T: WriteTxn>(
         return Ok(FinalizeOutcome::NotDraining);
     };
     if header.is_root() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if header.entry_count() != 0 {
         return Ok(FinalizeOutcome::NotDrained);
@@ -972,17 +978,17 @@ pub async fn finalize_split<T: WriteTxn>(
     for (slot, target) in [left, right].into_iter().enumerate() {
         let target_header = header_for_update(txn, index, tree_id, target, Fence::Structure)
             .await?
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         match target_header.transition() {
             PartitionTransition::ReceivingSplit { source: s } if s == source => {}
-            _ => return Err(corrupt()),
+            _ => return Err(Error::corruption()),
         }
         if target_header.level() != level {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let promoted_target_header = target_header
             .with_transition(PartitionTransition::Ready)
-            .map_err(|_| corrupt())?;
+            .map_err(|_| Error::corruption())?;
         stage_header(
             &mut mutations,
             index,
@@ -1133,13 +1139,13 @@ pub async fn atomic_merge<T: WriteTxn>(
     }
     let is_leaf = header.level() == 1;
     if is_leaf != plan.is_leaf() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if header.cache_epoch() != plan.snapshot_epoch() {
         return Ok(AtomicMergeOutcome::EpochChanged);
     }
     if plan.len() as u64 != u64::from(header.entry_count()) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     let (incoming, mut mutations, target_followups, target_confirm_hints) = if plan.len() == 0 {
@@ -1150,7 +1156,7 @@ pub async fn atomic_merge<T: WriteTxn>(
         // An empty source retires on its zero count alone: probe for a live
         // entry in the same round trip and fail closed if count drifted.
         if warm_and_probe_entries(txn, manifest, tree_id, source, is_leaf, &warm_keys).await? {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let (incoming, Some(_witness)) =
             lock_incoming_edge_and_ready_witness(txn, tree_id, source, header, parent_candidates)
@@ -1291,7 +1297,7 @@ pub async fn collapse_root<T: WriteTxn>(
 
     let tree_key = if zero_tree_key {
         if tree_id != TreeId::INITIAL {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         TreeKey::encode(&[], &[])?
     } else {
@@ -1304,9 +1310,9 @@ pub async fn collapse_root<T: WriteTxn>(
         })
         .await?,
     )?
-    .ok_or_else(corrupt)?;
+    .ok_or_else(Error::corruption)?;
     if tree_manifest.tree_id() != tree_id || tree_manifest.root() != root {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     let child_range = LogicalRange::child_entries(manifest, tree_id, root)?;
@@ -1323,7 +1329,7 @@ pub async fn collapse_root<T: WriteTxn>(
         return Err(Error::new(ErrorKind::Backend));
     };
     if items.len() != 1 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let (raw_child_key, raw_child_val) = &items[0];
     let child = parse_raw_child_key(
@@ -1339,18 +1345,18 @@ pub async fn collapse_root<T: WriteTxn>(
     // actionability so `MaintenanceHint(child)` updates accurately in place.
     let child_header = header_for_update(txn, index, tree_id, child, Fence::Exact)
         .await?
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
     if child_header.is_root()
         || child_header.level().checked_add(1) != Some(header.level())
         || child_header.transition() != PartitionTransition::Ready
         || (child_header.level() > 1 && child_header.entry_count() == 0)
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     let new_root_header = child_header
         .with_parent_hint_and_transition(None, PartitionTransition::Ready)
-        .map_err(|_| corrupt())?;
+        .map_err(|_| Error::corruption())?;
 
     let mut mutations = txn.mutations();
     stage_header(&mut mutations, index, tree_id, child, new_root_header)?;
@@ -1427,7 +1433,7 @@ async fn drained_source_for_update<T: WriteTxn>(
             warm_and_probe_entries(txn, manifest, tree_id, source, false, &[]).await?
         };
         if entry_present {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
     Ok(header)

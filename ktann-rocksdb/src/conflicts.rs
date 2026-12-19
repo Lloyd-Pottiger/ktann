@@ -1,9 +1,10 @@
 //! Adapter-owned read-set conflict validation and async leader-follower group commit.
 //!
-//! The backend contract establishes conflicts only through protected keys:
-//! a write transaction aborts exactly when another commit wrote or cleared one
-//! of its protected keys after its snapshot, and writes never conflict with
-//! each other.
+//! The backend contract establishes conflicts only through protected keys and
+//! protected ranges: a write transaction aborts exactly when another commit
+//! wrote, ran a sorted put/SST run, or cleared a key overlapping one of its
+//! protected keys or protected ranges after its snapshot, and writes never
+//! conflict with each other.
 //!
 //! One [`ConflictTracker`] coordinates snapshot registration and commit
 //! publication for one adapter instance without holding its mutex across disk

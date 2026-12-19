@@ -18,10 +18,10 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
-use crate::api::{DataType, Error, ErrorKind, MAX_FIELDS, Result, Value};
+use crate::api::{DataType, Error, MAX_FIELDS, Result, Value};
 
 use super::values::TypedScalarRef;
 
@@ -38,11 +38,6 @@ const TREE_KEY_HASH_DOMAIN: u64 = 0x4b54_414e_4e01_b1a0;
 /// The second pass domain deriving the upper 16 hash bytes.
 const TREE_KEY_HASH_SECOND_DOMAIN: u64 = 0x4b54_414e_4e01_b1a1;
 
-/// A storage-corruption error for malformed or noncanonical encoded fields.
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
-
 /// The canonical memcomparable encoding of one Tree Key.
 ///
 /// The bytes are opaque and always interpreted through the schema-derived field
@@ -58,7 +53,7 @@ impl TreeKey {
     /// `types` and `values` must have the same length, and every value must be a
     /// canonical non-`Null` value of its declared type. A `String` longer than
     /// [`MAX_STRING_BYTES`], a non-finite `F64`, or a `-0.0` is rejected as
-    /// [`ErrorKind::InvalidArgument`], as is any result longer than
+    /// [`crate::api::ErrorKind::InvalidArgument`], as is any result longer than
     /// [`MAX_TREE_KEY_BYTES`].
     pub fn encode(types: &[DataType], values: &[Value]) -> Result<Self> {
         let mut bytes = Vec::new();
@@ -78,7 +73,7 @@ impl TreeKey {
     /// Decodes this Tree Key into its typed field values.
     ///
     /// Malformed, truncated, noncanonical, overlong, or trailing bytes fail as
-    /// [`ErrorKind::Corruption`].
+    /// [`crate::api::ErrorKind::Corruption`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn values(&self, types: &[DataType]) -> Result<Vec<Value>> {
         decode_complete(types, &self.0)
@@ -103,7 +98,7 @@ impl TreeKey {
     /// Validates and shares an already encoded complete Tree Key.
     ///
     /// Malformed, truncated, noncanonical, overlong, or trailing bytes fail as
-    /// [`ErrorKind::Corruption`]. The Tree Key borrows `bytes` instead of
+    /// [`crate::api::ErrorKind::Corruption`]. The Tree Key borrows `bytes` instead of
     /// copying it.
     pub(crate) fn from_encoded(types: &[DataType], bytes: Bytes) -> Result<Self> {
         check_complete(types, &bytes)?;
@@ -194,7 +189,7 @@ impl TreeKey {
         f: impl FnOnce(&[TypedScalarRef<'_>]) -> Result<R>,
     ) -> Result<R> {
         if bytes.len() > MAX_TREE_KEY_BYTES || types.len() > MAX_FIELDS {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut decoded = std::array::from_fn::<_, MAX_FIELDS, _>(|_| DecodedScalar::Bool(false));
         let mut offset = 0_usize;
@@ -204,7 +199,7 @@ impl TreeKey {
             offset += consumed;
         }
         if offset != bytes.len() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut refs = [TypedScalarRef::Bool(false); MAX_FIELDS];
         for (dst, src) in refs.iter_mut().zip(&decoded[..types.len()]) {
@@ -253,27 +248,31 @@ pub(crate) fn tree_key_hash_bytes(bytes: &[u8]) -> [u8; 32] {
 
 /// Reads exactly `N` bytes as an array, failing closed on truncation.
 pub(super) fn take_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
-    let slice = bytes.get(..N).ok_or_else(corrupt)?;
-    slice.try_into().map_err(|_| corrupt())
+    let slice = bytes.get(..N).ok_or_else(Error::corruption)?;
+    slice.try_into().map_err(|_| Error::corruption())
 }
 
 /// Appends `bytes` with canonical tuple escaping (`0x00` becomes `0x00 0xFF`)
 /// without writing a trailing terminator.
-pub(crate) fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn push_escaped(out: &mut impl BufMut, bytes: &[u8]) {
+    if !bytes.contains(&0x00) {
+        out.put_slice(bytes);
+        return;
+    }
     for &byte in bytes {
         if byte == 0x00 {
-            out.extend_from_slice(&[0x00, 0xFF]);
+            out.put_slice(&[0x00, 0xFF]);
         } else {
-            out.push(byte);
+            out.put_u8(byte);
         }
     }
 }
 
 /// Appends `bytes` with canonical tuple escaping: `0x00` becomes `0x00 0xFF` and
 /// `0x00 0x00` terminates the string. Other bytes after `0x00` are invalid.
-pub(crate) fn push_escaped_terminated(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn push_escaped_terminated(out: &mut impl BufMut, bytes: &[u8]) {
     push_escaped(out, bytes);
-    out.extend_from_slice(&[0x00, 0x00]);
+    out.put_slice(&[0x00, 0x00]);
 }
 
 /// Decodes one tuple-escaped string whose layout was already validated by
@@ -316,7 +315,7 @@ pub(crate) fn scan_escaped_terminated(bytes: &[u8], maximum: usize) -> Result<Es
         escaped: false,
     };
     loop {
-        let byte = *bytes.get(scan.consumed).ok_or_else(corrupt)?;
+        let byte = *bytes.get(scan.consumed).ok_or_else(Error::corruption)?;
         if byte == 0x00 {
             if bytes.get(scan.consumed + 1) == Some(&0xFF) {
                 scan.escaped = true;
@@ -325,14 +324,14 @@ pub(crate) fn scan_escaped_terminated(bytes: &[u8], maximum: usize) -> Result<Es
                 scan.consumed += 2;
                 return Ok(scan);
             } else {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
         } else {
             scan.consumed += 1;
         }
         scan.decoded_len += 1;
         if scan.decoded_len > maximum {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
 }
@@ -350,23 +349,23 @@ fn check_string(bytes: &[u8]) -> Result<usize> {
     let mut offset = 0;
     let mut segment = 0;
     loop {
-        let byte = *bytes.get(offset).ok_or_else(corrupt)?;
+        let byte = *bytes.get(offset).ok_or_else(Error::corruption)?;
         if byte == 0x00 {
-            std::str::from_utf8(&bytes[segment..offset]).map_err(|_| corrupt())?;
+            std::str::from_utf8(&bytes[segment..offset]).map_err(|_| Error::corruption())?;
             if bytes.get(offset + 1) == Some(&0xFF) {
                 offset += 2;
                 segment = offset;
             } else if bytes.get(offset + 1) == Some(&0x00) {
                 return Ok(offset + 2);
             } else {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
         } else {
             offset += 1;
         }
         decoded += 1;
         if decoded > MAX_STRING_BYTES {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
 }
@@ -378,7 +377,7 @@ fn check_scalar(ty: DataType, bytes: &[u8]) -> Result<usize> {
     match ty {
         DataType::Bool => match bytes.first() {
             Some(0x00 | 0x01) => Ok(1),
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         },
         DataType::I64 => {
             take_array::<8>(bytes)?;
@@ -400,7 +399,7 @@ fn check_fields(types: &[DataType], bytes: &[u8]) -> Result<usize> {
         offset += check_scalar(*ty, &bytes[offset..])?;
     }
     if offset > MAX_TREE_KEY_BYTES {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(offset)
 }
@@ -409,7 +408,7 @@ fn check_fields(types: &[DataType], bytes: &[u8]) -> Result<usize> {
 fn check_complete(types: &[DataType], bytes: &[u8]) -> Result<()> {
     let consumed = check_fields(types, bytes)?;
     if consumed != bytes.len() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -472,7 +471,7 @@ fn decode_scalar_borrowed(ty: DataType, bytes: &[u8]) -> Result<(DecodedScalar<'
         DataType::Bool => match bytes.first() {
             Some(0x00) => Ok((DecodedScalar::Bool(false), 1)),
             Some(0x01) => Ok((DecodedScalar::Bool(true), 1)),
-            _ => Err(corrupt()),
+            _ => Err(Error::corruption()),
         },
         DataType::I64 => {
             let raw = take_array::<8>(bytes)?;
@@ -490,7 +489,7 @@ fn decode_scalar_borrowed(ty: DataType, bytes: &[u8]) -> Result<(DecodedScalar<'
             };
             let value = f64::from_bits(bits);
             if !value.is_finite() || (value == 0.0 && value.is_sign_negative()) {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             Ok((DecodedScalar::F64(value), 8))
         }
@@ -498,11 +497,12 @@ fn decode_scalar_borrowed(ty: DataType, bytes: &[u8]) -> Result<(DecodedScalar<'
             let scan = scan_escaped_terminated(bytes, MAX_STRING_BYTES)?;
             let value = if !scan.escaped {
                 Cow::Borrowed(
-                    std::str::from_utf8(&bytes[..scan.decoded_len]).map_err(|_| corrupt())?,
+                    std::str::from_utf8(&bytes[..scan.decoded_len])
+                        .map_err(|_| Error::corruption())?,
                 )
             } else {
                 let raw = decode_escaped_terminated(bytes, &scan);
-                Cow::Owned(String::from_utf8(raw).map_err(|_| corrupt())?)
+                Cow::Owned(String::from_utf8(raw).map_err(|_| Error::corruption())?)
             };
             Ok((DecodedScalar::Str(value), scan.consumed))
         }
@@ -513,7 +513,7 @@ fn decode_scalar_borrowed(ty: DataType, bytes: &[u8]) -> Result<(DecodedScalar<'
 #[cfg(any(test, feature = "test-support"))]
 fn decode_complete(types: &[DataType], bytes: &[u8]) -> Result<Vec<Value>> {
     if bytes.len() > MAX_TREE_KEY_BYTES {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut values = Vec::with_capacity(types.len());
     let mut offset = 0;
@@ -523,13 +523,15 @@ fn decode_complete(types: &[DataType], bytes: &[u8]) -> Result<Vec<Value>> {
         values.push(scalar.into_value());
     }
     if offset != bytes.len() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(values)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::api::ErrorKind;
+
     use super::*;
 
     #[test]

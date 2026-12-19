@@ -35,7 +35,6 @@ use super::plan::{
     compute_shard_remap, spans_to_offsets,
 };
 use super::sharded::{decode_shard_upper, write_shard_upper};
-use super::{corrupt, invalid};
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
 pub(crate) const MAX_SCATTER_UNITS: u32 = 1_000_000;
@@ -65,9 +64,9 @@ pub(crate) const LIGHT_TREE_ID_STRIDE: u64 = 1 << 32;
 /// always use `TreeId::INITIAL`, and keeps all heavy trees in `[1, MAX_TOTAL_SHARDS]`.
 pub(crate) fn heavy_tree_id(tree: u32) -> Result<TreeId> {
     if (tree as usize) >= MAX_TOTAL_SHARDS {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
-    TreeId::new(u64::from(tree) + 1).map_err(|_| corrupt())
+    TreeId::new(u64::from(tree) + 1).map_err(|_| Error::corruption())
 }
 
 /// Deterministic `TreeId` for the `local_index`-th tree (in canonical `TreeKey` order)
@@ -77,13 +76,13 @@ pub(crate) fn heavy_tree_id(tree: u32) -> Result<TreeId> {
 /// shard owns a dedicated `2^32`-wide slice `[base(shard), base(shard) + 2^32)`.
 pub(crate) fn light_tree_id(shard: u32, local_index: u64) -> Result<TreeId> {
     if (shard as usize) >= MAX_TOTAL_SHARDS {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if local_index >= LIGHT_TREE_ID_STRIDE {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
     let raw = 1_u64 + (MAX_TOTAL_SHARDS as u64) + ((shard as u64) << 32) + local_index;
-    TreeId::new(raw).map_err(|_| corrupt())
+    TreeId::new(raw).map_err(|_| Error::corruption())
 }
 
 /// Row-count threshold above which a multi-shard heavy tree emits shard-local level-2
@@ -144,7 +143,7 @@ impl BuildPlan {
         if (empty && scatter_units != 0)
             || (!empty && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
         {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         let index_id = manifest.logical_index_id().get();
         let mut shard_offset = 0_usize;
@@ -184,7 +183,7 @@ impl BuildPlan {
         let options = decode_build_options(&mut r)?;
         let scatter_units = r.u32()?;
         if scatter_units > MAX_SCATTER_UNITS {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let max_id_bounds = if scatter_units == 0 {
             0
@@ -311,12 +310,14 @@ pub(super) fn read_i8_centers<B: AsRef<[u8]>>(
     min_count: usize,
     max_count: usize,
 ) -> Result<PackedI8Centers> {
-    let entry_len = CentroidFormat::I8.encoded_len(dim).map_err(|_| corrupt())?;
+    let entry_len = CentroidFormat::I8
+        .encoded_len(dim)
+        .map_err(|_| Error::corruption())?;
     let count = r.count(entry_len)?;
     if count < min_count || count > max_count {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
-    let total_codes = count.checked_mul(dim).ok_or_else(corrupt)?;
+    let total_codes = count.checked_mul(dim).ok_or_else(Error::corruption)?;
     let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
     let mut scales = Vec::new();
     let mut code_norms = Vec::new();
@@ -340,7 +341,7 @@ pub(super) fn read_u32s<B: AsRef<[u8]>>(
 ) -> Result<Vec<u32>> {
     let n = r.count(4)?;
     if n < min_len || n > max_len {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut out = Vec::new();
     out.try_reserve_exact(n)
@@ -354,7 +355,7 @@ pub(super) fn read_u32s<B: AsRef<[u8]>>(
 pub(super) fn read_tree_key(r: &mut Decoder<Bytes>, manifest: &IndexManifest) -> Result<TreeKey> {
     let (types, count) = manifest.tree_key_types();
     TreeKey::from_encoded(&types[..count], r.slice_sized_bytes(0, MAX_TREE_KEY_BYTES)?)
-        .map_err(|_| corrupt())
+        .map_err(|_| Error::corruption())
 }
 
 pub(super) fn encode_build_options(w: &mut Encoder, options: BulkBuildOptions) {
@@ -363,13 +364,13 @@ pub(super) fn encode_build_options(w: &mut Encoder, options: BulkBuildOptions) {
 }
 
 pub(super) fn decode_build_options<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<BulkBuildOptions> {
-    let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
+    let sample_items = usize::try_from(r.u64()?).map_err(|_| Error::corruption())?;
     let refinement_rounds = r.u8()?;
     let options = BulkBuildOptions {
         sample_items,
         refinement_rounds,
     };
-    options.validate().map_err(|_| corrupt())?;
+    options.validate().map_err(|_| Error::corruption())?;
     Ok(options)
 }
 
@@ -408,7 +409,7 @@ pub(super) fn decode_sorted_bounds(
 ) -> Result<Vec<Bytes>> {
     let n = r.count(4_usize.saturating_add(min_len))?;
     if n > max_count {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut bounds: Vec<Bytes> = Vec::new();
     bounds
@@ -417,7 +418,7 @@ pub(super) fn decode_sorted_bounds(
     for _ in 0..n {
         let bound = r.slice_sized_bytes(min_len, max_len)?;
         if bounds.last().is_some_and(|prev| *prev >= bound) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         bounds.push(bound);
     }
@@ -447,7 +448,7 @@ pub(super) fn read_optional_spans<B: AsRef<[u8]>>(
     let total_usize = total_shards as usize;
     if r.bool()? {
         if center_count >= total_usize || r.remaining() < center_count.saturating_mul(4) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut spans = Vec::new();
         spans
@@ -458,12 +459,12 @@ pub(super) fn read_optional_spans<B: AsRef<[u8]>>(
         }
         let offsets = spans_to_offsets(&spans, total_shards)?;
         if offsets.is_empty() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(Some((spans, offsets)))
     } else {
         if center_count != total_usize {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(None)
     }
@@ -497,16 +498,18 @@ pub(super) fn decode_light_pool<'a>(
         let splitters = decode_sorted_bounds(r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
         let pool = LightPool::new(next_shard, splitters)?;
         if !pool.is_disjoint_from(heavy_keys) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Some(pool)
     } else {
         None
     };
     let light_shards = light_pool.as_ref().map_or(0, LightPool::shard_count);
-    let total_shards = next_shard.checked_add(light_shards).ok_or_else(corrupt)?;
+    let total_shards = next_shard
+        .checked_add(light_shards)
+        .ok_or_else(Error::corruption)?;
     if (total_shards as usize) > MAX_TOTAL_SHARDS || empty != (total_shards == 0) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     LightPool::validate_for_manifest(light_pool.as_ref(), manifest, has_heavy_trees)?;
     Ok((light_pool, total_shards))
@@ -539,12 +542,12 @@ pub(super) fn decode_heavy_tree_plan(
     let (shard_start, shard_count) = (r.u32()?, r.u32()?);
     let next_end = expected_shard_start
         .checked_add(shard_count)
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
     if shard_start != expected_shard_start
         || shard_count == 0
         || (next_end as usize) > MAX_TOTAL_SHARDS
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let centers = read_i8_centers(r, dim, 1, shard_count as usize)?;
     let center_count = centers.len();
@@ -554,7 +557,7 @@ pub(super) fn decode_heavy_tree_plan(
     // Each non-empty `super_children` list occupies at least `4 + 4 = 8` wire bytes.
     let m = r.count(8)?;
     if m != super_centers.len() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut super_children = Vec::new();
     super_children.try_reserve_exact(m).map_err(limit)?;
@@ -564,7 +567,7 @@ pub(super) fn decode_heavy_tree_plan(
         if children.iter().any(|&c| c >= center_count_u32)
             || children.windows(2).any(|w| w[0] >= w[1])
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         super_children.push(children);
     }
@@ -594,14 +597,16 @@ fn decode_shard_plan_body(
     id_bounds: Vec<Bytes>,
 ) -> Result<ShardPlan> {
     let dim = manifest.config().dimension();
-    let entry_len = CentroidFormat::I8.encoded_len(dim).map_err(|_| corrupt())?;
+    let entry_len = CentroidFormat::I8
+        .encoded_len(dim)
+        .map_err(|_| Error::corruption())?;
     // Minimum wire bytes for one HeavyTreePlan with `shard_count >= 1`:
     // 4 (tree_key len) + 4 (shard_start) + 4 (shard_count) + 4 (centers len)
     // + entry_len (1 center) + 1 (has_salted_spans) + 4 (super_centers len) + 4 (super_children len).
     let min_heavy_bytes = 25_usize.saturating_add(entry_len);
     let n = r.count(min_heavy_bytes)?;
     if n > MAX_TOTAL_SHARDS {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
     let mut heavy_trees: Vec<HeavyTreePlan> = Vec::new();
@@ -613,11 +618,11 @@ fn decode_shard_plan_body(
             .last()
             .is_some_and(|prev| prev.tree_key.as_bytes() >= heavy.tree_key.as_bytes())
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         next_shard = next_shard
             .checked_add(heavy.shard_count)
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         heavy_trees.push(heavy);
     }
     let (light_pool, total_shards) = decode_light_pool(
@@ -657,7 +662,7 @@ impl Bitset {
 
     fn insert(&mut self, i: u32) -> Result<()> {
         if i >= self.len {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         self.words[i as usize / 64] |= 1 << (i % 64);
         Ok(())
@@ -670,11 +675,11 @@ impl Bitset {
     /// Unions `other`, rejecting any overlap (an input counted twice).
     fn merge_disjoint(&mut self, other: &Self) -> Result<()> {
         if self.len != other.len {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         for (a, b) in self.words.iter_mut().zip(&other.words) {
             if *a & b != 0 {
-                return Err(invalid());
+                return Err(Error::invalid_argument());
             }
             *a |= b;
         }
@@ -696,11 +701,11 @@ impl Bitset {
     ) -> Result<u32> {
         let len = r.u32()?;
         if len == 0 || len > MAX_SCATTER_UNITS {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let n = (len as usize).div_ceil(64);
         if n.saturating_mul(8) > r.remaining() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut any_set = false;
         let mut last = 0_u64;
@@ -710,7 +715,7 @@ impl Bitset {
             on_word(n, last)?;
         }
         if !any_set || (len % 64 != 0 && last >> (len % 64) != 0) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(len)
     }
@@ -748,13 +753,13 @@ fn visit_sparse_counts<S>(
     on_len(state, len)?;
     let nonzero = r.count(12)?;
     if nonzero > len {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut prev: Option<u32> = None;
     for _ in 0..nonzero {
         let (i, c) = (r.u32()?, r.u64()?);
         if prev.is_some_and(|p| p >= i) || (i as usize) >= len || c == 0 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         on_entry(state, i, c)?;
         prev = Some(i);
@@ -771,12 +776,12 @@ fn validate_sparse_counts(r: &mut Decoder<&[u8]>, max_len: usize) -> Result<u64>
         &mut total,
         |_, len| {
             if len == 0 || len > max_len {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             Ok(())
         },
         |total, _, c| {
-            *total = total.checked_add(c).ok_or_else(corrupt)?;
+            *total = total.checked_add(c).ok_or_else(Error::corruption)?;
             Ok(())
         },
     )?;
@@ -807,7 +812,7 @@ impl ScatterSummary {
         let row_sum = validate_sparse_counts(&mut r, MAX_TOTAL_SHARDS)?;
         let id_sum = validate_sparse_counts(&mut r, u32::MAX as usize)?;
         if row_sum != id_sum {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         r.finish()?;
         Ok(Self { bytes, plan })
@@ -826,7 +831,7 @@ impl ScatterSummary {
     fn payload(&self) -> Result<Bytes> {
         let body = validated_frame_body(&self.bytes);
         if body.len() < 32 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(body.slice(32..))
     }
@@ -860,7 +865,7 @@ impl ScatterSummaryData {
         if shard_rows.len() != shard.total_shards as usize
             || bucket_ids.len() != shard.id_bucket_count() as usize
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut units = Bitset::new(plan.scatter_units());
         units.insert(unit)?;
@@ -880,14 +885,14 @@ impl ScatterSummaryData {
         let mut acc = None;
         for part in unique {
             if part.plan() != plan.digest() {
-                return Err(invalid());
+                return Err(Error::invalid_argument());
             }
             let payload = part.payload()?;
             let mut r = Decoder::unbounded(payload.as_ref());
             Self::merge_encoded(&mut acc, plan, &mut r)?;
             r.finish()?;
         }
-        acc.ok_or_else(invalid)
+        acc.ok_or_else(Error::invalid_argument)
     }
 
     /// Encodes the summary frame bound to `plan`.
@@ -926,7 +931,7 @@ impl ScatterSummaryData {
     ) -> Result<()> {
         let units = Bitset::decode(r)?;
         if units.len != plan.scatter_units() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let fresh = acc.is_none();
         let acc = acc.get_or_insert_with(|| Self {
@@ -950,18 +955,18 @@ impl ScatterSummaryData {
                         len == expected_buckets && len >= 1
                     };
                     if !valid_len {
-                        return Err(corrupt());
+                        return Err(Error::corruption());
                     }
                     if fresh {
                         *list = vec![0; len];
                     } else if len != list.len() {
-                        return Err(invalid());
+                        return Err(Error::invalid_argument());
                     }
                     Ok(())
                 },
                 |list, i, c| {
-                    let slot = list.get_mut(i as usize).ok_or_else(corrupt)?;
-                    *slot = slot.checked_add(c).ok_or_else(corrupt)?;
+                    let slot = list.get_mut(i as usize).ok_or_else(Error::corruption)?;
+                    *slot = slot.checked_add(c).ok_or_else(Error::corruption)?;
                     Ok(())
                 },
             )?;
@@ -978,16 +983,16 @@ impl ScatterSummaryData {
                 .try_fold(0_u64, |acc, &count| acc.checked_add(count))
         };
         let Some(total_rows) = total(&self.shard_rows) else {
-            return Err(corrupt());
+            return Err(Error::corruption());
         };
         let Some(total_ids) = total(&self.bucket_ids) else {
-            return Err(corrupt());
+            return Err(Error::corruption());
         };
         if self.units.len != plan.scatter_units()
             || (0..self.units.len).any(|u| !self.units.contains(u))
             || total_rows != total_ids
         {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         Ok(())
     }
@@ -1044,7 +1049,7 @@ impl ShardUpper {
         let shard = r.u32()?;
         // Every upper payload starts with at least its `u32` entry count.
         if r.remaining() < 4 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(Self {
             bytes,
@@ -1083,7 +1088,7 @@ impl ShardUpper {
         let body = validated_frame_body(&self.bytes);
         let header = 32 + 4 + 4;
         if body.len() < header {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         decode_shard_upper(&body[header..], dim)
     }
@@ -1270,7 +1275,11 @@ impl ShardMap {
     }
 
     pub(crate) fn unit(&self, id: u32) -> Result<UnitSpec> {
-        self.0.units.get(id as usize).copied().ok_or_else(invalid)
+        self.0
+            .units
+            .get(id as usize)
+            .copied()
+            .ok_or_else(Error::invalid_argument)
     }
 
     /// The `EmitShard` unit of destination `shard`, if it is non-empty.
@@ -1303,11 +1312,14 @@ impl ShardMap {
             .shard_roles
             .get(shard as usize)
             .copied()
-            .ok_or_else(corrupt)
+            .ok_or_else(Error::corruption)
     }
 
     pub(crate) fn heavy_tree(&self, tree: u32) -> Result<&HeavyTreeEntry> {
-        self.0.heavy_trees.get(tree as usize).ok_or_else(corrupt)
+        self.0
+            .heavy_trees
+            .get(tree as usize)
+            .ok_or_else(Error::corruption)
     }
 
     /// Returns the half-open `[lo, hi)` Tree Key byte bounds owned by light shard `shard`
@@ -1316,7 +1328,7 @@ impl ShardMap {
         self.0
             .light_pool
             .as_ref()
-            .ok_or_else(corrupt)?
+            .ok_or_else(Error::corruption)?
             .bounds_for_shard(shard)
     }
 
@@ -1364,7 +1376,7 @@ impl ShardMap {
             for h in &data.heavy_trees {
                 keys.push(
                     TreeKey::from_encoded(&types[..count], h.tree_key.clone())
-                        .map_err(|_| corrupt())?,
+                        .map_err(|_| Error::corruption())?,
                 );
             }
             Ok(keys)
@@ -1449,18 +1461,18 @@ impl ShardMapData {
         if rows_by_source.len() != shard.total_shards as usize
             || bucket_ids.len() != shard.id_bucket_count() as usize
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let total_rows = rows_by_source
             .iter()
             .try_fold(0_u64, |acc, &n| acc.checked_add(n))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         let total_ids = bucket_ids
             .iter()
             .try_fold(0_u64, |acc, &n| acc.checked_add(n))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         if total_rows != total_ids {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         // A filtered scatter over a non-empty plan may yield zero actual rows; normalize it
         // to the canonical empty Shard Map (`units = 0`, `total_rows = 0`).
@@ -1485,7 +1497,9 @@ impl ShardMapData {
             let mut shard_rows = vec![0_u64; remap.len()];
             for (src, &dst) in remap.iter().enumerate() {
                 let rows = &mut shard_rows[dst as usize];
-                *rows = rows.checked_add(rows_by_source[src]).ok_or_else(corrupt)?;
+                *rows = rows
+                    .checked_add(rows_by_source[src])
+                    .ok_or_else(Error::corruption)?;
             }
             let mut heavy_trees = Vec::with_capacity(shard.heavy_trees.len());
             for h in &shard.heavy_trees {
@@ -1494,7 +1508,7 @@ impl ShardMapData {
                 let tree_total = shard_rows[start..end]
                     .iter()
                     .try_fold(0_u64, |acc, &n| acc.checked_add(n))
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(Error::corruption)?;
                 heavy_trees.push(HeavyTreeEntry {
                     tree_key: h.tree_key.to_bytes(),
                     shard_start: h.shard_start,
@@ -1556,9 +1570,11 @@ impl ShardMapData {
                     .last()
                     .is_some_and(|prev| prev.tree_key >= tree_key)
             {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
-            heavy_end = shard_start.checked_add(shard_count).ok_or_else(corrupt)?;
+            heavy_end = shard_start
+                .checked_add(shard_count)
+                .ok_or_else(Error::corruption)?;
             heavy_trees.push(HeavyTreeEntry {
                 tree_key,
                 shard_start,
@@ -1571,21 +1587,21 @@ impl ShardMapData {
             decode_sorted_bounds(&mut r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
         let remap = read_u32s(&mut r, 0, MAX_TOTAL_SHARDS)?;
         if remap.len() > MAX_TOTAL_SHARDS || (heavy_end as usize) > remap.len() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let light_shard_count = (remap.len() as u32) - heavy_end;
         let light_pool = if light_shard_count == 0 {
             if !light_splitters.is_empty() {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             None
         } else {
             if light_splitters.len() + 1 != light_shard_count as usize {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let pool = LightPool::new(heavy_end, light_splitters)?;
             if !pool.is_disjoint_from(heavy_trees.iter().map(|h| h.tree_key.as_ref())) {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             Some(pool)
         };
@@ -1596,18 +1612,18 @@ impl ShardMapData {
             || (remap.is_empty() && (!id_bounds.is_empty() || !bucket_ids.is_empty()))
             || (!remap.is_empty() && bucket_ids.len() != id_bounds.len() + 1)
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let total_rows = shard_rows
             .iter()
             .try_fold(0_u64, |acc, &n| acc.checked_add(n))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         let total_ids = bucket_ids
             .iter()
             .try_fold(0_u64, |acc, &n| acc.checked_add(n))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         if total_rows != total_ids || remap.is_empty() != (total_rows == 0) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         // Validate shard remap stays within each heavy tree, redirects only empty sources into
         // non-empty destinations (which also implies idempotence), and leaves light shards fixed.
@@ -1618,13 +1634,13 @@ impl ShardMapData {
                 if !range.contains(&dst)
                     || (dst != s && (shard_rows[s as usize] != 0 || shard_rows[dst as usize] == 0))
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
             }
         }
         for s in heavy_end..remap.len() as u32 {
             if remap[s as usize] != s {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
         }
 

@@ -1,11 +1,13 @@
 //! Public Build Unit emission primitives (`emit_shard`, `emit_tree_top`, `emit_records`).
 //!
-//! Pure stages (`plan_from_sample`, `scatter_records`, `merge_summaries`, `shard_map`) run
-//! synchronously on [`BuildSpec`](crate::bulk::BuildSpec) with zero backend dependency.
-//! Each emission primitive here decodes its plain row shuffle or [`ShardUpper`] inputs into
-//! the shared unit bodies ([`super::bulk_units`]), validates counts, ownership, and
-//! uniqueness before touching `UnitAttempt`, and streams fenced serving KVs into the
-//! `Building` index.
+//! Pure stages (`plan_from_sample`, `plan_coarse`, `route_plan_sample`,
+//! `train_plan_bucket`, `finish_plan`, `scatter_records`, `merge_summaries`,
+//! `shard_map`) run synchronously on [`BuildSpec`](crate::bulk::BuildSpec) with
+//! zero backend dependency. Each emission primitive here decodes its plain row
+//! shuffle or [`ShardUpper`] inputs into the shared unit bodies
+//! ([`super::units`]), validates counts, ownership, and uniqueness before
+//! touching `UnitAttempt`, and streams fenced serving KVs into the `Building`
+//! index.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,19 +25,36 @@ use crate::search::numeric::VectorKernel;
 use crate::storage::backend::Backend;
 use crate::storage::values::{IndexManifest, UnitAttempt};
 
-use super::bulk_units::{
+use super::BulkContext;
+use super::units::{
     ChunkCommitPipeline, ShardUpperEntries, SortedRecordSource, StageEnv, UnitChunkSender,
     UnitContext, emit_records_verified,
 };
-use super::{BulkContext, corrupt};
-
-fn invalid() -> Error {
-    Error::invalid_argument()
-}
 
 // ============================================================================
 // Build Unit primitives
 // ============================================================================
+
+/// Validates worker options, Shard Map binding, and the requested unit's kind,
+/// then constructs a [`StageEnv`] and checks the writer fence.
+async fn preflight_unit<B: Backend, T>(
+    bulk: &BulkContext<'_, B>,
+    index: &IndexManifest,
+    grant: WriterGrant,
+    map: &ShardMap,
+    unit: u32,
+    options: &BulkWorkerOptions,
+    extract_kind: impl FnOnce(UnitKind) -> Option<T>,
+) -> Result<(StageEnv<B>, T)> {
+    options.validate()?;
+    if map.digest() != grant.shard_map() {
+        return Err(Error::invalid_argument());
+    }
+    let target = extract_kind(map.unit(unit)?.kind).ok_or_else(Error::invalid_argument)?;
+    let env = StageEnv::new(bulk, index, grant, options)?;
+    env.check_fence().await?;
+    Ok((env, target))
+}
 
 /// Claims a fresh `UnitAttempt` for `unit` and runs `emit` on a compute worker
 /// streaming into a bounded [`ChunkCommitPipeline`].
@@ -69,15 +88,15 @@ fn decode_tree_uppers(
 ) -> Result<Vec<(u32, ShardUpperEntries)>> {
     let entry = map.heavy_tree(tree)?;
     if entry.active_shards.len() <= 1 {
-        return Err(invalid());
+        return Err(Error::invalid_argument());
     }
     let mut deduped: BTreeMap<u32, ShardUpper> = BTreeMap::new();
     for upper in uppers {
         if upper.plan() != map.plan_digest() || upper.tree() != tree {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         match deduped.get(&upper.shard()) {
-            Some(existing) if *existing != upper => return Err(corrupt()),
+            Some(existing) if *existing != upper => return Err(Error::corruption()),
             Some(_) => {}
             None => {
                 deduped.insert(upper.shard(), upper);
@@ -85,11 +104,11 @@ fn decode_tree_uppers(
         }
     }
     if deduped.len() != entry.active_shards.len() {
-        return Err(invalid());
+        return Err(Error::invalid_argument());
     }
     let mut decoded = Vec::with_capacity(entry.active_shards.len());
     for &shard in &entry.active_shards {
-        let upper = deduped.remove(&shard).ok_or_else(invalid)?;
+        let upper = deduped.remove(&shard).ok_or_else(Error::invalid_argument)?;
         decoded.push((shard, upper.decode_entries(dim)?));
     }
     Ok(decoded)
@@ -111,20 +130,16 @@ where
     B: Backend,
     I: IntoIterator<Item = Result<Bytes>> + Send + 'static,
 {
-    options.validate()?;
-    if map.digest() != grant.shard_map() {
-        return Err(invalid());
-    }
-    let UnitKind::EmitShard { shard } = map.unit(unit)?.kind else {
-        return Err(invalid());
-    };
-    let env = StageEnv::new(bulk, index, grant, options)?;
-    env.check_fence().await?;
+    let (env, shard) = preflight_unit(bulk, index, grant, &map, unit, options, |kind| match kind {
+        UnitKind::EmitShard { shard } => Some(shard),
+        _ => None,
+    })
+    .await?;
 
     let hard_limits = bulk.backend().hard_limits();
     let parallelism = options.parallelism;
     let (manifest, map_c) = (index.clone(), map.clone());
-    let (heavy_trees, prepared) = env
+    let (heavy_trees, kernel, prepared) = env
         .spawn_cpu(move |ctrl| {
             let check = || crate::runtime::check_control(ctrl);
             let heavy_trees = map_c.bind(&manifest)?;
@@ -133,7 +148,7 @@ where
                 .get(shard as usize)
                 .copied()
                 .filter(|&n| n > 0)
-                .ok_or_else(invalid)?;
+                .ok_or_else(Error::invalid_argument)?;
             let mut decoded = ShardRows::new(manifest.config().dimension());
             for (idx, chunk) in rows.into_iter().enumerate() {
                 if idx.is_multiple_of(256) {
@@ -143,7 +158,7 @@ where
                 decode_shard_slice(&chunk, &manifest, &mut decoded, Some(expected), &check)?;
             }
             if decoded.rows.len() as u64 != expected {
-                return Err(invalid());
+                return Err(Error::invalid_argument());
             }
             let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
             let ctx = UnitContext {
@@ -155,7 +170,7 @@ where
                 parallelism,
             };
             let prepared = ctx.prepare_shard(shard, decoded, &check)?;
-            Ok((heavy_trees, prepared))
+            Ok((heavy_trees, kernel, prepared))
         })
         .await?;
 
@@ -164,7 +179,6 @@ where
     let (manifest, map_c, heavy_c) = (index.clone(), map.clone(), Arc::clone(&heavy_trees));
     let (attempt, (tally, locations, upper)) =
         run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
-            let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
             let ctx = UnitContext {
                 manifest: &manifest,
                 kernel: &kernel,
@@ -203,20 +217,16 @@ pub(crate) async fn emit_tree_top<B: Backend>(
     uppers: Vec<ShardUpper>,
     options: &BulkWorkerOptions,
 ) -> Result<UnitReceipt> {
-    options.validate()?;
-    if map.digest() != grant.shard_map() {
-        return Err(invalid());
-    }
-    let UnitKind::EmitTreeTop { tree } = map.unit(unit)?.kind else {
-        return Err(invalid());
-    };
-    let env = StageEnv::new(bulk, index, grant, options)?;
-    env.check_fence().await?;
+    let (env, tree) = preflight_unit(bulk, index, grant, &map, unit, options, |kind| match kind {
+        UnitKind::EmitTreeTop { tree } => Some(tree),
+        _ => None,
+    })
+    .await?;
 
     let hard_limits = bulk.backend().hard_limits();
     let parallelism = options.parallelism;
     let (manifest, map_c) = (index.clone(), map.clone());
-    let (heavy_trees, prepared) = env
+    let (heavy_trees, kernel, prepared) = env
         .spawn_cpu(move |ctrl| {
             let check = || crate::runtime::check_control(ctrl);
             let heavy_trees = map_c.bind(&manifest)?;
@@ -231,14 +241,13 @@ pub(crate) async fn emit_tree_top<B: Backend>(
                 parallelism,
             };
             let prepared = ctx.prepare_tree_top(tree, decoded, &check)?;
-            Ok((heavy_trees, prepared))
+            Ok((heavy_trees, kernel, prepared))
         })
         .await?;
 
     let (manifest, map_c, heavy_c) = (index.clone(), map.clone(), Arc::clone(&heavy_trees));
     let (attempt, tally) =
         run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
-            let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
             let ctx = UnitContext {
                 manifest: &manifest,
                 kernel: &kernel,
@@ -277,15 +286,12 @@ where
     L: IntoIterator<Item = Result<Bytes>> + Send + 'static,
     R: IntoIterator<Item = Result<Record>> + Send + 'static,
 {
-    options.validate()?;
-    if map.digest() != grant.shard_map() {
-        return Err(invalid());
-    }
-    let UnitKind::EmitRecords { bucket } = map.unit(unit)?.kind else {
-        return Err(invalid());
-    };
-    let env = StageEnv::new(bulk, index, grant, options)?;
-    env.check_fence().await?;
+    let (env, bucket) =
+        preflight_unit(bulk, index, grant, &map, unit, options, |kind| match kind {
+            UnitKind::EmitRecords { bucket } => Some(bucket),
+            _ => None,
+        })
+        .await?;
 
     let hard_limits = bulk.backend().hard_limits();
     let (manifest, map_c) = (index.clone(), map.clone());
@@ -298,7 +304,7 @@ where
                 .get(bucket as usize)
                 .copied()
                 .filter(|&n| n > 0)
-                .ok_or_else(invalid)?;
+                .ok_or_else(Error::invalid_argument)?;
             let mut locs = BucketLocations::default();
             for (idx, chunk) in locations.into_iter().enumerate() {
                 if idx.is_multiple_of(256) {
@@ -308,7 +314,7 @@ where
                 decode_shard_locations(&chunk, &manifest, &mut locs, Some(expected), &check)?;
             }
             if locs.len() as u64 != expected {
-                return Err(invalid());
+                return Err(Error::invalid_argument());
             }
             // Global Record-ID uniqueness and bucket ownership are verified before claiming `UnitAttempt`.
             verify_bucket_locations(bucket, &map_c, &mut locs)?;

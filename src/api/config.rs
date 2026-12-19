@@ -106,7 +106,7 @@ impl IndexConfig {
     /// Sets leaf occupancy bounds and the asynchronous split threshold.
     pub fn with_leaf_partition_entries(mut self, minimum: u32, maximum: u32) -> Result<Self> {
         validate_partition_entries(minimum, maximum)?;
-        validate_leaf_merge_budget(self.dimension, 0, minimum)?;
+        validate_leaf_merge_budget(self.dimension, self.worst_case_leaf_field_bytes()?, minimum)?;
         self.min_leaf_partition_entries = minimum;
         self.max_leaf_partition_entries = maximum;
         Ok(self)
@@ -788,8 +788,7 @@ mod tests {
     fn internal_merge_budget_accounts_for_18_byte_key_only_child_delta() {
         // At dim = 14,868 and min_internal = 128 (127 worst-case distinct target
         // writes), the 18-byte 1-child key-only ChildDelta pushes worst-case
-        // physical bytes to 127 * 16,481 + 4,096 = 2,097,183 > 2 MiB (whereas
-        // the old 17-byte formula accepted 2,097,056 <= 2 MiB).
+        // physical bytes to 127 * 16,481 + 4,096 = 2,097,183 > 2 MiB.
         let err = IndexConfig::new(14_868, Metric::L2)
             .expect("14868D config")
             .with_internal_partition_entries(128, 4096)

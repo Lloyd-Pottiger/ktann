@@ -29,9 +29,7 @@ use crate::api::{
 use crate::runtime::reads::{open_validated_read, validate_raw_active_manifest};
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{
-    IndexManifest, PersistentValue, TreeManifest, TypedScalarRef, ValueCodec,
-};
+use crate::storage::values::{IndexManifest, PersistentValue, TreeManifest, TypedScalarRef};
 use crate::storage::{
     LogicalRange, LogicalScanCursor, RawScanPage, ReadLogicalTxn, validate_raw_scan_page,
 };
@@ -605,22 +603,18 @@ async fn enumerate_exact_keys<T: ReadOps>(
     if let Some((first_len, raw_values)) = prefetched_first {
         first_batch = false;
         cursor = first_len;
-        let mut present_in_chunk = 0_usize;
-        for (tree_key, raw) in keys[..first_len].iter().zip(raw_values) {
-            let Some(raw) = raw else {
-                continue;
-            };
-            let tree_manifest = TreeManifest::decode_raw_for_index(manifest, raw)?;
-            if !acc.try_accept(tree_key, tree_manifest.tree_id(), tree_manifest.root())? {
-                break;
-            }
-            present_in_chunk += 1;
-        }
-        if acc.exhausted {
+        let decoded = raw_values.into_iter().map(|raw| {
+            raw.map(|b| TreeManifest::decode_raw_for_index(manifest, b))
+                .transpose()
+        });
+        if !accept_exact_chunk(
+            &keys[..first_len],
+            decoded,
+            acc,
+            &mut sparse_floor,
+            batch_cap,
+        )? {
             return Ok(());
-        }
-        if present_in_chunk == 0 {
-            sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
         }
     }
 
@@ -652,27 +646,45 @@ async fn enumerate_exact_keys<T: ReadOps>(
             })
             .collect();
         let values = txn.batch_get(batch_keys).await?;
-        let mut present_in_chunk = 0_usize;
-        for (tree_key, value) in chunk.iter().zip(values) {
-            let Some(value) = value else {
-                continue;
-            };
-            let PersistentValue::TreeManifest(tree_manifest) = value else {
-                return Err(Error::new(ErrorKind::Corruption));
-            };
-            if !acc.try_accept(tree_key, tree_manifest.tree_id(), tree_manifest.root())? {
-                break;
-            }
-            present_in_chunk += 1;
-        }
-        if acc.exhausted {
+        let decoded = values.into_iter().map(|value| match value {
+            None => Ok(None),
+            Some(PersistentValue::TreeManifest(tree_manifest)) => Ok(Some(tree_manifest)),
+            Some(_) => Err(Error::new(ErrorKind::Corruption)),
+        });
+        if !accept_exact_chunk(chunk, decoded, acc, &mut sparse_floor, batch_cap)? {
             break;
-        }
-        if present_in_chunk == 0 {
-            sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
         }
     }
     Ok(())
+}
+
+/// Feeds one resolved chunk of exact `TreeManifest` lookups into `acc`,
+/// doubling `sparse_floor` on empty chunks and returning `false` when the
+/// budget stops enumeration.
+fn accept_exact_chunk(
+    chunk: &[TreeKey],
+    values: impl IntoIterator<Item = Result<Option<TreeManifest>>>,
+    acc: &mut EnumeratedTrees<'_, '_>,
+    sparse_floor: &mut usize,
+    batch_cap: usize,
+) -> Result<bool> {
+    let mut present_in_chunk = 0_usize;
+    for (tree_key, value) in chunk.iter().zip(values) {
+        let Some(tree_manifest) = value? else {
+            continue;
+        };
+        if !acc.try_accept(tree_key, tree_manifest.tree_id(), tree_manifest.root())? {
+            break;
+        }
+        present_in_chunk += 1;
+    }
+    if acc.exhausted {
+        return Ok(false);
+    }
+    if present_in_chunk == 0 {
+        *sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
+    }
+    Ok(true)
 }
 
 /// Scans disjoint Tree Manifest directory ranges in bounded waves, optionally
@@ -784,21 +796,14 @@ fn decode_raw_tree_manifest(
     raw_key: Bytes,
     raw_value: Bytes,
 ) -> Result<(TreeKey, TreeId, PartitionKey)> {
-    let logical_key = keys::decode_key(tree_types, &raw_key)?;
-    let LogicalKey::TreeManifest { index, .. } = &logical_key else {
-        return Err(Error::new(ErrorKind::Corruption));
-    };
-    if *index != manifest.logical_index_id() {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let PersistentValue::TreeManifest(tree_manifest) =
-        ValueCodec::for_index(manifest).decode(&logical_key, raw_value)?
+    let LogicalKey::TreeManifest { index, tree_key } = keys::decode_key(tree_types, &raw_key)?
     else {
         return Err(Error::new(ErrorKind::Corruption));
     };
-    let LogicalKey::TreeManifest { tree_key, .. } = logical_key else {
+    if index != manifest.logical_index_id() {
         return Err(Error::new(ErrorKind::Corruption));
-    };
+    }
+    let tree_manifest = TreeManifest::decode_raw_for_index(manifest, raw_value)?;
     Ok((tree_key, tree_manifest.tree_id(), tree_manifest.root()))
 }
 

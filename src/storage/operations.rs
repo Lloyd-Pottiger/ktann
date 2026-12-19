@@ -63,15 +63,15 @@ impl TreeKeySchema {
     }
 }
 
-/// A typed half-open range over one Logical Index or bootstrap metadata namespace.
+/// A typed half-open range over one Logical Index.
 ///
 /// Raw range bounds remain private so algorithm modules cannot compose logical
-/// keys or resume a scan outside the range that produced its cursor. Index-bound
-/// serving ranges bind both the Logical Index ID and the Tree Key schema required
-/// to decode their keys; bootstrap metadata ranges bind `index = None`.
+/// keys or resume a scan outside the range that produced its cursor. Every
+/// range binds both the Logical Index ID and the Tree Key schema required to
+/// decode its keys.
 #[derive(Clone, Eq, PartialEq)]
 pub struct LogicalRange {
-    index: Option<LogicalIndexId>,
+    index: LogicalIndexId,
     schema: TreeKeySchema,
     raw: KeyRange,
 }
@@ -233,6 +233,7 @@ impl LogicalRange {
     }
 
     /// Selects every Tree Manifest in one Logical Index.
+    #[cfg(any(test, feature = "test-support", feature = "benchmark"))]
     #[must_use]
     pub fn tree_manifests(manifest: &IndexManifest) -> Self {
         Self::bind(
@@ -242,6 +243,7 @@ impl LogicalRange {
     }
 
     /// Selects every persistent Structure Maintenance hint in one Logical Index.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn maintenance_hints(manifest: &IndexManifest) -> Self {
         Self::bind(
@@ -359,7 +361,7 @@ impl LogicalRange {
         manifest: &IndexManifest,
         cursor: Option<&LogicalScanCursor>,
     ) -> Result<KeyRange> {
-        if self.index != Some(manifest.logical_index_id()) {
+        if self.index != manifest.logical_index_id() {
             return Err(Error::invalid_argument());
         }
         self.raw_with_cursor(cursor)
@@ -382,7 +384,7 @@ impl LogicalRange {
     /// schema.
     fn bind(manifest: &IndexManifest, raw: KeyRange) -> Self {
         Self {
-            index: Some(manifest.logical_index_id()),
+            index: manifest.logical_index_id(),
             schema: TreeKeySchema::for_index(manifest),
             raw,
         }
@@ -459,6 +461,7 @@ impl LogicalScanItem {
     }
 
     /// Consumes the item and returns the decoded persistent value.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn into_value(self) -> PersistentValue {
         self.value
@@ -490,12 +493,14 @@ impl LogicalScanPage {
     }
 
     /// Returns the continuation for the same range, if more data remains.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn next_cursor(&self) -> Option<&LogicalScanCursor> {
         self.next_cursor.as_ref()
     }
 
     /// Consumes the page and returns the ordered decoded items.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn into_items(self) -> Vec<LogicalScanItem> {
         self.items
@@ -508,6 +513,7 @@ impl LogicalScanPage {
     }
 
     /// Consumes the page and returns its owned items and continuation.
+    #[cfg(any(test, feature = "test-support", feature = "benchmark"))]
     #[must_use]
     pub fn into_parts(self) -> (Vec<LogicalScanItem>, Option<LogicalScanCursor>) {
         (self.items, self.next_cursor)
@@ -618,13 +624,12 @@ impl<'manifest> LogicalBinding<'manifest> {
     }
 
     fn validate_range(&self, range: &LogicalRange) -> Result<()> {
-        match (self.manifest, range.index) {
-            (Some(manifest), Some(index))
-                if manifest.logical_index_id() == index && self.schema == range.schema =>
+        match self.manifest {
+            Some(manifest)
+                if manifest.logical_index_id() == range.index && self.schema == range.schema =>
             {
                 Ok(())
             }
-            (None, None) if self.schema == range.schema => Ok(()),
             _ => Err(Error::invalid_argument()),
         }
     }
@@ -845,18 +850,21 @@ pub struct RecordGroupRead {
 
 impl RecordGroupRead {
     /// Returns the canonical Vector Record body.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn record(&self) -> &VectorRecord {
         &self.record
     }
 
     /// Returns the authoritative Record Location.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn location(&self) -> &RecordLocation {
         &self.location
     }
 
     /// Returns the Opaque Payload when it was requested and present.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn payload(&self) -> Option<&OpaquePayload> {
         self.payload.as_ref()
@@ -876,14 +884,11 @@ pub(crate) fn encode_record_group_keys(
     ids: &[Bytes],
     include_payload: bool,
 ) -> Result<(Vec<LogicalKey>, Vec<Bytes>)> {
-    let binding = LogicalBinding::for_index(manifest);
     let index = manifest.logical_index_id();
-    let keys_per_id = if include_payload { 3 } else { 2 };
-    let key_count = ids
-        .len()
-        .checked_mul(keys_per_id)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let mut keys = Vec::with_capacity(key_count);
+    let encoded = keys::encode_record_group_keys_slab(index, ids, include_payload)?;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(encoded.len())
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     for id in ids {
         keys.push(LogicalKey::Record {
             index,
@@ -900,16 +905,6 @@ pub(crate) fn encode_record_group_keys(
             });
         }
     }
-    let encoded = keys
-        .iter()
-        .map(|key| encode_input_key(&binding, key))
-        .collect::<Result<Vec<_>>>()?;
-    // Guard the batch byte accounting with checked arithmetic; the backend
-    // enforces its own hard key limits and batch ceiling on the raw call.
-    encoded
-        .iter()
-        .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     Ok((keys, encoded))
 }
 
@@ -1146,6 +1141,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// nor its Record Location exists. A Record ID with only one side of the
     /// Record/Location pair present is [`ErrorKind::Corruption`], as is an
     /// Opaque Payload without its Vector Record.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn read_record_group(
         &mut self,
         id: Bytes,
@@ -1179,6 +1175,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     }
 
     /// Scans one bounded typed page from an exact Logical Range.
+    #[cfg(any(test, feature = "test-support", feature = "benchmark"))]
     pub async fn scan(
         &mut self,
         range: &LogicalRange,
@@ -1262,6 +1259,7 @@ pub struct MutationBuilder<'manifest> {
 impl MutationBuilder<'static> {
     /// Creates a builder for namespace, Manifest, and Bulk Build metadata;
     /// serving keys require an index-bound builder.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn bootstrap(hard_limits: HardLimits, budget: AdmissionBudget) -> Self {
         Self::new(LogicalBinding::bootstrap(), hard_limits, budget)
@@ -1270,6 +1268,7 @@ impl MutationBuilder<'static> {
 
 impl<'manifest> MutationBuilder<'manifest> {
     /// Creates a builder bound to one supported Index Manifest.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn for_index(
         manifest: &'manifest IndexManifest,
@@ -1294,6 +1293,7 @@ impl<'manifest> MutationBuilder<'manifest> {
     }
 
     /// Returns the exact final size of this builder's point mutations.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn size(&self) -> TransactionSize {
         self.size
@@ -1617,6 +1617,7 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
     /// Conservative affected-data work already issued, including physical key
     /// prefixes, protected-read conflict endpoints, and mutation framing. Repeated
     /// native operations are charged again; cached reads add no native work.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn affected_bytes(&self) -> usize {
         self.affected_bytes
@@ -1853,7 +1854,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     /// overlapping `range` after its snapshot.
     pub(crate) fn protect_range(&mut self, range: &LogicalRange) -> Result<()> {
         self.binding.validate_range(range)?;
-        if range.raw.start() >= range.raw.end() {
+        if range.raw.is_empty() {
             return Ok(());
         }
         let range_affected = range
@@ -2250,10 +2251,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         self.affected_bytes = next_affected;
         // Invalidate only cached entries inside `[start, end)` so
         // conflict-established reads outside the cleared range remain cached.
-        let start = range.raw.start();
-        let end = range.raw.end();
         self.read_cache
-            .retain(|k, _| k.as_ref() < start || k.as_ref() >= end);
+            .retain(|k, _| !range.raw.contains(k.as_ref()));
         self.size = next;
         self.clear_ranges = self.clear_ranges.saturating_add(1);
         Ok(())
@@ -2281,12 +2280,12 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
 
 /// The typed read surface both logical transaction kinds expose.
 ///
-/// Read-only and write logical transactions decode the same typed `get`,
-/// `batch_get` and `batch_scan` operations; this trait lets algorithm
-/// modules write one read helper or traversal that serves both transaction
-/// kinds without duplicating the logic. It grants no update protection: write
-/// transactions establish conflicts only through the `for_update` operations,
-/// which stay `WriteLogicalTxn`-only.
+/// Read-only and write logical transactions share typed `batch_get` and
+/// validated raw `batch_scan_raw_validated` operations; this trait lets
+/// algorithm modules write one read helper or traversal that serves both
+/// transaction kinds without duplicating the logic. It grants no update
+/// protection: write transactions establish conflicts only through the
+/// `for_update` operations, which stay `WriteLogicalTxn`-only.
 pub(crate) trait LogicalReader {
     /// Reads typed values in input order while preserving duplicates and gaps.
     fn batch_get(

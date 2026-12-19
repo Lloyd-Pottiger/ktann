@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 
 use crate::api::{DataType, Error, FieldSchema, MAX_STRING_BYTES, Result, Value};
 
-use super::corrupt;
 use super::wire::{Decoder, Encoder};
 
 pub(super) fn encode_vector(encoder: &mut Encoder, dimension: usize, vector: &[f32]) -> Result<()> {
@@ -188,10 +187,10 @@ pub(super) fn decode_field_scalar<'a, B: AsRef<[u8]>>(
         // `sized_slice` enforces `len <= MAX_STRING_BYTES` without `Bytes` refcount churn.
         4 if data_type == DataType::String => {
             let bytes = decoder.sized_slice(MAX_STRING_BYTES)?;
-            let value = std::str::from_utf8(bytes).map_err(|_| corrupt())?;
+            let value = std::str::from_utf8(bytes).map_err(|_| Error::corruption())?;
             Ok(Some(TypedScalarRef::Str(value)))
         }
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 

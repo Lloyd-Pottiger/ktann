@@ -111,12 +111,10 @@ define_label_enum! {
     ///
     /// Variants are grouped into three contiguous bands so foreground-only and
     /// write-only metric tables prebuild only reachable series:
-    /// - `0..8`: read-only or wrapper foreground operations (`FOREGROUND` only)
-    /// - `8..17`: mutating foreground operations (`FOREGROUND` and `WRITE`)
+    /// - `0..7`: read-only or wrapper foreground operations (`FOREGROUND` only)
+    /// - `7..17`: mutating foreground operations (`FOREGROUND` and `WRITE`)
     /// - `17..19`: background maintenance write steps (`WRITE` only)
     pub(crate) enum Operation {
-        /// Bulk Build lifecycle operation.
-        AbortBulkBuild => "abort_bulk_build",
         /// Bulk Build lifecycle operation.
         BulkBuildStatus => "bulk_build_status",
         /// Bulk Build lifecycle operation.
@@ -139,6 +137,8 @@ define_label_enum! {
         RunBulkBuild => "run_bulk_build",
         /// Atomic Bulk Build publication.
         PublishBulkBuild => "publish_bulk_build",
+        /// Bulk Build abort / reservation cleanup.
+        AbortBulkBuild => "abort_bulk_build",
         /// `Runtime::drop_index`.
         DropIndex => "drop_index",
         /// `Index::insert`.
@@ -229,63 +229,78 @@ pub(crate) enum OperationOutcome {
     Error(ErrorKind),
 }
 
-impl OperationOutcome {
-    /// Every bounded outcome in canonical ordinal order.
-    pub(crate) const ALL: [Self; 22] = [
-        Self::Ok,
-        Self::Error(ErrorKind::InvalidArgument),
-        Self::Error(ErrorKind::IndexAlreadyExists),
-        Self::Error(ErrorKind::IndexBuilding),
-        Self::Error(ErrorKind::BulkBuildSuperseded),
-        Self::Error(ErrorKind::BulkBuildBusy),
-        Self::Error(ErrorKind::IndexNotFound),
-        Self::Error(ErrorKind::RecordAlreadyExists),
-        Self::Error(ErrorKind::UnsupportedFormat),
-        Self::Error(ErrorKind::Unsupported),
-        Self::Error(ErrorKind::TransactionTooLarge),
-        Self::Error(ErrorKind::LimitExceeded),
-        Self::Error(ErrorKind::ContentionExhausted),
-        Self::Error(ErrorKind::RetryableAbort),
-        Self::Error(ErrorKind::CommitOutcomeUnknown),
-        Self::Error(ErrorKind::IdExhausted),
-        Self::Error(ErrorKind::DeadlineExceeded),
-        Self::Error(ErrorKind::Cancelled),
-        Self::Error(ErrorKind::RuntimeClosed),
-        Self::Error(ErrorKind::Backend),
-        Self::Error(ErrorKind::Other),
-        Self::Error(ErrorKind::Corruption),
-    ];
+/// Declares the single source of truth mapping every [`ErrorKind`] variant to
+/// its dense ordinal and bounded metric label, and derives [`ALL_ERROR_KINDS`],
+/// [`error_kind_index`], [`error_kind`], and [`OperationOutcome`] indexing.
+macro_rules! define_error_kind_labels {
+    ($( $variant:ident => $label:literal ),+ $(,)?) => {
+        /// Every stable [`ErrorKind`] in canonical ordinal order.
+        pub(crate) const ALL_ERROR_KINDS: &[ErrorKind] = &[$(ErrorKind::$variant,)+];
 
-    /// Returns the dense ordinal of this outcome in [`Self::ALL`].
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::Ok => 0,
-            Self::Error(kind) => match kind {
-                ErrorKind::InvalidArgument => 1,
-                ErrorKind::IndexAlreadyExists => 2,
-                ErrorKind::IndexBuilding => 3,
-                ErrorKind::BulkBuildSuperseded => 4,
-                ErrorKind::BulkBuildBusy => 5,
-                ErrorKind::IndexNotFound => 6,
-                ErrorKind::RecordAlreadyExists => 7,
-                ErrorKind::UnsupportedFormat => 8,
-                ErrorKind::Unsupported => 9,
-                ErrorKind::TransactionTooLarge => 10,
-                ErrorKind::LimitExceeded => 11,
-                ErrorKind::ContentionExhausted => 12,
-                ErrorKind::RetryableAbort => 13,
-                ErrorKind::CommitOutcomeUnknown => 14,
-                ErrorKind::IdExhausted => 15,
-                ErrorKind::DeadlineExceeded => 16,
-                ErrorKind::Cancelled => 17,
-                ErrorKind::RuntimeClosed => 18,
-                ErrorKind::Backend => 19,
-                ErrorKind::Other => 20,
-                ErrorKind::Corruption => 21,
-            },
+        /// Returns the dense ordinal of one [`ErrorKind`] in [`ALL_ERROR_KINDS`].
+        pub(crate) const fn error_kind_index(kind: ErrorKind) -> usize {
+            #[repr(usize)]
+            enum Slot {
+                $($variant,)+
+            }
+            match kind {
+                $(ErrorKind::$variant => Slot::$variant as usize,)+
+            }
         }
-    }
 
+        /// The bounded label value of one stable error category.
+        pub(crate) const fn error_kind(kind: ErrorKind) -> &'static str {
+            match kind {
+                $(ErrorKind::$variant => $label,)+
+            }
+        }
+
+        impl OperationOutcome {
+            /// Every bounded outcome in canonical ordinal order.
+            pub(crate) const ALL: &'static [Self] = &[
+                Self::Ok,
+                $(Self::Error(ErrorKind::$variant),)+
+            ];
+
+            /// Returns the dense ordinal of this outcome in [`Self::ALL`].
+            pub(crate) const fn index(self) -> usize {
+                match self {
+                    Self::Ok => 0,
+                    Self::Error(kind) => 1 + error_kind_index(kind),
+                }
+            }
+        }
+    };
+}
+
+define_error_kind_labels! {
+    InvalidArgument => "invalid_argument",
+    IndexAlreadyExists => "index_already_exists",
+    IndexBuilding => "index_building",
+    BulkBuildSuperseded => "bulk_build_superseded",
+    BulkBuildBusy => "bulk_build_busy",
+    IndexNotFound => "index_not_found",
+    RecordAlreadyExists => "record_already_exists",
+    UnsupportedFormat => "unsupported_format",
+    Unsupported => "unsupported",
+    TransactionTooLarge => "transaction_too_large",
+    LimitExceeded => "limit_exceeded",
+    ContentionExhausted => "contention_exhausted",
+    RetryableAbort => "retryable_abort",
+    CommitOutcomeUnknown => "commit_outcome_unknown",
+    IdExhausted => "id_exhausted",
+    DeadlineExceeded => "deadline_exceeded",
+    Cancelled => "cancelled",
+    RuntimeClosed => "runtime_closed",
+    Backend => "backend",
+    Other => "other",
+    Corruption => "corruption",
+}
+
+assert_dense_all!(ALL_ERROR_KINDS, error_kind_index);
+assert_dense_all!(OperationOutcome::ALL, OperationOutcome::index);
+
+impl OperationOutcome {
     /// Classifies one operation result.
     pub(crate) fn from_result<T>(result: &crate::api::Result<T>) -> Self {
         match result {
@@ -300,35 +315,6 @@ impl OperationOutcome {
             Self::Ok => "ok",
             Self::Error(kind) => error_kind(kind),
         }
-    }
-}
-
-assert_dense_all!(OperationOutcome::ALL, OperationOutcome::index);
-
-/// The bounded label value of one stable error category.
-pub(crate) const fn error_kind(kind: ErrorKind) -> &'static str {
-    match kind {
-        ErrorKind::InvalidArgument => "invalid_argument",
-        ErrorKind::IndexAlreadyExists => "index_already_exists",
-        ErrorKind::IndexBuilding => "index_building",
-        ErrorKind::BulkBuildSuperseded => "bulk_build_superseded",
-        ErrorKind::BulkBuildBusy => "bulk_build_busy",
-        ErrorKind::IndexNotFound => "index_not_found",
-        ErrorKind::RecordAlreadyExists => "record_already_exists",
-        ErrorKind::UnsupportedFormat => "unsupported_format",
-        ErrorKind::Unsupported => "unsupported",
-        ErrorKind::TransactionTooLarge => "transaction_too_large",
-        ErrorKind::LimitExceeded => "limit_exceeded",
-        ErrorKind::ContentionExhausted => "contention_exhausted",
-        ErrorKind::RetryableAbort => "retryable_abort",
-        ErrorKind::CommitOutcomeUnknown => "commit_outcome_unknown",
-        ErrorKind::IdExhausted => "id_exhausted",
-        ErrorKind::DeadlineExceeded => "deadline_exceeded",
-        ErrorKind::Cancelled => "cancelled",
-        ErrorKind::RuntimeClosed => "runtime_closed",
-        ErrorKind::Backend => "backend",
-        ErrorKind::Other => "other",
-        ErrorKind::Corruption => "corruption",
     }
 }
 
@@ -515,7 +501,8 @@ mod tests {
         assert_enum_bounded(MutationStage::ALL, MutationStage::as_str);
         assert_enum_bounded(Operation::ALL, Operation::as_str);
         assert_enum_bounded(WriteAttemptOutcome::ALL, WriteAttemptOutcome::as_str);
-        assert_enum_bounded(&OperationOutcome::ALL, OperationOutcome::as_str);
+        assert_enum_bounded(ALL_ERROR_KINDS, error_kind);
+        assert_enum_bounded(OperationOutcome::ALL, OperationOutcome::as_str);
         assert_enum_bounded(BudgetDimension::ALL, BudgetDimension::as_str);
         assert_enum_bounded(&PartitionKind::ALL, cache_level);
         assert_enum_bounded(CacheLookupResult::ALL, CacheLookupResult::as_str);

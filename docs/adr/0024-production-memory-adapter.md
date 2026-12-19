@@ -16,7 +16,7 @@ Core algorithms, exact membership, and maintenance protocols are unchanged.
 Use `imbl`'s structurally shared ordered map instead of copying a complete
 `BTreeMap` for a transaction. Snapshots share immutable nodes; transactions
 stage changes privately, and commits apply changed keys to the latest root
-under a mutex. Conflict metadata is bounded and old write snapshots may need
+under an `RwLock`. Conflict metadata is bounded and old write snapshots may need
 to retry. Read snapshots retain their data until released. Individual mutation
 and transaction limits bound foreground commit work; callers still own dataset
 size and snapshot lifetimes. Conflict-history reclamation and releasing large

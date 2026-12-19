@@ -585,6 +585,10 @@ async fn run_backend(
 }
 
 #[cfg(feature = "rocksdb")]
+/// Linked RocksDB adapter version identity reported by benchmark harnesses.
+pub(crate) const ROCKSDB_RUNTIME_IDENTITY: &str = "rust-rocksdb=0.24.0; rocksdb=10.4.2";
+
+#[cfg(feature = "rocksdb")]
 /// Opens an isolated RocksDB database and measures one scenario.
 async fn run_rocksdb(
     options: &WorkerOptions,
@@ -647,7 +651,7 @@ async fn run_rocksdb(
     );
     let report = runner::run_scenario(
         "rocksdb",
-        format!("rust-rocksdb=0.24.0; rocksdb=10.4.2; block-cache-bytes={cache_bytes}"),
+        format!("{ROCKSDB_RUNTIME_IDENTITY}; block-cache-bytes={cache_bytes}"),
         backend,
         &effective_scenario,
         options.reproduction_command.clone(),

@@ -7,7 +7,7 @@
 //! mid-scatter promotion to `Spilled` if a caller sample underestimated dataset size),
 //! scatters Pass 2 through [`ShuffleStore`], drops the planning structures before claiming
 //! an epoch, runs Wave 0 (`EmitShard`) and Wave 1 (`EmitTreeTop` + Pass 3 `EmitRecords`)
-//! through [`super::bulk_units`], and publishes the collected receipts.
+//! through [`super::units`], and publishes the collected receipts.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -26,18 +26,19 @@ use crate::bulk::spill::{
     SpillFallback, VecShuffleBatch,
 };
 use crate::bulk::stage::{BuildPlan, ShardMap, ShardMapData, UnitKind};
-use crate::bulk::{ShardPlan, UnitReceipt, lock_mutex};
+use crate::bulk::{ShardPlan, UnitReceipt};
+use crate::runtime::lock_mutex;
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, UnitAttempt};
 
-use super::bulk_units::{
+use super::units::{
     ChunkCommitPipeline, ChunkCommitSender, PreparedUnit, SortedRecordSource, StageEnv,
     UnitContext, emit_records_verified,
 };
-use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
+use super::{BulkContext, CpuAdmission, claim_epoch, effective_budget};
 use crate::bulk::receipt::UnitTally;
 
 /// Target records per streamed scatter chunk.
@@ -385,7 +386,7 @@ impl<B: Backend> PipelineContext<B> {
                 spill_fallback,
             ),
             Some(scratch) => {
-                let dir = scratch.path().ok_or_else(corrupt)?.to_path_buf();
+                let dir = scratch.path().ok_or_else(Error::corruption)?.to_path_buf();
                 ShuffleStore::spilled(
                     dir,
                     Some(scratch),
@@ -411,13 +412,7 @@ impl<B: Backend> PipelineContext<B> {
         &self,
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        crate::runtime::check_control(&self.control)?;
-        crate::runtime::compute::controlled_compute(
-            self.control.clone(),
-            self.admission.clone(),
-            work,
-        )
-        .await
+        self.admission.run(&self.control, work).await
     }
 
     /// Pass 2: streams `source.records()` into bounded chunks and scatters them across
@@ -453,10 +448,10 @@ impl<B: Backend> PipelineContext<B> {
             add_total: u64,
         ) -> Result<()> {
             for (acc, c) in shard_rows.iter_mut().zip(add_shards) {
-                *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                *acc = acc.checked_add(c).ok_or_else(Error::corruption)?;
             }
             for (acc, c) in bucket_ids.iter_mut().zip(add_buckets) {
-                *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                *acc = acc.checked_add(c).ok_or_else(Error::corruption)?;
             }
             *total = total
                 .checked_add(add_total)
@@ -853,12 +848,15 @@ impl<B: Backend> EmitContext<B> {
                         };
                         match spec.kind {
                             UnitKind::EmitShard { shard } => {
-                                let rows = vec_batch_c.as_deref().ok_or_else(corrupt)?.take_rows(
-                                    &emit_c.ctx.store,
-                                    shard,
-                                    &emit_c.ctx.manifest,
-                                    &check,
-                                )?;
+                                let rows = vec_batch_c
+                                    .as_deref()
+                                    .ok_or_else(Error::corruption)?
+                                    .take_rows(
+                                        &emit_c.ctx.store,
+                                        shard,
+                                        &emit_c.ctx.manifest,
+                                        &check,
+                                    )?;
                                 Ok(PreparedUnit::Shard(
                                     unit_ctx.prepare_shard(shard, rows, &check)?,
                                 ))
@@ -1281,8 +1279,7 @@ where
     report.emit = emit_start.elapsed();
 
     let publish_start = Instant::now();
-    let (active, totals) =
-        super::super::bulk_publish::publish_receipts(bulk, index, receipts).await?;
+    let (active, totals) = super::publish::publish_receipts(bulk, index, receipts).await?;
     report.publish = publish_start.elapsed();
     report.records = totals.records;
     report.trees = totals.trees;

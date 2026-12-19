@@ -22,7 +22,7 @@
 //! persisted high-water mark.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +36,7 @@ use crate::storage::tree_manifest;
 use crate::storage::values::IndexManifest;
 
 use super::lifecycle::RetryPolicy;
+use super::lock_mutex;
 use super::writes::{self, StepControl};
 
 /// Index-local IDs reserved per `KeyAllocator` advance (ADR 0013).
@@ -93,7 +94,7 @@ impl IndexKeyPool {
 
     /// Pops `count` consecutive IDs from the cached range when enough remain.
     fn try_pop(&self, count: u32) -> Option<u64> {
-        let mut range = self.range.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut range = lock_mutex(&self.range);
         let (first, remainder) = (*range)?.take(count)?;
         *range = remainder;
         Some(first)
@@ -107,7 +108,7 @@ impl IndexKeyPool {
         count: u32,
     ) -> Option<u64> {
         let (first, remainder) = KeyRange::from_reservation(reservation).take(count)?;
-        *self.range.lock().unwrap_or_else(PoisonError::into_inner) = remainder;
+        *lock_mutex(&self.range) = remainder;
         Some(first)
     }
 }
@@ -187,7 +188,7 @@ impl KeyPool {
     /// pool of `index` is cold or exhausted.
     pub(crate) fn try_pop_tree_id(&self, index: LogicalIndexId) -> Option<TreeId> {
         let pool = {
-            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut table = lock_mutex(&self.table);
             table.touch(index)?
         };
         TreeId::new(pool.try_pop(1)?).ok()
@@ -287,7 +288,7 @@ impl KeyPool {
     /// Drops the cached range for a dropped Logical Index (unused suffix is a valid gap).
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
         let removed = {
-            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut table = lock_mutex(&self.table);
             table.indexes.remove(&index)
         };
         drop(removed);
@@ -296,7 +297,7 @@ impl KeyPool {
     /// Drops all cached ranges on Runtime shutdown.
     pub(crate) fn clear(&self) {
         let drained = {
-            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut table = lock_mutex(&self.table);
             std::mem::take(&mut table.indexes)
         };
         drop(drained);
@@ -304,7 +305,7 @@ impl KeyPool {
 
     fn index_pool(&self, index: LogicalIndexId) -> Arc<IndexKeyPool> {
         let (pool, evicted) = {
-            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut table = lock_mutex(&self.table);
             table.get_or_insert(index)
         };
         drop(evicted);

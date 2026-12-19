@@ -17,7 +17,7 @@ use crate::search::cache::PartitionKind;
 use super::labels::{
     ALL_VERIFY_ISSUES, BudgetDimension, CacheInstallResult, CacheLookupResult, FixupAdmission,
     FixupExecution, FixupKind, FixupStepResult, MutationStage, Operation, OperationOutcome,
-    SearchStage, VerifyCompletion, WriteAttemptOutcome, verify_issue_index,
+    SearchStage, VerifyCompletion, WriteAttemptOutcome, error_kind_index, verify_issue_index,
 };
 
 /// The metric names of the `ktann.*` namespace (documented in
@@ -47,6 +47,8 @@ pub(crate) mod names {
     pub(crate) const FIXUP_RECOVERY_SATURATED: &str = "ktann.fixup.recovery.saturated";
     pub(crate) const VERIFY_REPORTS: &str = "ktann.verify.reports";
     pub(crate) const VERIFY_ISSUES: &str = "ktann.verify.issues";
+    #[cfg(feature = "benchmark")]
+    pub(crate) const ROUTING_DISTANCES: &str = "ktann.routing.distances";
 }
 
 static METADATA: Metadata<'static> =
@@ -99,9 +101,10 @@ mod keys {
     use crate::search::cache::PartitionKind;
 
     use super::super::labels::{
-        ALL_VERIFY_ISSUES, BudgetDimension, CacheInstallResult, CacheLookupResult, FixupAdmission,
-        FixupExecution, FixupKind, FixupStepResult, MutationStage, Operation, OperationOutcome,
-        SearchStage, VerifyCompletion, WriteAttemptOutcome, cache_level, key, verify_issue,
+        ALL_ERROR_KINDS, ALL_VERIFY_ISSUES, BudgetDimension, CacheInstallResult, CacheLookupResult,
+        FixupAdmission, FixupExecution, FixupKind, FixupStepResult, MutationStage, Operation,
+        OperationOutcome, SearchStage, VerifyCompletion, WriteAttemptOutcome, cache_level,
+        error_kind, key, verify_issue,
     };
     use super::names;
 
@@ -130,6 +133,8 @@ mod keys {
     pub(super) static SEARCH_LEAF_ENTRIES: Key = Key::from_static_name(names::SEARCH_LEAF_ENTRIES);
     pub(super) static CACHE_BYTES: Key = Key::from_static_name(names::CACHE_BYTES);
     pub(super) static FIXUP_BACKLOG: Key = Key::from_static_name(names::FIXUP_BACKLOG);
+    #[cfg(feature = "benchmark")]
+    pub(super) static ROUTING_DISTANCES: Key = Key::from_static_name(names::ROUTING_DISTANCES);
 
     // Hot search and cache compile-time static keys.
     static SEARCH_STAGE_LABELS: [[Label; 1]; 2] = [
@@ -252,7 +257,7 @@ mod keys {
             Operation::FOREGROUND,
             key::OPERATION,
             Operation::as_str,
-            &OperationOutcome::ALL,
+            OperationOutcome::ALL,
             key::OUTCOME,
             OperationOutcome::as_str,
         )
@@ -364,9 +369,9 @@ mod keys {
     pub(super) static FIXUP_RECOVERY_SATURATED: LazyLock<Box<[Key]>> = LazyLock::new(|| {
         keys_1d(
             names::FIXUP_RECOVERY_SATURATED,
-            &OperationOutcome::ALL,
+            ALL_ERROR_KINDS,
             key::OUTCOME,
-            OperationOutcome::as_str,
+            error_kind,
         )
     });
 
@@ -623,10 +628,7 @@ pub(crate) fn fixup_backlog_delta(delta: isize) {
 
 /// Counts one saturated transient-error hint-recovery wave per error category.
 pub(crate) fn fixup_recovery_saturated(kind: ErrorKind) {
-    increment_counter(
-        &keys::FIXUP_RECOVERY_SATURATED[OperationOutcome::Error(kind).index()],
-        1,
-    );
+    increment_counter(&keys::FIXUP_RECOVERY_SATURATED[error_kind_index(kind)], 1);
 }
 
 /// Counts one finished Fixup execution's outcome.
@@ -666,12 +668,18 @@ pub(crate) fn verify_report(report: &VerifyReport) {
     }
 }
 
+/// Counts centroid distance evaluations performed during routing.
+#[cfg(feature = "benchmark")]
+pub(crate) fn record_routing_distances(count: u64) {
+    increment_counter(&keys::ROUTING_DISTANCES, count);
+}
+
 #[cfg(test)]
 mod tests {
     use metrics::{Key, Label};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
-    use super::super::labels::{cache_level, key, verify_issue};
+    use super::super::labels::{ALL_ERROR_KINDS, cache_level, error_kind, key, verify_issue};
     use super::*;
     use crate::api::{VerifyIssue, VerifyIssueKind, VerifyObjectCounts};
 
@@ -703,6 +711,8 @@ mod tests {
         assert_key_matches(&keys::SEARCH_LEAF_ENTRIES, names::SEARCH_LEAF_ENTRIES, &[]);
         assert_key_matches(&keys::CACHE_BYTES, names::CACHE_BYTES, &[]);
         assert_key_matches(&keys::FIXUP_BACKLOG, names::FIXUP_BACKLOG, &[]);
+        #[cfg(feature = "benchmark")]
+        assert_key_matches(&keys::ROUTING_DISTANCES, names::ROUTING_DISTANCES, &[]);
 
         for &operation in Operation::FOREGROUND {
             let op_idx = operation
@@ -716,7 +726,7 @@ mod tests {
                     (key::OUTCOME, "rejected"),
                 ],
             );
-            for outcome in OperationOutcome::ALL {
+            for &outcome in OperationOutcome::ALL {
                 let labels = [
                     (key::OPERATION, operation.as_str()),
                     (key::OUTCOME, outcome.as_str()),
@@ -857,11 +867,11 @@ mod tests {
             }
         }
 
-        for outcome in OperationOutcome::ALL {
+        for &kind in ALL_ERROR_KINDS {
             assert_key_matches(
-                &keys::FIXUP_RECOVERY_SATURATED[outcome.index()],
+                &keys::FIXUP_RECOVERY_SATURATED[error_kind_index(kind)],
                 names::FIXUP_RECOVERY_SATURATED,
-                &[(key::OUTCOME, outcome.as_str())],
+                &[(key::OUTCOME, error_kind(kind))],
             );
         }
 

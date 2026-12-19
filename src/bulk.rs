@@ -25,32 +25,3 @@ pub use plan_two_stage::{CoarsePlan, PlanBucket};
 pub use receipt::{UnitReceipt, WriterGrant};
 pub use spec::BuildSpec;
 pub use stage::{BuildPlan, ScatterSummary, ShardMap, ShardUpper, UnitKind, UnitSpec};
-
-/// Locks `m`, recovering the guard if a panicking holder poisoned it.
-///
-/// Bulk Build mutexes guard caches, queues, and slots whose contents stay structurally valid
-/// at every unlock point, and a panicking task already fails its stage, so poisoning carries no
-/// extra information.
-pub(crate) fn lock_mutex<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Acquires a shared read guard on `l`, recovering if a panicking holder poisoned it.
-pub(crate) fn read_rwlock<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    l.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Acquires an exclusive write guard on `l`, recovering if a panicking holder poisoned it.
-pub(crate) fn write_rwlock<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    l.write().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Returns a [`crate::api::ErrorKind::Corruption`] error for Bulk Build modules.
-pub(crate) fn corrupt() -> crate::api::Error {
-    crate::api::Error::new(crate::api::ErrorKind::Corruption)
-}
-
-/// Returns a [`crate::api::ErrorKind::InvalidArgument`] error for Bulk Build modules.
-pub(crate) fn invalid() -> crate::api::Error {
-    crate::api::Error::invalid_argument()
-}

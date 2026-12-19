@@ -120,12 +120,12 @@ rescan once capacity frees up. Transient recovery errors advance
 full-jittered backoff once per failure wave up to the larger of
 `RuntimeConfig::retry_max_backoff` and `30 s`, emitting a structured warning and
 `ktann.fixup.recovery.saturated` metric on saturation while continuing
-low-frequency capped retries as long as hints persist. An optional shared
-low-frequency jittered background hint sweep
-(`RuntimeConfig::with_background_hint_sweep`, default `Some(30 s)` with
-`[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
-workers and `HintScanner` sleep indefinitely with zero polling) recovers
-orphaned hints left by crashed peer writers without reopening indexes. Committed
+low-frequency capped retries as long as hints persist. An optional shared low-frequency jittered background hint sweep
+(`RuntimeConfig::with_background_hint_sweep`; default in
+[Public API](api.md#42-runtime-configuration), `[interval / 2, interval]`
+jitter; `None` disables periodic sweeps so settled workers and `HintScanner`
+sleep indefinitely with zero polling) recovers orphaned hints left by crashed
+peer writers without reopening indexes. Committed
 foreground mutations and maintenance turns that mark leaf hints without an
 immediate offer (healthy targets, unread delete/move-out sources,
 non-actionable promoted `finalize_split` leaves, and non-actionable
@@ -181,8 +181,8 @@ is otherwise dropped so fresh observations deterministically reach takeover:
 - **First external sight**: record `(state, entry_count)` from the scan-page
   view and defer without admitting to `FixupQueue` or taking write locks for a
   jittered `[interval, 1.25 * interval]` probe wait
-  (`RuntimeConfig::with_recovery_probe_interval`, default `500 ms` for level 1,
-  scaled `4x` = `2 s` for internal levels `> 1`, capped at `30 s`).
+  (`RuntimeConfig::with_recovery_probe_interval`; default and internal scaling
+  in [Public API](api.md#42-runtime-configuration)).
 - **Re-probe after interval (read-only snapshot)**: if the partition settled or
   disappeared, its stale hint is cleaned with zero conflicts; if `entry_count`
   decreased or `state` changed, an active remote writer is making progress —
@@ -215,8 +215,8 @@ blocking-CPU admission boundary and bounded range-clear helpers. See
 
 KTANN emits through the `metrics` and `tracing` facades (`src/observe.rs`).
 Metric labels come strictly from bounded closed enums (`backend`, `operation`,
-`outcome`, partition `level`/`state`, fixup `kind`, cache `level`/`result`,
-`dimension`, search/mutation `stage`, verification `kind`). Raw Index Name, IDs,
+`outcome`, fixup `kind`/`result`, cache `level`/`result`, `dimension`,
+search/mutation `stage`, verification `kind`). Raw Index Name, IDs,
 Tree Key, Record ID, field values, vector, and payload are forbidden labels.
 Tracing may include `LogicalIndexId`, `TreeId`, and `PartitionKey`, never raw
 caller data (including raw `TreeKey` bytes) or unredacted adapter error sources.
@@ -225,9 +225,11 @@ Prebuilt `ktann.*` metric families cover:
 
 - **Operations & admission**: `ktann.operation.{total, duration}`,
   `ktann.foreground.admission`;
-- **Writes & mutations**: `ktann.write.{retries, attempts, mutations, mutation_bytes, commit.duration}`,
+- **Writes & mutations**: `ktann.write.{retries, attempts, mutations, mutation_bytes, commit.duration}`
+  (covering foreground mutations, lifecycle writes, and `BulkBuildJob::abort`),
   `ktann.mutation.stage.duration`;
-- **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`;
+- **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`,
+  plus benchmark-gated (`feature = "benchmark"`) `ktann.routing.distances`;
 - **Cache, maintenance & verify**: `ktann.cache.{lookup, install, bytes}`,
   `ktann.fixup.{admission, backlog, execution, steps, drain.entries, recovery.saturated}`,
   `ktann.verify.{reports, issues}`;

@@ -678,22 +678,22 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         scoped_root.issues
     );
 
-    // Removed PartitionState::Merging wire tag (3) on root fails closed as InvalidEncoding.
-    let mut merging_root = ktann::storage::values::ValueCodec::for_index(&manifest)
+    // Unassigned PartitionTransition wire tag (3) on root fails closed as InvalidEncoding.
+    let mut bad_state_root = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(
             ktann::storage::values::StoredHeader::from(
                 PartitionHeader::new(1, 2, 1, None, PartitionTransition::Ready).expect("header"),
             ),
         ))
         .expect("encode root header");
-    merging_root[13] = 3;
+    bad_state_root[13] = 3;
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
         Bytes::from(keys::header_key(index.logical_index_id(), tid, pk(1))),
-        Bytes::from(merging_root),
+        Bytes::from(bad_state_root),
     )
     .await
-    .expect("put removed-tag root header");
+    .expect("put unassigned-tag root header");
     raw.commit().await.expect("commit");
     let report = index
         .verify(VerifyOptions::default())
@@ -703,7 +703,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         report.issues.iter().any(|issue| {
             issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == Some(pk(1))
         }),
-        "expected InvalidEncoding on removed Merging tag, got {:?}",
+        "expected InvalidEncoding on unassigned PartitionTransition tag, got {:?}",
         report.issues
     );
     runtime.shutdown().await.expect("shutdown");
@@ -1484,14 +1484,14 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
             "{name}: {clean:?}"
         );
 
-        // Injecting an unassigned partition subkind 0x02 key on the surviving
+        // Injecting an unassigned partition subkind 0x05 key on the surviving
         // leaf must fail closed as InvalidEncoding in verify.
         let mut stray_key = keys::header_key(index.logical_index_id(), tid, right_leaf);
-        *stray_key.last_mut().expect("subkind byte") = 0x02;
+        *stray_key.last_mut().expect("subkind byte") = 0x05;
         raw_put(
             &backend,
             stray_key.clone(),
-            Bytes::from_static(b"\x0b\x00\x00"),
+            Bytes::from_static(b"\xff\x00\x00"),
         )
         .await;
         let report = index
@@ -1500,11 +1500,11 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
             .expect("verify unassigned subkind");
         assert!(
             !report.issues.is_empty(),
-            "{name}: unassigned partition subkind 0x02 key must fail closed in verify"
+            "{name}: unassigned partition subkind 0x05 key must fail closed in verify"
         );
         assert!(
             kinds(&report).contains(&VerifyIssueKind::InvalidEncoding),
-            "{name}: expected InvalidEncoding for unassigned subkind 0x02, got {:?}",
+            "{name}: expected InvalidEncoding for unassigned subkind 0x05, got {:?}",
             report.issues
         );
         raw_delete(&backend, stray_key).await;
@@ -2059,12 +2059,12 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         vec![VerifyIssueKind::InvalidEncoding]
     );
 
-    // Clean up BuildState and inject a leftover valid UnitAttempt key (0x09 / tag 0x19).
+    // Clean up BuildState and inject a leftover valid UnitAttempt key.
     raw_delete(&backend, keys::build_state_key(index.logical_index_id())).await;
     raw_put(
         &backend,
         keys::unit_attempt_key(index.logical_index_id(), 0),
-        Bytes::from_static(b"\x19\x00\x00\x00\x00\x00\x00\x00\x01"),
+        Bytes::from_static(b"\x10\x00\x00\x00\x00\x00\x00\x00\x01"),
     )
     .await;
     let unit_attempt_report = index

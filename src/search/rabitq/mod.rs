@@ -176,6 +176,7 @@ impl LeafCenter {
     }
 
     /// Dequantized components `scale * code_i` as `f32`.
+    #[cfg(test)]
     pub(crate) fn dequantize(&self) -> Box<[f32]> {
         let mut out = Vec::with_capacity(self.codes.len());
         self.code_ref().dequantize_into(&mut out);
@@ -318,7 +319,8 @@ impl CentroidCode {
         }
     }
 
-    /// Dequantized components as `f32`, for training over persisted centroids.
+    /// Dequantized components as `f32`, for test and test-support inspection.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn dequantize(&self) -> Box<[f32]> {
         let mut out = Vec::with_capacity(self.dimension());
         self.code_ref().dequantize_into(&mut out);

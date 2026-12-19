@@ -1707,7 +1707,7 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
             memory: memory.clone(),
             gate: gate.clone(),
         },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        RuntimeConfig::read_only(),
     )
     .unwrap();
     let job = rt.start_bulk_build("chunked-clear", cfg).await.unwrap();
@@ -1876,7 +1876,7 @@ async fn publish_protect_range_aborts_on_concurrent_unit_retry() {
             memory,
             gate: gate.clone(),
         },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        RuntimeConfig::read_only(),
     )
     .unwrap();
     let count = 73_u64;

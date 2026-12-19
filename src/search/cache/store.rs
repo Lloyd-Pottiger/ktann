@@ -48,7 +48,8 @@ use super::clock::{
 use super::flight::{Claim, FlightFollower, FlightKey, FlightLeader, InternalSingleflight};
 use super::internal::{BodyEntries, CachedBody};
 
-/// Number of cache-line-aligned shards for `Leaf`, `Record`, and `LeafCenter` tiers.
+/// Number of cache-line-aligned shards for `Leaf`, `Record`, `LeafCenter`,
+/// `RootHint`, and `TreeKey` tiers.
 pub(super) const NUM_SHARDS: usize = 16;
 
 /// Bounded immutable `LeafCenter` cache limits derived from `capacity_bytes`
@@ -562,7 +563,8 @@ pub(crate) const fn record_entry_bytes(record_id_bytes: usize, dimension: usize)
     };
     (size_of::<ClockSlot<RecordKey, CachedRecord>>() as u64)
         .saturating_add(heap_id_bytes)
-        .saturating_add(16)
+        // `Arc<[f32]>` control header (strong + weak reference counts).
+        .saturating_add((2 * size_of::<usize>()) as u64)
         .saturating_add((dimension as u64).saturating_mul(size_of::<f32>() as u64))
 }
 

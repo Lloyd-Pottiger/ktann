@@ -8,9 +8,10 @@ caller-defined source-value encoding in exchange for correctness, exact
 reranking, and atomic source/index mutation without callbacks into application
 storage.
 
-Opaque Payload accepts `0..=64 KiB` raw bytes. `Some(empty)` is an existing
-empty payload and remains distinct from `None`; because upsert is a full
-replacement, `None` deletes any previous payload value. Dimension is bounded to
-`1..=16,384` as an algorithm and resource-safety cap so RaBitQ encoding,
-rotation, reranking, and complete-source split training stay bounded; Create
-additionally validates the selected backend's admission limit.
+An existing empty payload (`Some(empty)`) remains distinct from `None`; because
+upsert is a full replacement, `None` deletes any previous payload value.
+Bounded payload size and vector dimension keep RaBitQ encoding, rotation,
+reranking, and complete-source split training bounded across adapters; Create
+additionally validates the selected backend's admission limit. See
+[Public API](../design/api.md#21-records-and-atomic-mutations) and
+[Index configuration](../design/api.md#41-index-configuration).

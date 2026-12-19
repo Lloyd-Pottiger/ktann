@@ -13,6 +13,7 @@ use crate::api::{
     BulkBuildOptions, DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Record,
     Result, TreeId,
 };
+use crate::runtime::lock_mutex;
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
 use crate::storage::backend::{Backend, HardLimits};
 use crate::storage::bulk_emit::{
@@ -30,7 +31,6 @@ use super::clustering::{
 use super::plan::{LightShardBounds, RouteScratch, SAMPLE_SEED, ShardPlan};
 use super::refine::refine_tree_leaves_flat;
 use super::stage::{HeavyTreeEntry, ShardMap};
-use super::{corrupt, lock_mutex};
 
 const PARALLEL_PARTITION_MIN_ITEMS: usize = 1_024;
 
@@ -252,7 +252,9 @@ fn route_records_stream(
             .saturating_add(record.id().len() as u64);
 
         let bucket = plan.id_bucket(record.id()) as usize;
-        let count_slot = bucket_counts.get_mut(bucket).ok_or_else(corrupt)?;
+        let count_slot = bucket_counts
+            .get_mut(bucket)
+            .ok_or_else(Error::corruption)?;
         *count_slot = count_slot
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -275,7 +277,7 @@ fn route_records_stream(
             )?,
             None => plan.route_light_shard(&tree_key)?,
         } as usize;
-        let shard_slot = shard_counts.get_mut(shard).ok_or_else(corrupt)?;
+        let shard_slot = shard_counts.get_mut(shard).ok_or_else(Error::corruption)?;
         *shard_slot = shard_slot
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -373,14 +375,14 @@ pub(crate) fn verify_bucket_locations(
 ) -> Result<()> {
     let expected = map.bucket_ids().get(bucket as usize).copied().unwrap_or(0);
     if expected == 0 || locs.len() as u64 != expected {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     locs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if locs.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(Error::new(ErrorKind::RecordAlreadyExists));
     }
     if locs.iter().any(|(id, ..)| map.id_bucket(id) != bucket) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -717,7 +719,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         match ownership {
             ShardTreeOwnership::SingleHeavy(expected_tk) => {
                 if rows_ref.rows.iter().any(|r| r.tree_key != *expected_tk) {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 if !rows_ref.rows.is_empty() {
                     let tagged = (0..rows_ref.rows.len())
@@ -750,7 +752,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                     (by_tree.first_key_value(), by_tree.last_key_value())
                 {
                     if !bounds.contains(first) || !bounds.contains(last) {
-                        return Err(corrupt());
+                        return Err(Error::corruption());
                     }
                     if !heavy_in_bounds.is_empty() {
                         let has_heavy = if heavy_in_bounds.len() <= by_tree.len() {
@@ -765,7 +767,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                             })
                         };
                         if has_heavy {
-                            return Err(corrupt());
+                            return Err(Error::corruption());
                         }
                     }
                 }
@@ -1027,7 +1029,7 @@ fn group_level(
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let children: Vec<_> = rest.by_ref().take(len).collect();
         if children.len() != len {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         nodes.push(InternalNodePlan {
             partition: PartitionKey::new(*high_water)?,
@@ -1082,13 +1084,13 @@ fn plan_levels(
 /// `PartitionKey` (`INITIAL_ROOT` first).
 fn link_parents(nodes: &mut [InternalNodePlan], start_level: u32) -> Result<()> {
     if nodes.is_empty() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if nodes.len() == 1 {
         return if nodes[0].partition == PartitionKey::INITIAL_ROOT {
             Ok(())
         } else {
-            Err(corrupt())
+            Err(Error::corruption())
         };
     }
     let mut parents: HashMap<PartitionKey, PartitionKey> = HashMap::new();
@@ -1099,12 +1101,12 @@ fn link_parents(nodes: &mut [InternalNodePlan], start_level: u32) -> Result<()> 
     }
     for node in nodes.iter_mut() {
         if node.partition != PartitionKey::INITIAL_ROOT {
-            node.parent_hint = Some(*parents.get(&node.partition).ok_or_else(corrupt)?);
+            node.parent_hint = Some(*parents.get(&node.partition).ok_or_else(Error::corruption)?);
         }
     }
     nodes.sort_unstable_by_key(|node| node.partition);
     if nodes[0].partition != PartitionKey::INITIAL_ROOT {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -1192,7 +1194,7 @@ pub(crate) fn encode_upper_tree_nodes(
             for node in chunk {
                 check()?;
                 let pk = node.partition;
-                let parent_level = node.level.checked_add(1).ok_or_else(corrupt)?;
+                let parent_level = node.level.checked_add(1).ok_or_else(Error::corruption)?;
                 let centroid = node.centroid.quantize_for_parent_level(parent_level)?;
                 let children = node
                     .children
@@ -1247,28 +1249,29 @@ fn write_compact_row(
     vec: &[f32],
 ) -> Result<()> {
     if has_leaf_fields == row.fields.is_empty() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     w.sized_u32_bytes(row.tree_key.as_bytes())?;
     w.sized_u32_bytes(&row.id)?;
     w.sized_u32_bytes(&row.fields)?;
     w.u64(row.record_fp);
-    w.f32s_le(vec).map_err(|_| corrupt())
+    w.f32s_le(vec).map_err(|_| Error::corruption())
 }
 
 fn write_centroid(w: &mut Encoder, dim: usize, centroid: &TrainedCentroid) -> Result<()> {
     if centroid.components().len() != dim {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
-    w.f32s_le(centroid.components()).map_err(|_| corrupt())?;
+    w.f32s_le(centroid.components())
+        .map_err(|_| Error::corruption())?;
     w.canonical_f64(centroid.dispersion())
-        .map_err(|_| corrupt())
+        .map_err(|_| Error::corruption())
 }
 
 fn read_centroid(r: &mut Decoder<&[u8]>, dim: usize) -> Result<TrainedCentroid> {
     let components = r.canonical_f32s(dim)?;
     let dispersion = r.canonical_f64()?;
-    TrainedCentroid::new(components, dispersion).map_err(|_| corrupt())
+    TrainedCentroid::new(components, dispersion).map_err(|_| Error::corruption())
 }
 
 fn read_compact_row(
@@ -1284,7 +1287,7 @@ fn read_compact_row(
     // Leaf emission copies these bytes into `LeafEntry` values without decoding them.
     if manifest.leaf_field_schemas().is_empty() {
         if !fields.is_empty() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     } else {
         source::validate_leaf_row_fields(manifest, &fields)?;
@@ -1355,7 +1358,7 @@ pub(crate) fn decode_shard_slice(
     let min_row_bytes = dim
         .checked_mul(4)
         .and_then(|b| b.checked_add(21))
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
     let mut est_rows = (raw.len() / min_row_bytes).min(65_536);
     if let Some(limit) = max_rows {
         let rem = limit.saturating_sub(dst.rows.len() as u64);
@@ -1434,17 +1437,17 @@ pub(crate) fn shard_locations_by_bucket(
     leaf_locs: &[(TreeId, PartitionKey)],
 ) -> Result<Vec<BucketLocations>> {
     if built.leaves.len() != leaf_locs.len() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut by_bucket: Vec<BucketLocations> = (0..map.id_buckets() as usize)
         .map(|_| BucketLocations::default())
         .collect();
     for (leaf, &(tree_id, pk)) in built.leaves.iter().zip(leaf_locs) {
         for &row_idx in &leaf.members {
-            let row = built.rows.rows.get(row_idx).ok_or_else(corrupt)?;
+            let row = built.rows.rows.get(row_idx).ok_or_else(Error::corruption)?;
             by_bucket
                 .get_mut(map.id_bucket(&row.id) as usize)
-                .ok_or_else(corrupt)?
+                .ok_or_else(Error::corruption)?
                 .push((row.id.clone(), tree_id, pk, row.record_fp));
         }
     }
@@ -1477,7 +1480,7 @@ pub(crate) fn encode_shard_locations_by_bucket(
                 total_bytes = total_bytes
                     .checked_add(id.len())
                     .and_then(|n| n.checked_add(28))
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(Error::corruption)?;
             }
         }
     }
@@ -1535,7 +1538,7 @@ pub(crate) fn decode_shard_locations(
         let id = r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?;
         let tree_id = r.tree_id()?;
         if !manifest.allows_tree_id(tree_id) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let pk = r.partition_key()?;
         out.push((id, tree_id, pk, r.u64()?));

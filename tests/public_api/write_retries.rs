@@ -42,9 +42,7 @@ fn config() -> IndexConfig {
 fn runtime(backend: &MemoryBackend) -> Runtime<MemoryBackend> {
     Runtime::new(
         backend.clone(),
-        RuntimeConfig::default()
-            .with_maintenance(0, 1)
-            .unwrap()
+        RuntimeConfig::read_only()
             .with_attempts(3, 3)
             .unwrap()
             .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
@@ -129,9 +127,7 @@ async fn cancellation_and_deadline_interrupt_precommit_backoff() {
             let backend = backend();
             let runtime = Runtime::new(
                 backend.clone(),
-                RuntimeConfig::default()
-                    .with_maintenance(0, 1)
-                    .unwrap()
+                RuntimeConfig::read_only()
                     .with_retry_backoff(Duration::from_secs(60), Duration::from_secs(60))
                     .unwrap(),
             )

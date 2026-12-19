@@ -10,7 +10,6 @@
 //! strictly in fixed eight-chain `f64`.
 
 use std::cmp::Ordering;
-use std::mem::size_of;
 use std::sync::Arc;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
@@ -19,13 +18,6 @@ use crate::storage::values::PartitionCentroid;
 use super::cache::CachedRecord;
 use super::rabitq::{CentroidQuery, CodeRef, LeafCenter};
 use super::rotation::Rotation;
-
-// Prove the simultaneous preprocessing vector and compact index metadata fit usize.
-const _: () = assert!(
-    MAX_DIMENSION
-        .checked_mul(size_of::<f32>() + size_of::<u16>())
-        .is_some()
-);
 
 /// Lightweight, rotation-free numeric kernel for routing, placement, and exact reranking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,6 +77,7 @@ impl MetricKernel {
     ///
     /// Wrong dimensions and nonfinite components are `InvalidArgument`;
     /// zero vectors and unnormalized inner-product magnitudes are valid.
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn validate_routing(self, vector: &[f32]) -> Result<()> {
         validate_vector(vector, self.dimension, VectorSource::Caller)
     }
