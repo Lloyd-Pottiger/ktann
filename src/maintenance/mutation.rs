@@ -272,7 +272,7 @@ async fn apply_all<T: WriteTxn>(
     // Newly created trees are staged into `deferred` without flushing
     // `txn.read_cache`, so multi-tree creation shares one combined mutation
     // batch and zero extra read round trips.
-    let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
+    let routing_timer = metrics::MutationStageAccumulator::started(MutationStage::Routing);
     let (targets, created_trees) = match route_all(
         txn,
         &mut deferred,
@@ -331,7 +331,7 @@ async fn apply_all<T: WriteTxn>(
     .await;
     drop(prefetch_timer);
 
-    let _apply_timer = metrics::mutation_stage_started(MutationStage::Apply);
+    let _apply_timer = metrics::MutationStageAccumulator::started(MutationStage::Apply);
     let mut writes = membership::WriteSinks {
         deferred: &mut deferred,
         leaves: &mut leaves,

@@ -92,8 +92,6 @@ pub(super) struct PartitionFacts {
     child_delta_first: Option<u64>,
     child_delta_last: Option<u64>,
     child_delta_noncontiguous: bool,
-    /// The bytes this accumulator charges the memory limit.
-    charged: u64,
 }
 
 impl PartitionFacts {
@@ -110,12 +108,7 @@ impl PartitionFacts {
             child_delta_first: None,
             child_delta_last: None,
             child_delta_noncontiguous: false,
-            charged: size_of::<PartitionFacts>() as u64,
         }
-    }
-
-    pub(super) const fn charged(&self) -> u64 {
-        self.charged
     }
 
     pub(super) fn absorb_header(&mut self, header: StoredHeader) {
@@ -220,8 +213,8 @@ impl PartitionFacts {
 
     /// Validates partition-local invariants (authoritative Header, Leaf Counter
     /// and `LeafCenter` presence iff leaf, exact entry counts, `child_digest`,
-    /// and `ChildDelta` window contiguity), releases its memory charge, and
-    /// returns the partition's outcome plus any decoded `LeafCenter`.
+    /// and `ChildDelta` window contiguity) and returns the partition's outcome
+    /// plus any decoded `LeafCenter`.
     pub(super) fn finish_and_validate(
         self,
         cx: &mut Context<'_>,
@@ -337,7 +330,6 @@ impl PartitionFacts {
                 }
             }
         }
-        cx.release_memory(self.charged);
         let outcome = PartitionOutcome {
             header: self.header,
             valid_for_partition,
@@ -773,6 +765,9 @@ impl TopologyLedger {
             return;
         }
         self.close_partition(cx);
+        if cx.truncated() {
+            return;
+        }
         let new_tree = self
             .active_tree
             .is_none_or(|(active_tid, _)| active_tid != tree_id);
@@ -787,13 +782,7 @@ impl TopologyLedger {
         }
         self.conservation.note_id(tree_id.get());
         self.conservation.note_id(partition.get());
-
-        let facts = PartitionFacts::new(partition);
-        cx.charge_memory(facts.charged);
-        if cx.truncated() {
-            return;
-        }
-        self.current = Some(facts);
+        self.current = Some(PartitionFacts::new(partition));
     }
 
     /// Validates and closes the active partition, folding its Header and inline

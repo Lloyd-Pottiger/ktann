@@ -932,10 +932,6 @@ async fn audit_partition<B: Backend>(
 ) -> Result<()> {
     let tk_hash = tree_key_hash(tree_key);
     let mut facts = PartitionFacts::new(partition);
-    cx.charge_memory(facts.charged());
-    if cx.truncated() {
-        return Ok(());
-    }
     let mut saw_any_key = counter_bytes.is_some();
     let mut leaf_entries: Vec<(Bytes, Bytes)> = Vec::new();
     let mut leaf_entries_charged = 0_u64;
@@ -1050,7 +1046,6 @@ async fn audit_partition<B: Backend>(
     }
 
     if cx.truncated() {
-        cx.release_memory(facts.charged());
         cx.release_memory(leaf_entries_charged);
         return Ok(());
     }
@@ -1063,7 +1058,6 @@ async fn audit_partition<B: Backend>(
                 None,
             );
         }
-        cx.release_memory(facts.charged());
         cx.release_memory(leaf_entries_charged);
         return Ok(());
     }

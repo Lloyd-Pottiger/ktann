@@ -310,7 +310,7 @@ fn default_partition_cache_bytes() -> u64 {
 /// physical memory, capped at `usize::MAX`, resolved lazily on first use. If
 /// memory discovery is unavailable, the default cache is disabled. Explicit
 /// cache capacities override this budget without querying system memory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct RuntimeConfig {
     foreground_operation_limit: usize,
@@ -327,32 +327,6 @@ pub struct RuntimeConfig {
     retry_initial_backoff: Duration,
     retry_max_backoff: Duration,
     background_hint_sweep: Option<Duration>,
-}
-
-impl PartialEq for RuntimeConfig {
-    fn eq(&self, other: &Self) -> bool {
-        let cache_equal = match (self.partition_cache_bytes, other.partition_cache_bytes) {
-            (None, None) => true,
-            (Some(left), Some(right)) => left == right,
-            (None, Some(explicit)) | (Some(explicit), None) => {
-                default_partition_cache_bytes() == explicit
-            }
-        };
-        cache_equal
-            && self.foreground_operation_limit == other.foreground_operation_limit
-            && self.maintenance_workers == other.maintenance_workers
-            && self.fixup_queue_capacity == other.fixup_queue_capacity
-            && self.fixup_attempts == other.fixup_attempts
-            && self.foreground_attempts == other.foreground_attempts
-            && self.routing_working_bytes == other.routing_working_bytes
-            && self.default_search_budgets == other.default_search_budgets
-            && self.default_leaf_beam_size == other.default_leaf_beam_size
-            && self.write_beam_size == other.write_beam_size
-            && self.recovery_probe_interval == other.recovery_probe_interval
-            && self.retry_initial_backoff == other.retry_initial_backoff
-            && self.retry_max_backoff == other.retry_max_backoff
-            && self.background_hint_sweep == other.background_hint_sweep
-    }
 }
 
 impl Default for RuntimeConfig {
@@ -420,6 +394,7 @@ impl RuntimeConfig {
     ///
     /// [`Duration::ZERO`] disables external rediscovery deferral so
     /// rediscovered `DrainingSplit` partitions are taken over immediately.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn with_recovery_probe_interval(mut self, interval: Duration) -> Self {
         self.recovery_probe_interval = interval;
@@ -589,6 +564,7 @@ impl RuntimeConfig {
 
     /// Returns the base leaf-level recovery probe interval (`Duration::ZERO`
     /// disables external rediscovery deferral).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn recovery_probe_base_interval(&self) -> Duration {
         self.recovery_probe_interval
@@ -649,15 +625,18 @@ mod tests {
         assert_eq!(explicit.partition_cache_bytes, Some(4096));
         assert_eq!(explicit.partition_cache_bytes(), 4096);
 
-        // Resolving the lazy default succeeds and matches an explicit override
-        // with the same resolved capacity.
+        // Equality compares configured fields directly without probing OS RAM,
+        // so an unset default stays distinct from an explicit override even
+        // when both resolve to the same effective capacity.
         let auto = default_a.partition_cache_bytes();
         assert!(auto <= usize::MAX as u64);
+        let explicit_auto = RuntimeConfig::default()
+            .with_partition_cache_bytes(auto)
+            .expect("resolved auto cache bytes");
+        assert_ne!(default_a, explicit_auto);
         assert_eq!(
-            default_a,
-            RuntimeConfig::default()
-                .with_partition_cache_bytes(auto)
-                .expect("resolved auto cache bytes")
+            default_a.partition_cache_bytes(),
+            explicit_auto.partition_cache_bytes()
         );
     }
 }
