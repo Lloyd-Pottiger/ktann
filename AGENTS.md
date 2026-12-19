@@ -2,19 +2,31 @@
 
 ## Design Principles
 
-Use the [product goals](README.md#project-goals) to evaluate designs. The scale
-requirements constrain today's architecture; they do not justify speculative
-infrastructure or claims of capacity without workload-specific evidence.
+Use the [product goals](README.md#project-goals) to evaluate designs. Day-0
+distributed hyperscale (billion- to ten-billion-vector scale on distributed
+transactional KV storage such as FoundationDB, high-dimensional vectors,
+concurrent multi-node readers/writers, and crash recovery) is a hard
+architectural requirement—never trade it away for temporary or
+single-node-first designs. Do not add speculative infrastructure outside those
+real requirements or claim capacity without workload-specific evidence.
 
 - Required capabilities, correctness, and data integrity define acceptable designs.
   Establish externally observable behavior and real constraints from first
   principles; distinguish product requirements from replaceable implementation
   choices.
-- Within the required capabilities and correctness guarantees, continuously pursue
-  better whole-system performance: faster Bulk Build, higher QPS, and lower latency
-  at comparable recall. Add complexity only for a required capability or a
-  meaningful, measured benefit. Account for resource costs, maintenance, recovery,
-  and operability; when outcomes are comparable, choose the simpler design.
+- Performance and scalability take precedence over implementation simplicity
+  within the required capabilities and correctness guarantees: continuously
+  pursue faster Bulk Build, higher QPS, and lower latency at comparable recall,
+  both at distributed FoundationDB scale and for extreme single-node performance
+  on embedded RocksDB (within RocksDB's small-to-medium dataset scope). Apply
+  "simple is best" by eliminating accidental complexity—every non-trivial
+  mechanism must provide a required capability, distributed fault tolerance, or
+  a meaningful, measured performance benefit; when outcomes are comparable,
+  choose the simpler design.
+- Evaluate storage, maintenance, caching, and bulk designs against real
+  distributed KV limits and failure modes: FoundationDB transaction size and
+  value size limits, TLog commit-latency hygiene, 5-second transaction windows,
+  skewed hot-key write contention, and multi-node crashes.
 - Use observability to validate and operate the system. Add instrumentation for a
   concrete diagnostic or operational need, not as a reason to expand public APIs,
   configuration, or state machines.
@@ -89,6 +101,14 @@ Production code uses no nightly features.
   internal constraints, and prior design decisions are all open to revision.
   Preserve needed behavioral guarantees, not the historical mechanisms that
   implement them. Evaluate existing and proposed implementations on equal terms.
+- Apply Chesterton's Fence before simplifying or deleting concurrency,
+  persistence, cache-coherence, retry/backoff, cleanup, or crash-recovery
+  mechanisms: first identify the concrete failure mode or physical limit the
+  existing code defends against (citing the relevant code, ADR, or test), and
+  verify the replacement under worst-case vector dimensions, partition fanout,
+  backend transaction/value limits, skewed hot-key contention, and node crashes.
+  Separate isomorphic redundancy (dual APIs, extra wrappers, dead code) from
+  essential distributed fault tolerance.
 - Validate untrusted boundaries and handle realistic failures. Rely on established
   internal invariants; do not add fallbacks for impossible states or abstractions
   for hypothetical requirements.
