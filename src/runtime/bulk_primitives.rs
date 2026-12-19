@@ -478,14 +478,8 @@ mod tests {
             total_shards: 2,
             ..ShardPlan::default()
         };
-        let plan = BuildPlan::new(
-            &manifest,
-            BulkBuildOptions::new(),
-            1 << 20,
-            1,
-            shard_plan.clone(),
-        )
-        .unwrap();
+        let plan =
+            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1, shard_plan.clone()).unwrap();
         let map =
             ShardMapData::build(&plan, &shard_plan, &manifest, kernel, &[3, 3], vec![6]).unwrap();
 

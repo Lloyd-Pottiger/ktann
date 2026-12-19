@@ -291,13 +291,14 @@ async fn adversarial_receipts_fail_before_activation() {
     let other_engine = Engine {
         workers: cluster.engine.workers.clone(),
         records: Arc::clone(&cluster.engine.records),
-        build_options: cluster.engine.build_options,
-        options: vec![
-            cluster.engine.options[0]
-                .clone()
-                .with_memory_bytes(4 << 20)
-                .unwrap(),
-        ],
+        build_options: cluster
+            .engine
+            .build_options
+            .with_refinement_rounds(u8::from(
+                cluster.engine.build_options.refinement_rounds() == 0,
+            ))
+            .unwrap(),
+        options: vec![cluster.engine.options[0].clone()],
     };
     let other_prepared = other_engine.prepare().await.unwrap();
     assert_ne!(other_prepared.map.digest(), map.digest());
@@ -475,18 +476,19 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
         );
     }
 
-    // A Shard Map of a different memory budget is refused under `same_map_grant`, and
+    // A Shard Map from a different build plan is refused under `same_map_grant`, and
     // claiming it atomically clears the old map's serving data and `UnitAttempt` keys.
     let other = Engine {
         workers: cluster.engine.workers.clone(),
         records: Arc::clone(&cluster.engine.records),
-        build_options: cluster.engine.build_options,
-        options: vec![
-            cluster.engine.options[0]
-                .clone()
-                .with_memory_bytes(4 << 20)
-                .unwrap(),
-        ],
+        build_options: cluster
+            .engine
+            .build_options
+            .with_refinement_rounds(u8::from(
+                cluster.engine.build_options.refinement_rounds() == 0,
+            ))
+            .unwrap(),
+        options: vec![cluster.engine.options[0].clone()],
     };
     let mut foreign: Prepared = other.prepare().await.unwrap();
     // Neither job accepts the other's Shard Map.
@@ -1931,13 +1933,14 @@ async fn same_map_reclaim_reuses_completed_units_and_map_switch_prevents_aba() {
     let engine_b = Engine {
         workers: cluster.engine.workers.clone(),
         records: Arc::clone(&cluster.engine.records),
-        build_options: cluster.engine.build_options,
-        options: vec![
-            cluster.engine.options[0]
-                .clone()
-                .with_memory_bytes(4 << 20)
-                .unwrap(),
-        ],
+        build_options: cluster
+            .engine
+            .build_options
+            .with_refinement_rounds(u8::from(
+                cluster.engine.build_options.refinement_rounds() == 0,
+            ))
+            .unwrap(),
+        options: vec![cluster.engine.options[0].clone()],
     };
     let prep_b = engine_b.prepare().await.unwrap();
     assert_ne!(prep_a.map.digest(), prep_b.map.digest());

@@ -7,12 +7,17 @@
 //! is `UnsupportedFormat`, and a bad checksum, unknown or wrong kind, truncation,
 //! or trailing bytes are `Corruption`.
 
+use std::sync::{Arc, OnceLock};
+
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{Error, ErrorKind, Result};
 use crate::storage::FORMAT_VERSION;
+use crate::storage::values::IndexManifest;
 use crate::storage::values::wire::Encoder;
+
+use super::{corrupt, invalid};
 
 const MAGIC: &[u8; 7] = b"KTANNBF";
 const PREFIX_BYTES: usize = 10;
@@ -94,8 +99,61 @@ pub(crate) fn validated_frame_body(bytes: &Bytes) -> Bytes {
     bytes.slice(PREFIX_BYTES..bytes.len() - CHECKSUM_BYTES)
 }
 
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
+/// Lazily caches one manifest-bound decoded artifact alongside its owning [`IndexManifest`],
+/// rejecting foreign manifests on subsequent binds.
+pub(crate) struct BoundCache<T> {
+    inner: OnceLock<(IndexManifest, Arc<T>)>,
+}
+
+impl<T> Clone for BoundCache<T> {
+    fn clone(&self) -> Self {
+        let inner = OnceLock::new();
+        if let Some((manifest, value)) = self.inner.get() {
+            let _ = inner.set((manifest.clone(), Arc::clone(value)));
+        }
+        Self { inner }
+    }
+}
+
+impl<T> BoundCache<T> {
+    /// Creates an empty unbound cache.
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: OnceLock::new(),
+        }
+    }
+
+    /// Creates a cache already bound to `manifest` and `value`.
+    pub(crate) fn primed(manifest: &IndexManifest, value: T) -> Self {
+        let inner = OnceLock::new();
+        let _ = inner.set((manifest.clone(), Arc::new(value)));
+        Self { inner }
+    }
+
+    /// Validates `expected_index_id` against `manifest`, returning the cached value (after
+    /// verifying immutable identity) or decoding and caching it once via `decode`.
+    pub(crate) fn get_or_try_bind(
+        &self,
+        expected_index_id: u64,
+        manifest: &IndexManifest,
+        decode: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        if expected_index_id != manifest.logical_index_id().get() {
+            return Err(invalid());
+        }
+        if let Some((bound_manifest, value)) = self.inner.get() {
+            if !bound_manifest.has_same_immutable_identity(manifest) {
+                return Err(invalid());
+            }
+            return Ok(Arc::clone(value));
+        }
+        let decoded = Arc::new(decode()?);
+        let (bound_manifest, cached) = self.inner.get_or_init(|| (manifest.clone(), decoded));
+        if !bound_manifest.has_same_immutable_identity(manifest) {
+            return Err(invalid());
+        }
+        Ok(Arc::clone(cached))
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub(crate) mod clustering;
 pub(crate) mod plan;
 pub(crate) mod plan_two_stage;
 pub(crate) mod receipt;
+pub(crate) mod refine;
 pub(crate) mod sharded;
 pub(crate) mod spec;
 pub(crate) mod spill;
@@ -42,4 +43,14 @@ pub(crate) fn read_rwlock<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockReadG
 /// Acquires an exclusive write guard on `l`, recovering if a panicking holder poisoned it.
 pub(crate) fn write_rwlock<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Returns a [`crate::api::ErrorKind::Corruption`] error for Bulk Build modules.
+pub(crate) fn corrupt() -> crate::api::Error {
+    crate::api::Error::new(crate::api::ErrorKind::Corruption)
+}
+
+/// Returns a [`crate::api::ErrorKind::InvalidArgument`] error for Bulk Build modules.
+pub(crate) fn invalid() -> crate::api::Error {
+    crate::api::Error::invalid_argument()
 }

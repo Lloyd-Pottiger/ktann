@@ -1482,14 +1482,8 @@ mod tests {
             total_shards: 4,
             ..ShardPlan::default()
         };
-        let plan = BuildPlan::new(
-            &manifest,
-            BulkBuildOptions::new(),
-            1 << 20,
-            1,
-            shard_plan.clone(),
-        )
-        .unwrap();
+        let plan =
+            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1, shard_plan.clone()).unwrap();
         // Shard 0 is `HeavySingleShard { tree: 0 }` (shard 1 remaps into 0); shards 2 (`< "r"`)
         // and 3 (`>= "r"`) are `Light`.
         let map = ShardMapData::build(

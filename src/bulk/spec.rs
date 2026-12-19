@@ -17,8 +17,7 @@ use std::fmt;
 use bytes::Bytes;
 
 use crate::api::{
-    BulkBuildOptions, BulkWorkerOptions, Error, ErrorKind, IndexConfig, LogicalIndexId, Record,
-    Result,
+    BulkBuildOptions, BulkWorkerOptions, Error, IndexConfig, LogicalIndexId, Record, Result,
 };
 use crate::storage::backend::HardLimits;
 use crate::storage::values::wire::Decoder;
@@ -27,7 +26,8 @@ use crate::storage::values::{
 };
 
 use super::artifact::{KIND_BUILD_SPEC, build_frame, decode_frame_kind};
-use super::plan::ShardPlan;
+use super::corrupt;
+use super::plan::{FootprintMode, ShardPlan};
 use super::plan_two_stage::{
     CoarsePlan, PlanBucket, build_coarse_plan, finish_coarse_plan, route_plan_sample_stream,
     train_plan_bucket_stream,
@@ -127,8 +127,7 @@ impl BuildSpec {
     }
 
     /// Builds the deterministic [`BuildPlan`] from a caller-provided sample of source
-    /// records, pinning `scatter_units`, `build_options`, and `worker_options.memory_bytes`.
-    /// Pure: performs no backend I/O.
+    /// records, pinning `scatter_units` and `build_options`. Pure: performs no backend I/O.
     ///
     /// Supply `estimated_items = Some(n)` when passing a bounded sample of a larger dataset
     /// so Coarse Shard and Record-ID bucket counts scale to `n.max(seen)`; pass `None` when
@@ -162,15 +161,10 @@ impl BuildSpec {
             build_options.sample_items,
             worker_options.memory_bytes,
             worker_options.parallelism.max(1),
+            FootprintMode::Skip,
             &|| Ok(()),
         )?;
-        BuildPlan::new(
-            &self.manifest,
-            build_options,
-            worker_options.memory_bytes as u64,
-            scatter_units,
-            shard,
-        )
+        BuildPlan::new(&self.manifest, build_options, scatter_units, shard)
     }
 
     /// Runs Stage 0a of distributed two-stage planning on the driver from a bounded sample
@@ -202,8 +196,6 @@ impl BuildSpec {
     where
         I: IntoIterator<Item = Result<Record>>,
     {
-        build_options.validate()?;
-        worker_options.validate()?;
         build_coarse_plan(
             sample,
             estimated_items,
@@ -389,14 +381,10 @@ impl fmt::Debug for BuildSpec {
     }
 }
 
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DataType, FieldId, FieldSchema, Metric, Value};
+    use crate::api::{DataType, ErrorKind, FieldId, FieldSchema, Metric, Value};
     use crate::storage::test_support::test_manifest;
 
     fn assert_send_sync<T: Send + Sync>() {}

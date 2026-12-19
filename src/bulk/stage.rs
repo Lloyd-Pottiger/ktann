@@ -13,9 +13,8 @@
 //! Public types decode context-free so engines can route artifacts; Tree Keys stay raw bytes
 //! until a job binds a plan or map to its Index Manifest and validates them.
 
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -28,14 +27,15 @@ use crate::storage::values::IndexManifest;
 use crate::storage::values::wire::{Decoder, Encoder};
 
 use super::artifact::{
-    KIND_BUILD_PLAN, KIND_SCATTER_SUMMARY, KIND_SHARD_MAP, KIND_SHARD_UPPER, build_frame,
-    decode_frame_bytes, validated_frame_body,
+    BoundCache, KIND_BUILD_PLAN, KIND_SCATTER_SUMMARY, KIND_SHARD_MAP, KIND_SHARD_UPPER,
+    build_frame, decode_frame_bytes, validated_frame_body,
 };
 use super::plan::{
     HeavyTreePlan, LightPool, LightShardBounds, MAX_TOTAL_SHARDS, PackedI8Centers, ShardPlan,
-    spans_to_offsets,
+    compute_shard_remap, spans_to_offsets,
 };
-use super::sharded::{compute_shard_remap, decode_shard_upper, write_shard_upper};
+use super::sharded::{decode_shard_upper, write_shard_upper};
+use super::{corrupt, invalid};
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
 pub(crate) const MAX_SCATTER_UNITS: u32 = 1_000_000;
@@ -105,14 +105,6 @@ pub(crate) const fn three_level_row_threshold(config: &IndexConfig) -> u64 {
     (config.max_internal_partition_entries() as u64).saturating_mul(leaf_est)
 }
 
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
-
-fn invalid() -> Error {
-    Error::invalid_argument()
-}
-
 pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
@@ -121,8 +113,7 @@ pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
 // Build Plan
 // ============================================================================
 
-/// The deterministic plan of one build: `ShardPlan`, scatter unit count, build options,
-/// and pinned memory budget.
+/// The deterministic plan of one build: `ShardPlan`, scatter unit count, and build options.
 ///
 /// Its digest binds every [`ScatterSummary`], [`ShardMap`], and [`ShardUpper`] derived from
 /// it. The header and Record-ID bucket splitters decode context-free so external engines can
@@ -137,7 +128,7 @@ pub struct BuildPlan {
     scatter_units: u32,
     id_bounds: Vec<Bytes>,
     shard_offset: usize,
-    bound: OnceLock<(IndexManifest, Arc<ShardPlan>)>,
+    bound: BoundCache<ShardPlan>,
 }
 
 impl BuildPlan {
@@ -145,7 +136,6 @@ impl BuildPlan {
     pub(crate) fn new(
         manifest: &IndexManifest,
         options: BulkBuildOptions,
-        memory_bytes: u64,
         scatter_units: u32,
         shard: ShardPlan,
     ) -> Result<Self> {
@@ -157,17 +147,28 @@ impl BuildPlan {
             return Err(invalid());
         }
         let index_id = manifest.logical_index_id().get();
+        let mut shard_offset = 0_usize;
         let bytes = build_frame(KIND_BUILD_PLAN, |w| {
+            let body_start = w.len();
             w.u64(index_id);
             encode_build_options(w, options);
-            w.u64(memory_bytes);
             w.u32(scatter_units);
             encode_sorted_bounds(w, &shard.id_bounds)?;
+            shard_offset = w.len() - body_start;
             encode_shard_plan_body(w, &shard)
         })?;
-        let plan = Self::from_bytes(bytes)?;
-        let _ = plan.bound.set((manifest.clone(), Arc::new(shard)));
-        Ok(plan)
+        let digest = sha256(&bytes);
+        let id_bounds = shard.id_bounds.clone();
+        Ok(Self {
+            bytes,
+            digest,
+            index_id,
+            options,
+            scatter_units,
+            id_bounds,
+            shard_offset,
+            bound: BoundCache::primed(manifest, shard),
+        })
     }
 
     /// Decodes a Build Plan produced by [`Self::to_bytes`].
@@ -181,7 +182,6 @@ impl BuildPlan {
         let mut r = Decoder::unbounded(body);
         let index_id = r.u64()?;
         let options = decode_build_options(&mut r)?;
-        let _memory_bytes = r.u64()?;
         let scatter_units = r.u32()?;
         if scatter_units > MAX_SCATTER_UNITS {
             return Err(corrupt());
@@ -202,7 +202,7 @@ impl BuildPlan {
             scatter_units,
             id_bounds,
             shard_offset,
-            bound: OnceLock::new(),
+            bound: BoundCache::new(),
         })
     }
 
@@ -259,29 +259,18 @@ impl BuildPlan {
     /// Validates that the plan belongs to `manifest`'s immutable index identity and returns
     /// its decoded `ShardPlan`.
     pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<ShardPlan>> {
-        if self.index_id != manifest.logical_index_id().get() {
-            return Err(invalid());
-        }
-        if let Some((bound_manifest, plan)) = self.bound.get() {
-            if !bound_manifest.has_same_immutable_identity(manifest) {
-                return Err(invalid());
-            }
-            return Ok(Arc::clone(plan));
-        }
-        let body = validated_frame_body(&self.bytes);
-        let mut r = Decoder::unbounded(body.slice(self.shard_offset..));
-        let plan = Arc::new(decode_shard_plan_body(
-            &mut r,
-            manifest,
-            self.scatter_units == 0,
-            self.id_bounds.clone(),
-        )?);
-        r.finish()?;
-        let (bound_manifest, cached) = self.bound.get_or_init(|| (manifest.clone(), plan));
-        if !bound_manifest.has_same_immutable_identity(manifest) {
-            return Err(invalid());
-        }
-        Ok(Arc::clone(cached))
+        self.bound.get_or_try_bind(self.index_id, manifest, || {
+            let body = validated_frame_body(&self.bytes);
+            let mut r = Decoder::unbounded(body.slice(self.shard_offset..));
+            let plan = decode_shard_plan_body(
+                &mut r,
+                manifest,
+                self.scatter_units == 0,
+                self.id_bounds.clone(),
+            )?;
+            r.finish()?;
+            Ok(plan)
+        })
     }
 }
 
@@ -394,7 +383,9 @@ fn write_u64s(w: &mut Encoder, values: &[u64]) -> Result<()> {
 
 fn read_u64s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<u64>> {
     let n = r.count(8)?;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
     for _ in 0..n {
         out.push(r.u64()?);
     }
@@ -419,7 +410,10 @@ pub(super) fn decode_sorted_bounds(
     if n > max_count {
         return Err(corrupt());
     }
-    let mut bounds: Vec<Bytes> = Vec::with_capacity(n);
+    let mut bounds: Vec<Bytes> = Vec::new();
+    bounds
+        .try_reserve_exact(n)
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
     for _ in 0..n {
         let bound = r.slice_sized_bytes(min_len, max_len)?;
         if bounds.last().is_some_and(|prev| *prev >= bound) {
@@ -430,20 +424,101 @@ pub(super) fn decode_sorted_bounds(
     Ok(bounds)
 }
 
+/// Encodes optional salted spans derived from prefix-sum `shard_offsets` (`false` when empty,
+/// else `true` followed by each center's positive shard span).
+pub(super) fn write_optional_spans(w: &mut Encoder, shard_offsets: &[u32]) {
+    if shard_offsets.is_empty() {
+        w.bool(false);
+    } else {
+        w.bool(true);
+        for win in shard_offsets.windows(2) {
+            w.u32(win[1] - win[0]);
+        }
+    }
+}
+
+/// Decodes optional salted spans for `center_count` centers covering `total_shards`,
+/// returning `Some((spans, shard_offsets))` when salted or `None` when every center owns 1 shard.
+pub(super) fn read_optional_spans<B: AsRef<[u8]>>(
+    r: &mut Decoder<B>,
+    center_count: usize,
+    total_shards: u32,
+) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+    let total_usize = total_shards as usize;
+    if r.bool()? {
+        if center_count >= total_usize || r.remaining() < center_count.saturating_mul(4) {
+            return Err(corrupt());
+        }
+        let mut spans = Vec::new();
+        spans
+            .try_reserve_exact(center_count)
+            .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+        for _ in 0..center_count {
+            spans.push(r.u32()?);
+        }
+        let offsets = spans_to_offsets(&spans, total_shards)?;
+        if offsets.is_empty() {
+            return Err(corrupt());
+        }
+        Ok(Some((spans, offsets)))
+    } else {
+        if center_count != total_usize {
+            return Err(corrupt());
+        }
+        Ok(None)
+    }
+}
+
+/// Encodes an optional [`LightPool`] (`bool` presence flag followed by strictly ascending splitters).
+pub(super) fn encode_light_pool(w: &mut Encoder, light_pool: Option<&LightPool>) -> Result<()> {
+    match light_pool {
+        None => {
+            w.bool(false);
+            Ok(())
+        }
+        Some(pool) => {
+            w.bool(true);
+            encode_sorted_bounds(w, pool.splitters())
+        }
+    }
+}
+
+/// Decodes an optional [`LightPool`], verifies disjointness from `heavy_keys`, checks
+/// `total_shards` against `MAX_TOTAL_SHARDS` and `empty`, and validates against `manifest`.
+pub(super) fn decode_light_pool<'a>(
+    r: &mut Decoder<Bytes>,
+    manifest: &IndexManifest,
+    next_shard: u32,
+    empty: bool,
+    has_heavy_trees: bool,
+    heavy_keys: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(Option<LightPool>, u32)> {
+    let light_pool = if r.bool()? {
+        let splitters = decode_sorted_bounds(r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
+        let pool = LightPool::new(next_shard, splitters)?;
+        if !pool.is_disjoint_from(heavy_keys) {
+            return Err(corrupt());
+        }
+        Some(pool)
+    } else {
+        None
+    };
+    let light_shards = light_pool.as_ref().map_or(0, LightPool::shard_count);
+    let total_shards = next_shard.checked_add(light_shards).ok_or_else(corrupt)?;
+    if (total_shards as usize) > MAX_TOTAL_SHARDS || empty != (total_shards == 0) {
+        return Err(corrupt());
+    }
+    LightPool::validate_for_manifest(light_pool.as_ref(), manifest, has_heavy_trees)?;
+    Ok((light_pool, total_shards))
+}
+
 /// Encodes one [`HeavyTreePlan`] (reused by both `BuildPlan` and `CoarsePlan`).
 pub(super) fn encode_heavy_tree_plan(w: &mut Encoder, h: &HeavyTreePlan) -> Result<()> {
     w.sized_u32_bytes(h.tree_key.as_bytes())?;
     w.u32(h.shard_start);
     w.u32(h.shard_count);
     write_i8_centers(w, &h.centers)?;
-    if h.has_salted_spans() {
-        w.bool(true);
-        for win in h.shard_offsets.windows(2) {
-            w.u32(win[1] - win[0]);
-        }
-    } else {
-        w.bool(false);
-    }
+    write_optional_spans(w, &h.shard_offsets);
     write_i8_centers(w, &h.super_centers)?;
     w.len_u32(h.super_children.len())?;
     for children in &h.super_children {
@@ -471,29 +546,10 @@ pub(super) fn decode_heavy_tree_plan(
     {
         return Err(corrupt());
     }
-    let shard_count_usize = shard_count as usize;
-    let centers = read_i8_centers(r, dim, 1, shard_count_usize)?;
+    let centers = read_i8_centers(r, dim, 1, shard_count as usize)?;
     let center_count = centers.len();
-    let shard_offsets = if r.bool()? {
-        if center_count >= shard_count_usize || r.remaining() < center_count.saturating_mul(4) {
-            return Err(corrupt());
-        }
-        let mut spans = Vec::new();
-        spans.try_reserve_exact(center_count).map_err(limit)?;
-        for _ in 0..center_count {
-            spans.push(r.u32()?);
-        }
-        let offsets = spans_to_offsets(&spans, shard_count)?;
-        if offsets.is_empty() {
-            return Err(corrupt());
-        }
-        offsets
-    } else {
-        if center_count != shard_count_usize {
-            return Err(corrupt());
-        }
-        Vec::new()
-    };
+    let shard_offsets =
+        read_optional_spans(r, center_count, shard_count)?.map_or_else(Vec::new, |(_, off)| off);
     let super_centers = read_i8_centers(r, dim, 0, center_count)?;
     // Each non-empty `super_children` list occupies at least `4 + 4 = 8` wire bytes.
     let m = r.count(8)?;
@@ -528,14 +584,7 @@ fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
     for h in &plan.heavy_trees {
         encode_heavy_tree_plan(w, h)?;
     }
-    match &plan.light_pool {
-        None => w.bool(false),
-        Some(pool) => {
-            w.bool(true);
-            encode_sorted_bounds(w, pool.splitters())?;
-        }
-    }
-    Ok(())
+    encode_light_pool(w, plan.light_pool.as_ref())
 }
 
 fn decode_shard_plan_body(
@@ -571,28 +620,19 @@ fn decode_shard_plan_body(
             .ok_or_else(corrupt)?;
         heavy_trees.push(heavy);
     }
-    let light_pool = if r.bool()? {
-        let splitters = decode_sorted_bounds(r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
-        let pool = LightPool::new(next_shard, splitters)?;
-        if !pool.is_disjoint_from(heavy_trees.iter().map(|h| h.tree_key.as_bytes())) {
-            return Err(corrupt());
-        }
-        Some(pool)
-    } else {
-        None
-    };
-    let light_shards = light_pool.as_ref().map_or(0, LightPool::shard_count);
-    let total_shards = next_shard.checked_add(light_shards).ok_or_else(corrupt)?;
-    if (total_shards as usize) > MAX_TOTAL_SHARDS || empty != (total_shards == 0) {
-        return Err(corrupt());
-    }
-    LightPool::validate_for_manifest(light_pool.as_ref(), manifest, !heavy_trees.is_empty())?;
+    let (light_pool, total_shards) = decode_light_pool(
+        r,
+        manifest,
+        next_shard,
+        empty,
+        !heavy_trees.is_empty(),
+        heavy_trees.iter().map(|h| h.tree_key.as_bytes()),
+    )?;
     Ok(ShardPlan {
         id_bounds,
         heavy_trees,
         light_pool,
         total_shards,
-        ..ShardPlan::default()
     })
 }
 
@@ -648,27 +688,12 @@ impl Bitset {
         }
     }
 
-    fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
-        let len = r.u32()?;
-        if len == 0 || len > MAX_SCATTER_UNITS {
-            return Err(corrupt());
-        }
-        let n = (len as usize).div_ceil(64);
-        if n.saturating_mul(8) > r.remaining() {
-            return Err(corrupt());
-        }
-        let words: Vec<u64> = (0..n).map(|_| r.u64()).collect::<Result<_>>()?;
-        if len % 64 != 0 && words.last().is_some_and(|w| w >> (len % 64) != 0) {
-            return Err(corrupt());
-        }
-        if words.iter().all(|&w| w == 0) {
-            return Err(corrupt());
-        }
-        Ok(Self { len, words })
-    }
-
-    /// Validates an encoded non-empty canonical bitset in O(1) memory without allocating.
-    fn validate_encoded(r: &mut Decoder<&[u8]>) -> Result<()> {
+    /// Validates an encoded non-empty canonical bitset, invoking `on_word` for each decoded
+    /// 64-bit word without allocating, and returns `len`.
+    fn visit_encoded(
+        r: &mut Decoder<&[u8]>,
+        mut on_word: impl FnMut(usize, u64) -> Result<()>,
+    ) -> Result<u32> {
         let len = r.u32()?;
         if len == 0 || len > MAX_SCATTER_UNITS {
             return Err(corrupt());
@@ -682,35 +707,79 @@ impl Bitset {
         for _ in 0..n {
             last = r.u64()?;
             any_set |= last != 0;
+            on_word(n, last)?;
         }
         if !any_set || (len % 64 != 0 && last >> (len % 64) != 0) {
             return Err(corrupt());
         }
-        Ok(())
+        Ok(len)
+    }
+
+    fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
+        let mut words = Vec::new();
+        let len = Self::visit_encoded(r, |n, word| {
+            if words.is_empty() {
+                words
+                    .try_reserve_exact(n)
+                    .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+            }
+            words.push(word);
+            Ok(())
+        })?;
+        Ok(Self { len, words })
+    }
+
+    /// Validates an encoded non-empty canonical bitset in O(1) memory without allocating.
+    fn validate_encoded(r: &mut Decoder<&[u8]>) -> Result<()> {
+        Self::visit_encoded(r, |_, _| Ok(())).map(|_| ())
     }
 }
 
-/// Validates one sparsely encoded `(len, nonzero, (index, count)*)` list in O(1) memory,
-/// returning the checked sum of its nonzero counts.
-fn validate_sparse_counts(r: &mut Decoder<&[u8]>, max_len: usize) -> Result<u64> {
+/// Parses and validates one sparsely encoded `(len, nonzero, (index, count)*)` list in O(1)
+/// memory, invoking `on_len(state, len)` once and `on_entry(state, i, c)` for each strictly
+/// ascending non-zero `(index, count)` pair.
+fn visit_sparse_counts<S>(
+    r: &mut Decoder<&[u8]>,
+    state: &mut S,
+    on_len: impl FnOnce(&mut S, usize) -> Result<()>,
+    mut on_entry: impl FnMut(&mut S, u32, u64) -> Result<()>,
+) -> Result<()> {
     let len = r.u32()? as usize;
-    if len == 0 || len > max_len {
-        return Err(corrupt());
-    }
+    on_len(state, len)?;
     let nonzero = r.count(12)?;
     if nonzero > len {
         return Err(corrupt());
     }
     let mut prev: Option<u32> = None;
-    let mut total = 0_u64;
     for _ in 0..nonzero {
         let (i, c) = (r.u32()?, r.u64()?);
         if prev.is_some_and(|p| p >= i) || (i as usize) >= len || c == 0 {
             return Err(corrupt());
         }
-        total = total.checked_add(c).ok_or_else(corrupt)?;
+        on_entry(state, i, c)?;
         prev = Some(i);
     }
+    Ok(())
+}
+
+/// Validates one sparsely encoded `(len, nonzero, (index, count)*)` list in O(1) memory,
+/// returning the checked sum of its nonzero counts.
+fn validate_sparse_counts(r: &mut Decoder<&[u8]>, max_len: usize) -> Result<u64> {
+    let mut total = 0_u64;
+    visit_sparse_counts(
+        r,
+        &mut total,
+        |_, len| {
+            if len == 0 || len > max_len {
+                return Err(corrupt());
+            }
+            Ok(())
+        },
+        |total, _, c| {
+            *total = total.checked_add(c).ok_or_else(corrupt)?;
+            Ok(())
+        },
+    )?;
     Ok(total)
 }
 
@@ -871,34 +940,31 @@ impl ScatterSummaryData {
             .into_iter()
             .enumerate()
         {
-            let len = r.u32()? as usize;
-            let valid_len = if list_idx == 0 {
-                (1..=MAX_TOTAL_SHARDS).contains(&len)
-            } else {
-                len == expected_buckets && len >= 1
-            };
-            if !valid_len {
-                return Err(corrupt());
-            }
-            if fresh {
-                *list = vec![0; len];
-            } else if len != list.len() {
-                return Err(invalid());
-            }
-            let nonzero = r.count(12)?;
-            if nonzero > len {
-                return Err(corrupt());
-            }
-            let mut prev: Option<u32> = None;
-            for _ in 0..nonzero {
-                let (i, c) = (r.u32()?, r.u64()?);
-                if prev.is_some_and(|p| p >= i) || c == 0 {
-                    return Err(corrupt());
-                }
-                let slot = list.get_mut(i as usize).ok_or_else(corrupt)?;
-                *slot = slot.checked_add(c).ok_or_else(corrupt)?;
-                prev = Some(i);
-            }
+            visit_sparse_counts(
+                r,
+                list,
+                |list, len| {
+                    let valid_len = if list_idx == 0 {
+                        (1..=MAX_TOTAL_SHARDS).contains(&len)
+                    } else {
+                        len == expected_buckets && len >= 1
+                    };
+                    if !valid_len {
+                        return Err(corrupt());
+                    }
+                    if fresh {
+                        *list = vec![0; len];
+                    } else if len != list.len() {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                },
+                |list, i, c| {
+                    let slot = list.get_mut(i as usize).ok_or_else(corrupt)?;
+                    *slot = slot.checked_add(c).ok_or_else(corrupt)?;
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
@@ -1175,14 +1241,14 @@ impl ShardMap {
     /// for heavy `tree`, or `None` if that tree is single-shard or out of range.
     #[must_use]
     pub fn tree_top_unit(&self, tree: u32) -> Option<u32> {
-        self.0.index.emit_tree_top.get(&tree).copied()
+        UnitIndex::lookup(&self.0.index.emit_tree_top, tree)
     }
 
     /// Returns the Wave 1 `EmitRecords` Build Unit ID consuming plain location rows for
     /// Record-ID `bucket`, or `None` if empty or out of range.
     #[must_use]
     pub fn records_unit(&self, bucket: u32) -> Option<u32> {
-        self.unit_for_bucket(bucket)
+        UnitIndex::lookup(&self.0.index.emit_records, bucket)
     }
 
     /// Number of Record-ID buckets (`0` for an empty build).
@@ -1209,12 +1275,7 @@ impl ShardMap {
 
     /// The `EmitShard` unit of destination `shard`, if it is non-empty.
     pub(crate) fn unit_for_shard(&self, shard: u32) -> Option<u32> {
-        self.0.index.emit_shard.get(&shard).copied()
-    }
-
-    /// The `EmitRecords` unit of Record-ID `bucket`, if it is non-empty.
-    pub(crate) fn unit_for_bucket(&self, bucket: u32) -> Option<u32> {
-        self.0.index.emit_records.get(&bucket).copied()
+        UnitIndex::lookup(&self.0.index.emit_shard, shard)
     }
 
     pub(crate) fn plan_digest(&self) -> [u8; 32] {
@@ -1292,35 +1353,22 @@ impl ShardMap {
     /// heavy Tree Key and light Tree Key splitter against it once.
     pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
         let data = &self.0;
-        if data.index_id != manifest.logical_index_id().get() {
-            return Err(invalid());
-        }
-        if let Some((bound_manifest, keys)) = data.bound.get() {
-            if !bound_manifest.has_same_immutable_identity(manifest) {
-                return Err(invalid());
+        data.bound.get_or_try_bind(data.index_id, manifest, || {
+            LightPool::validate_for_manifest(
+                data.light_pool.as_ref(),
+                manifest,
+                !data.heavy_trees.is_empty(),
+            )?;
+            let (types, count) = manifest.tree_key_types();
+            let mut keys = Vec::with_capacity(data.heavy_trees.len());
+            for h in &data.heavy_trees {
+                keys.push(
+                    TreeKey::from_encoded(&types[..count], h.tree_key.clone())
+                        .map_err(|_| corrupt())?,
+                );
             }
-            return Ok(Arc::clone(keys));
-        }
-        LightPool::validate_for_manifest(
-            data.light_pool.as_ref(),
-            manifest,
-            !data.heavy_trees.is_empty(),
-        )?;
-        let (types, count) = manifest.tree_key_types();
-        let mut keys = Vec::with_capacity(data.heavy_trees.len());
-        for h in &data.heavy_trees {
-            keys.push(
-                TreeKey::from_encoded(&types[..count], h.tree_key.clone())
-                    .map_err(|_| corrupt())?,
-            );
-        }
-        let (bound_manifest, cached) = data
-            .bound
-            .get_or_init(|| (manifest.clone(), Arc::new(keys)));
-        if !bound_manifest.has_same_immutable_identity(manifest) {
-            return Err(invalid());
-        }
-        Ok(Arc::clone(cached))
+            Ok(keys)
+        })
     }
 }
 
@@ -1333,12 +1381,28 @@ impl fmt::Debug for ShardMap {
     }
 }
 
-/// Lookup tables from artifact keys to consuming Build Unit IDs.
-#[derive(Default)]
+/// Dense lookup tables from artifact ordinals to consuming Build Unit IDs (`u32::MAX` = absent).
 struct UnitIndex {
-    emit_shard: HashMap<u32, u32>,
-    emit_tree_top: HashMap<u32, u32>,
-    emit_records: HashMap<u32, u32>,
+    emit_shard: Vec<u32>,
+    emit_tree_top: Vec<u32>,
+    emit_records: Vec<u32>,
+}
+
+impl UnitIndex {
+    fn new(shards: usize, heavy_trees: usize, buckets: usize) -> Self {
+        Self {
+            emit_shard: vec![u32::MAX; shards],
+            emit_tree_top: vec![u32::MAX; heavy_trees],
+            emit_records: vec![u32::MAX; buckets],
+        }
+    }
+
+    fn lookup(table: &[u32], idx: u32) -> Option<u32> {
+        table
+            .get(idx as usize)
+            .copied()
+            .filter(|&id| id != u32::MAX)
+    }
 }
 
 /// Decoded content of a [`ShardMap`].
@@ -1368,7 +1432,7 @@ pub(crate) struct ShardMapData {
     shard_roles: Vec<ShardRole>,
     units: Vec<UnitSpec>,
     index: UnitIndex,
-    bound: OnceLock<(IndexManifest, Arc<Vec<TreeKey>>)>,
+    bound: BoundCache<Vec<TreeKey>>,
 }
 
 impl ShardMapData {
@@ -1476,7 +1540,10 @@ impl ShardMapData {
         let id_bounds =
             decode_sorted_bounds(&mut r, 1, MAX_RECORD_ID_BYTES, (u32::MAX - 1) as usize)?;
         let n = r.count(13)?;
-        let mut heavy_trees: Vec<HeavyTreeEntry> = Vec::with_capacity(n);
+        let mut heavy_trees: Vec<HeavyTreeEntry> = Vec::new();
+        heavy_trees
+            .try_reserve_exact(n)
+            .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
         let mut heavy_end = 0_u32;
         for _ in 0..n {
             let tree_key = r.slice_sized_bytes(0, MAX_TREE_KEY_BYTES)?;
@@ -1563,10 +1630,13 @@ impl ShardMapData {
 
         let mut shard_roles = vec![ShardRole::Light; remap.len()];
         let mut units = Vec::new();
-        let mut index = UnitIndex::default();
+        let mut index = UnitIndex::new(shard_rows.len(), heavy_trees.len(), bucket_ids.len());
         let push = |units: &mut Vec<UnitSpec>, wave: u8, kind: UnitKind| -> Result<u32> {
             let id =
                 u32::try_from(units.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+            if id == u32::MAX {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
             units.push(UnitSpec { id, wave, kind });
             Ok(id)
         };
@@ -1591,24 +1661,39 @@ impl ShardMapData {
         // Wave 0: EmitShard for every non-empty destination shard.
         for (shard, &rows) in shard_rows.iter().enumerate() {
             if rows > 0 {
-                let shard = shard as u32;
-                let id = push(&mut units, 0, UnitKind::EmitShard { shard })?;
-                index.emit_shard.insert(shard, id);
+                let id = push(
+                    &mut units,
+                    0,
+                    UnitKind::EmitShard {
+                        shard: shard as u32,
+                    },
+                )?;
+                index.emit_shard[shard] = id;
             }
         }
         // Wave 1: EmitTreeTop for every multi-shard heavy tree, and EmitRecords per non-empty bucket.
         for (tree_idx, h) in heavy_trees.iter().enumerate() {
             if h.active_shards.len() > 1 {
-                let tree = tree_idx as u32;
-                let id = push(&mut units, 1, UnitKind::EmitTreeTop { tree })?;
-                index.emit_tree_top.insert(tree, id);
+                let id = push(
+                    &mut units,
+                    1,
+                    UnitKind::EmitTreeTop {
+                        tree: tree_idx as u32,
+                    },
+                )?;
+                index.emit_tree_top[tree_idx] = id;
             }
         }
         for (bucket, &n) in bucket_ids.iter().enumerate() {
             if n > 0 {
-                let bucket = bucket as u32;
-                let id = push(&mut units, 1, UnitKind::EmitRecords { bucket })?;
-                index.emit_records.insert(bucket, id);
+                let id = push(
+                    &mut units,
+                    1,
+                    UnitKind::EmitRecords {
+                        bucket: bucket as u32,
+                    },
+                )?;
+                index.emit_records[bucket] = id;
             }
         }
         Ok(Self {
@@ -1627,7 +1712,7 @@ impl ShardMapData {
             shard_roles,
             units,
             index,
-            bound: OnceLock::new(),
+            bound: BoundCache::new(),
         })
     }
 }
@@ -1771,8 +1856,7 @@ mod tests {
             total_shards: 1,
             ..ShardPlan::default()
         };
-        let plan =
-            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1 << 20, 2, shard_plan).unwrap();
+        let plan = BuildPlan::new(&manifest, BulkBuildOptions::new(), 2, shard_plan).unwrap();
         let mut s0_buckets = vec![0_u64; large_buckets];
         s0_buckets[0] = 3;
         s0_buckets[large_buckets - 1] = 2;
@@ -2020,7 +2104,6 @@ mod tests {
             let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(manifest.logical_index_id().get());
                 encode_build_options(w, BulkBuildOptions::new());
-                w.u64(1 << 20);
                 w.u32(1);
                 encode_sorted_bounds(w, &shard.id_bounds)?;
                 encode_shard_plan_body(w, shard)
@@ -2084,7 +2167,6 @@ mod tests {
         let valid_plan = BuildPlan::new(
             &zero_manifest,
             BulkBuildOptions::new(),
-            1 << 20,
             1,
             ShardPlan {
                 light_pool: Some(LightPool::new(0, Vec::new()).unwrap()),
@@ -2147,7 +2229,7 @@ mod tests {
             total_shards: k as u32,
             ..ShardPlan::default()
         };
-        let plan = BuildPlan::new(&manifest, BulkBuildOptions::new(), 64 << 20, 1, shard).unwrap();
+        let plan = BuildPlan::new(&manifest, BulkBuildOptions::new(), 1, shard).unwrap();
         let wire_bytes = plan.to_bytes().len();
         let f32_center_bytes = (k + 2) * dim * 4;
         assert!(
@@ -2186,7 +2268,6 @@ mod tests {
             let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(manifest.logical_index_id().get());
                 encode_build_options(w, BulkBuildOptions::new());
-                w.u64(1 << 20);
                 w.u32(1);
                 encode_sorted_bounds(w, &bad_shard.id_bounds)?;
                 encode_shard_plan_body(w, &bad_shard)
@@ -2220,7 +2301,6 @@ mod tests {
             let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(small_manifest.logical_index_id().get());
                 encode_build_options(w, BulkBuildOptions::new());
-                w.u64(1 << 20);
                 w.u32(1);
                 encode_sorted_bounds(w, &[])?;
                 w.u32(1); // 1 heavy tree
@@ -2300,14 +2380,8 @@ mod tests {
             total_shards: 5,
             ..ShardPlan::default()
         };
-        let salted_plan = BuildPlan::new(
-            &small_manifest,
-            BulkBuildOptions::new(),
-            1 << 20,
-            1,
-            salted_shard,
-        )
-        .unwrap();
+        let salted_plan =
+            BuildPlan::new(&small_manifest, BulkBuildOptions::new(), 1, salted_shard).unwrap();
         let decoded_salted = BuildPlan::from_bytes(salted_plan.to_bytes())
             .unwrap()
             .bind(&small_manifest)
@@ -2328,7 +2402,6 @@ mod tests {
             let bytes = build_frame(KIND_BUILD_PLAN, |w| {
                 w.u64(small_manifest.logical_index_id().get());
                 encode_build_options(w, BulkBuildOptions::new());
-                w.u64(1 << 20);
                 w.u32(1);
                 encode_sorted_bounds(w, &[])?;
                 w.u32(1);

@@ -21,7 +21,7 @@ use ktann::api::{
 };
 use ktann::bulk::{
     BuildPlan, BuildSpec, CoarsePlan, PlanBucket, ScatterSummary, ShardMap, ShardUpper, UnitKind,
-    UnitReceipt, WriterGrant,
+    UnitReceipt, UnitSpec, WriterGrant,
 };
 use ktann::storage::backend::Backend;
 use tokio::task::JoinSet;
@@ -381,6 +381,107 @@ impl<B: Backend> Engine<B> {
 
     /// Runs one unit on worker `w`, shipping the grant, Shard Map, and receipt as bytes so
     /// worker primitives exercise cold `ShardMap::bind`.
+    /// Dispatches one Build Unit against `job`, optionally running an interrupted attempt first.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared test driver dispatch forwards job, options, grant, map, unit spec, preloaded inputs, records, and interrupt fault flag"
+    )]
+    async fn dispatch_unit(
+        job: &BulkBuildJob<B>,
+        options: &BulkWorkerOptions,
+        grant: &WriterGrant,
+        map: &ShardMap,
+        spec: UnitSpec,
+        rows: Option<Vec<Bytes>>,
+        uppers: Option<Vec<ShardUpper>>,
+        locs: Option<Vec<Bytes>>,
+        records: &Arc<Vec<Record>>,
+        interrupt: bool,
+    ) -> Result<DriverUnitOutput> {
+        // Interrupt via `OperationOptions::with_deadline` rather than `tokio::time::timeout` so
+        // `cancel_task_before_commit` joins the aborted foreground task before the retry starts;
+        // dropping a future leaves an in-flight `begin_unit_attempt` able to bump `UnitAttempt`
+        // after `run_units` returns and supersede `publish`.
+        let interrupted_job = || {
+            job.with_operation(
+                OperationOptions::default()
+                    .with_deadline(Instant::now() + Duration::from_millis(2)),
+            )
+        };
+        match spec.kind {
+            UnitKind::EmitShard { .. } => {
+                let rows = rows.unwrap_or_default();
+                if interrupt {
+                    let _ = interrupted_job()
+                        .emit_shard(
+                            grant,
+                            map,
+                            spec.id,
+                            rows.iter().cloned().map(Ok).collect::<Vec<_>>(),
+                            options,
+                        )
+                        .await;
+                }
+                let out = job
+                    .emit_shard(grant, map, spec.id, rows.into_iter().map(Ok), options)
+                    .await?;
+                Ok(DriverUnitOutput {
+                    receipt: out.receipt,
+                    locations: out.locations,
+                    upper: out.upper,
+                })
+            }
+            UnitKind::EmitTreeTop { .. } => {
+                let uppers = uppers.unwrap_or_default();
+                if interrupt {
+                    let _ = interrupted_job()
+                        .emit_tree_top(grant, map, spec.id, uppers.clone(), options)
+                        .await;
+                }
+                let receipt = job
+                    .emit_tree_top(grant, map, spec.id, uppers, options)
+                    .await?;
+                Ok(DriverUnitOutput {
+                    receipt,
+                    locations: Vec::new(),
+                    upper: None,
+                })
+            }
+            UnitKind::EmitRecords { bucket } => {
+                let locs = locs.unwrap_or_default();
+                let bucket_recs = Self::bucket_records(records, map, bucket);
+                if interrupt {
+                    let _ = interrupted_job()
+                        .emit_records(
+                            grant,
+                            map,
+                            spec.id,
+                            locs.iter().cloned().map(Ok).collect::<Vec<_>>(),
+                            bucket_recs.iter().cloned().map(Ok).collect::<Vec<_>>(),
+                            options,
+                        )
+                        .await;
+                }
+                let receipt = job
+                    .emit_records(
+                        grant,
+                        map,
+                        spec.id,
+                        locs.into_iter().map(Ok),
+                        bucket_recs.into_iter().map(Ok),
+                        options,
+                    )
+                    .await?;
+                Ok(DriverUnitOutput {
+                    receipt,
+                    locations: Vec::new(),
+                    upper: None,
+                })
+            }
+            _ => unreachable!("unknown UnitKind"),
+        }
+    }
+
     pub async fn run_unit(
         &self,
         p: &Prepared,
@@ -392,54 +493,25 @@ impl<B: Backend> Engine<B> {
         let grant = WriterGrant::from_bytes(&grant.to_bytes()).unwrap();
         let map = ShardMap::from_bytes(Bytes::copy_from_slice(&p.map.to_bytes())).unwrap();
         let spec = map.units()[unit as usize];
-        let mut out = match spec.kind {
-            UnitKind::EmitShard { .. } => {
-                let rows = p.store.shard_rows_for(&map, unit);
-                let out = job
-                    .emit_shard(&grant, &map, unit, rows.into_iter().map(Ok), &options)
-                    .await?;
-                DriverUnitOutput {
-                    receipt: out.receipt,
-                    locations: out.locations,
-                    upper: out.upper,
-                }
-            }
-            UnitKind::EmitTreeTop { .. } => {
-                let uppers = p.store.uppers_for(&map, unit);
-                let receipt = job
-                    .emit_tree_top(&grant, &map, unit, uppers, &options)
-                    .await?;
-                DriverUnitOutput {
-                    receipt,
-                    locations: Vec::new(),
-                    upper: None,
-                }
-            }
-            UnitKind::EmitRecords { bucket } => {
-                let locs = p.store.locations_for(&map, unit);
-                let bucket_recs: Vec<Result<Record>> =
-                    Self::bucket_records(&self.records, &map, bucket)
-                        .into_iter()
-                        .map(Ok)
-                        .collect();
-                let receipt = job
-                    .emit_records(
-                        &grant,
-                        &map,
-                        unit,
-                        locs.into_iter().map(Ok),
-                        bucket_recs,
-                        &options,
-                    )
-                    .await?;
-                DriverUnitOutput {
-                    receipt,
-                    locations: Vec::new(),
-                    upper: None,
-                }
-            }
-            _ => unreachable!("unknown UnitKind"),
-        };
+        let rows = matches!(spec.kind, UnitKind::EmitShard { .. })
+            .then(|| p.store.shard_rows_for(&map, unit));
+        let uppers = matches!(spec.kind, UnitKind::EmitTreeTop { .. })
+            .then(|| p.store.uppers_for(&map, unit));
+        let locs = matches!(spec.kind, UnitKind::EmitRecords { .. })
+            .then(|| p.store.locations_for(&map, unit));
+        let mut out = Self::dispatch_unit(
+            &job,
+            &options,
+            &grant,
+            &map,
+            spec,
+            rows,
+            uppers,
+            locs,
+            &self.records,
+            false,
+        )
+        .await?;
         out.receipt = UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap();
         Ok(out)
     }
@@ -479,98 +551,11 @@ impl<B: Backend> Engine<B> {
                     let interrupt = faults.interrupt;
                     let spec = *spec;
                     tasks.spawn(async move {
-                        // Interrupt via `OperationOptions::with_deadline` rather than
-                        // `tokio::time::timeout` so `cancel_task_before_commit` joins the
-                        // aborted foreground task before the retry starts; dropping a future
-                        // leaves an in-flight `begin_unit_attempt` able to bump `UnitAttempt`
-                        // after `run_units` returns and supersede `publish`.
-                        let interrupted_job = || {
-                            job.with_operation(
-                                OperationOptions::default()
-                                    .with_deadline(Instant::now() + Duration::from_millis(2)),
-                            )
-                        };
-                        let res: Result<DriverUnitOutput> = match spec.kind {
-                            UnitKind::EmitShard { .. } => {
-                                let rows = rows.unwrap_or_default();
-                                if interrupt {
-                                    let _ = interrupted_job()
-                                        .emit_shard(
-                                            &grant,
-                                            &map,
-                                            spec.id,
-                                            rows.iter().cloned().map(Ok).collect::<Vec<_>>(),
-                                            &options,
-                                        )
-                                        .await;
-                                }
-                                job.emit_shard(
-                                    &grant,
-                                    &map,
-                                    spec.id,
-                                    rows.into_iter().map(Ok),
-                                    &options,
-                                )
-                                .await
-                                .map(|out| DriverUnitOutput {
-                                    receipt: out.receipt,
-                                    locations: out.locations,
-                                    upper: out.upper,
-                                })
-                            }
-                            UnitKind::EmitTreeTop { .. } => {
-                                let uppers = uppers.unwrap_or_default();
-                                if interrupt {
-                                    let _ = interrupted_job()
-                                        .emit_tree_top(
-                                            &grant,
-                                            &map,
-                                            spec.id,
-                                            uppers.clone(),
-                                            &options,
-                                        )
-                                        .await;
-                                }
-                                job.emit_tree_top(&grant, &map, spec.id, uppers, &options)
-                                    .await
-                                    .map(|receipt| DriverUnitOutput {
-                                        receipt,
-                                        locations: Vec::new(),
-                                        upper: None,
-                                    })
-                            }
-                            UnitKind::EmitRecords { bucket } => {
-                                let locs = locs.unwrap_or_default();
-                                let bucket_recs = Self::bucket_records(&records, &map, bucket);
-                                if interrupt {
-                                    let _ = interrupted_job()
-                                        .emit_records(
-                                            &grant,
-                                            &map,
-                                            spec.id,
-                                            locs.iter().cloned().map(Ok).collect::<Vec<_>>(),
-                                            bucket_recs.iter().cloned().map(Ok).collect::<Vec<_>>(),
-                                            &options,
-                                        )
-                                        .await;
-                                }
-                                job.emit_records(
-                                    &grant,
-                                    &map,
-                                    spec.id,
-                                    locs.into_iter().map(Ok),
-                                    bucket_recs.into_iter().map(Ok),
-                                    &options,
-                                )
-                                .await
-                                .map(|receipt| DriverUnitOutput {
-                                    receipt,
-                                    locations: Vec::new(),
-                                    upper: None,
-                                })
-                            }
-                            _ => unreachable!("unknown UnitKind"),
-                        };
+                        let res = Self::dispatch_unit(
+                            &job, &options, &grant, &map, spec, rows, uppers, locs, &records,
+                            interrupt,
+                        )
+                        .await;
                         (spec, res)
                     });
                 }

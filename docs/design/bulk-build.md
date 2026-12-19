@@ -213,12 +213,13 @@ cut into primitives, artifacts, and units.
 1. **Plan** (`BuildSpec::plan_from_sample`, or distributed two-stage
    `plan_coarse` -> `route_plan_sample` -> `train_plan_bucket` -> `finish_plan`):
    builds `ShardPlan` (§2.1) from a sample stream and optional
-   `estimated_items`, and embeds `scatter_units`, `BulkBuildOptions`,
-   `memory_bytes`, and `id_bounds` into `BuildPlan`.
+   `estimated_items`, and embeds `scatter_units`, `BulkBuildOptions`, and
+   `id_bounds` into `BuildPlan` (`CoarsePlan` additionally pins `memory_bytes`
+   for Stage 0b bucket reservoir parity).
 2. **Scatter** (`BuildSpec::scatter_records`, one call per split
    `0..scatter_units`): validates each `Record` against schema and `HardLimits`,
-   projects Tree Keys, counts per-bucket Record IDs, batches rotated vectors (64
-   rows/batch) through `ShardPlan`, streams each encoded self-delimiting row
+   projects Tree Keys, counts per-bucket Record IDs, routes rotated vectors
+   through `ShardPlan`, streams each encoded self-delimiting row
    directly to the caller's `emit_row(source_shard, row_bytes)` callback in
    $O(1)$ scratch memory, and returns one `ScatterSummary`. Each row carries its
    record fingerprint (below), which covers payload presence and bytes, so
@@ -403,10 +404,10 @@ Stage primitives split exchange data into two layers:
 | Producer | Exchange value | Content | Consumer |
 | --- | --- | --- | --- |
 | `BulkBuildJob::build_spec` | `BuildSpec` (token) | `IndexManifest` + `HardLimits` | Stateless pure-stage workers |
-| `BuildSpec::plan_coarse` | `CoarsePlan` (token) | Stage 0a `id_bounds`, `light_pool`, ready heavy trees, two-stage L1 `i8` super-centers & `sub_k` budgets, `should_sample_id` threshold | `route_plan_sample`, `train_plan_bucket`, `finish_plan` |
+| `BuildSpec::plan_coarse` | `CoarsePlan` (token) | Stage 0a `id_bounds`, `light_pool`, ready heavy trees, two-stage L1 `i8` super-centers & `sub_k` budgets, pinned `memory_bytes`, `should_sample_id` threshold | `route_plan_sample`, `train_plan_bucket`, `finish_plan` |
 | `BuildSpec::route_plan_sample` | `PlanSampleRows` (plain stream) | self-delimiting `(record_id, rotated_vector)` rows tagged with `bucket` | `train_plan_bucket(bucket)` |
 | `BuildSpec::train_plan_bucket(g)` | `PlanBucket` (token) | bucket `g`'s quantized `i8` coarse centers and optional salted spans | `finish_plan` |
-| `BuildSpec::plan_from_sample` or `finish_plan` | `BuildPlan` (token) | `ShardPlan`, `scatter_units`, `BulkBuildOptions`, `id_bounds`, pinned `memory_bytes` | `scatter_records`, `merge_summaries`, `shard_map` |
+| `BuildSpec::plan_from_sample` or `finish_plan` | `BuildPlan` (token) | `ShardPlan`, `scatter_units`, `BulkBuildOptions`, `id_bounds` | `scatter_records`, `merge_summaries`, `shard_map` |
 | `BuildSpec::scatter_records(i)` | `ScatterRows` (plain stream) | self-delimiting rotated rows tagged with `source_shard` | `emit_shard(dst)` via `ShardMap::remap_shard` / `shard_unit` |
 | `BuildSpec::scatter_records(i)` | `ScatterSummary` (token) | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
 | `BuildSpec::shard_map` | `ShardMap` (token) | remap, heavy-tree roles, light Tree Key splitters, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
@@ -429,8 +430,8 @@ active shard's `ShardUpper` before writing.
 
 Every serving KV byte is a fixed function of the **build inputs**: the finite
 record set, the `IndexManifest` (Logical Index ID, configuration, rotation seed,
-format), `BulkBuildOptions`, the sample kept by `plan_from_sample`, and the
-plan's pinned `memory_bytes`. Parallelism, transaction
+format), `BulkBuildOptions`, the sample kept by planning, and the
+`memory_bytes` used to build the plan (pinned in `CoarsePlan` for Stage 0b). Parallelism, transaction
 limits, residency, worker identity, split boundaries, scheduling order, and
 retries change none of them. Every artifact, Shard Map, Writer Grant, and Unit
 Receipt frame carries `storage::FORMAT_VERSION`
