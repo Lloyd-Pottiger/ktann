@@ -14,7 +14,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use bytes::Bytes;
 
@@ -23,12 +24,12 @@ use crate::search::numeric::TrainedCentroid;
 use crate::storage::values::wire::Encoder;
 use crate::storage::values::{IndexManifest, source};
 
-use super::lock_mutex;
 use super::sharded::{
     BucketLocations, ShardRows, decode_shard_locations, decode_shard_slice, decode_shard_upper,
-    write_shard_locations, write_shard_rows, write_shard_upper,
+    write_shard_locations, write_shard_rows_chunked, write_shard_upper,
 };
 use super::stage::ShardMap;
+use super::{lock_mutex, read_rwlock, write_rwlock};
 
 /// Maximum simultaneous open spill file descriptors across any single phase.
 const MAX_OPEN_FDS: usize = 64;
@@ -57,6 +58,10 @@ const SPILL_READ_BUF_BYTES: usize = 64 * 1024;
 
 /// Upper cap for whole-file scratch write buffers.
 const SCRATCH_WRITE_BUF_MAX: usize = 256 * 1024;
+
+/// Target frame size for `vec` spill writes and mid-scatter promotion flushes, bounding
+/// both the promotion `Encoder` and Wave 0 `stream_frames` buffers.
+const SPILL_VEC_FRAME_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
@@ -1037,6 +1042,20 @@ impl SpillBatchIter {
 
 type ShardUpperEntries = Vec<(PartitionKey, TrainedCentroid)>;
 
+/// Policy enabling an `InMemory` [`ShuffleStore`] to promote to 2-level `Spilled` mode
+/// mid-scatter when a caller-supplied sample underestimated the dataset.
+pub(crate) struct SpillFallback {
+    pub(crate) workspace: Option<PathBuf>,
+    pub(crate) index_id: LogicalIndexId,
+    pub(crate) scratch_bytes: u64,
+    pub(crate) max_resident_rows: u64,
+    pub(crate) max_resident_vec_bytes: u64,
+    pub(crate) max_resident_rec_bytes: u64,
+    /// Fixed per-record Wave 1 overhead (`record_fixed_bytes + LOCATION_ROW_BYTES`) added
+    /// to each chunk's variable record bytes when enforcing `max_resident_rec_bytes`.
+    pub(crate) record_overhead_per_row: u64,
+}
+
 enum ShuffleBackend {
     InMemory {
         dim: usize,
@@ -1044,6 +1063,13 @@ enum ShuffleBackend {
         loc_buckets: Vec<Mutex<BucketLocations>>,
         rec_buckets: Mutex<Vec<Vec<Record>>>,
         shard_upper: Mutex<HashMap<(u32, u32), ShardUpperEntries>>,
+        resident_rows: AtomicU64,
+        resident_vec_bytes: AtomicU64,
+        resident_rec_bytes: AtomicU64,
+        spill_fallback: Option<SpillFallback>,
+        /// Latched non-cancellation error from a failed promotion so queued sibling
+        /// scatter workers fail immediately instead of repeating full disk flushes.
+        promotion_failed: Option<ErrorKind>,
     },
     Spilled {
         dir: PathBuf,
@@ -1054,30 +1080,8 @@ enum ShuffleBackend {
     },
 }
 
-/// Unified local stage-shuffle store abstracting zero-disk `InMemory` storage and
-/// 2-level bounded-FD `Spilled` scratch behind one lifecycle interface.
-pub(crate) struct ShuffleStore {
-    backend: ShuffleBackend,
-}
-
-impl ShuffleStore {
-    pub(crate) fn in_memory(total_shards: u32, id_buckets: u32, dim: usize) -> Self {
-        Self {
-            backend: ShuffleBackend::InMemory {
-                dim,
-                vec_shards: (0..total_shards as usize)
-                    .map(|_| Mutex::new(ShardRows::new(dim)))
-                    .collect(),
-                loc_buckets: (0..id_buckets as usize)
-                    .map(|_| Mutex::new(BucketLocations::default()))
-                    .collect(),
-                rec_buckets: Mutex::new(Vec::new()),
-                shard_upper: Mutex::new(HashMap::new()),
-            },
-        }
-    }
-
-    pub(crate) fn spilled(
+impl ShuffleBackend {
+    fn new_spilled(
         dir: PathBuf,
         scratch_bytes: u64,
         total_shards: u32,
@@ -1101,25 +1105,172 @@ impl ShuffleStore {
             LOC_WRITER_CAP,
             Arc::clone(&quota),
         )?;
+        Ok(Self::Spilled {
+            dir,
+            quota,
+            vec_shuffle: Mutex::new(Some(Box::new(vec_shuffle))),
+            loc_shuffle: Mutex::new(Some(Box::new(loc_shuffle))),
+            rec_shuffle: Mutex::new(None),
+        })
+    }
+}
+
+/// Unified local stage-shuffle store abstracting zero-disk `InMemory` storage and
+/// 2-level bounded-FD `Spilled` scratch behind one lifecycle interface.
+pub(crate) struct ShuffleStore {
+    backend: RwLock<ShuffleBackend>,
+    /// Attempt-owned process-private spill directory (created upfront for `Spilled` or on
+    /// demand during mid-scatter promotion), taken by `run_pipeline` for synchronous removal.
+    scratch_dir: Mutex<Option<ScratchDir>>,
+}
+
+impl ShuffleStore {
+    pub(crate) fn in_memory(
+        total_shards: u32,
+        id_buckets: u32,
+        dim: usize,
+        spill_fallback: Option<SpillFallback>,
+    ) -> Self {
+        Self {
+            backend: RwLock::new(ShuffleBackend::InMemory {
+                dim,
+                vec_shards: (0..total_shards as usize)
+                    .map(|_| Mutex::new(ShardRows::new(dim)))
+                    .collect(),
+                loc_buckets: (0..id_buckets as usize)
+                    .map(|_| Mutex::new(BucketLocations::default()))
+                    .collect(),
+                rec_buckets: Mutex::new(Vec::new()),
+                shard_upper: Mutex::new(HashMap::new()),
+                resident_rows: AtomicU64::new(0),
+                resident_vec_bytes: AtomicU64::new(0),
+                resident_rec_bytes: AtomicU64::new(0),
+                spill_fallback,
+                promotion_failed: None,
+            }),
+            scratch_dir: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn spilled(
+        dir: PathBuf,
+        scratch_dir: Option<ScratchDir>,
+        scratch_bytes: u64,
+        total_shards: u32,
+        id_buckets: u32,
+    ) -> Result<Self> {
         Ok(Self {
-            backend: ShuffleBackend::Spilled {
+            backend: RwLock::new(ShuffleBackend::new_spilled(
                 dir,
-                quota,
-                vec_shuffle: Mutex::new(Some(Box::new(vec_shuffle))),
-                loc_shuffle: Mutex::new(Some(Box::new(loc_shuffle))),
-                rec_shuffle: Mutex::new(None),
-            },
+                scratch_bytes,
+                total_shards,
+                id_buckets,
+            )?),
+            scratch_dir: Mutex::new(scratch_dir),
         })
     }
 
-    pub(crate) const fn is_in_memory(&self) -> bool {
-        matches!(self.backend, ShuffleBackend::InMemory { .. })
+    /// Transfers ownership of any attempt-private spill directory to the caller for
+    /// synchronous removal after the pipeline finishes.
+    pub(crate) fn take_scratch_dir(&self) -> Option<ScratchDir> {
+        lock_mutex(&self.scratch_dir).take()
+    }
+
+    pub(crate) fn is_in_memory(&self) -> bool {
+        matches!(*read_rwlock(&self.backend), ShuffleBackend::InMemory { .. })
     }
 
     pub(crate) fn scratch_stats(&self) -> (u64, u64) {
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { .. } => (0, 0),
             ShuffleBackend::Spilled { quota, .. } => (quota.written(), quota.peak()),
+        }
+    }
+
+    /// Promotes an `InMemory` store to 2-level `Spilled` mode mid-scatter, flushing all
+    /// already-buffered `vec` rows to disk in bounded frames under the exclusive backend
+    /// write lock.
+    fn promote_to_spilled(
+        &self,
+        manifest: &IndexManifest,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        let mut guard = write_rwlock(&self.backend);
+        let ShuffleBackend::InMemory {
+            vec_shards,
+            loc_buckets,
+            spill_fallback,
+            promotion_failed,
+            ..
+        } = &mut *guard
+        else {
+            return Ok(());
+        };
+        check()?;
+        if let Some(kind) = *promotion_failed {
+            return Err(Error::new(kind));
+        }
+        let attempt = || -> Result<(ScratchDir, ShuffleBackend)> {
+            let fb = spill_fallback.as_ref().ok_or_else(corrupt)?;
+            let total_shards = u32::try_from(vec_shards.len()).map_err(|_| corrupt())?;
+            let id_buckets = u32::try_from(loc_buckets.len()).map_err(|_| corrupt())?;
+            if total_shards > MAX_LOCAL_PARTITIONS || id_buckets > MAX_LOCAL_PARTITIONS {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            let root = fb
+                .workspace
+                .as_deref()
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let scratch = ScratchDir::create(root, fb.index_id)?;
+            let dir = scratch.path().ok_or_else(corrupt)?.to_path_buf();
+            let build_spilled = || -> Result<ShuffleBackend> {
+                let spilled =
+                    ShuffleBackend::new_spilled(dir, fb.scratch_bytes, total_shards, id_buckets)?;
+                let ShuffleBackend::Spilled { vec_shuffle, .. } = &spilled else {
+                    return Err(corrupt());
+                };
+                let mut buf = Encoder::raw();
+                {
+                    let shuffle_guard = lock_mutex(vec_shuffle);
+                    let shuffle = shuffle_guard.as_ref().ok_or_else(corrupt)?;
+                    for (s, slot) in vec_shards.iter().enumerate() {
+                        let rows = lock_mutex(slot);
+                        if rows.rows.is_empty() {
+                            continue;
+                        }
+                        write_shard_rows_chunked(
+                            &mut buf,
+                            manifest,
+                            &rows,
+                            SPILL_VEC_FRAME_BYTES,
+                            check,
+                            |slice| shuffle.append(s as u32, slice, check),
+                        )?;
+                    }
+                }
+                Ok(spilled)
+            };
+            match build_spilled() {
+                Ok(spilled) => Ok((scratch, spilled)),
+                Err(err) => {
+                    let _ = scratch.remove_now();
+                    Err(err)
+                }
+            }
+        };
+        match attempt() {
+            Ok((scratch, spilled)) => {
+                *lock_mutex(&self.scratch_dir) = Some(scratch);
+                *guard = spilled;
+                Ok(())
+            }
+            Err(err) => {
+                if check().is_ok() {
+                    *promotion_failed = Some(err.kind());
+                }
+                Err(err)
+            }
         }
     }
 
@@ -1128,37 +1279,91 @@ impl ShuffleStore {
         &self,
         manifest: &IndexManifest,
         rows_by_shard: Vec<ShardRows>,
+        chunk_rec_var_bytes: u64,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        match &self.backend {
-            ShuffleBackend::InMemory { vec_shards, .. } => {
-                for (s, rows) in rows_by_shard.into_iter().enumerate() {
-                    if !rows.rows.is_empty() {
-                        lock_mutex(vec_shards.get(s).ok_or_else(corrupt)?).append(rows);
+        let mut chunk_totals: Option<(u64, u64)> = None;
+        loop {
+            let guard = read_rwlock(&self.backend);
+            match &*guard {
+                ShuffleBackend::InMemory {
+                    vec_shards,
+                    resident_rows,
+                    resident_vec_bytes,
+                    resident_rec_bytes,
+                    spill_fallback,
+                    ..
+                } => {
+                    if let Some(fb) = spill_fallback {
+                        let (chunk_rows, chunk_vec_bytes) =
+                            *chunk_totals.get_or_insert_with(|| {
+                                let mut rows_total = 0_u64;
+                                let mut vec_bytes = 0_u64;
+                                for rows in &rows_by_shard {
+                                    if !rows.rows.is_empty() {
+                                        rows_total =
+                                            rows_total.saturating_add(rows.rows.len() as u64);
+                                        vec_bytes = vec_bytes.saturating_add(rows.resident_bytes());
+                                    }
+                                }
+                                (rows_total, vec_bytes)
+                            });
+                        if chunk_rows == 0 {
+                            return Ok(());
+                        }
+                        let new_rows = resident_rows
+                            .fetch_add(chunk_rows, AtomicOrdering::Relaxed)
+                            .saturating_add(chunk_rows);
+                        let new_vec_bytes = resident_vec_bytes
+                            .fetch_add(chunk_vec_bytes, AtomicOrdering::Relaxed)
+                            .saturating_add(chunk_vec_bytes);
+                        let chunk_rec_bytes = chunk_rec_var_bytes
+                            .saturating_add(chunk_rows.saturating_mul(fb.record_overhead_per_row));
+                        let new_rec_bytes = resident_rec_bytes
+                            .fetch_add(chunk_rec_bytes, AtomicOrdering::Relaxed)
+                            .saturating_add(chunk_rec_bytes);
+                        if new_rows > fb.max_resident_rows
+                            || new_vec_bytes > fb.max_resident_vec_bytes
+                            || new_rec_bytes > fb.max_resident_rec_bytes
+                        {
+                            drop(guard);
+                            self.promote_to_spilled(manifest, check)?;
+                            continue;
+                        }
                     }
-                }
-                Ok(())
-            }
-            ShuffleBackend::Spilled { vec_shuffle, .. } => {
-                let mut buf = Encoder::raw();
-                let guard = lock_mutex(vec_shuffle);
-                let shuffle = guard.as_ref().ok_or_else(corrupt)?;
-                for (s, rows) in rows_by_shard.into_iter().enumerate() {
-                    if rows.rows.is_empty() {
-                        continue;
+                    for (s, rows) in rows_by_shard.into_iter().enumerate() {
+                        if !rows.rows.is_empty() {
+                            lock_mutex(vec_shards.get(s).ok_or_else(corrupt)?).append(rows);
+                        }
                     }
-                    buf.clear();
-                    write_shard_rows(&mut buf, manifest, &rows)?;
-                    shuffle.append(s as u32, buf.as_bytes(), check)?;
+                    return Ok(());
                 }
-                Ok(())
+                ShuffleBackend::Spilled { vec_shuffle, .. } => {
+                    let mut buf = Encoder::raw();
+                    let guard = lock_mutex(vec_shuffle);
+                    let shuffle = guard.as_ref().ok_or_else(corrupt)?;
+                    for (s, rows) in rows_by_shard.into_iter().enumerate() {
+                        if rows.rows.is_empty() {
+                            continue;
+                        }
+                        write_shard_rows_chunked(
+                            &mut buf,
+                            manifest,
+                            &rows,
+                            SPILL_VEC_FRAME_BYTES,
+                            check,
+                            |slice| shuffle.append(s as u32, slice, check),
+                        )?;
+                    }
+                    return Ok(());
+                }
             }
         }
     }
 
     /// Flushes scatter writers so later stages do not share FDs with them.
     pub(crate) fn finish_scatter(&self) -> Result<()> {
-        if let ShuffleBackend::Spilled { vec_shuffle, .. } = &self.backend
+        if let ShuffleBackend::Spilled { vec_shuffle, .. } = &*read_rwlock(&self.backend)
             && let Some(s) = lock_mutex(vec_shuffle).as_ref()
         {
             s.flush_and_close()?;
@@ -1173,7 +1378,7 @@ impl ShuffleStore {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<VecShuffleCursor> {
         let remap = map.remap();
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { .. } => {
                 let mut src_by_dst: Vec<Vec<u32>> = vec![Vec::new(); remap.len()];
                 for (orig, &dst) in remap.iter().enumerate() {
@@ -1194,7 +1399,7 @@ impl ShuffleStore {
 
     /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 64`.
     fn flush_locations(&self) -> Result<()> {
-        if let ShuffleBackend::Spilled { loc_shuffle, .. } = &self.backend
+        if let ShuffleBackend::Spilled { loc_shuffle, .. } = &*read_rwlock(&self.backend)
             && let Some(s) = lock_mutex(loc_shuffle).as_ref()
         {
             s.flush_and_close()?;
@@ -1208,7 +1413,7 @@ impl ShuffleStore {
         by_bucket: Vec<BucketLocations>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { loc_buckets, .. } => {
                 for (b, mut list) in by_bucket.into_iter().enumerate() {
                     if !list.is_empty() {
@@ -1242,7 +1447,7 @@ impl ShuffleStore {
         entries: ShardUpperEntries,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { shard_upper, .. } => {
                 lock_mutex(shard_upper).insert((tree, shard), entries);
                 Ok(())
@@ -1263,7 +1468,7 @@ impl ShuffleStore {
         shard: u32,
         dim: usize,
     ) -> Result<ShardUpperEntries> {
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { shard_upper, .. } => lock_mutex(shard_upper)
                 .remove(&(tree, shard))
                 .ok_or_else(corrupt),
@@ -1279,7 +1484,7 @@ impl ShuffleStore {
 
     /// Reclaims `vec` memory or closes `loc` spill writers after Wave 0 (`EmitShard`).
     pub(crate) fn finish_emit_shards(&self) -> Result<()> {
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory {
                 dim, vec_shards, ..
             } => {
@@ -1309,7 +1514,7 @@ impl ShuffleStore {
         let id_buckets = map.id_buckets();
         let bucket_ids = map.bucket_ids();
         let mut count = 0_u64;
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { rec_buckets, .. } => {
                 let mut buckets: Vec<Vec<Record>> = (0..id_buckets as usize)
                     .map(|b| {
@@ -1370,7 +1575,7 @@ impl ShuffleStore {
         id_buckets: u32,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<RecordShuffleCursor> {
-        match &self.backend {
+        match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { .. } => Ok(RecordShuffleCursor(
                 RecordShuffleCursorKind::InMemory(Some(0..id_buckets)),
             )),
@@ -1398,7 +1603,7 @@ impl ShuffleStore {
             rec_buckets,
             shard_upper,
             ..
-        } = &self.backend
+        } = &*read_rwlock(&self.backend)
         {
             for slot in loc_buckets {
                 lock_mutex(slot).clear();
@@ -1437,7 +1642,8 @@ impl VecShuffleBatch {
     ) -> Result<ShardRows> {
         let dim = manifest.config().dimension();
         let mut rows = ShardRows::new(dim);
-        match (&self.0, &store.backend) {
+        let backend = read_rwlock(&store.backend);
+        match (&self.0, &*backend) {
             (
                 VecShuffleBatchKind::InMemory(src_by_dst),
                 ShuffleBackend::InMemory { vec_shards, .. },
@@ -1520,7 +1726,8 @@ impl RecordShuffleBatch {
         out: &mut BucketLocations,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        match (&self.0, &store.backend) {
+        let backend = read_rwlock(&store.backend);
+        match (&self.0, &*backend) {
             (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
                 out.append(&mut lock_mutex(
                     loc_buckets.get(bucket as usize).ok_or_else(corrupt)?,
@@ -1541,7 +1748,8 @@ impl RecordShuffleBatch {
         bucket: u32,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<BucketRecords> {
-        match (&self.0, &store.backend) {
+        let backend = read_rwlock(&store.backend);
+        match (&self.0, &*backend) {
             (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { rec_buckets, .. }) => {
                 let mut guard = lock_mutex(rec_buckets);
                 let mut recs = std::mem::take(guard.get_mut(bucket as usize).ok_or_else(corrupt)?);
@@ -1771,7 +1979,7 @@ mod tests {
             TrainedCentroid::new(vec![1.0, 2.0], 0.5).unwrap(),
         )];
 
-        let mem = ShuffleStore::in_memory(2, 2, 2);
+        let mem = ShuffleStore::in_memory(2, 2, 2, None);
         mem.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
         assert_eq!(mem.take_shard_upper(0, 1, 2).unwrap(), entries);
         assert_eq!(
@@ -1779,7 +1987,7 @@ mod tests {
             ErrorKind::Corruption
         );
 
-        let disk = ShuffleStore::spilled(dir.path().to_path_buf(), 64 * 1024, 2, 2).unwrap();
+        let disk = ShuffleStore::spilled(dir.path().to_path_buf(), None, 64 * 1024, 2, 2).unwrap();
         disk.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(disk.take_shard_upper(0, 1, 2).unwrap(), entries);
@@ -1787,12 +1995,335 @@ mod tests {
         let (written, peak) = disk.scratch_stats();
         assert!(written > 0 && peak > 0);
 
-        let tiny = ShuffleStore::spilled(dir.path().to_path_buf(), 4, 2, 2).unwrap();
+        let tiny = ShuffleStore::spilled(dir.path().to_path_buf(), None, 4, 2, 2).unwrap();
         assert_eq!(
             tiny.put_shard_upper(0, 1, 2, entries, &ok)
                 .unwrap_err()
                 .kind(),
             ErrorKind::LimitExceeded
         );
+    }
+
+    #[test]
+    fn in_memory_shuffle_promotes_to_spilled_or_rejects_on_resident_overflow() {
+        use crate::bulk::sharded::CompactMeta;
+        use crate::storage::keys::TreeKey;
+
+        let ok = || Ok(());
+        let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]);
+        let make_chunk = |ids: &[u64]| -> Vec<ShardRows> {
+            let mut s0 = ShardRows::new(2);
+            let mut s1 = ShardRows::new(2);
+            for &id in ids {
+                let target = if id % 2 == 0 { &mut s0 } else { &mut s1 };
+                target.vectors.extend_from_slice(&[id as f32, 1.0]);
+                target.rows.push(CompactMeta {
+                    tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                    id: Bytes::copy_from_slice(&id.to_be_bytes()),
+                    fields: Bytes::new(),
+                    record_fp: id,
+                });
+            }
+            vec![s0, s1]
+        };
+        let drain_spilled_fps = |store: &ShuffleStore, m: &IndexManifest| -> (Vec<u64>, usize) {
+            let mut recovered = Vec::new();
+            let mut frames = 0_usize;
+            let backend = read_rwlock(&store.backend);
+            let ShuffleBackend::Spilled {
+                vec_shuffle, quota, ..
+            } = &*backend
+            else {
+                panic!("expected promoted Spilled backend");
+            };
+            let shuffle = lock_mutex(vec_shuffle).take().unwrap();
+            let mut iter = shuffle.into_batches(None, &ok).unwrap();
+            let dim = m.config().dimension();
+            while let Some(batch) = iter.next_batch(&ok).unwrap() {
+                for p in batch.range.clone() {
+                    let mut rows = ShardRows::new(dim);
+                    batch
+                        .consume_frames(p, quota, &ok, |raw| {
+                            frames += 1;
+                            decode_shard_slice(raw, m, &mut rows, None, &ok)
+                        })
+                        .unwrap();
+                    recovered.extend(rows.rows.into_iter().map(|r| r.record_fp));
+                }
+            }
+            recovered.sort_unstable();
+            (recovered, frames)
+        };
+
+        // 1. Without a workspace, overflowing `max_resident_rows` fails with `LimitExceeded`.
+        let no_ws = ShuffleStore::in_memory(
+            2,
+            2,
+            2,
+            Some(SpillFallback {
+                workspace: None,
+                index_id: manifest.logical_index_id(),
+                scratch_bytes: 1024 * 1024,
+                max_resident_rows: 2,
+                max_resident_vec_bytes: u64::MAX,
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
+        no_ws
+            .put_scatter_shards(&manifest, make_chunk(&[0, 1]), 0, &ok)
+            .unwrap();
+        assert!(no_ws.is_in_memory());
+        assert_eq!(
+            no_ws
+                .put_scatter_shards(&manifest, make_chunk(&[2, 3]), 0, &ok)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert!(no_ws.take_scratch_dir().is_none());
+
+        // 2. Tiny `scratch_bytes` fails promotion and synchronously cleans up its scratch dir.
+        let tiny_root = tempfile::tempdir().unwrap();
+        let tiny_quota = ShuffleStore::in_memory(
+            2,
+            2,
+            2,
+            Some(SpillFallback {
+                workspace: Some(tiny_root.path().to_path_buf()),
+                index_id: manifest.logical_index_id(),
+                scratch_bytes: 4,
+                max_resident_rows: 2,
+                max_resident_vec_bytes: u64::MAX,
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
+        tiny_quota
+            .put_scatter_shards(&manifest, make_chunk(&[0, 1]), 0, &ok)
+            .unwrap();
+        assert_eq!(
+            tiny_quota
+                .put_scatter_shards(&manifest, make_chunk(&[2, 3]), 0, &ok)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert!(tiny_quota.take_scratch_dir().is_none());
+        assert_eq!(fs::read_dir(tiny_root.path()).unwrap().count(), 0);
+        // Once promotion fails with a non-cancellation error, subsequent or concurrent workers
+        // immediately observe the latched `LimitExceeded` without touching the workspace again.
+        drop(tiny_root);
+        std::thread::scope(|s| {
+            for worker in 0..4_u64 {
+                let store_ref = &tiny_quota;
+                let manifest_ref = &manifest;
+                s.spawn(move || {
+                    let ids = [10 + worker * 2, 11 + worker * 2];
+                    assert_eq!(
+                        store_ref
+                            .put_scatter_shards(manifest_ref, make_chunk(&ids), 0, &ok)
+                            .unwrap_err()
+                            .kind(),
+                        ErrorKind::LimitExceeded
+                    );
+                });
+            }
+        });
+        assert!(tiny_quota.take_scratch_dir().is_none());
+
+        // 3. Cancellation check fails promotion before touching the workspace directory.
+        let cancel_root = tempfile::tempdir().unwrap();
+        let cancel_store = ShuffleStore::in_memory(
+            2,
+            2,
+            2,
+            Some(SpillFallback {
+                workspace: Some(cancel_root.path().to_path_buf()),
+                index_id: manifest.logical_index_id(),
+                scratch_bytes: 16 * 1024 * 1024,
+                max_resident_rows: 2,
+                max_resident_vec_bytes: u64::MAX,
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
+        cancel_store
+            .put_scatter_shards(&manifest, make_chunk(&[0, 1]), 0, &ok)
+            .unwrap();
+        let cancelled = || Err(Error::new(ErrorKind::Cancelled));
+        assert_eq!(
+            cancel_store
+                .put_scatter_shards(&manifest, make_chunk(&[2, 3]), 0, &cancelled)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Cancelled
+        );
+        assert!(cancel_store.is_in_memory());
+        assert!(cancel_store.take_scratch_dir().is_none());
+        assert_eq!(fs::read_dir(cancel_root.path()).unwrap().count(), 0);
+
+        // 4. With a workspace, overflowing `max_resident_rows` flushes buffered `vec` rows to
+        //    disk, accepts subsequent chunks in `Spilled` mode, and preserves all rows.
+        let ws = tempfile::tempdir().unwrap();
+        let store = ShuffleStore::in_memory(
+            2,
+            2,
+            2,
+            Some(SpillFallback {
+                workspace: Some(ws.path().to_path_buf()),
+                index_id: manifest.logical_index_id(),
+                scratch_bytes: 16 * 1024 * 1024,
+                max_resident_rows: 2,
+                max_resident_vec_bytes: u64::MAX,
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
+        store
+            .put_scatter_shards(&manifest, make_chunk(&[0, 1]), 0, &ok)
+            .unwrap();
+        assert!(store.is_in_memory());
+        assert_eq!(fs::read_dir(ws.path()).unwrap().count(), 0);
+
+        store
+            .put_scatter_shards(&manifest, make_chunk(&[2, 3]), 0, &ok)
+            .unwrap();
+        assert!(!store.is_in_memory());
+        let (written, peak) = store.scratch_stats();
+        assert!(written > 0 && peak > 0);
+        store
+            .put_scatter_shards(&manifest, make_chunk(&[4, 5]), 0, &ok)
+            .unwrap();
+        store.finish_scatter().unwrap();
+
+        let (recovered, _) = drain_spilled_fps(&store, &manifest);
+        assert_eq!(recovered, vec![0, 1, 2, 3, 4, 5]);
+        store.take_scratch_dir().unwrap().remove_now().unwrap();
+        assert_eq!(fs::read_dir(ws.path()).unwrap().count(), 0);
+
+        // 5. `max_resident_vec_bytes` and `max_resident_rec_bytes` each trigger promotion even
+        //    when row count fits.
+        for (vec_limit, rec_limit, chunk_rec_bytes) in
+            [(1_u64, u64::MAX, 0_u64), (u64::MAX, 64, 128)]
+        {
+            let byte_ws = tempfile::tempdir().unwrap();
+            let byte_store = ShuffleStore::in_memory(
+                2,
+                2,
+                2,
+                Some(SpillFallback {
+                    workspace: Some(byte_ws.path().to_path_buf()),
+                    index_id: manifest.logical_index_id(),
+                    scratch_bytes: 16 * 1024 * 1024,
+                    max_resident_rows: 100,
+                    max_resident_vec_bytes: vec_limit,
+                    max_resident_rec_bytes: rec_limit,
+                    record_overhead_per_row: 0,
+                }),
+            );
+            byte_store
+                .put_scatter_shards(&manifest, make_chunk(&[0, 1]), chunk_rec_bytes, &ok)
+                .unwrap();
+            assert!(!byte_store.is_in_memory());
+            byte_store.take_scratch_dir().unwrap().remove_now().unwrap();
+            assert_eq!(fs::read_dir(byte_ws.path()).unwrap().count(), 0);
+        }
+
+        // 6. Promotion flushes large resident shards in bounded frames (<= ~SPILL_VEC_FRAME_BYTES).
+        let wide_manifest = test_manifest(1, IndexConfig::new(256, Metric::L2).unwrap(), [0; 32]);
+        let frame_ws = tempfile::tempdir().unwrap();
+        let frame_store = ShuffleStore::in_memory(
+            1,
+            1,
+            256,
+            Some(SpillFallback {
+                workspace: Some(frame_ws.path().to_path_buf()),
+                index_id: wide_manifest.logical_index_id(),
+                scratch_bytes: 32 * 1024 * 1024,
+                max_resident_rows: 1_500,
+                max_resident_vec_bytes: u64::MAX,
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
+        let mut big_shard = ShardRows::new(256);
+        let empty_tk = TreeKey::encode(&[], &[]).unwrap();
+        for id in 0..1_500_u64 {
+            big_shard.vectors.extend(std::iter::repeat_n(1.0_f32, 256));
+            big_shard.rows.push(CompactMeta {
+                tree_key: empty_tk.clone(),
+                id: Bytes::copy_from_slice(&id.to_be_bytes()),
+                fields: Bytes::new(),
+                record_fp: id,
+            });
+        }
+        frame_store
+            .put_scatter_shards(&wide_manifest, vec![big_shard], 0, &ok)
+            .unwrap();
+        assert!(frame_store.is_in_memory());
+        let mut trigger = ShardRows::new(256);
+        trigger.vectors.extend(std::iter::repeat_n(1.0_f32, 256));
+        trigger.rows.push(CompactMeta {
+            tree_key: empty_tk,
+            id: Bytes::copy_from_slice(&1_500_u64.to_be_bytes()),
+            fields: Bytes::new(),
+            record_fp: 1_500,
+        });
+        frame_store
+            .put_scatter_shards(&wide_manifest, vec![trigger], 0, &ok)
+            .unwrap();
+        assert!(!frame_store.is_in_memory());
+        frame_store.finish_scatter().unwrap();
+        let (recovered, frames) = drain_spilled_fps(&frame_store, &wide_manifest);
+        assert_eq!(recovered, (0..=1_500_u64).collect::<Vec<_>>());
+        assert!(
+            frames >= 3,
+            "1.5 MiB resident shard + trigger must emit multiple bounded frames, got {frames}"
+        );
+        frame_store
+            .take_scratch_dir()
+            .unwrap()
+            .remove_now()
+            .unwrap();
+        assert_eq!(fs::read_dir(frame_ws.path()).unwrap().count(), 0);
+
+        // 7. Concurrent workers crossing `max_resident_rows` lose and duplicate zero rows.
+        let conc_ws = tempfile::tempdir().unwrap();
+        let conc_store = ShuffleStore::in_memory(
+            2,
+            2,
+            2,
+            Some(SpillFallback {
+                workspace: Some(conc_ws.path().to_path_buf()),
+                index_id: manifest.logical_index_id(),
+                scratch_bytes: 16 * 1024 * 1024,
+                max_resident_rows: 12,
+                max_resident_vec_bytes: u64::MAX,
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
+        std::thread::scope(|s| {
+            for worker in 0..4_u64 {
+                let store_ref = &conc_store;
+                let manifest_ref = &manifest;
+                s.spawn(move || {
+                    for step in 0..8_u64 {
+                        let base = worker * 32 + step * 4;
+                        let ids = [base, base + 1, base + 2, base + 3];
+                        store_ref
+                            .put_scatter_shards(manifest_ref, make_chunk(&ids), 0, &ok)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert!(!conc_store.is_in_memory());
+        conc_store.finish_scatter().unwrap();
+        let (recovered, _) = drain_spilled_fps(&conc_store, &manifest);
+        assert_eq!(recovered, (0..128_u64).collect::<Vec<_>>());
+        conc_store.take_scratch_dir().unwrap().remove_now().unwrap();
+        assert_eq!(fs::read_dir(conc_ws.path()).unwrap().count(), 0);
     }
 }

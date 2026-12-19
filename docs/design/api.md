@@ -456,30 +456,41 @@ impl BuildSpec {
     ) -> Result<ShardMap>;
 }
 
+/// Re-iterable local Bulk Build record source (`Fn() -> impl Iterator<Item = Result<Record>>`
+/// implements `BulkSource` with full-scan Pass 1 sampling; return `Some((sample, estimated_items))`
+/// from `sample` to skip Pass 1's full scan).
+pub trait BulkSource: Send + Sync + 'static {
+    type Records: Iterator<Item = Result<Record>>;
+    type Sample: Iterator<Item = Result<Record>>;
+    fn records(&self) -> Self::Records;
+    fn sample(&self) -> Option<(Self::Sample, u64)> { None }
+}
+pub struct SampledSource<F, S> { /* records, sample, estimated_items */ }
+impl<F, I, S, SI> SampledSource<F, S> {
+    pub fn new(records: F, sample: S, estimated_items: u64) -> Result<Self>;
+}
+impl<F, S> SampledSource<F, S> {
+    pub fn estimated_items(&self) -> u64;
+}
+
 impl<B: Backend> BulkBuildJob<B> {
     pub fn name(&self) -> &IndexName;
     pub fn logical_index_id(&self) -> LogicalIndexId;
     pub fn config(&self) -> &IndexConfig;
     pub fn build_spec(&self) -> BuildSpec;
     pub async fn status(&self) -> Result<BulkBuildStatus>;
-    pub async fn complete<F, I>(
+    pub async fn complete<S: BulkSource>(
         &self,
-        source: F,
+        source: S,
         build_options: BulkBuildOptions,
         worker_options: BulkWorkerOptions,
-    ) -> Result<Index<B>>
-    where
-        F: Fn() -> I + Send + Sync + 'static,
-        I: Iterator<Item = Result<Record>>;
-    pub async fn complete_with_report<F, I>(
+    ) -> Result<Index<B>>;
+    pub async fn complete_with_report<S: BulkSource>(
         &self,
-        source: F,
+        source: S,
         build_options: BulkBuildOptions,
         worker_options: BulkWorkerOptions,
-    ) -> Result<(Index<B>, BulkBuildReport)>
-    where
-        F: Fn() -> I + Send + Sync + 'static,
-        I: Iterator<Item = Result<Record>>;
+    ) -> Result<(Index<B>, BulkBuildReport)>;
     pub async fn abort(&self) -> Result<()>;
 
     // Epoch, typed Build Unit emission, and publication.
@@ -623,6 +634,20 @@ missing or extra inputs) return `InvalidArgument` and are never persisted.
   pinned into `BuildPlan` and `ShardMap` — `with_sample_items` (default `1,024`,
   `>= 2`) and `with_refinement_rounds` (`u8`, default `4`, range `0..=5`, where
   `0` disables intra-shard balanced Lloyd refinement).
+  `recommended_sample_items(config, estimated_items, worker_options)` returns
+  the target uniform sample size retained by shard planning for callers drawing
+  a bounded sample via `BulkSource::sample`, `SampledSource`, or
+  `BuildSpec::plan_from_sample` (`0` when `estimated_items == 0`,
+  `LimitExceeded` if `worker_options.memory_bytes()` cannot hold the minimum
+  planning working set).
+- **`BulkSource` / `SampledSource`**: local-driver source contract. Plain
+  closures `Fn() -> impl Iterator<Item = Result<Record>>` implement
+  `BulkSource` with full-scan Pass 1 reservoir sampling. Returning
+  `Some((sample, estimated_items))` from `BulkSource::sample` (or wrapping
+  closures with `SampledSource::new`) skips Pass 1's full scan; `estimated_items
+  == 0` or an empty/malformed sample fails closed with `InvalidArgument`. Like
+  `records`, `sample` must be repeatable across retry attempts (for example
+  after `BulkBuildSuperseded`).
 - **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
   driver or primitive call, with validated consuming builders and read-only
   getters. `plan_from_sample` and `plan_coarse` pin `memory_bytes` into the

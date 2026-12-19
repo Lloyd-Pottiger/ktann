@@ -13,10 +13,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ktann::api::{BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, ErrorKind, Record, Result};
+use ktann::api::{
+    BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, ErrorKind, OperationOptions, Record, Result,
+};
 use ktann::bulk::{
     BuildPlan, BuildSpec, CoarsePlan, PlanBucket, ScatterSummary, ShardMap, ShardUpper, UnitKind,
     UnitReceipt, WriterGrant,
@@ -477,21 +479,30 @@ impl<B: Backend> Engine<B> {
                     let interrupt = faults.interrupt;
                     let spec = *spec;
                     tasks.spawn(async move {
+                        // Interrupt via `OperationOptions::with_deadline` rather than
+                        // `tokio::time::timeout` so `cancel_task_before_commit` joins the
+                        // aborted foreground task before the retry starts; dropping a future
+                        // leaves an in-flight `begin_unit_attempt` able to bump `UnitAttempt`
+                        // after `run_units` returns and supersede `publish`.
+                        let interrupted_job = || {
+                            job.with_operation(
+                                OperationOptions::default()
+                                    .with_deadline(Instant::now() + Duration::from_millis(2)),
+                            )
+                        };
                         let res: Result<DriverUnitOutput> = match spec.kind {
                             UnitKind::EmitShard { .. } => {
                                 let rows = rows.unwrap_or_default();
                                 if interrupt {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(2),
-                                        job.emit_shard(
+                                    let _ = interrupted_job()
+                                        .emit_shard(
                                             &grant,
                                             &map,
                                             spec.id,
                                             rows.iter().cloned().map(Ok).collect::<Vec<_>>(),
                                             &options,
-                                        ),
-                                    )
-                                    .await;
+                                        )
+                                        .await;
                                 }
                                 job.emit_shard(
                                     &grant,
@@ -510,17 +521,15 @@ impl<B: Backend> Engine<B> {
                             UnitKind::EmitTreeTop { .. } => {
                                 let uppers = uppers.unwrap_or_default();
                                 if interrupt {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(2),
-                                        job.emit_tree_top(
+                                    let _ = interrupted_job()
+                                        .emit_tree_top(
                                             &grant,
                                             &map,
                                             spec.id,
                                             uppers.clone(),
                                             &options,
-                                        ),
-                                    )
-                                    .await;
+                                        )
+                                        .await;
                                 }
                                 job.emit_tree_top(&grant, &map, spec.id, uppers, &options)
                                     .await
@@ -534,18 +543,16 @@ impl<B: Backend> Engine<B> {
                                 let locs = locs.unwrap_or_default();
                                 let bucket_recs = Self::bucket_records(&records, &map, bucket);
                                 if interrupt {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(2),
-                                        job.emit_records(
+                                    let _ = interrupted_job()
+                                        .emit_records(
                                             &grant,
                                             &map,
                                             spec.id,
                                             locs.iter().cloned().map(Ok).collect::<Vec<_>>(),
                                             bucket_recs.iter().cloned().map(Ok).collect::<Vec<_>>(),
                                             &options,
-                                        ),
-                                    )
-                                    .await;
+                                        )
+                                        .await;
                                 }
                                 job.emit_records(
                                     &grant,

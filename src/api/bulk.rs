@@ -81,6 +81,155 @@ impl BulkBuildOptions {
     pub const fn refinement_rounds(self) -> u8 {
         self.refinement_rounds
     }
+
+    /// Returns the target uniform sample size retained by shard planning for
+    /// `estimated_items` records under `config` and `worker_options`.
+    ///
+    /// Callers supplying a bounded sample via [`BulkSource::sample`],
+    /// [`SampledSource`], or [`BuildSpec::plan_from_sample`] can use this value
+    /// to draw a representative sample without over- or under-sampling. Returns
+    /// `0` when `estimated_items == 0`.
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`](super::ErrorKind::InvalidArgument)
+    /// for an invalid `config` or options, or
+    /// [`ErrorKind::LimitExceeded`](super::ErrorKind::LimitExceeded)
+    /// if `worker_options.memory_bytes()` cannot hold the minimum planning
+    /// working set for `config`.
+    pub fn recommended_sample_items(
+        self,
+        config: &IndexConfig,
+        estimated_items: u64,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<usize> {
+        self.validate()?;
+        config.validate()?;
+        worker_options.validate()?;
+        crate::bulk::plan::recommended_sample_items(
+            config,
+            estimated_items,
+            self.sample_items,
+            worker_options.memory_bytes,
+        )
+    }
+}
+
+/// Re-iterable finite record source for local [`BulkBuildJob::complete`].
+///
+/// Any closure `F: Fn() -> I` where `I: Iterator<Item = Result<Record>>`
+/// implements `BulkSource` with full-dataset Pass 1 reservoir sampling. Callers
+/// with seekable, shuffled, or pre-sampled sources can implement `BulkSource`
+/// directly—or wrap closures with [`SampledSource`]—to supply a bounded
+/// planning sample and skip Pass 1's full scan.
+pub trait BulkSource: Send + Sync + 'static {
+    /// Iterator yielding one complete pass over the immutable finite dataset.
+    type Records: Iterator<Item = Result<Record>>;
+    /// Iterator yielding an optional bounded sample for Pass 1 shard planning.
+    type Sample: Iterator<Item = Result<Record>>;
+
+    /// Opens one full pass over the immutable finite dataset.
+    fn records(&self) -> Self::Records;
+
+    /// Returns an optional bounded planning sample and approximate total record
+    /// count (`>= 1`) to skip Pass 1's full-dataset scan.
+    ///
+    /// Returning `None` runs the default full-scan Pass 1 reservoir over
+    /// [`records`](Self::records). When `Some((sample, estimated_items))` is
+    /// returned, `estimated_items` must be non-zero and `sample` must yield at
+    /// least one valid record, else completion fails closed with
+    /// [`ErrorKind::InvalidArgument`](super::ErrorKind::InvalidArgument). Like
+    /// [`records`](Self::records), `sample` must be repeatable: local
+    /// completion invokes it once per attempt if an attempt retries after a
+    /// transient failure such as
+    /// [`ErrorKind::BulkBuildSuperseded`](super::ErrorKind::BulkBuildSuperseded).
+    fn sample(&self) -> Option<(Self::Sample, u64)> {
+        None
+    }
+}
+
+impl<F, I> BulkSource for F
+where
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+{
+    type Records = I;
+    type Sample = std::iter::Empty<Result<Record>>;
+
+    fn records(&self) -> Self::Records {
+        (self)()
+    }
+}
+
+/// Local [`BulkSource`] pairing a re-iterable record source with a bounded
+/// planning sample and approximate total record count.
+///
+/// Use [`BulkBuildOptions::recommended_sample_items`] to choose a sample size
+/// matching `estimated_items` and `BulkWorkerOptions::memory_bytes()`.
+#[derive(Clone)]
+pub struct SampledSource<F, S> {
+    records: F,
+    sample: S,
+    estimated_items: u64,
+}
+
+impl<F, I, S, SI> SampledSource<F, S>
+where
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+    S: Fn() -> SI + Send + Sync + 'static,
+    SI: Iterator<Item = Result<Record>>,
+{
+    /// Pairs a re-iterable full record source with a bounded planning sample
+    /// and approximate total record count (`>= 1`).
+    ///
+    /// # Errors
+    /// Returns [`ErrorKind::InvalidArgument`](super::ErrorKind::InvalidArgument)
+    /// if `estimated_items == 0`.
+    pub fn new(records: F, sample: S, estimated_items: u64) -> Result<Self> {
+        if estimated_items == 0 {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self {
+            records,
+            sample,
+            estimated_items,
+        })
+    }
+}
+
+impl<F, S> SampledSource<F, S> {
+    /// Returns the approximate total record count supplied for shard planning.
+    #[must_use]
+    pub const fn estimated_items(&self) -> u64 {
+        self.estimated_items
+    }
+}
+
+impl<F, I, S, SI> BulkSource for SampledSource<F, S>
+where
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+    S: Fn() -> SI + Send + Sync + 'static,
+    SI: Iterator<Item = Result<Record>>,
+{
+    type Records = I;
+    type Sample = SI;
+
+    fn records(&self) -> Self::Records {
+        (self.records)()
+    }
+
+    fn sample(&self) -> Option<(Self::Sample, u64)> {
+        Some(((self.sample)(), self.estimated_items))
+    }
+}
+
+impl<F, S> fmt::Debug for SampledSource<F, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SampledSource")
+            .field("estimated_items", &self.estimated_items)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Persisted lifecycle of the Logical Index owned by a Bulk Build.
@@ -487,20 +636,22 @@ impl<B: Backend> BulkBuildJob<B> {
             .await
     }
 
-    /// Runs the local driver over a finite, immutable, re-iterable record source through
+    /// Runs the local driver over a finite, immutable, re-iterable [`BulkSource`] through
     /// atomic publication.
     ///
-    /// A retry after an unknown commit or a publication by another caller returns the
-    /// `Active` index without re-reading `source`; otherwise it rebuilds in a new epoch.
-    pub async fn complete<F, I>(
+    /// Plain closures `Fn() -> impl Iterator<Item = Result<Record>>` run the default
+    /// full-scan Pass 1 reservoir; sources returning [`Some`] from [`BulkSource::sample`]
+    /// (such as [`SampledSource`]) skip Pass 1's full scan. A retry after an unknown commit
+    /// or a publication by another caller returns the `Active` index without reading
+    /// `source`; otherwise it rebuilds in a new epoch.
+    pub async fn complete<S>(
         &self,
-        source: F,
+        source: S,
         build_options: BulkBuildOptions,
         worker_options: BulkWorkerOptions,
     ) -> Result<super::Index<B>>
     where
-        F: Fn() -> I + Send + Sync + 'static,
-        I: Iterator<Item = Result<Record>>,
+        S: BulkSource,
     {
         self.complete_with_report(source, build_options, worker_options)
             .await
@@ -508,15 +659,14 @@ impl<B: Backend> BulkBuildJob<B> {
     }
 
     /// Completes the build and reports per-stage timings and resource metrics.
-    pub async fn complete_with_report<F, I>(
+    pub async fn complete_with_report<S>(
         &self,
-        source: F,
+        source: S,
         build_options: BulkBuildOptions,
         worker_options: BulkWorkerOptions,
     ) -> Result<(super::Index<B>, BulkBuildReport)>
     where
-        F: Fn() -> I + Send + Sync + 'static,
-        I: Iterator<Item = Result<Record>>,
+        S: BulkSource,
     {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
@@ -814,5 +964,110 @@ mod tests {
         );
         assert!(rendered.contains("location_buckets: 1"));
         assert!(rendered.contains(&format!("location_bytes: {}", secret_id.len())));
+    }
+
+    #[test]
+    fn sampled_source_and_recommended_sample_items_validate_bounds() {
+        fn assert_bulk_source<S: BulkSource + Clone + fmt::Debug>() {}
+        assert_bulk_source::<
+            SampledSource<
+                fn() -> std::iter::Empty<Result<Record>>,
+                fn() -> std::iter::Empty<Result<Record>>,
+            >,
+        >();
+
+        assert_eq!(
+            SampledSource::new(std::iter::empty, std::iter::empty, 0)
+                .unwrap_err()
+                .kind(),
+            super::super::ErrorKind::InvalidArgument
+        );
+        let src = SampledSource::new(std::iter::empty, std::iter::empty, 42).unwrap();
+        assert_eq!(src.estimated_items(), 42);
+        let rendered = format!("{src:?}");
+        assert!(rendered.contains("SampledSource"));
+        assert!(rendered.contains("estimated_items: 42"));
+
+        let config = IndexConfig::new(768, super::super::Metric::Cosine).unwrap();
+        let build_opts = BulkBuildOptions::new();
+        let worker_6g = BulkWorkerOptions::new()
+            .with_memory_bytes(6 * 1024 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&config, 0, &worker_6g)
+                .unwrap(),
+            0
+        );
+        // Smaller than `sample_items` clamps to `estimated_items`.
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&config, 250, &worker_6g)
+                .unwrap(),
+            250
+        );
+        // 1M at 768D: 62 desired shards * 128 samples/shard = 7,936.
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&config, 1_000_000, &worker_6g)
+                .unwrap(),
+            7_936
+        );
+        // 10M at 768D / 2 GiB: zero-Tree-Key uses the 3-level shard target (131,072 -> 77 shards
+        // * 128 = 9,856), while keyed multi-tree uses 16,384 (611 shards * 128 = 78,208).
+        let worker_2g = BulkWorkerOptions::new()
+            .with_memory_bytes(2 * 1024 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&config, 10_000_000, &worker_2g)
+                .unwrap(),
+            9_856
+        );
+        let keyed_config = IndexConfig::new(768, super::super::Metric::Cosine)
+            .unwrap()
+            .with_fields(vec![
+                super::super::FieldSchema::new("tenant", super::super::DataType::String).unwrap(),
+            ])
+            .unwrap()
+            .with_tree_key_fields(vec![super::super::FieldId(0)])
+            .unwrap();
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&keyed_config, 10_000_000, &worker_2g)
+                .unwrap(),
+            78_208
+        );
+        // Tight memory caps the recommendation at `memory_bytes / 2 / row_bytes`.
+        let tight_worker = BulkWorkerOptions::new()
+            .with_memory_bytes(128 * 1024)
+            .unwrap();
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&config, 1_000_000, &tight_worker)
+                .unwrap(),
+            (128 * 1024 / 2) / (768 * 4 + 128)
+        );
+        // Invalid `IndexConfig` fails closed with InvalidArgument even when `estimated_items == 0`.
+        let bad_config = IndexConfig::new(4, super::super::Metric::L2)
+            .unwrap()
+            .with_tree_key_fields(vec![super::super::FieldId(0)])
+            .unwrap();
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&bad_config, 0, &worker_6g)
+                .unwrap_err()
+                .kind(),
+            super::super::ErrorKind::InvalidArgument
+        );
+        // Too little memory for the 16-row planning floor fails closed with LimitExceeded.
+        let too_small = BulkWorkerOptions::new().with_memory_bytes(1024).unwrap();
+        assert_eq!(
+            build_opts
+                .recommended_sample_items(&config, 1_000, &too_small)
+                .unwrap_err()
+                .kind(),
+            super::super::ErrorKind::LimitExceeded
+        );
     }
 }

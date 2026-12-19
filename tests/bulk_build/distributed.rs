@@ -7,7 +7,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, GetOptions,
-    LogicalIndexId, Metric, PartitionKey, PayloadProjection, Record, RuntimeConfig, TreeId,
+    LogicalIndexId, Metric, PartitionKey, PayloadProjection, Record, RuntimeConfig, SampledSource,
+    TreeId,
 };
 use ktann::bulk::{BuildPlan, BuildSpec, ShardMap, UnitKind, UnitReceipt};
 use ktann::runtime::Runtime;
@@ -2265,4 +2266,76 @@ async fn distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards() {
     let m_index = mjob.publish(m_receipts).await.unwrap();
     assert_verified(&m_index, Some(multi_recs.len() as u64)).await;
     mrt.shutdown().await.unwrap();
+}
+
+/// Local `SampledSource` writes byte-for-byte identical serving KVs to distributed
+/// `BuildSpec::plan_from_sample` given the same bounded sample and `estimated_items`, and
+/// matches full-scan `complete` when passed the full record stream as its sample.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sampled_local_complete_matches_distributed_plan_from_sample_byte_for_byte() {
+    for keyed in [true, false] {
+        let count = if keyed { 300 } else { 1_500 };
+        let cluster = Cluster::new(keyed, count).await;
+        let sample: Arc<Vec<Record>> =
+            Arc::new(cluster.engine.records.iter().step_by(5).cloned().collect());
+        let mut prepared = cluster.engine.prepare_with_sample(&sample).await.unwrap();
+        let grant = cluster.job().claim(&prepared.map).await.unwrap();
+        let receipts = cluster
+            .engine
+            .run_units(&mut prepared, &grant, Faults::default())
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), prepared.map.units().len());
+        let engine_bytes = cluster.serving().await;
+        assert!(!engine_bytes.is_empty());
+
+        let workspace = tempfile::tempdir().unwrap();
+        let src = SampledSource::new(
+            super::common::record_stream(Arc::clone(&cluster.engine.records)),
+            super::common::record_stream(Arc::clone(&sample)),
+            count,
+        )
+        .unwrap();
+        let local = cluster
+            .job()
+            .complete(
+                src,
+                cluster.engine.build_options,
+                cluster.engine.options[1]
+                    .clone()
+                    .with_workspace(workspace.path().to_path_buf())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cluster.serving().await, engine_bytes);
+        assert_verified(&local, Some(count)).await;
+        cluster.shutdown().await;
+    }
+
+    // Passing the full source as `SampledSource` with `estimated_items = count` matches
+    // default full-scan `complete` byte-for-byte.
+    let cluster = Cluster::new(false, 300).await;
+    let ws1 = tempfile::tempdir().unwrap();
+    let opts1 = cluster.engine.options[0]
+        .clone()
+        .with_workspace(ws1.path().to_path_buf())
+        .unwrap();
+    let full_src = SampledSource::new(
+        super::common::record_stream(Arc::clone(&cluster.engine.records)),
+        super::common::record_stream(Arc::clone(&cluster.engine.records)),
+        300,
+    )
+    .unwrap();
+    let (prepared, _, _) = cluster.engine.load(Faults::default()).await.unwrap();
+    assert!(!prepared.map.units().is_empty());
+    let full_scan_bytes = cluster.serving().await;
+    let index = cluster
+        .job()
+        .complete(full_src, cluster.engine.build_options, opts1)
+        .await
+        .unwrap();
+    assert_eq!(cluster.serving().await, full_scan_bytes);
+    assert_verified(&index, Some(300)).await;
+    cluster.shutdown().await;
 }

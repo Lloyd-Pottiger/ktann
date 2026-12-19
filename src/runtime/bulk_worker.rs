@@ -12,8 +12,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::api::{
-    BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions,
-    Record, Result,
+    BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
+    OperationOptions, Result,
 };
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
@@ -364,18 +364,17 @@ pub(crate) async fn read_build_view<B: Backend>(
     }
 }
 
-async fn complete_attempt<B, F, I>(
+async fn complete_attempt<B, S>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    source: Arc<F>,
+    source: Arc<S>,
     build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
     report: &mut BulkBuildReport,
 ) -> Result<IndexManifest>
 where
     B: Backend,
-    F: Fn() -> I + Send + Sync + 'static,
-    I: Iterator<Item = Result<Record>>,
+    S: BulkSource,
 {
     if let BuildView::Active(m) = read_build_view(bulk, index).await? {
         return Ok(m);
@@ -392,18 +391,17 @@ where
 /// by a newer claim or a publication returns `BulkBuildSuperseded`, and the next attempt
 /// re-reads `(IndexManifest, BuildState)` to return the `Active` index or rebuild in a new
 /// epoch. Any other error is checked once against a concurrent publication before surfacing.
-pub(crate) async fn complete<B, F, I>(
+pub(crate) async fn complete<B, S>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
-    source: Arc<F>,
+    source: Arc<S>,
     build_options: BulkBuildOptions,
     options: BulkWorkerOptions,
     retry: RetryPolicy,
 ) -> Result<(IndexManifest, BulkBuildReport)>
 where
     B: Backend,
-    F: Fn() -> I + Send + Sync + 'static,
-    I: Iterator<Item = Result<Record>>,
+    S: BulkSource,
 {
     build_options.validate()?;
     options.validate()?;

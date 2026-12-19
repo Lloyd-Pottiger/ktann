@@ -687,26 +687,36 @@ cross-attempt byte determinism to avoid partial-attempt orphans.
 
 ### 3.7 Local driver and `ShuffleStore`
 
-`BulkBuildJob::complete` accepts a finite, immutable, re-iterable record source
-(`Fn() -> impl Iterator<Item = Result<Record>>`). It returns the index
-immediately without reading `source` if the index is already `Active`; otherwise
-it samples `source()` in Pass 1, selects `InMemory` or `Spilled` mode for its
-unified [`ShuffleStore`](../../src/bulk/spill.rs), scatters Pass 2 into `vec`,
-drops `BuildPlan` and `ShardPlan`, claims a new epoch, runs Wave 0 (`EmitShard`,
-emitting `loc` and `upper`), runs Wave 1a (`EmitTreeTop`), buckets Pass 3
-`source()` into `rec` (after `vec` is freed), runs Wave 1b (`EmitRecords`), and
-publishes its receipts. A restart repeats everything in a new epoch. A source
-that changes between passes fails in both modes: a different record count, or a
-Record ID (including one repeated only in Pass 3), Tree Key, vector, field,
-or payload that disagrees with Wave 0's `ShardLocations`, with `InvalidArgument`
-before or during Wave 1b and before the changed record is written; a Record ID
-repeated in Pass 2 fails as `RecordAlreadyExists`. Publication conservation
-(§3.5, equations 3–4) is then only a check against builder bugs. External engines
-have the same contract: the records streamed to `emit_records` must equal,
-payloads included, those streamed to `scatter_records`. Because `EmitRecords`
-writes blind puts and never deletes, this is what keeps a failed attempt from
-leaving an `OpaquePayload` that a later attempt of the same epoch does not
-write.
+`BulkBuildJob::complete` accepts a finite, immutable, re-iterable
+[`BulkSource`](api.md#72-bulk-build) (any `Fn() -> impl Iterator<Item = Result<Record>>`
+implements `BulkSource` with full-scan Pass 1 sampling, while sources returning
+`Some((sample, estimated_items))` from `BulkSource::sample`—such as
+`SampledSource`—supply a bounded Pass 1 sample and approximate total record
+count). It returns the index immediately without reading `source` (neither
+`sample` nor `records`) if the index is already `Active`. Otherwise Pass 1
+builds `ShardPlan` from either the caller-supplied sample (`estimated_items == 0`,
+an empty sample, or any malformed sample record fails closed with
+`InvalidArgument`) or a full scan of `source.records()`, selects `InMemory` or
+`Spilled` mode for its unified [`ShuffleStore`](../../src/bulk/spill.rs),
+scatters Pass 2 into `vec`, drops `BuildPlan` and `ShardPlan`, claims a new
+epoch, runs Wave 0 (`EmitShard`, emitting `loc` and `upper`), runs Wave 1a
+(`EmitTreeTop`), buckets Pass 3 `source.records()` into `rec` (after `vec` is
+freed), runs Wave 1b (`EmitRecords`), and publishes its receipts. A non-empty
+caller sample paired with an empty `source.records()` normalizes to the
+canonical empty `ShardMap` (`units = 0`, `total_rows = 0`), matching
+`BuildSpec::shard_map`. A restart repeats everything in a new epoch. A source
+that changes between passes fails in both modes: in full-scan mode Pass 2 must
+match Pass 1's exact count, and in both modes Pass 3 must match Pass 2's exact
+count and every Record ID (including one repeated only in Pass 3), Tree Key,
+vector, field, or payload must agree with Wave 0's `ShardLocations`, failing
+with `InvalidArgument` before or during Wave 1b and before the changed record is
+written; a Record ID repeated in Pass 2 fails as `RecordAlreadyExists`.
+Publication conservation (§3.5, equations 3–4) is then only a check against
+builder bugs. External engines have the same contract: the records streamed to
+`emit_records` must equal, payloads included, those streamed to
+`scatter_records`. Because `EmitRecords` writes blind puts and never deletes,
+this is what keeps a failed attempt from leaving an `OpaquePayload` that a later
+attempt of the same epoch does not write.
 
 Every stage and unit is one crate-internal function over typed inputs that
 returns typed outputs and its receipt. The public primitives decode artifacts
@@ -716,14 +726,22 @@ directly in `InMemory` mode and uses unchecksummed 2-level scratch files in
 the same code in both paths.
 
 The local driver selects one `ShuffleStore` mode after Pass 1 using the actual
-plan footprint and sampled row metadata and raw record footprints (including
-non-Tree-Key filter fields and `OpaquePayload`):
+plan footprint, `estimated_items.max(sample_seen)` (or exact Pass 1 `seen`),
+and sampled row metadata and raw record footprints (including non-Tree-Key
+filter fields and `OpaquePayload`):
 
 - **Resident** (`in_memory_mode = true`): selected when the larger of Wave 0
   (`vec + loc + upper + refinement scratch + BuildPlan/ShardPlan + ShardMap`)
   and Wave 1 (`rec + loc + upper + ShardMap`, after `vec` and `BuildPlan` are
   freed) fits `memory_bytes`. All shuffles stay in memory as typed collections
-  with zero filesystem I/O.
+  with zero filesystem I/O. When Pass 1 used a caller-supplied sample, Pass 2
+  enforces the resident row, `vec`-byte, and Wave 1 `rec`/payload-byte bounds
+  per chunk: if the actual source exceeds them, `ShuffleStore` flushes
+  already-buffered `vec` shards in bounded frames into a newly created
+  `ScratchDir` and promotes in place to `Spilled` mode without re-reading
+  `source` (failing fast with `LimitExceeded` if no `workspace` is configured
+  or local partitions exceed `4,096`), and Wave 0/1 concurrency and
+  `BulkBuildReport::in_memory_mode` reflect the promoted mode.
 - **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
   process-private `ktann-bulk-{id}-{random}` directory under `workspace`
   (`LimitExceeded` without one, or when local shards/ID buckets exceed
@@ -811,20 +829,25 @@ worker memory stays bounded even under extreme data skew.
 
 ## 6. Verification
 
-- `src/bulk/{artifact,spec,stage,plan,plan_two_stage,sharded,receipt,spill}.rs`
-  unit tests: `BuildSpec`, boundary token (`CoarsePlan`, `PlanBucket`,
-  `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`,
-  `UnitReceipt`), and receipt codecs (tamper, version, redaction, and
-  noncanonical rejection), stateless `BuildSpec` pure stages including
-  filtered-empty normalization, unknown-`N` threshold reservoir sampling parity,
-  zero-Tree-Key 1B `sample_cap_for` sizing, 1B/10B two-stage plan sizing and
-  memory bounds, two-stage arrival-order determinism and Stage 0a/0b fallbacks,
-  post-`i8` exact/tangential-near-duplicate collapse salting and sibling-first
-  shard remap, concatenable plain row/location chunk decoding and truncation
-  rejection, every publication equation against forged receipt sets, and unified
-  2-level `ShuffleStore` (`<= 64` direct, `<= 4,096` 2-level, `> 4,096`
-  rejection, cross-group remapping, peak open FDs `<= 64`, `SortedSpillRecords`
-  sorted streaming, and `ScratchQuota` enforcement and release).
+- `src/api/bulk.rs`,
+  `src/bulk/{artifact,spec,stage,plan,plan_two_stage,sharded,receipt,spill}.rs`,
+  and `src/runtime/bulk_pipeline.rs` unit tests:
+  `SampledSource` and `BulkBuildOptions::recommended_sample_items` bounds,
+  `BuildSpec`, boundary token (`CoarsePlan`, `PlanBucket`, `BuildPlan`,
+  `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, `UnitReceipt`), and
+  receipt codecs (tamper, version, redaction, and noncanonical rejection),
+  stateless `BuildSpec` pure stages including filtered-empty normalization,
+  unknown-`N` threshold reservoir sampling parity, zero-Tree-Key 1B
+  `sample_cap_for` sizing, 1B/10B two-stage plan sizing and memory bounds,
+  two-stage arrival-order determinism and Stage 0a/0b fallbacks, post-`i8`
+  exact/tangential-near-duplicate collapse salting and sibling-first shard
+  remap, concatenable plain row/location chunk decoding and truncation
+  rejection, every publication equation against forged receipt sets,
+  `ConcurrencyLimits::max_resident_items`, and unified 2-level `ShuffleStore`
+  (`<= 64` direct, `<= 4,096` 2-level, `> 4,096` rejection, cross-group
+  remapping, peak open FDs `<= 64`, mid-scatter `InMemory -> Spilled` promotion
+  and quota-failure scratch cleanup, `SortedSpillRecords` sorted streaming, and
+  `ScratchQuota` enforcement and release).
 - `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:
   Scatter and `EmitRecords` (direct and spill-frame) fingerprints agree and
   change with the vector, a Tree Key or leaf field, or payload presence or
@@ -855,14 +878,22 @@ worker memory stays bounded even under extreme data skew.
   `distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards`
   exercising end-to-end distributed two-stage planning (`Engine::prepare_two_stage`)
   with speculative duplicates, interrupted retries, `Index::verify`, and
-  bounded salted shard distribution under 50% exact + 25% tangential near-duplicate skew.
+  bounded salted shard distribution under 50% exact + 25% tangential near-duplicate skew;
+  and `sampled_local_complete_matches_distributed_plan_from_sample_byte_for_byte`
+  confirming local `SampledSource` matches distributed
+  `BuildSpec::plan_from_sample` byte-for-byte.
 - `tests/bulk_build/` (`parity.rs`, `complete.rs`, `load.rs`, `mips.rs`,
   `routing.rs`): direct activation, resident vs. 2-level spill layout parity,
   multi-level single-pass shard-local level-2 trees, writer fencing and
   takeover, unknown commits, spill-directory removal on success, failure, and
   cancellation, MIPS geometry, filtered multi-level routing, and abort;
   `source_drift_between_passes_fails_alike_in_resident_and_spill_modes` covers
-  Pass 3 field, vector, payload, and repeated-Record-ID drift.
+  Pass 3 field, vector, payload, and repeated-Record-ID drift;
+  `caller_supplied_sample_skips_pass_one_and_enforces_validation` and
+  `underestimated_caller_sample_promotes_to_spill_or_fails_closed` cover
+  `BulkSource` / `SampledSource` 2-pass execution, empty/zero-estimate/malformed
+  sample rejection, filtered-empty normalization, and mid-scatter spill
+  promotion / `LimitExceeded`.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
   reopen of a claimed epoch, idempotent unit re-runs, receipt publication,
   `Index::verify`, and spill-directory removal.

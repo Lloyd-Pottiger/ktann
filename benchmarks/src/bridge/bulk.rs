@@ -1,21 +1,67 @@
 //! Bridge-owned streaming capture and retryable completion through the core Bulk Build job.
+use std::collections::BinaryHeap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, Index,
-    IndexConfig, OperationOptions, Record, Result, Value,
+    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error,
+    ErrorKind, Index, IndexConfig, OperationOptions, Record, Result, Value,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 use serde_json::{Value as JsonValue, json};
+use xxhash_rust::xxh3::xxh3_64;
 
 const DISK_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
 const IO_BUF_BYTES: usize = 256 * 1024;
+const SAMPLE_READ_BUF_BYTES: usize = 16 * 1024;
+/// Upper cap on retained `(hash, offset)` sample index entries (`131,072 * 16 B = 2 MiB`).
+const MAX_SAMPLE_INDEX_ENTRIES: usize = 131_072;
+
+/// Bounded deterministic hash reservoir retaining the smallest `cap` `(xxh3_64(id), position)`
+/// entries so `CapturedSource` can supply a representative planning sample in `O(cap)` RAM.
+struct SampleReservoir {
+    cap: usize,
+    heap: BinaryHeap<(u64, u64)>,
+}
+
+impl SampleReservoir {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, id: &[u8], pos: u64) {
+        if self.cap == 0 {
+            return;
+        }
+        let key = (xxh3_64(id), pos);
+        if self.heap.len() < self.cap {
+            self.heap.push(key);
+        } else if self.heap.peek().is_some_and(|&max| key < max) {
+            self.heap.pop();
+            self.heap.push(key);
+        }
+    }
+
+    fn into_sorted_positions(mut self, target: usize, total: u64) -> Vec<u64> {
+        if target == 0 || total <= target as u64 {
+            return Vec::new();
+        }
+        while self.heap.len() > target {
+            self.heap.pop();
+        }
+        let mut positions: Vec<u64> = self.heap.into_iter().map(|(_, pos)| pos).collect();
+        positions.sort_unstable();
+        positions
+    }
+}
 
 /// Buffers captured records in memory up to `memory_limit`, spilling sequentially to one
 /// un-fsynced local file if exceeded.
@@ -25,22 +71,25 @@ enum CaptureSink {
         approx_bytes: usize,
         limit: usize,
         spill_path: PathBuf,
+        max_sample_cap: usize,
     },
     Disk {
         writer: BufWriter<File>,
         path: PathBuf,
         count: u64,
         bytes: u64,
+        sample: SampleReservoir,
     },
 }
 
 impl CaptureSink {
-    fn new(spill_path: PathBuf, limit: usize) -> Self {
+    fn new(spill_path: PathBuf, limit: usize, max_sample_cap: usize) -> Self {
         Self::Memory {
             records: Vec::new(),
             approx_bytes: 0,
             limit,
             spill_path,
+            max_sample_cap: max_sample_cap.min(MAX_SAMPLE_INDEX_ENTRIES),
         }
     }
 
@@ -51,6 +100,7 @@ impl CaptureSink {
             approx_bytes,
             limit,
             spill_path,
+            max_sample_cap,
         } = self
         {
             if approx_bytes.saturating_add(batch_bytes) <= *limit {
@@ -63,8 +113,11 @@ impl CaptureSink {
             let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
             let mut count = 0_u64;
             let mut bytes = 0_u64;
+            let mut sample = SampleReservoir::new(*max_sample_cap);
             for rec in std::mem::take(records) {
+                let offset = bytes;
                 bytes += write_record(&mut writer, &rec)?;
+                sample.offer(rec.id(), offset);
                 count += 1;
             }
             *self = Self::Disk {
@@ -72,65 +125,163 @@ impl CaptureSink {
                 path,
                 count,
                 bytes,
+                sample,
             };
         }
         if let Self::Disk {
             writer,
             count,
             bytes,
+            sample,
             ..
         } = self
         {
             for rec in batch {
+                let offset = *bytes;
                 *bytes += write_record(writer, &rec)?;
+                sample.offer(rec.id(), offset);
                 *count += 1;
             }
         }
         Ok(())
     }
 
-    fn seal(self) -> Result<(Arc<CapturedSource>, u64)> {
+    fn seal(
+        self,
+        config: &IndexConfig,
+        options: BulkBuildOptions,
+        worker: &BulkWorkerOptions,
+    ) -> Result<(Arc<CapturedSource>, u64)> {
         match self {
             Self::Memory {
                 records,
                 approx_bytes,
                 ..
-            } => Ok((
-                Arc::new(CapturedSource::Memory(records)),
-                approx_bytes as u64,
-            )),
+            } => {
+                let target = options
+                    .recommended_sample_items(config, records.len() as u64, worker)
+                    .unwrap_or(0)
+                    .min(MAX_SAMPLE_INDEX_ENTRIES);
+                let sample_indices = if target > 0 && records.len() > target {
+                    let mut reservoir = SampleReservoir::new(target);
+                    for (idx, rec) in records.iter().enumerate() {
+                        reservoir.offer(rec.id(), idx as u64);
+                    }
+                    reservoir
+                        .into_sorted_positions(target, records.len() as u64)
+                        .into_iter()
+                        .map(|idx| idx as usize)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                Ok((
+                    Arc::new(CapturedSource::Memory {
+                        records,
+                        sample_indices,
+                    }),
+                    approx_bytes as u64,
+                ))
+            }
             Self::Disk {
                 mut writer,
                 path,
                 count,
                 bytes,
+                sample,
             } => {
                 writer.flush().map_err(io)?;
-                Ok((Arc::new(CapturedSource::Disk { path, count }), bytes))
+                let target = options
+                    .recommended_sample_items(config, count, worker)
+                    .unwrap_or(0)
+                    .min(MAX_SAMPLE_INDEX_ENTRIES);
+                let sample_offsets = sample.into_sorted_positions(target, count);
+                Ok((
+                    Arc::new(CapturedSource::Disk {
+                        path,
+                        count,
+                        sample_offsets,
+                    }),
+                    bytes,
+                ))
             }
         }
     }
 }
 
 enum CapturedSource {
-    Memory(Vec<Record>),
-    Disk { path: PathBuf, count: u64 },
+    Memory {
+        records: Vec<Record>,
+        sample_indices: Vec<usize>,
+    },
+    Disk {
+        path: PathBuf,
+        count: u64,
+        sample_offsets: Vec<u64>,
+    },
+}
+
+#[derive(Clone)]
+struct CapturedSourceHandle(Arc<CapturedSource>);
+
+impl BulkSource for CapturedSourceHandle {
+    type Records = CapturedIter;
+    type Sample = CapturedSampleIter;
+
+    fn records(&self) -> Self::Records {
+        self.0.iter()
+    }
+
+    fn sample(&self) -> Option<(Self::Sample, u64)> {
+        self.0.sample_iter()
+    }
 }
 
 impl CapturedSource {
     fn iter(self: &Arc<Self>) -> CapturedIter {
         match self.as_ref() {
-            Self::Memory(_) => CapturedIter::Memory {
+            Self::Memory { .. } => CapturedIter::Memory {
                 source: Arc::clone(self),
                 pos: 0,
             },
-            Self::Disk { path, count } => match File::open(path) {
+            Self::Disk { path, count, .. } => match File::open(path) {
                 Ok(file) => CapturedIter::Disk {
                     reader: BufReader::with_capacity(IO_BUF_BYTES, file),
                     remaining: *count,
                 },
                 Err(e) => CapturedIter::Failed(Some(io(e))),
             },
+        }
+    }
+
+    fn sample_iter(self: &Arc<Self>) -> Option<(CapturedSampleIter, u64)> {
+        match self.as_ref() {
+            Self::Memory {
+                records,
+                sample_indices,
+            } if !sample_indices.is_empty() => Some((
+                CapturedSampleIter::Memory {
+                    source: Arc::clone(self),
+                    pos: 0,
+                },
+                records.len() as u64,
+            )),
+            Self::Disk {
+                path,
+                count,
+                sample_offsets,
+            } if !sample_offsets.is_empty() => {
+                let iter = match File::open(path) {
+                    Ok(file) => CapturedSampleIter::Disk {
+                        source: Arc::clone(self),
+                        reader: BufReader::with_capacity(SAMPLE_READ_BUF_BYTES, file),
+                        pos: 0,
+                    },
+                    Err(e) => CapturedSampleIter::Failed(Some(io(e))),
+                };
+                Some((iter, *count))
+            }
+            _ => None,
         }
     }
 }
@@ -153,7 +304,7 @@ impl Iterator for CapturedIter {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Memory { source, pos } => {
-                let CapturedSource::Memory(records) = source.as_ref() else {
+                let CapturedSource::Memory { records, .. } = source.as_ref() else {
                     unreachable!()
                 };
                 let rec = records.get(*pos)?.clone();
@@ -165,6 +316,56 @@ impl Iterator for CapturedIter {
                     return None;
                 }
                 *remaining -= 1;
+                Some(read_record(reader))
+            }
+            Self::Failed(err) => err.take().map(Err),
+        }
+    }
+}
+
+enum CapturedSampleIter {
+    Memory {
+        source: Arc<CapturedSource>,
+        pos: usize,
+    },
+    Disk {
+        source: Arc<CapturedSource>,
+        reader: BufReader<File>,
+        pos: usize,
+    },
+    Failed(Option<Error>),
+}
+
+impl Iterator for CapturedSampleIter {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Memory { source, pos } => {
+                let CapturedSource::Memory {
+                    records,
+                    sample_indices,
+                } = source.as_ref()
+                else {
+                    unreachable!()
+                };
+                let &idx = sample_indices.get(*pos)?;
+                *pos += 1;
+                Some(Ok(records[idx].clone()))
+            }
+            Self::Disk {
+                source,
+                reader,
+                pos,
+            } => {
+                let CapturedSource::Disk { sample_offsets, .. } = source.as_ref() else {
+                    unreachable!()
+                };
+                let &offset = sample_offsets.get(*pos)?;
+                *pos += 1;
+                if let Err(err) = reader.seek(SeekFrom::Start(offset)) {
+                    return Some(Err(io(err)));
+                }
                 Some(read_record(reader))
             }
             Self::Failed(err) => err.take().map(Err),
@@ -359,7 +560,14 @@ impl<B: Backend> Build<B> {
         }
         // Reset owns the worker memory ceiling.
         worker = worker.with_memory_bytes(refinement_memory_bytes)?;
-        let capture = CaptureSink::new(root.join("records.bin"), refinement_memory_bytes / 2);
+        let max_sample_cap = options
+            .recommended_sample_items(&config, u64::MAX, &worker)
+            .unwrap_or(0);
+        let capture = CaptureSink::new(
+            root.join("records.bin"),
+            refinement_memory_bytes / 2,
+            max_sample_cap,
+        );
         let mut report = JsonValue::Object(crate::report::bulk_build_settings(&options, &worker));
         report["refinement_memory_bytes"] = json!(refinement_memory_bytes);
         Ok(Self {
@@ -399,9 +607,12 @@ impl<B: Backend> Build<B> {
     ) -> Result<Index<B>> {
         if let Some(capture) = self.capture.take() {
             let start = Instant::now();
-            let (source, bytes) = tokio::task::spawn_blocking(move || capture.seal())
-                .await
-                .map_err(|e| Error::with_source(ErrorKind::Other, e))??;
+            let (config, options, worker) =
+                (self.config.clone(), self.options, self.worker.clone());
+            let (source, bytes) =
+                tokio::task::spawn_blocking(move || capture.seal(&config, options, &worker))
+                    .await
+                    .map_err(|e| Error::with_source(ErrorKind::Other, e))??;
             self.report["snapshot_seconds"] = json!(start.elapsed().as_secs_f64());
             self.report["source_bytes"] = json!(bytes);
             self.source = Some(source);
@@ -424,7 +635,11 @@ impl<B: Backend> Build<B> {
             .as_ref()
             .expect("reserved build")
             .with_operation(control)
-            .complete_with_report(move || source.iter(), self.options, self.worker.clone())
+            .complete_with_report(
+                CapturedSourceHandle(source),
+                self.options,
+                self.worker.clone(),
+            )
             .await?;
         self.report
             .as_object_mut()
@@ -537,6 +752,64 @@ mod tests {
             .unwrap()
             .expect("published record");
         assert_eq!(record.vector(), &[1., 2.]);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disk_captured_source_supplies_bounded_sample_for_bulk_build() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = rocksdb::Options::default();
+        options.create_if_missing(true);
+        let database = ktann_rocksdb::open_database(&options, directory.path().join("db")).unwrap();
+        let backend = RocksDbBackend::new(database, BackendNamespace::new("disk-sample").unwrap());
+        let runtime = Runtime::new(
+            backend,
+            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        )
+        .unwrap();
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(4, 16)
+            .unwrap();
+        let worker = BulkWorkerOptions::new()
+            .with_workspace(directory.path().to_path_buf())
+            .unwrap()
+            .with_memory_bytes(32 * 1024)
+            .unwrap();
+        let bulk_opts = BulkBuildOptions::new().with_sample_items(16).unwrap();
+        // Force `CaptureSink` to spill immediately (`limit = 1`) and retain a bounded sample
+        // smaller than `240` (`recommended_sample_items = 120` at `32 KiB` and `dim = 2`).
+        let mut sink = CaptureSink::new(directory.path().join("records.bin"), 1, 200);
+        let batch: Vec<Record> = (0..240_u64)
+            .map(|i| {
+                Record::new(
+                    Bytes::copy_from_slice(&i.to_be_bytes()),
+                    vec![i as f32, 1.0],
+                    vec![],
+                )
+                .unwrap()
+            })
+            .collect();
+        sink.append(batch).unwrap();
+        let (source, bytes) = sink.seal(&config, bulk_opts, &worker).unwrap();
+        assert!(bytes > 0);
+        let handle = CapturedSourceHandle(source);
+        let (sample_iter, est) = handle.sample().expect("disk source must supply sample");
+        assert_eq!(est, 240);
+        let sampled_count = sample_iter.collect::<Result<Vec<_>>>().unwrap().len();
+        assert_eq!(sampled_count, 120);
+
+        let job = runtime
+            .start_bulk_build("disk-sampled", config)
+            .await
+            .unwrap();
+        let index = job.complete(handle, bulk_opts, worker).await.unwrap();
+        let verified = index
+            .verify(ktann::api::VerifyOptions::default())
+            .await
+            .unwrap();
+        assert!(verified.complete && verified.issues.is_empty());
+        assert_eq!(verified.objects.vector_records, 240);
         runtime.shutdown().await.unwrap();
     }
 }
