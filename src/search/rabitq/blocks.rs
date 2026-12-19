@@ -12,7 +12,7 @@
 //! bounds vectorize across the block.
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
-use crate::search::footprint::{Footprint, grow_within};
+use crate::search::grow_within;
 
 use super::sign::{self, SIGN_FACTOR_BYTES, SignFactors};
 
@@ -110,6 +110,19 @@ impl SignBlocks {
         self.codes.len() + size_of_val(self.factors.as_ref())
     }
 
+    /// Exact byte footprint of a [`SignBlocks`] holding `count` entries of
+    /// `dimension`.
+    pub(crate) fn estimated_bytes(dimension: usize, count: usize) -> usize {
+        let bits = usize::from(sign::bits_for_dimension(dimension));
+        let row_bytes = 8 * dimension.div_ceil(64);
+        let blocks = count.div_ceil(BLOCK);
+        let block_bytes = bits
+            .saturating_mul(row_bytes)
+            .saturating_mul(BLOCK)
+            .saturating_add(size_of::<BlockFactors>());
+        blocks.saturating_mul(block_bytes)
+    }
+
     /// Reassembles the bit-plane words of `entry` across all planes.
     #[cfg(test)]
     pub(crate) fn row(&self, entry: usize) -> Vec<u64> {
@@ -184,11 +197,6 @@ impl SignBlocksBuilder {
         };
         grow_within(&mut self.codes, bytes(blocks)?, bytes(limit_blocks)?)?;
         grow_within(&mut self.factors, blocks, limit_blocks)
-    }
-
-    /// The bytes the layout holds and fills.
-    pub(crate) fn footprint(&self) -> Footprint {
-        Footprint::of(&self.codes) + Footprint::of(&self.factors)
     }
 
     /// Validates one persistent Leaf Entry code and appends it; corruption

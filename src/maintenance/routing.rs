@@ -1754,7 +1754,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, TreeId};
-    use crate::search::cache::{BodyKind, CacheKey, CachedBody, InternalBody, PartitionCache};
+    use crate::search::cache::{InternalBody, PartitionCache};
     use crate::search::rabitq::CentroidQuery;
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, LogicalKey, TreeKey};
@@ -1790,10 +1790,7 @@ mod tests {
             body.child_digest(),
         )
         .expect("header");
-        cache.install(
-            CacheKey::new(index, tree_id, pk(1), BodyKind::Internal),
-            Arc::new(CachedBody::from_internal_body(5, 2, body)),
-        );
+        cache.install_internal(index, tree_id, pk(1), 5, 2, Arc::new(body));
 
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(BTreeMap::new()), &manifest);
         let queries = vec![CentroidQuery::new(&[0.0_f32]).unwrap()];
@@ -1823,13 +1820,13 @@ mod tests {
         // Even an empty cached body checks cancellation once.
         let empty_header =
             PartitionHeader::new(2, 0, 1, Some(pk(1)), PartitionTransition::Ready).expect("header");
-        cache.install(
-            CacheKey::new(index, tree_id, pk(99), BodyKind::Internal),
-            Arc::new(CachedBody::from_internal_body(
-                1,
-                2,
-                InternalBody::try_from_child_entries(&Vec::new(), 1, &|| Ok(())).unwrap(),
-            )),
+        cache.install_internal(
+            index,
+            tree_id,
+            pk(99),
+            1,
+            2,
+            Arc::new(InternalBody::try_from_child_entries(&Vec::new(), 1, &|| Ok(())).unwrap()),
         );
         let error = score_wave_bodies(
             &mut reader,
@@ -1938,10 +1935,7 @@ mod tests {
             );
         }
         let cache = PartitionCache::new(1 << 20);
-        cache.install(
-            CacheKey::new(index, tree_id, pk(1), BodyKind::Internal),
-            Arc::new(CachedBody::from_internal_body(4, 2, root_body)),
-        );
+        cache.install_internal(index, tree_id, pk(1), 4, 2, Arc::new(root_body));
 
         // Case 1: Normal top-K selection reads only root Header + <= 16 leaf Headers (not 64!).
         let mut reader = ReadLogicalTxn::for_index(
@@ -2163,10 +2157,7 @@ mod tests {
             })
             .collect();
         let cache = PartitionCache::new(1 << 20);
-        cache.install(
-            CacheKey::new(index, tree_id, pk(1), BodyKind::Internal),
-            Arc::new(CachedBody::from_internal_body(4, 3, root_body)),
-        );
+        cache.install_internal(index, tree_id, pk(1), 4, 3, Arc::new(root_body));
         let write = || {
             WriteLogicalTxn::for_index(
                 RecordingWriteTxn::new(MockReadTxn::new(data.clone())),

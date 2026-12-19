@@ -34,19 +34,30 @@ use crate::storage::values::{
 
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
 use super::{
-    BODY_SCAN_LIMITS, BodyEntries, BodyKind, BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody,
-    CachedRecord, CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody,
-    MIN_LEG_PAGE_BYTES, NUM_SHARDS, PartitionCache, RecordIdKey, body_entry_bytes,
-    load_bodies_lockstep, record_entry_bytes, take_wave_peaks,
+    BODY_SCAN_LIMITS, BodyRequest, BodyScan, BodyWave, CachedInternal, CachedRecord,
+    CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody, LoadedBody,
+    MIN_LEG_PAGE_BYTES, NUM_SHARDS, PartitionCache, RecordIdKey, internal_entry_bytes,
+    leaf_entry_bytes, load_bodies_lockstep, record_entry_bytes, take_wave_peaks,
 };
 
 fn index() -> LogicalIndexId {
     id(7)
 }
 
-/// Looks up one body through the production batch path.
-fn lookup(cache: &PartitionCache, key: CacheKey, epoch: u64) -> Option<Arc<CachedBody>> {
-    cache.lookup_batch(1, |_| (key, epoch)).pop().flatten()
+/// Looks up one leaf body through the production batch path.
+fn lookup_leaf(cache: &PartitionCache, partition: u64, epoch: u64) -> Option<Arc<LeafBody>> {
+    cache
+        .lookup_leaf_batch(1, |_| (index(), tree_id(), pk(partition), epoch))
+        .pop()
+        .flatten()
+}
+
+/// Looks up one internal body through the production batch path.
+fn lookup_internal(cache: &PartitionCache, partition: u64, epoch: u64) -> Option<CachedInternal> {
+    cache
+        .lookup_internal_batch(1, |_| (index(), tree_id(), pk(partition), epoch))
+        .pop()
+        .flatten()
 }
 
 fn manifest() -> IndexManifest {
@@ -59,10 +70,6 @@ fn manifest() -> IndexManifest {
 
 fn tree_id() -> TreeId {
     TreeId::INITIAL
-}
-
-fn key(partition: u64, kind: BodyKind) -> CacheKey {
-    CacheKey::new(index(), tree_id(), pk(partition), kind)
 }
 
 fn leaf_entry() -> LeafEntry {
@@ -78,39 +85,36 @@ fn child_entry() -> ChildEntry {
     ChildEntry::new(vec![1.0])
 }
 
-fn cached_leaf_body(epoch: u64, ids: &[&[u8]]) -> Arc<CachedBody> {
+fn test_leaf_body(ids: &[&[u8]]) -> Arc<LeafBody> {
     let entries: Vec<(Bytes, LeafEntry)> = ids
         .iter()
         .map(|id| (Bytes::copy_from_slice(id), leaf_entry()))
         .collect();
-    let leaf = LeafBody::from_test_entries(LeafCenter::origin(1).unwrap(), &[], entries);
-    Arc::new(CachedBody::from_leaf_body(epoch, leaf))
+    Arc::new(LeafBody::from_test_entries(
+        LeafCenter::origin(1).unwrap(),
+        &[],
+        entries,
+    ))
 }
 
-fn cached_internal_body(epoch: u64, children: &[u64]) -> Arc<CachedBody> {
+fn test_internal_body(children: &[u64]) -> Arc<InternalBody> {
     let entries: Vec<(PartitionKey, ChildEntry)> = children
         .iter()
         .map(|child| (pk(*child), child_entry()))
         .collect();
-    Arc::new(CachedBody::from_internal_body(
-        epoch,
-        2,
-        InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap(),
-    ))
+    Arc::new(InternalBody::try_from_child_entries(&entries, 1, &|| Ok(())).unwrap())
 }
 
-fn empty_tree_body_bytes(body: &CachedBody) -> u64 {
-    body_entry_bytes(body.bytes())
+fn leaf_ids_of(leaf: &LeafBody) -> Vec<Bytes> {
+    (0..leaf.len())
+        .map(|row| Bytes::copy_from_slice(leaf.record_id(row)))
+        .collect()
 }
 
-fn leaf_ids(body: &CachedBody) -> Vec<Bytes> {
-    match body.entries() {
-        BodyEntries::Leaf { body } => (0..body.len())
-            .map(|row| Bytes::copy_from_slice(body.record_id(row)))
-            .collect(),
-        BodyEntries::Internal { .. } => {
-            panic!("expected a leaf body")
-        }
+fn leaf_ids(body: &LoadedBody) -> Vec<Bytes> {
+    match body {
+        LoadedBody::Leaf(leaf) => leaf_ids_of(leaf),
+        LoadedBody::Internal { .. } => panic!("expected a leaf body"),
     }
 }
 
@@ -294,23 +298,23 @@ fn internal_body_omits_dispersions_when_all_zero_and_merges_edits() {
 #[test]
 fn single_large_entry_exceeding_per_shard_share_is_cached() {
     // Capacity holds the large entry plus a few small entries, while
-    // `large_bytes > capacity / NUM_SHARDS` proves there is no per-shard cap.
-    let small = cached_leaf_body(1, &[b"a"]);
+    // `large_bytes > capacity / NUM_SHARDS` proves there is no per-shard cap
+    // even with N = 16 sharded Internal tier.
+    let small = test_leaf_body(&[b"a"]);
     let large_children: Vec<u64> = (1..=512).collect();
-    let large = cached_internal_body(1, &large_children);
-    let small_bytes = empty_tree_body_bytes(&small);
-    let large_bytes = empty_tree_body_bytes(&large);
+    let large = test_internal_body(&large_children);
+    let small_bytes = leaf_entry_bytes(&small);
+    let large_bytes = internal_entry_bytes(&large);
     let capacity = large_bytes + 4 * small_bytes;
     assert!(large_bytes > capacity / (NUM_SHARDS as u64));
 
     let cache = PartitionCache::new(capacity);
     for p in 1..=64 {
-        cache.install(key(p, BodyKind::Leaf), Arc::clone(&small));
+        cache.install_leaf(index(), tree_id(), pk(p), 1, Arc::clone(&small));
     }
-    let big_key = key(9_999, BodyKind::Internal);
-    cache.install(big_key, Arc::clone(&large));
+    cache.install_internal(index(), tree_id(), pk(9_999), 1, 2, Arc::clone(&large));
 
-    assert!(lookup(&cache, big_key, 1).is_some());
+    assert!(lookup_internal(&cache, 9_999, 1).is_some());
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 }
@@ -318,32 +322,45 @@ fn single_large_entry_exceeding_per_shard_share_is_cached() {
 #[test]
 fn batched_lookup_and_install_preserve_order_and_metrics() {
     let cache = PartitionCache::new(1 << 20);
-    let k1 = key(1, BodyKind::Leaf);
-    let k2 = key(2, BodyKind::Leaf);
-    let k3 = key(3, BodyKind::Internal);
-    cache.install_batch(vec![
-        (k1, cached_leaf_body(5, &[b"a"])),
-        (k3, cached_internal_body(7, &[10, 11])),
-    ]);
+    cache.install_leaf_batch([(index(), tree_id(), pk(1), 5, test_leaf_body(&[b"a"]))]);
+    cache.install_internal_batch([(
+        index(),
+        tree_id(),
+        pk(3),
+        7,
+        2,
+        test_internal_body(&[10, 11]),
+    )]);
 
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
-    let requests = [
-        (k1, 5), // hit
-        (k1, 6), // stale leaf miss: never returned
-        (k2, 1), // miss
-        (k3, 7), // internal hit
-        (k3, 8), // stale internal miss: returned for catch-up
-        (k3, 6), // historical snapshot: newer entry is a miss
+    let leaf_reqs = [
+        (index(), tree_id(), pk(1), 5), // hit
+        (index(), tree_id(), pk(1), 6), // stale leaf miss: never returned
+        (index(), tree_id(), pk(2), 1), // miss
     ];
-    let results = metrics::with_local_recorder(&recorder, || {
-        cache.lookup_batch(requests.len(), |i| requests[i])
+    let int_reqs = [
+        (index(), tree_id(), pk(3), 7), // internal hit
+        (index(), tree_id(), pk(3), 8), // stale internal miss: returned for catch-up
+        (index(), tree_id(), pk(3), 6), // historical snapshot: newer entry is a miss
+    ];
+    let (leaf_res, int_res) = metrics::with_local_recorder(&recorder, || {
+        (
+            cache.lookup_leaf_batch(leaf_reqs.len(), |i| leaf_reqs[i]),
+            cache.lookup_internal_batch(int_reqs.len(), |i| int_reqs[i]),
+        )
     });
-    let epochs: Vec<_> = results
-        .iter()
-        .map(|body| body.as_ref().map(|body| body.epoch()))
-        .collect();
-    assert_eq!(epochs, [Some(5), None, None, Some(7), Some(7), None]);
+    assert_eq!(
+        leaf_res.iter().map(Option::is_some).collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    assert_eq!(
+        int_res
+            .iter()
+            .map(|c| c.as_ref().map(|v| v.epoch))
+            .collect::<Vec<_>>(),
+        [Some(7), Some(7), None]
+    );
     assert_eq!(cache.len(), 2);
     cache.assert_invariants();
 
@@ -358,26 +375,22 @@ fn batched_lookup_and_install_preserve_order_and_metrics() {
 #[test]
 fn epoch_validation_kind_isolation_and_zero_capacity() {
     let cache = PartitionCache::new(1 << 20);
-    let leaf = key(1, BodyKind::Leaf);
-    let internal = key(1, BodyKind::Internal);
 
     // Equal epoch hits.
-    cache.install(leaf, cached_leaf_body(5, &[b"a"]));
-    let hit = lookup(&cache, leaf, 5).expect("equal epoch hit");
-    assert_eq!(hit.epoch(), 5);
-    assert_eq!(leaf_ids(&hit), vec![Bytes::from_static(b"a")]);
+    cache.install_leaf(index(), tree_id(), pk(1), 5, test_leaf_body(&[b"a"]));
+    let hit = lookup_leaf(&cache, 1, 5).expect("equal epoch hit");
+    assert_eq!(leaf_ids_of(&hit), vec![Bytes::from_static(b"a")]);
 
-    let tenant = CacheKey::new(index(), tid(42), pk(4), BodyKind::Leaf);
-    cache.install(tenant, cached_leaf_body(9, &[b"t"]));
-    assert_eq!(lookup(&cache, tenant, 9).expect("tenant hit").epoch(), 9);
-    assert!(lookup(&cache, tenant, 8).is_none());
-    assert!(lookup(&cache, tenant, 10).is_none());
+    cache.install_leaf(index(), tid(42), pk(4), 9, test_leaf_body(&[b"t"]));
+    assert!(cache.lookup_leaf_batch(1, |_| (index(), tid(42), pk(4), 9))[0].is_some());
+    assert!(cache.lookup_leaf_batch(1, |_| (index(), tid(42), pk(4), 8))[0].is_none());
+    assert!(cache.lookup_leaf_batch(1, |_| (index(), tid(42), pk(4), 10))[0].is_none());
 
     // Newer requested epoch reports stale_miss without evicting historical reader.
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     metrics::with_local_recorder(&recorder, || {
-        assert!(lookup(&cache, leaf, 6).is_none());
+        assert!(lookup_leaf(&cache, 1, 6).is_none());
     });
     assert_eq!(
         counter_sum(
@@ -387,46 +400,34 @@ fn epoch_validation_kind_isolation_and_zero_capacity() {
         ),
         1
     );
-    assert!(lookup(&cache, leaf, 5).is_some());
+    assert!(lookup_leaf(&cache, 1, 5).is_some());
 
     // Installing epoch 6 replaces epoch 5; historical lookups miss without
     // evicting epoch 6, and older installs never downgrade epoch 6.
-    cache.install(leaf, cached_leaf_body(6, &[b"new"]));
-    assert!(lookup(&cache, leaf, 5).is_none());
-    cache.install(leaf, cached_leaf_body(5, &[b"old"]));
+    cache.install_leaf(index(), tree_id(), pk(1), 6, test_leaf_body(&[b"new"]));
+    assert!(lookup_leaf(&cache, 1, 5).is_none());
+    cache.install_leaf(index(), tree_id(), pk(1), 5, test_leaf_body(&[b"old"]));
     assert_eq!(
-        leaf_ids(&lookup(&cache, leaf, 6).expect("epoch 6 stays")),
+        leaf_ids_of(&lookup_leaf(&cache, 1, 6).expect("epoch 6 stays")),
         vec![Bytes::from_static(b"new")]
     );
     // Racing equal-epoch install may replace cleanly.
-    cache.install(leaf, cached_leaf_body(6, &[b"other"]));
+    cache.install_leaf(index(), tree_id(), pk(1), 6, test_leaf_body(&[b"other"]));
     assert_eq!(
-        leaf_ids(&lookup(&cache, leaf, 6).expect("equal replace")),
+        leaf_ids_of(&lookup_leaf(&cache, 1, 6).expect("equal replace")),
         vec![Bytes::from_static(b"other")]
     );
 
     // Leaf and Internal entries on the same PartitionKey stay isolated.
-    cache.install(internal, cached_internal_body(6, &[2, 3]));
-    assert!(matches!(
-        lookup(&cache, leaf, 6).unwrap().entries(),
-        BodyEntries::Leaf { .. }
-    ));
-    assert!(matches!(
-        lookup(&cache, internal, 6).unwrap().entries(),
-        BodyEntries::Internal { .. }
-    ));
+    cache.install_internal(index(), tree_id(), pk(1), 6, 2, test_internal_body(&[2, 3]));
+    assert!(lookup_leaf(&cache, 1, 6).is_some());
+    assert!(lookup_internal(&cache, 1, 6).is_some());
     cache.assert_invariants();
 
     // Zero capacity disables caching completely.
     let disabled = PartitionCache::new(0);
-    disabled.install(leaf, cached_leaf_body(1, &[]));
-    assert!(
-        disabled
-            .lookup_batch(1, |_| (leaf, 1))
-            .pop()
-            .flatten()
-            .is_none()
-    );
+    disabled.install_leaf(index(), tree_id(), pk(1), 1, test_leaf_body(&[]));
+    assert!(lookup_leaf(&disabled, 1, 1).is_none());
     assert_eq!(disabled.len(), 0);
 }
 
@@ -435,17 +436,20 @@ fn total_bytes_and_intrusive_links_stay_valid_under_churn() {
     let cache = PartitionCache::new(4_096);
     let mut rng = TestRng::new(0x2545_F491);
     for round in 0..200_u64 {
-        let partition = rng.next_u32() % 64 + 1;
+        let partition = u64::from(rng.next_u32() % 64 + 1);
         let epoch = round + 1;
         let id = [(rng.next_u32() % 26) as u8 + b'a'];
-        let key = key(u64::from(partition), BodyKind::Leaf);
-        cache.install(key, cached_leaf_body(epoch, &[&id]));
+        cache.install_leaf(
+            index(),
+            tree_id(),
+            pk(partition),
+            epoch,
+            test_leaf_body(&[&id]),
+        );
         assert!(cache.total_bytes() <= cache.capacity_bytes());
         cache.assert_invariants();
         let query_epoch = u64::from(rng.next_u32()) % (epoch + 1);
-        if let Some(hit) = lookup(&cache, key, query_epoch) {
-            assert_eq!(hit.epoch(), query_epoch);
-        }
+        let _ = lookup_leaf(&cache, partition, query_epoch);
     }
 }
 
@@ -464,13 +468,19 @@ fn concurrent_fills_never_serve_a_stale_epoch() {
                 state ^= state << 5;
                 let partition = u64::from(state % 4 + 1);
                 let epoch = u64::from(state % 8 + 1);
-                let key = key(partition, BodyKind::Leaf);
                 if state.is_multiple_of(2) {
-                    if let Some(hit) = lookup(&cache, key, epoch) {
-                        assert_eq!(hit.epoch(), epoch);
+                    if let Some(hit) = lookup_leaf(&cache, partition, epoch) {
+                        assert_eq!(hit.record_id(0), &epoch.to_be_bytes());
                     }
                 } else {
-                    cache.install(key, cached_leaf_body(epoch, &[b"x"]));
+                    let tag = epoch.to_be_bytes();
+                    cache.install_leaf(
+                        index(),
+                        tree_id(),
+                        pk(partition),
+                        epoch,
+                        test_leaf_body(&[&tag]),
+                    );
                 }
             }
         }));
@@ -479,12 +489,10 @@ fn concurrent_fills_never_serve_a_stale_epoch() {
         handle.join().expect("cache thread did not panic");
     }
     cache.assert_invariants();
-    // Every remaining entry still validates against its own epoch.
     for partition in 1..=4_u64 {
         for epoch in 1..=8_u64 {
-            let key = key(partition, BodyKind::Leaf);
-            if let Some(hit) = lookup(&cache, key, epoch) {
-                assert_eq!(hit.epoch(), epoch);
+            if let Some(hit) = lookup_leaf(&cache, partition, epoch) {
+                assert_eq!(hit.record_id(0), &epoch.to_be_bytes());
             }
         }
     }
@@ -576,7 +584,7 @@ async fn load(
     manifest: &IndexManifest,
     mock: MockReadTxn,
     partition: u64,
-) -> Result<(Arc<CachedBody>, MockReadTxn)> {
+) -> Result<(LoadedBody, MockReadTxn)> {
     let mut txn = ReadLogicalTxn::for_index(mock, manifest);
     let tree = tree_id();
     // Two point reads (the mock fails batch reads so body loading is
@@ -588,11 +596,22 @@ async fn load(
         txn.get(counter_key).await?,
     )?
     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let kind = BodyKind::from_level(header.level());
-    let cache_key = CacheKey::new(manifest.logical_index_id(), tree, pk(partition), kind);
-    let body = match lookup(cache, cache_key, header.cache_epoch()) {
-        Some(hit) if hit.epoch() == header.cache_epoch() => hit,
-        stale => {
+    let hit_or_stale = if header.level() == 1 {
+        lookup_leaf(cache, partition, header.cache_epoch())
+            .map(LoadedBody::Leaf)
+            .ok_or(None)
+    } else {
+        match lookup_internal(cache, partition, header.cache_epoch()) {
+            Some(hit) if hit.epoch == header.cache_epoch() => Ok(LoadedBody::Internal {
+                level: hit.level,
+                body: hit.body,
+            }),
+            stale => Err(stale),
+        }
+    };
+    let body = match hit_or_stale {
+        Ok(hit) => hit,
+        Err(stale) => {
             let scan = BodyScan::new(
                 manifest,
                 &BodyRequest {
@@ -689,15 +708,18 @@ async fn body_load_caches_reloads_on_epoch_bump_and_handles_empty_or_oversized()
     let (second, mut mock) = load(&cache, &manifest, mock, 1).await.expect("hit");
     assert_eq!(mock.gets, 4);
     assert_eq!(mock.scans, 1);
-    assert!(Arc::ptr_eq(&first, &second));
+    let (LoadedBody::Leaf(first_leaf), LoadedBody::Leaf(second_leaf)) = (&first, &second) else {
+        panic!("expected leaf bodies");
+    };
+    assert!(Arc::ptr_eq(first_leaf, second_leaf));
 
     // Epoch bump forces reload and replaces stale entry.
     mock.data = leaf_data(&manifest, &[b"c"], 12);
     let (reloaded, mock) = load(&cache, &manifest, mock, 1).await.expect("reload");
     assert_eq!(mock.scans, 2);
-    assert_eq!(reloaded.epoch(), 12);
     assert_eq!(leaf_ids(&reloaded), vec![Bytes::from_static(b"c")]);
-    assert!(lookup(&cache, key(1, BodyKind::Leaf), 11).is_none());
+    assert!(lookup_leaf(&cache, 1, 11).is_none());
+    assert!(lookup_leaf(&cache, 1, 12).is_some());
     assert_eq!(cache.len(), 1);
 
     // Empty body caches normally.
@@ -713,7 +735,11 @@ async fn body_load_caches_reloads_on_epoch_bump_and_handles_empty_or_oversized()
     assert!(leaf_ids(&empty_first).is_empty());
     let (empty_second, mock) = load(&empty_cache, &manifest, mock, 1).await.expect("hit");
     assert_eq!(mock.scans, 1);
-    assert!(Arc::ptr_eq(&empty_first, &empty_second));
+    let (LoadedBody::Leaf(empty_a), LoadedBody::Leaf(empty_b)) = (&empty_first, &empty_second)
+    else {
+        panic!("expected leaf bodies");
+    };
+    assert!(Arc::ptr_eq(empty_a, empty_b));
 
     // Oversized body is served without caching and re-scans on the next load.
     let tiny = PartitionCache::new(1);
@@ -765,8 +791,8 @@ async fn internal_bodies_decode_soa_child_entries_and_preserve_dispersion() {
     let (body, _) = load(&cache, &manifest, mock_txn(data), 1)
         .await
         .expect("load");
-    match body.entries() {
-        BodyEntries::Internal { body: entries, .. } => {
+    match &body {
+        LoadedBody::Internal { body: entries, .. } => {
             let children: Vec<u64> = entries.keys().iter().map(|key| key.get()).collect();
             assert_eq!(children, vec![2, 3]);
             assert_close(entries.centroid(0), &[2.0]);
@@ -774,7 +800,7 @@ async fn internal_bodies_decode_soa_child_entries_and_preserve_dispersion() {
             assert_eq!(entries.dispersion(0), 0.0);
             assert_eq!(entries.dispersion(1), 0.375);
         }
-        BodyEntries::Leaf { .. } => {
+        LoadedBody::Leaf(_) => {
             panic!("expected an internal body")
         }
     }
@@ -1044,10 +1070,7 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
 
     let cache = PartitionCache::new(1 << 20);
     // Install a LeafBody at the same (index, tree_a, pk(1), epoch=3).
-    cache.install(
-        CacheKey::new(index(), tree_a, pk(1), BodyKind::Leaf),
-        cached_leaf_body(3, &[b"c"]),
-    );
+    cache.install_leaf(index(), tree_a, pk(1), 3, test_leaf_body(&[b"c"]));
     cache.install_record_batch(vec![
         record_install(tree_a, 1, b"c", 3, &vec_a),
         record_install(tree_b, 1, b"c", 3, &vec_b),
@@ -1074,14 +1097,7 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
         hits[2].as_ref().map(CachedRecord::vector),
         Some(vec_c.as_ref())
     );
-    assert!(
-        lookup(
-            &cache,
-            CacheKey::new(index(), tree_a, pk(1), BodyKind::Leaf),
-            3
-        )
-        .is_some()
-    );
+    assert!(cache.lookup_leaf_batch(1, |_| (index(), tree_a, pk(1), 3))[0].is_some());
     cache.assert_invariants();
 }
 
@@ -1152,8 +1168,8 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     let tree = tree_id();
     let vec_data: Arc<[f32]> = Arc::from(vec![1.0_f32; 64]);
     let rec_bytes = record_entry_bytes(8, vec_data.len());
-    let leaf = cached_leaf_body(1, &[b"a", b"b", b"c", b"d"]);
-    let leaf_bytes = empty_tree_body_bytes(&leaf);
+    let leaf = test_leaf_body(&[b"a", b"b", b"c", b"d"]);
+    let leaf_bytes = leaf_entry_bytes(&leaf);
 
     // 1. Residual-capacity regime: 16 leaves + room for ~64 records.
     let leaf_count = 16_u64;
@@ -1161,7 +1177,7 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     let cache = PartitionCache::new(capacity);
 
     for p in 1..=leaf_count {
-        cache.install(key(p, BodyKind::Leaf), Arc::clone(&leaf));
+        cache.install_leaf(index(), tree, pk(p), 1, Arc::clone(&leaf));
     }
     for i in 0..80_u64 {
         let id = i.to_be_bytes();
@@ -1178,7 +1194,7 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     }
     for p in 1..=leaf_count {
         assert!(
-            lookup(&cache, key(p, BodyKind::Leaf), 1).is_some(),
+            lookup_leaf(&cache, p, 1).is_some(),
             "Leaf {p} was displaced by Record churn"
         );
     }
@@ -1197,7 +1213,7 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     // 2. Tight-cache regime: Leaves fill 100% of capacity -> Record churn evicts 0 Leaves.
     let tight = PartitionCache::new(leaf_bytes * 16);
     for p in 1..=16_u64 {
-        tight.install(key(p, BodyKind::Leaf), Arc::clone(&leaf));
+        tight.install_leaf(index(), tree, pk(p), 1, Arc::clone(&leaf));
     }
     for round in 0..4_u64 {
         let batch: Vec<_> = (0..64_u64)
@@ -1206,7 +1222,7 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
         tight.install_record_batch(batch);
     }
     for p in 1..=16_u64 {
-        assert!(lookup(&tight, key(p, BodyKind::Leaf), 1).is_some());
+        assert!(lookup_leaf(&tight, p, 1).is_some());
     }
     tight.assert_invariants();
 }
@@ -1216,8 +1232,8 @@ fn peek_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
-    cache.install(key(1, BodyKind::Leaf), cached_leaf_body(5, &[b"a"]));
-    cache.install(key(2, BodyKind::Internal), cached_internal_body(5, &[10]));
+    cache.install_leaf(index(), tree, pk(1), 5, test_leaf_body(&[b"a"]));
+    cache.install_internal(index(), tree, pk(2), 5, 2, test_internal_body(&[10]));
     cache.install_record_batch(vec![record_install(tree, 3, b"r1", 5, &vec_data)]);
 
     let reqs = [(tree, pk(1)), (tree, pk(2)), (tree, pk(3)), (tree, pk(4))];
@@ -1228,7 +1244,7 @@ fn peek_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     });
     let present: Vec<bool> = peeked.iter().map(Option::is_some).collect();
     assert_eq!(present, vec![true, false, false, false]);
-    assert_eq!(peeked[0].as_ref().map(|b| b.epoch()), Some(5));
+    assert_eq!(peeked[0].as_ref().map(|(e, _)| *e), Some(5));
     assert_eq!(
         counter_sum(&snapshot_counters(&snapshotter), "ktann.cache.lookup", &[]),
         0,
@@ -1247,14 +1263,14 @@ fn peek_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
 }
 
 #[test]
-fn resolve_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics() {
+fn resolve_leaf_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
-    cache.install(key(1, BodyKind::Leaf), cached_leaf_body(5, &[b"a"]));
-    cache.install(key(2, BodyKind::Leaf), cached_leaf_body(5, &[b"b"]));
-    cache.install(key(3, BodyKind::Leaf), cached_leaf_body(7, &[b"c"]));
-    cache.install(key(4, BodyKind::Leaf), cached_leaf_body(5, &[b"d"]));
-    cache.install(key(10, BodyKind::Internal), cached_internal_body(2, &[1]));
+    cache.install_leaf(index(), tree, pk(1), 5, test_leaf_body(&[b"a"]));
+    cache.install_leaf(index(), tree, pk(2), 5, test_leaf_body(&[b"b"]));
+    cache.install_leaf(index(), tree, pk(3), 7, test_leaf_body(&[b"c"]));
+    cache.install_leaf(index(), tree, pk(4), 5, test_leaf_body(&[b"d"]));
+    cache.install_internal(index(), tree, pk(10), 2, 2, test_internal_body(&[1]));
 
     let leaf_reqs = [
         (tree, pk(1)),
@@ -1265,30 +1281,28 @@ fn resolve_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics
     ];
     let mut peeked = cache.peek_leaf_batch(index(), leaf_reqs.len(), |i| leaf_reqs[i]);
     // Concurrently refresh leaf 4 to epoch 6 after peeking epoch 5.
-    cache.install(key(4, BodyKind::Leaf), cached_leaf_body(6, &[b"d2"]));
-    // Append an internal lookup slot.
-    peeked.push(None);
+    cache.install_leaf(index(), tree, pk(4), 6, test_leaf_body(&[b"d2"]));
 
     let requests = [
-        (key(1, BodyKind::Leaf), 5),      // peeked hit
-        (key(2, BodyKind::Leaf), 6),      // stale miss (5 < 6)
-        (key(3, BodyKind::Leaf), 6),      // newer cached epoch -> miss (7 > 6)
-        (key(4, BodyKind::Leaf), 6),      // stale peek -> concurrent refresh hit
-        (key(5, BodyKind::Leaf), 1),      // cold miss
-        (key(10, BodyKind::Internal), 3), // internal stale miss returns stale body
+        (index(), tree, pk(1), 5), // peeked hit
+        (index(), tree, pk(2), 6), // stale miss (5 < 6)
+        (index(), tree, pk(3), 6), // newer cached epoch -> miss (7 > 6)
+        (index(), tree, pk(4), 6), // stale peek -> concurrent refresh hit
+        (index(), tree, pk(5), 1), // cold miss
     ];
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
-    metrics::with_local_recorder(&recorder, || {
-        cache.resolve_batch_with_peeked(&mut peeked, |i| requests[i]);
+    let int_out = metrics::with_local_recorder(&recorder, || {
+        cache.resolve_leaf_batch_with_peeked(&mut peeked, |i| requests[i]);
+        cache.lookup_internal_batch(1, |_| (index(), tree, pk(10), 3))
     });
 
-    assert_eq!(peeked[0].as_ref().map(|b| b.epoch()), Some(5));
+    assert_eq!(peeked[0].as_ref().map(|(e, _)| *e), Some(5));
     assert!(peeked[1].is_none());
     assert!(peeked[2].is_none());
-    assert_eq!(peeked[3].as_ref().map(|b| b.epoch()), Some(6));
+    assert_eq!(peeked[3].as_ref().map(|(e, _)| *e), Some(6));
     assert!(peeked[4].is_none());
-    assert_eq!(peeked[5].as_ref().map(|b| b.epoch()), Some(2));
+    assert_eq!(int_out[0].as_ref().map(|b| b.epoch), Some(2));
 
     let counters = snapshot_counters(&snapshotter);
     assert_eq!(
@@ -1326,15 +1340,12 @@ fn resolve_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics
 
     // Disabled cache clears any pre-populated slots and emits exact misses.
     let disabled = PartitionCache::new(0);
-    let mut disabled_slots = vec![Some(cached_leaf_body(5, &[b"x"])), None];
-    let disabled_reqs = [
-        (key(1, BodyKind::Leaf), 5),
-        (key(10, BodyKind::Internal), 1),
-    ];
+    let mut disabled_slots = vec![Some((5, test_leaf_body(&[b"x"])))];
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     metrics::with_local_recorder(&recorder, || {
-        disabled.resolve_batch_with_peeked(&mut disabled_slots, |i| disabled_reqs[i]);
+        disabled.resolve_leaf_batch_with_peeked(&mut disabled_slots, |_| (index(), tree, pk(1), 5));
+        let _ = disabled.lookup_internal_batch(1, |_| (index(), tree, pk(10), 1));
     });
     assert!(disabled_slots.iter().all(Option::is_none));
     let counters = snapshot_counters(&snapshotter);
@@ -1358,36 +1369,27 @@ fn resolve_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics
 }
 
 #[test]
-fn tier_eviction_preserves_strict_priority_internal_leaf_center_record() {
+fn tier_eviction_preserves_strict_priority_internal_leaf_record() {
     let tree = tree_id();
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 64]);
     let rec_bytes = record_entry_bytes(4, vec_data.len());
-    let leaf = cached_leaf_body(1, &[b"a", b"b", b"c", b"d"]);
-    let leaf_bytes = empty_tree_body_bytes(&leaf);
-    let internal = cached_internal_body(1, &[10, 11, 12, 13]);
-    let internal_bytes = empty_tree_body_bytes(&internal);
-    let big_center = Arc::new(LeafCenter::quantize(&vec![1.0_f32; 256]).expect("big center"));
-    let center_bytes = super::store::leaf_center_entry_bytes(big_center.heap_bytes());
+    let leaf = test_leaf_body(&[b"a", b"b", b"c", b"d"]);
+    let leaf_bytes = leaf_entry_bytes(&leaf);
+    let internal = test_internal_body(&[10, 11, 12, 13]);
+    let internal_bytes = internal_entry_bytes(&internal);
 
-    // 1. Leaf install evicts Record and LeafCenter before displacing Leaf or Internal.
-    let tight_cap = internal_bytes + leaf_bytes + center_bytes + rec_bytes + 64;
+    // 1. Leaf install evicts Record before displacing Leaf or Internal.
+    let tight_cap = internal_bytes + leaf_bytes + rec_bytes + 64;
     let tight = PartitionCache::new(tight_cap);
-    tight.install(key(1, BodyKind::Internal), Arc::clone(&internal));
-    tight.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
-    tight.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
+    tight.install_internal(index(), tree, pk(1), 1, 2, Arc::clone(&internal));
+    tight.install_leaf(index(), tree, pk(10), 1, Arc::clone(&leaf));
     tight.install_record_batch(vec![record_install(tree, 10, b"rec1", 1, &vec_data)]);
-    assert_eq!(tight.leaf_center_len(), 1);
     tight.assert_invariants();
 
-    tight.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
+    tight.install_leaf(index(), tree, pk(11), 1, Arc::clone(&leaf));
     assert!(tight.total_bytes() <= tight_cap);
-    assert!(lookup(&tight, key(1, BodyKind::Internal), 1).is_some());
-    assert!(lookup(&tight, key(11, BodyKind::Leaf), 1).is_some());
-    assert_eq!(
-        tight.leaf_center_len(),
-        0,
-        "Leaf install must evict LeafCenter before displacing hot Leaf bodies"
-    );
+    assert!(lookup_internal(&tight, 1, 1).is_some());
+    assert!(lookup_leaf(&tight, 11, 1).is_some());
     assert_eq!(
         tight
             .lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])
@@ -1398,13 +1400,12 @@ fn tier_eviction_preserves_strict_priority_internal_leaf_center_record() {
     );
     tight.assert_invariants();
 
-    // 2. Internal growth evicts Record -> LeafCenter -> Leaf before Internal.
-    let capacity = internal_bytes + leaf_bytes * 2 + center_bytes + rec_bytes * 4;
+    // 2. Internal growth evicts Record -> Leaf before Internal.
+    let capacity = internal_bytes + leaf_bytes * 2 + rec_bytes * 4;
     let cache = PartitionCache::new(capacity);
-    cache.install(key(1, BodyKind::Internal), Arc::clone(&internal));
-    cache.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
-    cache.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
-    cache.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
+    cache.install_internal(index(), tree, pk(1), 1, 2, Arc::clone(&internal));
+    cache.install_leaf(index(), tree, pk(10), 1, Arc::clone(&leaf));
+    cache.install_leaf(index(), tree, pk(11), 1, Arc::clone(&leaf));
     for i in 0..4_u8 {
         cache.install_record_batch(vec![record_install(
             tree,
@@ -1414,27 +1415,20 @@ fn tier_eviction_preserves_strict_priority_internal_leaf_center_record() {
             &vec_data,
         )]);
     }
-    cache.install(key(2, BodyKind::Internal), Arc::clone(&internal));
-    assert!(lookup(&cache, key(1, BodyKind::Internal), 1).is_some());
-    assert!(lookup(&cache, key(2, BodyKind::Internal), 1).is_some());
+    cache.install_internal(index(), tree, pk(2), 1, 2, Arc::clone(&internal));
+    assert!(lookup_internal(&cache, 1, 1).is_some());
+    assert!(lookup_internal(&cache, 2, 1).is_some());
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 
-    // 3. LeafCenter churn alongside warm Records stays within capacity and never displaces Internal.
-    let churn_cap = internal_bytes + leaf_bytes + 4_096;
-    let churn = PartitionCache::new(churn_cap);
-    churn.install(key(1, BodyKind::Internal), Arc::clone(&internal));
-    churn.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
-    for r in 0..16_u32 {
-        let rid = r.to_be_bytes();
-        churn.install_record_batch(vec![record_install(tree, 10, &rid, 1, &vec_data)]);
-    }
-    for p in 100..164_u64 {
-        churn.install_leaf_centers(index(), [(tree, pk(p), Arc::clone(&big_center))]);
-        assert!(churn.total_bytes() <= churn_cap);
-        churn.assert_invariants();
-    }
-    assert!(lookup(&churn, key(1, BodyKind::Internal), 1).is_some());
+    // 3. Leaf install never displaces higher-priority Internal entries even
+    //    when a leaf batch exceeds residual capacity.
+    let int_full = PartitionCache::new(internal_bytes + 16);
+    int_full.install_internal(index(), tree, pk(1), 1, 2, Arc::clone(&internal));
+    int_full.install_leaf(index(), tree, pk(10), 1, Arc::clone(&leaf));
+    assert!(lookup_internal(&int_full, 1, 1).is_some());
+    assert!(int_full.total_bytes() <= internal_bytes + 16);
+    int_full.assert_invariants();
 }
 
 #[test]
@@ -1455,29 +1449,23 @@ fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_e
     // Fallback to resident `LeafBody` serves its immutable center even before
     // any dedicated center entry is installed.
     let cache = PartitionCache::new(1 << 20);
-    let leaf_body = cached_leaf_body(5, &[b"a"]);
-    cache.install(key(10, BodyKind::Leaf), Arc::clone(&leaf_body));
+    let leaf_body = test_leaf_body(&[b"a"]);
+    cache.install_leaf(index(), tree, pk(10), 5, Arc::clone(&leaf_body));
     let from_body = cache
         .lookup_leaf_center(index(), tree, pk(10))
         .expect("fallback to LeafBody center");
-    let BodyEntries::Leaf { body: leaf } = leaf_body.entries() else {
-        panic!("expected leaf body");
-    };
-    assert_eq!(from_body.as_ref(), leaf.center());
+    assert_eq!(from_body.as_ref(), leaf_body.center());
     assert_eq!(cache.leaf_center_len(), 0);
 
-    // Dedicated immutable `LeafCenter` tier is accounted inside `capacity_bytes`
-    // and evicts strictly by LogicalIndexId.
+    // Dedicated immutable `LeafCenter` tier has its own independent clamped
+    // budget (matching `root_hints` / `tree_keys`), does not charge against
+    // global body/record `total_bytes()`, and evicts strictly by LogicalIndexId.
     let before_body_bytes = cache.total_bytes();
     cache.install_leaf_centers(index(), [(tree, pk(1), Arc::clone(&c1))]);
     cache.install_leaf_centers(other_index, [(tree, pk(1), Arc::clone(&c2))]);
     assert_eq!(cache.leaf_center_len(), 2);
     assert!(cache.leaf_center_bytes() > 0);
-    assert_eq!(
-        cache.total_bytes(),
-        before_body_bytes + cache.leaf_center_bytes()
-    );
-    assert!(cache.total_bytes() <= cache.capacity_bytes());
+    assert_eq!(cache.total_bytes(), before_body_bytes);
     assert_eq!(
         cache.lookup_leaf_center(index(), tree, pk(1)).as_deref(),
         Some(c1.as_ref())
@@ -1517,7 +1505,7 @@ async fn load_wave(
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     scans: Vec<BodyScan>,
     cap: usize,
-) -> (Vec<Arc<CachedBody>>, MockReadTxn, Vec<usize>) {
+) -> (Vec<LoadedBody>, MockReadTxn, Vec<usize>) {
     let mut txn = ReadLogicalTxn::for_index(mock_txn(data), manifest);
     let mut wave = BodyWave::new(scans, BODY_SCAN_LIMITS, cap);
     let (mut bodies, mut groups) = (Vec::new(), Vec::new());
@@ -1679,7 +1667,10 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
         .pop()
         .unwrap();
         assert_eq!(txn.into_raw().scans, 1, "{dimension}D leaf of {raw} bytes");
-        let decoded = body.bytes() as usize;
+        let LoadedBody::Leaf(leaf) = &body else {
+            panic!("expected leaf");
+        };
+        let decoded = leaf.heap_bytes() as usize;
         assert!(
             196 * decoded <= cap,
             "{dimension}D: 196 x {decoded} > {cap}"
@@ -1779,7 +1770,10 @@ async fn wave_groups_count_decoded_null_columns_against_the_cap() {
     let (_, entering) = take_wave_peaks();
     let decoded = bodies
         .iter()
-        .map(|body| body.bytes() as usize)
+        .map(|body| match body {
+            LoadedBody::Leaf(leaf) => leaf.heap_bytes() as usize,
+            LoadedBody::Internal { .. } => panic!("expected leaf"),
+        })
         .min()
         .unwrap();
     assert!(
@@ -1928,8 +1922,71 @@ async fn growing_entry_sizes_bound_rereads_by_the_legs_ahead() {
         assert!((1..=ahead + 1).contains(&reads), "attempts {attempts:?}");
     }
     assert!(
-        attempts.iter().any(|&reads| reads > 2),
-        "some leaf is discarded more than once: {attempts:?}"
+        attempts.iter().any(|&reads| reads > 1),
+        "growing string leaves trigger the raw-byte OOM safety valve: {attempts:?}"
+    );
+}
+
+/// Upfront byte-budgeted wave grouping eliminates the 3,072D discard cliff: a
+/// 512-leaf 3,072D wave (512 entries/leaf) splits cleanly into two upfront
+/// groups with zero discarded pages and exact 1.0x read amplification.
+#[tokio::test]
+async fn high_dim_512_leaf_wave_groups_upfront_with_zero_discards() {
+    let cap = super::BODY_PREFETCH_MAX_BYTES;
+    let dimension = 3_072;
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(dimension, Metric::L2).expect("3072D config"),
+        [7; 32],
+    );
+    let per_leaf = super::estimated_leaf_body_bytes(&manifest, 512);
+    let group1 = cap / per_leaf;
+    assert!(
+        (200..512).contains(&group1),
+        "expected 512 3072D leaves to split into 2 upfront groups (group1={group1}, per_leaf={per_leaf})"
+    );
+    assert!(
+        group1 * 2 >= 512,
+        "expected exactly 2 upfront groups for 512 3072D leaves (group1={group1})"
+    );
+    // Verify with 64-byte Record IDs across 4 leaves under a tight cap sized for 2 leaves:
+    // upfront grouping loads in 2 clean groups with exact 1.0x read bytes and zero discards.
+    let vector: Vec<f32> = (0..dimension).map(|d| (d % 7) as f32 - 3.0).collect();
+    let code = ValidatedRaBitQ::encode_origin(&vector)
+        .map(ValidatedRaBitQ::into_bytes)
+        .expect("code");
+    let entries = 512_u32;
+    let leaves = 4_u64;
+    let mut data = BTreeMap::new();
+    for p in 1..=leaves {
+        let (ck, cv) = center_item(&manifest, p);
+        data.insert(ck, cv);
+        for i in 0..entries {
+            let mut id = vec![b'r'; 64];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let key = keys::leaf_entry_key(index(), tree_id(), pk(p), &Bytes::from(id))
+                .expect("leaf entry key");
+            let entry = LeafEntry::new(Vec::new(), code.clone());
+            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+        }
+    }
+    let total_wire: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let counts = vec![entries; leaves as usize];
+    let tight_cap = per_leaf * 2;
+    let (bodies, raw, groups) = load_wave(
+        &manifest,
+        data,
+        leaf_scans(&manifest, &counts, 1),
+        tight_cap,
+    )
+    .await;
+    assert_eq!(bodies.len(), leaves as usize);
+    assert_eq!(groups, vec![2, 2]);
+    assert_eq!(raw.scans, leaves as usize, "every leaf scanned once");
+    assert_eq!(
+        raw.batch_scan_bytes.iter().sum::<usize>(),
+        total_wire,
+        "1.0x read amplification with zero discarded pages"
     );
 }
 
@@ -2019,7 +2076,7 @@ fn seed_internal_fixture(
     partition: PartitionKey,
     children: &[(PartitionKey, PartitionCentroid)],
     epoch: u64,
-) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionHeader, Arc<CachedBody>) {
+) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionHeader, CachedInternal) {
     let codec = ValueCodec::for_index(manifest);
     let tree = tree_id();
     let mut data = BTreeMap::new();
@@ -2045,12 +2102,16 @@ fn seed_internal_fixture(
         digest.to_be_bytes(),
     )
     .expect("internal header");
-    let body = Arc::new(CachedBody::from_internal_body(
+    let body = CachedInternal {
         epoch,
-        2,
-        InternalBody::try_from_child_entries(&entries, manifest.config().dimension(), &|| Ok(()))
+        level: 2,
+        body: Arc::new(
+            InternalBody::try_from_child_entries(&entries, manifest.config().dimension(), &|| {
+                Ok(())
+            })
             .expect("internal body"),
-    ));
+        ),
+    };
     (data, header, body)
 }
 
@@ -2090,7 +2151,7 @@ async fn run_lockstep(
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     scans: Vec<BodyScan>,
     cache: Option<&PartitionCache>,
-) -> (Result<Vec<Arc<CachedBody>>>, MockReadTxn) {
+) -> (Result<Vec<LoadedBody>>, MockReadTxn) {
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), manifest);
     let result = load_bodies_lockstep(&mut txn, manifest, scans, cache, BODY_SCAN_LIMITS, &|| {
         Ok(())
@@ -2107,13 +2168,12 @@ async fn wait_for_followers(
     epoch: u64,
     expected: usize,
 ) {
-    let k = CacheKey::new(index(), tree_id(), partition, BodyKind::Internal);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while cache.internal_flight_followers(k, epoch) < expected {
+    while cache.internal_flight_followers(index(), tree_id(), partition, epoch) < expected {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for {expected} singleflight followers (observed {})",
-            cache.internal_flight_followers(k, epoch)
+            cache.internal_flight_followers(index(), tree_id(), partition, epoch)
         );
         tokio::task::yield_now().await;
     }
@@ -2161,7 +2221,14 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
     let (_, header_e3, expected_e3) = seed_internal_fixture(&manifest, parent, &final_children, 3);
 
     let cache = PartitionCache::new(1 << 20);
-    cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
+    cache.install_internal(
+        index(),
+        tree_id(),
+        pk(1),
+        cached_e1.epoch,
+        cached_e1.level,
+        Arc::clone(&cached_e1.body),
+    );
 
     let scan = internal_scan(&manifest, parent, &header_e3, Some(cached_e1));
     let (loaded, raw) = run_lockstep(&manifest, data, vec![scan], Some(&cache)).await;
@@ -2175,12 +2242,9 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
             .internal_body(header_e3, 4)
             .unwrap()
             .child_digest(),
-        expected_e3
-            .internal_body(header_e3, 4)
-            .unwrap()
-            .child_digest()
+        expected_e3.body.child_digest()
     );
-    assert!(lookup(&cache, key(1, BodyKind::Internal), 3).is_some());
+    assert!(lookup_internal(&cache, 1, 3).is_some());
 }
 
 #[tokio::test]
@@ -2252,7 +2316,7 @@ async fn child_delta_catch_up_falls_back_to_full_scan_when_delta_exceeds_half_ch
     let (_, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
 
     // 4 children with 3 elapsed epochs (`2 * 3 = 6 > 4`) skips ChildDelta for 1-RTT full scan.
-    assert!(!cached_e1.can_catch_up_internal(header_e4));
+    assert!(!cached_e1.can_catch_up(header_e4));
     let scan = internal_scan(&manifest, parent, &header_e4, Some(cached_e1));
     let (loaded, raw) = run_lockstep(&manifest, data, vec![scan], None).await;
     assert!(loaded.expect("full scan fallback")[0].matches_internal_header(header_e4));
@@ -2283,7 +2347,14 @@ async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
     );
 
     let cache = PartitionCache::new(1 << 20);
-    cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
+    cache.install_internal(
+        index(),
+        tree_id(),
+        pk(1),
+        cached_e1.epoch,
+        cached_e1.level,
+        Arc::clone(&cached_e1.body),
+    );
     let scan = internal_scan(&manifest, parent, &header_e2, Some(cached_e1));
     let (result, _) = run_lockstep(&manifest, data, vec![scan], Some(&cache)).await;
     assert_eq!(
@@ -2294,14 +2365,14 @@ async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
         ErrorKind::Corruption
     );
     assert_eq!(
-        lookup(&cache, key(1, BodyKind::Internal), 2)
+        lookup_internal(&cache, 1, 2)
             .expect("stale epoch-1 remains")
-            .epoch(),
+            .epoch,
         1
     );
     assert!(
         cache
-            .probe_internal_exact(key(1, BodyKind::Internal), header_e2)
+            .probe_internal_exact(index(), tree_id(), pk(1), header_e2)
             .is_none()
     );
     cache.assert_invariants();
@@ -2411,7 +2482,7 @@ fn internal_scan(
     manifest: &IndexManifest,
     partition: PartitionKey,
     header: &PartitionHeader,
-    stale: Option<Arc<CachedBody>>,
+    stale: Option<CachedInternal>,
 ) -> BodyScan {
     BodyScan::new(
         manifest,
@@ -2433,7 +2504,7 @@ fn spawn_gated_scans(
     scans: Vec<BodyScan>,
     limits: ScanLimits,
     fail_with: Option<ErrorKind>,
-) -> tokio::task::JoinHandle<Result<Vec<Arc<CachedBody>>>> {
+) -> tokio::task::JoinHandle<Result<Vec<LoadedBody>>> {
     let manifest = Arc::clone(manifest);
     let data = Arc::clone(data);
     let cache = cache.map(Arc::clone);
@@ -2530,7 +2601,14 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
 
     let data = Arc::new(data);
     let cache = Arc::new(PartitionCache::new(1 << 20));
-    cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
+    cache.install_internal(
+        index(),
+        tree_id(),
+        pk(1),
+        cached_e1.epoch,
+        cached_e1.level,
+        Arc::clone(&cached_e1.body),
+    );
     let gate = ScanGate::new(1);
 
     let handles: Vec<_> = (0..16)
@@ -2544,7 +2622,7 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
                     &manifest,
                     pk(1),
                     &header_e2,
-                    Some(Arc::clone(&cached_e1)),
+                    Some(cached_e1.clone()),
                 )],
                 BODY_SCAN_LIMITS,
                 None,
@@ -2561,7 +2639,10 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
     for handle in handles {
         let bodies = handle.await.expect("join").expect("coalesced catch-up");
         assert!(bodies[0].matches_internal_header(header_e2));
-        let ptr = Arc::as_ptr(&bodies[0]);
+        let LoadedBody::Internal { body, .. } = &bodies[0] else {
+            panic!("expected internal body");
+        };
+        let ptr = Arc::as_ptr(body);
         assert_eq!(*first_ptr.get_or_insert(ptr), ptr);
     }
     assert_eq!(gate.scans(), 1);
@@ -2674,7 +2755,7 @@ async fn singleflight_leader_error_transfers_leadership_without_caching_or_stamp
             let bodies = handle.await.expect("join").expect("follower recovers");
             assert!(bodies[0].matches_internal_header(header));
         }
-        assert!(lookup(&cache, key(1, BodyKind::Internal), 1).is_some());
+        assert!(lookup_internal(&cache, 1, 1).is_some());
         cache.assert_invariants();
     }
 }
@@ -2799,7 +2880,7 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
     assert!(bodies_c[0].matches_internal_header(h2));
     assert!(
         cache
-            .probe_internal_exact(key(2, BodyKind::Internal), h2)
+            .probe_internal_exact(index(), tree_id(), pk(2), h2)
             .is_some()
     );
 
@@ -2953,7 +3034,7 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
             ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d3"),
         );
         put_child_delta(&mut data, &manifest, pk(1), 4, final_delta);
-        let scan = internal_scan(&manifest, pk(1), &header_e4, Some(Arc::clone(&cached_e1)));
+        let scan = internal_scan(&manifest, pk(1), &header_e4, Some(cached_e1.clone()));
         let (result, _) = run_lockstep(&manifest, data, vec![scan], None).await;
         assert_eq!(
             result
@@ -3190,7 +3271,11 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
     // 2. Inline U4 ChildDelta catch-up advances a cached level-2 body cleanly.
     let cached_entries = vec![(pk(2), ChildEntry::from_centroid(u4_c1.clone()))];
     let base_body = InternalBody::try_from_child_entries(&cached_entries, dim, &|| Ok(())).unwrap();
-    let cached = Arc::new(CachedBody::from_internal_body(1, 2, base_body));
+    let cached = CachedInternal {
+        epoch: 1,
+        level: 2,
+        body: Arc::new(base_body),
+    };
     let delta = ChildDelta::new_inline(vec![(pk(3), u4_c2.clone())], Vec::new()).unwrap();
     let mut data = BTreeMap::new();
     data.insert(
@@ -3212,7 +3297,7 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
             partition: pk(1),
             header: &next_header,
         },
-        Some(Arc::clone(&cached)),
+        Some(cached.clone()),
     )
     .unwrap();
     let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);

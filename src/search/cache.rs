@@ -32,20 +32,23 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use internal::{BodyEntries, CachedBody, InternalBody};
-pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
+pub(crate) use internal::{CachedInternal, InternalBody};
+pub(crate) use leaf::{
+    LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder, estimated_leaf_body_bytes,
+};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,
-    BodyWave, leg_scan_limits, load_internal_bodies, load_internal_body, max_round_legs,
+    BodyWave, LoadedBody, leg_scan_limits, load_internal_bodies, load_internal_body,
+    max_round_legs,
 };
 #[cfg(test)]
 pub(crate) use loader::{MIN_LEG_PAGE_BYTES, load_bodies_lockstep, take_wave_peaks};
 pub(crate) use store::{
-    BodyKind, CacheKey, CachedRecord, CachedRecordInstall, PartitionCache, PartitionKind,
-    RecordIdKey, record_entry_bytes,
+    CachedRecord, CachedRecordInstall, PartitionCache, PartitionKind, RecordIdKey,
+    record_entry_bytes,
 };
 
 #[cfg(test)]
 use internal::InternalBodyBuilder;
 #[cfg(test)]
-use store::{NUM_SHARDS, body_entry_bytes};
+use store::{NUM_SHARDS, internal_entry_bytes, leaf_entry_bytes};

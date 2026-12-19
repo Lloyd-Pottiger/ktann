@@ -17,7 +17,7 @@ use xxhash_rust::xxh3::{xxh3_64_with_seed, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, IndexConfig, Metric, Record, Result};
 use crate::search::numeric::{VectorKernel, compare_finite};
-use crate::search::rabitq::{self, CentroidDot, CentroidFormat, CentroidQueryBuf, I8CodeRef};
+use crate::search::rabitq::{self, CentroidDot, CentroidFormat, CentroidQuery, I8CodeRef};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, source};
 
@@ -316,7 +316,7 @@ impl PackedI8Centers {
 
 /// Reusable zero-allocation scratch buffers for batched heavy-tree routing.
 pub(crate) struct RouteScratch {
-    query: CentroidQueryBuf,
+    query: CentroidQuery,
     dots: Vec<i32>,
     super_dots: Vec<i32>,
     candidates: Vec<u32>,
@@ -327,7 +327,7 @@ impl RouteScratch {
     /// integer SIMD kernel once.
     pub(crate) fn new(dim: usize) -> Result<Self> {
         Ok(Self {
-            query: CentroidQueryBuf::new(dim)?,
+            query: CentroidQuery::new_reusable(dim)?,
             dots: Vec::new(),
             super_dots: Vec::new(),
             candidates: Vec::new(),
@@ -1508,7 +1508,7 @@ pub(super) fn route_i8_center_one(
     super_children: &[Vec<u32>],
     scratch: &mut RouteScratch,
 ) -> Result<u32> {
-    scratch.query.load(vec)?;
+    scratch.query.reload_for_argmin(vec)?;
     if super_centers.is_empty() {
         let k = centers.len();
         scratch.dots.resize(k, 0);

@@ -789,7 +789,7 @@ mod tests {
 
     use super::*;
     use crate::api::{IndexConfig, Metric};
-    use crate::search::cache::{BodyKind, CacheKey, CachedBody, InternalBody};
+    use crate::search::cache::InternalBody;
     use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, id, pk};
     use crate::storage::values::{
@@ -1284,10 +1284,7 @@ mod tests {
         )
         .unwrap();
         let cache = PartitionCache::new(1 << 20);
-        cache.install(
-            CacheKey::new(index, tree, pk(1), BodyKind::Internal),
-            std::sync::Arc::new(CachedBody::from_internal_body(7, 2, body)),
-        );
+        cache.install_internal(index, tree, pk(1), 7, 2, std::sync::Arc::new(body));
 
         // Warm epoch hit must succeed with zero scans (MockReadTxn::with_failing_scans).
         let read =
@@ -1365,10 +1362,7 @@ mod tests {
         )
         .unwrap();
         let cache = PartitionCache::new(4 * 1024 * 1024);
-        cache.install(
-            CacheKey::new(index, tree, pk(1), BodyKind::Internal),
-            std::sync::Arc::new(CachedBody::from_internal_body(3, 2, body)),
-        );
+        cache.install_internal(index, tree, pk(1), 3, 2, std::sync::Arc::new(body));
 
         let expected = reference_train(manifest.vector_kernel().unwrap(), 2, ref_entries)
             .expect("reference train");

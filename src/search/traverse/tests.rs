@@ -2345,12 +2345,20 @@ async fn speculative_cold_leaf_wave_completes_512_leaves_in_one_rtt_and_respects
     assert_eq!(raw.batch_scan_sizes, vec![512]);
     assert_eq!(raw.scans, 1 + 512, "1 root internal scan + 512 leaf scans");
 
-    // 2. Tight `working_byte_limit`: speculation and each lockstep round start
-    //    at most `max_round_legs` (256 under an 8 MiB cap) legs, so the other
-    //    half of the tiny leaves loads in one further round, with the same
-    //    outcome.
+    // 2. Tight `working_byte_limit`: speculation respects both `max_round_legs`
+    //    and the upfront full-leaf byte budget (`cap / full_leaf_est`), and
+    //    each lockstep round starts at most `max_round_legs` legs, yielding the
+    //    exact same outcome.
     let tight_cap = 8 * 1024 * 1024;
-    assert_eq!(max_round_legs(tight_cap), 256);
+    let max_legs = max_round_legs(tight_cap);
+    assert_eq!(max_legs, 256);
+    let full_leaf_est = crate::search::cache::estimated_leaf_body_bytes(
+        &f.manifest,
+        f.manifest.config().max_leaf_partition_entries() as usize,
+    );
+    let expected_spec = BODY_PREFETCH_BATCH
+        .min(max_legs)
+        .min((tight_cap / full_leaf_est).max(1));
     let (tight_out, tight_raw) = f
         .query(&trees, leaves + 1, leaves)
         .cache(&zero_cache)
@@ -2361,6 +2369,13 @@ async fn speculative_cold_leaf_wave_completes_512_leaves_in_one_rtt_and_respects
     assert_eq!(tight_out.visited_partitions(), leaves + 1);
     assert_eq!(tight_out.visited_leaf_entries(), u64::from(leaves));
     assert_eq!(candidate_ids(&tight_out), candidate_ids(&out));
-    assert_eq!(tight_raw.batch_get_and_scan_sizes, vec![(2, 0), (512, 256)]);
-    assert_eq!(tight_raw.batch_scan_sizes, vec![256, 256]);
+    assert_eq!(
+        tight_raw.batch_get_and_scan_sizes,
+        vec![(2, 0), (512, expected_spec)]
+    );
+    assert!(tight_raw.batch_scan_sizes.iter().all(|&n| n <= max_legs));
+    assert_eq!(
+        tight_raw.batch_scan_sizes.iter().sum::<usize>(),
+        leaves as usize
+    );
 }

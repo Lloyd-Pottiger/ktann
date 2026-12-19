@@ -168,7 +168,7 @@ impl<'a> TreeKeyEnumeration<'a> {
     /// Constructs the enumeration of one Tree Key whose `TreeManifest` a
     /// coalesced startup read already found present with `(tree_id, root)`,
     /// charging one scanned Tree Key and specializing `filter` exactly as
-    /// [`enumerate_tree_keys`] does for an exact key.
+    /// [`open_coalesced_enumeration`] does for an exact key.
     pub(crate) fn from_present_tree(
         manifest: &IndexManifest,
         tree: &TreeKey,
@@ -386,7 +386,7 @@ fn plan_tree_keys_with_limit(
     })
 }
 
-/// How [`enumerate_tree_keys`] handles each discovered present Tree Key.
+/// How [`open_coalesced_enumeration`] handles each discovered present Tree Key.
 #[derive(Clone, Copy)]
 enum EnumFilterMode {
     /// No Tree Key terms remain or `ExactKeys` already proved every key matches
@@ -416,15 +416,9 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
     page_limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<(ReadLogicalTxn<'m, B::ReadTxn<'b>>, TreeKeyEnumeration<'a>)> {
-    if matches!(plan, TreeKeyPlan::Empty)
-        || matches!(filter, CompiledFilter::Unsatisfiable)
-        || budget == 0
-    {
-        let mut txn = open_validated_read(backend, manifest).await?;
-        let enumeration =
-            enumerate_tree_keys(&mut txn, manifest, plan, filter, budget, page_limits, check)
-                .await?;
-        return Ok((txn, enumeration));
+    if matches!(plan, TreeKeyPlan::Empty) || matches!(filter, CompiledFilter::Unsatisfiable) {
+        let txn = open_validated_read(backend, manifest).await?;
+        return Ok((txn, TreeKeyEnumeration::empty()));
     }
 
     let mut acc = EnumeratedTrees::new(
@@ -433,6 +427,15 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
         matches!(plan, TreeKeyPlan::ExactKeys(_)),
         budget,
     );
+    if budget == 0 {
+        let txn = open_validated_read(backend, manifest).await?;
+        acc.exhausted = match plan {
+            TreeKeyPlan::Empty => false,
+            TreeKeyPlan::ExactKeys(keys) => !keys.is_empty(),
+            TreeKeyPlan::Ranges(ranges) => !ranges.is_empty(),
+        };
+        return Ok((txn, acc.finish()));
+    }
 
     match plan {
         TreeKeyPlan::Empty => unreachable!("handled above"),
@@ -440,7 +443,7 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
             check()?;
             let index = manifest.logical_index_id();
             let batch_cap = page_limits.item_limit.max(1);
-            let sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
+            let mut sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
             let first_len = (budget as usize)
                 .max(sparse_floor)
                 .min(batch_cap)
@@ -461,16 +464,29 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
             validate_raw_active_manifest(manifest_raw, manifest)?;
             let mut txn = ReadLogicalTxn::for_index(raw, manifest);
 
-            enumerate_exact_keys(
-                &mut txn,
-                manifest,
-                keys,
+            let decoded = values.into_iter().map(|raw| {
+                raw.map(|b| TreeManifest::decode_raw_for_index(manifest, b))
+                    .transpose()
+            });
+            if accept_exact_chunk(
+                &keys[..first_len],
+                decoded,
                 &mut acc,
-                page_limits,
-                check,
-                Some((first_len, values)),
-            )
-            .await?;
+                &mut sparse_floor,
+                batch_cap,
+            )? {
+                enumerate_exact_keys_rest(
+                    &mut txn,
+                    manifest,
+                    &keys[first_len..],
+                    &mut acc,
+                    sparse_floor,
+                    page_limits,
+                    false,
+                    check,
+                )
+                .await?;
+            }
             Ok((txn, acc.finish()))
         }
         TreeKeyPlan::Ranges(ranges) => {
@@ -503,33 +519,36 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
                     validate_raw_scan_page(logical, raw_range, page)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            enumerate_ranges(
+            if consume_range_wave(
                 &mut txn,
-                manifest,
-                ranges,
                 &mut acc,
+                &logical_ranges,
+                validated_pages,
                 page_limits,
                 check,
-                Some((logical_ranges, validated_pages)),
             )
-            .await?;
+            .await?
+            {
+                enumerate_ranges_rest(
+                    &mut txn,
+                    manifest,
+                    &ranges[wave.len()..],
+                    &mut acc,
+                    page_limits,
+                    false,
+                    check,
+                )
+                .await?;
+            }
             Ok((txn, acc.finish()))
         }
     }
 }
 
-/// Enumerates Tree Manifests under `plan`, global `budget`, and `check`, while
-/// specializing `filter` per surviving Tree Key when required.
-///
-/// - [`TreeKeyPlan::Empty`] performs zero KV reads.
-/// - [`TreeKeyPlan::ExactKeys`] resolves exact Tree Manifests via adaptive
-///   bounded `batch_get` chunks,
-///   counting only present decoded `TreeManifest`s against `budget`.
-/// - [`TreeKeyPlan::Ranges`] reads first pages in bounded
-///   `batch_scan_raw_validated` waves and continuation pages with
-///   `scan_raw_validated` in canonical order, charging every present decoded
-///   directory key against `budget`.
-pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
+/// Test-only helper driving exact/range enumeration over a pre-opened mock
+/// transaction without opening a full `Backend`.
+#[cfg(test)]
+async fn enumerate_tree_keys<'a, T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     plan: &TreeKeyPlan,
@@ -541,65 +560,54 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
     if matches!(plan, TreeKeyPlan::Empty) || matches!(filter, CompiledFilter::Unsatisfiable) {
         return Ok(TreeKeyEnumeration::empty());
     }
-
     let mut acc = EnumeratedTrees::new(
         manifest,
         filter,
         matches!(plan, TreeKeyPlan::ExactKeys(_)),
         budget,
     );
-
     match plan {
         TreeKeyPlan::Empty => {}
         TreeKeyPlan::ExactKeys(keys) => {
-            enumerate_exact_keys(txn, manifest, keys, &mut acc, page_limits, check, None).await?;
+            let sparse_floor = SPARSE_EXACT_MIN_BATCH.min(page_limits.item_limit.max(1));
+            enumerate_exact_keys_rest(
+                txn,
+                manifest,
+                keys,
+                &mut acc,
+                sparse_floor,
+                page_limits,
+                true,
+                check,
+            )
+            .await?;
         }
         TreeKeyPlan::Ranges(ranges) => {
-            enumerate_ranges(txn, manifest, ranges, &mut acc, page_limits, check, None).await?;
+            enumerate_ranges_rest(txn, manifest, ranges, &mut acc, page_limits, true, check)
+                .await?;
         }
     }
-
     Ok(acc.finish())
 }
 
-/// Resolves exact Tree Manifest keys in adaptive chunks, optionally consuming
-/// a first chunk already fetched alongside Manifest validation in RTT 1.
-async fn enumerate_exact_keys<T: ReadOps>(
+/// Resolves remaining exact Tree Manifest keys in adaptive `batch_get` chunks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "continues exact TreeManifest chunk enumeration with adaptive sparse_floor and budget"
+)]
+async fn enumerate_exact_keys_rest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     keys: &[TreeKey],
     acc: &mut EnumeratedTrees<'_, '_>,
+    mut sparse_floor: usize,
     page_limits: ScanLimits,
+    mut first_batch: bool,
     check: &(impl Fn() -> Result<()> + Sync),
-    prefetched_first: Option<(usize, Vec<Option<Bytes>>)>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
     let batch_cap = page_limits.item_limit.max(1);
     let mut cursor = 0_usize;
-    let mut first_batch = true;
-    // Start multi-key batches at `max(remaining, SPARSE_EXACT_MIN_BATCH)`
-    // and grow up to `batch_cap` on empty chunks so dense small-budget
-    // queries avoid large over-reads while sparse `IN` lists never loop
-    // one key at a time.
-    let mut sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
-
-    if let Some((first_len, raw_values)) = prefetched_first {
-        first_batch = false;
-        cursor = first_len;
-        let decoded = raw_values.into_iter().map(|raw| {
-            raw.map(|b| TreeManifest::decode_raw_for_index(manifest, b))
-                .transpose()
-        });
-        if !accept_exact_chunk(
-            &keys[..first_len],
-            decoded,
-            acc,
-            &mut sparse_floor,
-            batch_cap,
-        )? {
-            return Ok(());
-        }
-    }
 
     while cursor < keys.len() {
         if acc.remaining == 0 {
@@ -670,29 +678,17 @@ fn accept_exact_chunk(
     Ok(true)
 }
 
-/// Scans disjoint Tree Manifest directory ranges in bounded waves, optionally
-/// consuming wave 0 already fetched alongside Manifest validation in RTT 1.
-async fn enumerate_ranges<T: ReadOps>(
+/// Scans remaining disjoint Tree Manifest directory ranges in bounded waves.
+async fn enumerate_ranges_rest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     ranges: &[KeyRange],
     acc: &mut EnumeratedTrees<'_, '_>,
     page_limits: ScanLimits,
+    mut first_step: bool,
     check: &(impl Fn() -> Result<()> + Sync),
-    prefetched_first: Option<(Vec<LogicalRange>, Vec<RawScanPage>)>,
 ) -> Result<()> {
-    let mut start_offset = 0_usize;
-    let mut first_step = true;
-
-    if let Some((logical_ranges, pages)) = prefetched_first {
-        first_step = false;
-        start_offset = logical_ranges.len();
-        if !consume_range_wave(txn, acc, &logical_ranges, pages, page_limits, check).await? {
-            return Ok(());
-        }
-    }
-
-    for wave in ranges[start_offset..].chunks(DIRECTORY_BATCH_SCAN) {
+    for wave in ranges.chunks(DIRECTORY_BATCH_SCAN) {
         if acc.remaining == 0 {
             acc.exhausted = true;
             break;

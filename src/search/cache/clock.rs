@@ -6,10 +6,9 @@
 //! `Vec::swap_remove` and relink the single moved slot in O(1), avoiding free
 //! lists, doubly linked queue pointers, and sparse-arena compaction.
 //!
-//! [`ShardedClock`] instantiates `N` cache-line-aligned shards (`N = 1` for
-//! `Internal`, `N = 16` for `Leaf`, `Record`, `LeafCenter`, `RootHint`, and
-//! `TreeKey`), tracking exact tier bytes in one `AtomicU64` and never holding
-//! more than one shard lock at a time.
+//! [`ShardedClock`] instantiates `N` cache-line-aligned shards (`N = 16` for
+//! all production tiers), tracking exact tier bytes in one `AtomicU64` and
+//! never holding more than one shard lock at a time.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -25,6 +24,10 @@ const NONE_IDX: u32 = u32::MAX;
 
 /// Sentinel for an absent item link during multi-item shard grouping.
 const GROUP_NONE: usize = usize::MAX;
+
+/// Initial 2-bit Clock frequency assigned to freshly installed or upgraded
+/// slots so concurrent post-trim passes evict older cold entries first.
+const INITIAL_FREQUENCY: u8 = 1;
 
 /// Maximum value of a slot's 2-bit Clock frequency counter.
 const MAX_FREQUENCY: u8 = 3;
@@ -70,11 +73,7 @@ pub(super) struct ClockSlot<K, V> {
 
 /// Outcome of one [`ClockShard::insert`] operation.
 enum InsertOutcome {
-    Installed {
-        added: u64,
-        removed: u64,
-        protected: (u64, u64),
-    },
+    Installed { added: u64, removed: u64 },
     SkippedStale,
 }
 
@@ -117,19 +116,32 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
         hash: u64,
         key: K::Ref<'_>,
         epoch: u64,
-        return_stale: bool,
     ) -> (Option<V>, CacheLookupResult) {
+        let (entry, result) = self.lookup_with_epoch(hash, key, epoch, false);
+        (entry.map(|(_, val)| val), result)
+    }
+
+    pub(super) fn lookup_with_epoch(
+        &self,
+        hash: u64,
+        key: K::Ref<'_>,
+        epoch: u64,
+        return_stale: bool,
+    ) -> (Option<(u64, V)>, CacheLookupResult) {
         let Some(idx) = self.find_slot(hash, key) else {
             return (None, CacheLookupResult::Miss);
         };
         let slot = &self.slots[idx];
         if slot.epoch == epoch {
             bump_frequency(&slot.frequency);
-            return (Some(slot.value.clone()), CacheLookupResult::Hit);
+            return (
+                Some((slot.epoch, slot.value.clone())),
+                CacheLookupResult::Hit,
+            );
         }
         if slot.epoch < epoch {
             return (
-                return_stale.then(|| slot.value.clone()),
+                return_stale.then(|| (slot.epoch, slot.value.clone())),
                 CacheLookupResult::StaleMiss,
             );
         }
@@ -140,10 +152,22 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
     /// 2-bit Clock frequency counter.
     #[inline]
     pub(super) fn lookup_any_epoch(&self, hash: u64, key: K::Ref<'_>) -> Option<V> {
+        self.lookup_any_epoch_with_epoch(hash, key)
+            .map(|(_, val)| val)
+    }
+
+    /// Returns `(epoch, value)` for `key` regardless of epoch and touches its
+    /// 2-bit Clock frequency counter.
+    #[inline]
+    pub(super) fn lookup_any_epoch_with_epoch(
+        &self,
+        hash: u64,
+        key: K::Ref<'_>,
+    ) -> Option<(u64, V)> {
         let idx = self.find_slot(hash, key)?;
         let slot = &self.slots[idx];
         bump_frequency(&slot.frequency);
-        Some(slot.value.clone())
+        Some((slot.epoch, slot.value.clone()))
     }
 
     fn insert(
@@ -168,16 +192,18 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
             }
             let old_bytes = slot.bytes;
             evicted.push(std::mem::replace(&mut slot.value, value));
+            let freq = slot.frequency.get_mut();
             if slot.epoch < epoch {
                 slot.epoch = epoch;
-                *slot.frequency.get_mut() = 0;
+                *freq = INITIAL_FREQUENCY;
+            } else {
+                *freq = (*freq).max(INITIAL_FREQUENCY);
             }
             slot.bytes = bytes;
             self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(bytes);
             return InsertOutcome::Installed {
                 added: bytes,
                 removed: old_bytes,
-                protected: (hash, epoch),
             };
         }
         if self.slots.len() >= NONE_IDX as usize {
@@ -197,31 +223,27 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
             bytes,
             value,
             bucket_next: NONE_IDX,
-            frequency: AtomicU8::new(0),
+            frequency: AtomicU8::new(INITIAL_FREQUENCY),
         });
         self.link_bucket(idx, hash);
         self.bytes = self.bytes.saturating_add(bytes);
         InsertOutcome::Installed {
             added: bytes,
             removed: 0,
-            protected: (hash, epoch),
         }
     }
 
     /// Sweeps the 2-bit Clock hand until `target_freed` bytes are evicted,
-    /// `max_demotions` hot slots are decremented, or every slot is protected.
-    /// Returns `(freed_bytes, progressed)`.
+    /// `max_demotions` hot slots are decremented, or the shard is empty.
+    /// Returns the bytes freed.
     fn evict_bytes(
         &mut self,
         target_freed: u64,
-        is_protected: &impl Fn(&ClockSlot<K, V>) -> bool,
         max_demotions: Option<usize>,
         evicted: &mut Vec<V>,
-    ) -> (u64, bool) {
+    ) -> u64 {
         let mut freed = 0_u64;
         let mut demotions = 0_usize;
-        let mut skipped = 0_usize;
-        let mut progressed = false;
 
         while freed < target_freed && !self.slots.is_empty() {
             let len = self.slots.len();
@@ -234,31 +256,19 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
                 *freq -= 1;
                 self.hand = (idx + 1) % len;
                 demotions += 1;
-                skipped = 0;
-                progressed = true;
                 if max_demotions.is_some_and(|limit| demotions >= limit) {
                     break;
                 }
                 continue;
             }
-            if is_protected(&self.slots[idx]) {
-                self.hand = (idx + 1) % len;
-                skipped += 1;
-                if skipped >= len {
-                    break;
-                }
-                continue;
-            }
-            skipped = 0;
             let (removed_bytes, val) = self.remove_at(idx);
             evicted.push(val);
             freed = freed.saturating_add(removed_bytes);
-            progressed = true;
         }
         if freed > 0 {
             self.maybe_shrink();
         }
-        (freed, progressed)
+        freed
     }
 
     fn remove_matching(&mut self, pred: &impl Fn(&K) -> bool, evicted: &mut Vec<V>) -> u64 {
@@ -382,137 +392,14 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
 #[repr(align(64))]
 struct ShardLock<K, V>(RwLock<ClockShard<K, V>>);
 
-/// Maximum shard count supported by [`ProtectedEntries`] inline per-shard ranges.
-const MAX_PROTECTED_SHARDS: usize = 16;
-
-/// Per-shard entry count above which [`ProtectedShard`] uses binary search
-/// instead of a linear scan.
-const PROTECTED_BINARY_SEARCH_THRESHOLD: usize = 16;
-
-/// Borrowed view of freshly installed `(hash, epoch)` entries within one shard.
-#[derive(Clone, Copy)]
-enum ProtectedShard<'a> {
-    Single(u64, u64),
-    Linear(&'a [(u64, u64)]),
-    Sorted(&'a [(u64, u64)]),
-}
-
-impl ProtectedShard<'_> {
-    const EMPTY: Self = Self::Linear(&[]);
-
-    #[inline]
-    fn contains(self, hash: u64, epoch: u64) -> bool {
-        match self {
-            Self::Single(h, e) => h == hash && e == epoch,
-            Self::Linear(entries) => entries.contains(&(hash, epoch)),
-            Self::Sorted(entries) => entries.binary_search(&(hash, epoch)).is_ok(),
-        }
-    }
-}
-
-/// Freshly installed `(hash, epoch)` identities grouped by shard and protected
-/// from eviction during the current install call; zero heap allocations for
-/// single installs, per-shard O(1) slice lookup and O(log k) binary search
-/// when a shard receives more than [`PROTECTED_BINARY_SEARCH_THRESHOLD`] items.
-pub(super) enum ProtectedEntries {
-    None,
-    Single {
-        shard: u8,
-        hash: u64,
-        epoch: u64,
-    },
-    Batch {
-        entries: Vec<(u64, u64)>,
-        ranges: [(u32, u32); MAX_PROTECTED_SHARDS],
-    },
-}
-
-impl ProtectedEntries {
-    #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Single { .. } => 1,
-            Self::Batch { entries, .. } => entries.len(),
-        }
-    }
-
-    fn record(&mut self, shard: usize, hash: u64, epoch: u64, batch_len: usize) {
-        match self {
-            Self::None => {
-                *self = Self::Single {
-                    shard: shard as u8,
-                    hash,
-                    epoch,
-                };
-            }
-            Self::Single {
-                shard: s0,
-                hash: h0,
-                epoch: e0,
-            } => {
-                let mut entries = Vec::with_capacity(batch_len);
-                entries.push((*h0, *e0));
-                entries.push((hash, epoch));
-                let mut ranges = [(0_u32, 0_u32); MAX_PROTECTED_SHARDS];
-                ranges[usize::from(*s0)] = (0, 1);
-                *self = Self::Batch { entries, ranges };
-            }
-            Self::Batch { entries, .. } => entries.push((hash, epoch)),
-        }
-    }
-
-    /// Closes the contiguous entry range just recorded for `shard`, sorting it
-    /// in place when it exceeds [`PROTECTED_BINARY_SEARCH_THRESHOLD`].
-    fn finish_shard(&mut self, shard: usize, start: usize) {
-        if let Self::Batch { entries, ranges } = self {
-            let end = entries.len();
-            if end > start {
-                debug_assert!(end <= u32::MAX as usize);
-                ranges[shard] = (start as u32, end as u32);
-                if end - start > PROTECTED_BINARY_SEARCH_THRESHOLD {
-                    entries[start..end].sort_unstable();
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn for_shard(&self, shard_idx: usize) -> ProtectedShard<'_> {
-        match self {
-            Self::None => ProtectedShard::EMPTY,
-            Self::Single { shard, hash, epoch } => {
-                if usize::from(*shard) == shard_idx {
-                    ProtectedShard::Single(*hash, *epoch)
-                } else {
-                    ProtectedShard::EMPTY
-                }
-            }
-            Self::Batch { entries, ranges } => {
-                let (start, end) = ranges[shard_idx];
-                let slice = &entries[start as usize..end as usize];
-                if slice.len() > PROTECTED_BINARY_SEARCH_THRESHOLD {
-                    ProtectedShard::Sorted(slice)
-                } else {
-                    ProtectedShard::Linear(slice)
-                }
-            }
-        }
-    }
-}
-
 /// Summary of one shard-batched install pass on [`ShardedClock`].
 pub(super) struct InstallSummary {
     pub(super) installed: u64,
     pub(super) skipped_stale: u64,
-    pub(super) installed_bytes: u64,
-    pub(super) touched_shards: usize,
-    pub(super) last_shard: usize,
-    pub(super) protected: ProtectedEntries,
 }
 
-/// Byte-accounted `N`-way sharded 2-bit Clock tier (`N = 1` for `Internal`,
-/// `N = 16` for `Leaf`, `Record`, `LeafCenter`, `RootHint`, and `TreeKey`).
+/// Byte-accounted `N`-way sharded 2-bit Clock tier (`N = 16` across all
+/// production tiers).
 pub(super) struct ShardedClock<K, V, const N: usize> {
     used_bytes: AtomicU64,
     evict_cursor: AtomicUsize,
@@ -521,7 +408,7 @@ pub(super) struct ShardedClock<K, V, const N: usize> {
 
 impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
     pub(super) fn new() -> Self {
-        const { assert!(N.is_power_of_two() && N <= MAX_PROTECTED_SHARDS) };
+        const { assert!(N.is_power_of_two()) };
         Self {
             used_bytes: AtomicU64::new(0),
             evict_cursor: AtomicUsize::new(0),
@@ -550,11 +437,11 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
     /// Looks up each key at any epoch without emitting metrics, eagerly bumping
     /// the 2-bit Clock frequency of any resident slot and locking each touched
     /// shard at most once.
-    pub(super) fn peek_batch<'a>(
+    pub(super) fn peek_batch_with_epoch<'a>(
         &self,
         len: usize,
         key_at: impl Fn(usize) -> K::Ref<'a>,
-    ) -> Vec<Option<V>> {
+    ) -> Vec<Option<(u64, V)>> {
         let mut out = vec![None; len];
         if len == 0 || self.used_bytes() == 0 {
             return out;
@@ -566,21 +453,18 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             |_, s, group| {
                 let shard = self.read_shard(s);
                 for (idx, hash) in group {
-                    out[idx] = shard.lookup_any_epoch(hash, key_at(idx));
+                    out[idx] = shard.lookup_any_epoch_with_epoch(hash, key_at(idx));
                 }
             },
         );
         out
     }
 
-    /// Installs validated entries grouped by shard, performing bounded local
-    /// eviction inside the same shard lock when `can_evict_locally()` is true.
+    /// Installs validated entries grouped by shard, initializing freshly
+    /// installed or upgraded slots at `frequency = 1`.
     pub(super) fn install_slots(
         &self,
         items: &mut [Option<SlotItem<K, V>>],
-        capacity_bytes: u64,
-        total_bytes: &impl Fn() -> u64,
-        can_evict_locally: &impl Fn() -> bool,
         reject_same_epoch: fn(&V, &V) -> bool,
         evicted: &mut Vec<V>,
     ) -> InstallSummary {
@@ -588,10 +472,6 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
         let mut summary = InstallSummary {
             installed: 0,
             skipped_stale: 0,
-            installed_bytes: 0,
-            touched_shards: 0,
-            last_shard: 0,
-            protected: ProtectedEntries::None,
         };
         if batch_len == 0 {
             return summary;
@@ -601,60 +481,23 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             &mut (items, &mut summary),
             |(items, _), i| items[i].as_ref().map(|item| K::hash_ref(item.key.as_ref())),
             |(items, summary), s, group| {
-                summary.touched_shards += 1;
-                summary.last_shard = s;
-                let shard_start = summary.protected.len();
                 let mut shard = self.write_shard(s);
                 let (mut added_total, mut removed_total) = (0_u64, 0_u64);
                 for (idx, hash) in group {
                     let Some(item) = items[idx].take() else {
                         continue;
                     };
-                    let item_bytes = item.bytes;
                     match shard.insert(hash, item, reject_same_epoch, evicted) {
-                        InsertOutcome::Installed {
-                            added,
-                            removed,
-                            protected: (h, e),
-                        } => {
+                        InsertOutcome::Installed { added, removed } => {
                             added_total = added_total.saturating_add(added);
                             removed_total = removed_total.saturating_add(removed);
-                            summary.installed_bytes =
-                                summary.installed_bytes.saturating_add(item_bytes);
-                            summary.protected.record(s, h, e, batch_len);
                             summary.installed += 1;
                         }
                         InsertOutcome::SkippedStale => summary.skipped_stale += 1,
                     }
                 }
-                summary.protected.finish_shard(s, shard_start);
-                if added_total == 0 && removed_total == 0 {
-                    return;
-                }
-                let tier_after = apply_atomic_delta(&self.used_bytes, added_total, removed_total)
-                    .unwrap_or_else(|| self.used_bytes());
-                let total_after = total_bytes();
-                if total_after > capacity_bytes && can_evict_locally() {
-                    let excess = total_after - capacity_bytes;
-                    let single_shard = N == 1 || shard.bytes >= tier_after;
-                    let target = if single_shard {
-                        excess
-                    } else {
-                        excess.min(added_total.saturating_sub(removed_total))
-                    };
-                    if target > 0 {
-                        let max_demotions = (!single_shard).then_some(64);
-                        let shard_protected = summary.protected.for_shard(s);
-                        let (freed, _) = shard.evict_bytes(
-                            target,
-                            &|slot| shard_protected.contains(slot.hash, slot.epoch),
-                            max_demotions,
-                            evicted,
-                        );
-                        if freed > 0 {
-                            self.used_bytes.fetch_sub(freed, Ordering::AcqRel);
-                        }
-                    }
+                if added_total != 0 || removed_total != 0 {
+                    apply_atomic_delta(&self.used_bytes, added_total, removed_total);
                 }
             },
         );
@@ -662,31 +505,24 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
     }
 
     /// Trims entries round-robin across shards without holding more than one
-    /// shard lock until `total_bytes() <= capacity_bytes` or no eligible victim
-    /// remains in this tier.
+    /// shard lock until `total_bytes() <= target_bytes` or this tier is empty.
     pub(super) fn trim_excess(
         &self,
-        capacity_bytes: u64,
+        target_bytes: u64,
         total_bytes: &impl Fn() -> u64,
-        defer_shard: Option<usize>,
-        protected: Option<&ProtectedEntries>,
         evicted: &mut Vec<V>,
     ) {
-        if total_bytes() <= capacity_bytes || self.used_bytes() == 0 {
+        if total_bytes() <= target_bytes || self.used_bytes() == 0 {
             return;
         }
         let mut shard_idx = if N == 1 {
             0
         } else {
-            let mut idx = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (N - 1);
-            if defer_shard == Some(idx) {
-                idx = (idx + 1) & (N - 1);
-            }
-            idx
+            self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (N - 1)
         };
         let (mut visited, mut empty_streak) = (0_usize, 0_usize);
 
-        while total_bytes() > capacity_bytes && self.used_bytes() > 0 {
+        while total_bytes() > target_bytes && self.used_bytes() > 0 {
             let current_shard = shard_idx;
             if N > 1 {
                 shard_idx = (shard_idx + 1) & (N - 1);
@@ -695,7 +531,7 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
 
             let mut shard = self.write_shard(current_shard);
             let total = total_bytes();
-            if total <= capacity_bytes {
+            if total <= target_bytes {
                 break;
             }
             if shard.slots.is_empty() {
@@ -706,28 +542,13 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
                 }
                 continue;
             }
-            let target = ((total - capacity_bytes) / (N as u64)).max(1);
+            empty_streak = 0;
+            let target = ((total - target_bytes) / (N as u64)).max(1);
             let single_shard = N == 1 || shard.bytes >= self.used_bytes();
             let max_demotions = (!single_shard).then(|| 256_usize.min(shard.slots.len()));
-            let shard_protected =
-                protected.map_or(ProtectedShard::EMPTY, |p| p.for_shard(current_shard));
-            let (freed, progressed) = shard.evict_bytes(
-                target,
-                &|slot| shard_protected.contains(slot.hash, slot.epoch),
-                max_demotions,
-                evicted,
-            );
+            let freed = shard.evict_bytes(target, max_demotions, evicted);
             if freed > 0 {
                 self.used_bytes.fetch_sub(freed, Ordering::AcqRel);
-            }
-            drop(shard);
-            if progressed {
-                empty_streak = 0;
-            } else {
-                empty_streak += 1;
-                if empty_streak >= N {
-                    break;
-                }
             }
         }
         if N > 1 && visited > 1 {
@@ -856,15 +677,11 @@ fn for_each_shard_group_multi<const N: usize, S>(
 /// Applies a net atomic update while holding the owning shard's write lock so
 /// `removed <= counter` cannot underflow and same-size replacements skip RMWs.
 #[inline]
-fn apply_atomic_delta(counter: &AtomicU64, added: u64, removed: u64) -> Option<u64> {
+fn apply_atomic_delta(counter: &AtomicU64, added: u64, removed: u64) {
     if added > removed {
-        let delta = added - removed;
-        Some(counter.fetch_add(delta, Ordering::AcqRel) + delta)
+        counter.fetch_add(added - removed, Ordering::AcqRel);
     } else if removed > added {
-        let delta = removed - added;
-        Some(counter.fetch_sub(delta, Ordering::AcqRel) - delta)
-    } else {
-        None
+        counter.fetch_sub(removed - added, Ordering::AcqRel);
     }
 }
 
@@ -916,27 +733,18 @@ mod tests {
 
         clock.install_slots(
             &mut [item(1, 1, 100), item(2, 1, 100)],
-            200,
-            &total,
-            &|| true,
             |_, _| false,
             &mut evicted,
         );
-        assert_eq!(clock.peek_batch(1, |_| 1), vec![Some(1)]);
+        assert_eq!(clock.peek_batch_with_epoch(1, |_| 1), vec![Some((1, 1))]);
 
-        // Installing a third 100-byte entry must evict untouched key `2`, keeping peek-warmed `1`.
-        clock.install_slots(
-            &mut [item(3, 1, 100)],
-            200,
-            &total,
-            &|| true,
-            |_, _| false,
-            &mut evicted,
-        );
+        // Pre-evicting to make room for a 100-byte entry must evict untouched key `2`, keeping peek-warmed `1`.
+        clock.trim_excess(100, &total, &mut evicted);
+        clock.install_slots(&mut [item(3, 1, 100)], |_, _| false, &mut evicted);
         assert_eq!(evicted, vec![2]);
         assert_eq!(
-            clock.peek_batch(3, |i| (i + 1) as u64),
-            vec![Some(1), None, Some(3)]
+            clock.peek_batch_with_epoch(3, |i| (i + 1) as u64),
+            vec![Some((1, 1)), None, Some((1, 3))]
         );
         clock.assert_invariants();
     }
@@ -948,18 +756,11 @@ mod tests {
         let total = || clock.used_bytes();
 
         let mut batch: Vec<_> = (0..1_024_u64).map(|k| item(k, 1, 10)).collect();
-        clock.install_slots(
-            &mut batch,
-            10_240,
-            &total,
-            &|| true,
-            |_, _| false,
-            &mut evicted,
-        );
+        clock.install_slots(&mut batch, |_, _| false, &mut evicted);
         assert_eq!(clock.len(), 1_024);
 
         // Trim down to 16 entries and verify slot table capacity shrinks tightly.
-        clock.trim_excess(160, &total, None, None, &mut evicted);
+        clock.trim_excess(160, &total, &mut evicted);
         let shard = clock.read_shard(0);
         assert_eq!(shard.slots.len(), 16);
         assert!(

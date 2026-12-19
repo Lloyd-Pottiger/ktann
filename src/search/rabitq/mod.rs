@@ -32,9 +32,7 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
-pub(crate) use centroid::{
-    CentroidDot, CentroidQuery, CentroidQueryBuf, CodeData, CodeRef, I8CodeRef,
-};
+pub(crate) use centroid::{CentroidDot, CentroidQuery, CodeData, CodeRef, I8CodeRef};
 pub(crate) use codec::CentroidFormat;
 #[cfg(test)]
 pub(crate) use codec::FOUR_BIT_CENTROID_MIN_DIMENSION;

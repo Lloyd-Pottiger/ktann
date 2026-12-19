@@ -1063,61 +1063,24 @@ fn dot_batch_indexed_scalar(left: &[i8], rights: &[i8], indices: &[u32], out: &m
 }
 
 /// Exact `sum(left_i * u_i)` over the trailing `< 128` dimensions of a
-/// canonical block-128 / 64 / 32 / sequential-pair `U4` code.
+/// canonical block-128 + sequential-pair `U4` code.
 #[inline(always)]
 fn dot_u4_tail_scalar(left: &[i8], packed: &[u8]) -> i32 {
-    let rem = left.len();
-    debug_assert!(rem < 128);
+    debug_assert!(left.len() < 128);
     let mut sum = 0_i32;
-    let mut d = 0_usize;
-    let mut b = 0_usize;
-    if d + 64 <= rem {
-        for j in 0..32 {
-            let byte = packed[b + j];
-            sum += i32::from(left[d + j]) * i32::from(byte & 0x0f);
-            sum += i32::from(left[d + 32 + j]) * i32::from(byte >> 4);
-        }
-        d += 64;
-        b += 32;
-    }
-    if d + 32 <= rem {
-        for j in 0..16 {
-            let byte = packed[b + j];
-            sum += i32::from(left[d + j]) * i32::from(byte & 0x0f);
-            sum += i32::from(left[d + 16 + j]) * i32::from(byte >> 4);
-        }
-        d += 32;
-        b += 16;
-    }
-    while d + 2 <= rem {
-        let byte = packed[b];
-        sum += i32::from(left[d]) * i32::from(byte & 0x0f);
-        sum += i32::from(left[d + 1]) * i32::from(byte >> 4);
-        d += 2;
-        b += 1;
-    }
-    if d < rem {
-        sum += i32::from(left[d]) * i32::from(packed[b] & 0x0f);
-    }
+    super::codec::for_each_u4_tail_nibble(packed, left.len(), |off, u| {
+        sum += i32::from(left[off]) * i32::from(u);
+    });
     sum
 }
 
 /// Exact `sum(left_i * u_i)` over a complete canonical `U4` code.
 fn dot_u4_raw_scalar(left: &[i8], packed: &[u8]) -> i32 {
-    let dim = left.len();
     let mut sum = 0_i32;
-    let mut d = 0_usize;
-    let mut b = 0_usize;
-    while d + 128 <= dim {
-        for j in 0..64 {
-            let byte = packed[b + j];
-            sum += i32::from(left[d + j]) * i32::from(byte & 0x0f);
-            sum += i32::from(left[d + 64 + j]) * i32::from(byte >> 4);
-        }
-        d += 128;
-        b += 64;
-    }
-    sum + dot_u4_tail_scalar(&left[d..], &packed[b..])
+    super::codec::for_each_u4_nibble(packed, left.len(), |coord, u| {
+        sum += i32::from(left[coord]) * i32::from(u);
+    });
+    sum
 }
 
 fn dot_batch_u4_scalar(

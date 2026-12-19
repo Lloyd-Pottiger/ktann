@@ -417,16 +417,15 @@ fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 
     }
 }
 
-/// Fixed eight-chain non-FMA `f32` squared Euclidean distance matching ADR 0031's
-/// exact pairwise reduction order across x86 and ARM ISAs.
+/// Fixed eight-chain non-FMA `f32` distance kernel (`L2 = true` for squared
+/// Euclidean, `L2 = false` for negated dot product) matching ADR 0031's exact
+/// pairwise reduction order across x86 and ARM ISAs.
 ///
 /// Uses two contiguous `[f32; 4]` accumulators with the tail isolated into a
 /// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
-/// with zero stack spills and no scalarization of the upper four lanes. Callers
-/// must ensure finite inputs within overflow/subnormal-safe magnitude bounds or
-/// use [`VectorKernel::placement_distance_validated`]'s `f64` fallback gate.
+/// with zero stack spills and no scalarization of the upper four lanes.
 #[inline]
-pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
+fn distance_f32_8_impl<const L2: bool>(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
     let mut s1 = [0.0_f32; 4];
     let (r_blocks, r_tail) = routing.as_chunks::<8>();
@@ -436,18 +435,27 @@ pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
     for (a, b) in r_blocks.iter().zip(c_blocks) {
         for k in 0..4 {
-            let d = a[k] - b[k];
-            s0[k] += d * d;
+            s0[k] += if L2 {
+                let d = a[k] - b[k];
+                d * d
+            } else {
+                a[k] * b[k]
+            };
         }
         for k in 0..4 {
-            let d = a[k + 4] - b[k + 4];
-            s1[k] += d * d;
+            s1[k] += if L2 {
+                let d = a[k + 4] - b[k + 4];
+                d * d
+            } else {
+                a[k + 4] * b[k + 4]
+            };
         }
     }
     if tail == 0 {
-        reduce_f32_8(s0, s1)
+        let sum = reduce_f32_8(s0, s1);
+        if L2 { sum } else { -sum }
     } else {
-        finish_f32_8_l2_tail(
+        finish_f32_8_tail::<L2>(
             s0[0],
             s0[1],
             s0[2],
@@ -468,7 +476,7 @@ pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     clippy::too_many_arguments,
     reason = "pass eight scalar accumulators in FP registers so the hot kernel remains a stackless leaf"
 )]
-fn finish_f32_8_l2_tail(
+fn finish_f32_8_tail<const L2: bool>(
     a0: f32,
     a1: f32,
     a2: f32,
@@ -482,84 +490,32 @@ fn finish_f32_8_l2_tail(
 ) -> f32 {
     let mut sums = [a0, a1, a2, a3, b0, b1, b2, b3];
     for ((dst, &a), &b) in sums.iter_mut().zip(r_tail).zip(c_tail) {
-        let d = a - b;
-        *dst += d * d;
+        *dst += if L2 {
+            let d = a - b;
+            d * d
+        } else {
+            a * b
+        };
     }
-    reduce_f32_8(
+    let sum = reduce_f32_8(
         [sums[0], sums[1], sums[2], sums[3]],
         [sums[4], sums[5], sums[6], sums[7]],
-    )
+    );
+    if L2 { sum } else { -sum }
+}
+
+/// Fixed eight-chain non-FMA `f32` squared Euclidean distance matching ADR 0031's
+/// exact pairwise reduction order across x86 and ARM ISAs.
+#[inline]
+pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
+    distance_f32_8_impl::<true>(routing, centroid)
 }
 
 /// Fixed eight-chain non-FMA `f32` negated dot product matching ADR 0031's
 /// exact pairwise reduction order across x86 and ARM ISAs.
-///
-/// Uses two contiguous `[f32; 4]` accumulators with the tail isolated into a
-/// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
-/// with zero stack spills. Callers must ensure finite inputs within
-/// overflow/subnormal-safe magnitude bounds or use
-/// [`VectorKernel::placement_distance_validated`]'s `f64` fallback gate.
 #[inline]
 pub(crate) fn distance_f32_8_neg_dot(routing: &[f32], centroid: &[f32]) -> f32 {
-    let mut s0 = [0.0_f32; 4];
-    let mut s1 = [0.0_f32; 4];
-    let (r_blocks, r_tail) = routing.as_chunks::<8>();
-    let (c_blocks, c_tail) = centroid.as_chunks::<8>();
-    let blocks = r_blocks.len().min(c_blocks.len());
-    let tail = r_tail.len().min(c_tail.len());
-    let (r_blocks, c_blocks) = (&r_blocks[..blocks], &c_blocks[..blocks]);
-    for (a, b) in r_blocks.iter().zip(c_blocks) {
-        for k in 0..4 {
-            s0[k] += a[k] * b[k];
-        }
-        for k in 0..4 {
-            s1[k] += a[k + 4] * b[k + 4];
-        }
-    }
-    if tail == 0 {
-        -reduce_f32_8(s0, s1)
-    } else {
-        finish_f32_8_neg_dot_tail(
-            s0[0],
-            s0[1],
-            s0[2],
-            s0[3],
-            s1[0],
-            s1[1],
-            s1[2],
-            s1[3],
-            &r_tail[..tail],
-            &c_tail[..tail],
-        )
-    }
-}
-
-#[cold]
-#[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pass eight scalar accumulators in FP registers so the hot kernel remains a stackless leaf"
-)]
-fn finish_f32_8_neg_dot_tail(
-    a0: f32,
-    a1: f32,
-    a2: f32,
-    a3: f32,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    b3: f32,
-    r_tail: &[f32],
-    c_tail: &[f32],
-) -> f32 {
-    let mut sums = [a0, a1, a2, a3, b0, b1, b2, b3];
-    for ((dst, &a), &b) in sums.iter_mut().zip(r_tail).zip(c_tail) {
-        *dst += a * b;
-    }
-    -reduce_f32_8(
-        [sums[0], sums[1], sums[2], sums[3]],
-        [sums[4], sums[5], sums[6], sums[7]],
-    )
+    distance_f32_8_impl::<false>(routing, centroid)
 }
 
 /// Fixed eight-chain non-FMA `f32` distance kernel matching ADR 0031's exact
@@ -1072,28 +1028,34 @@ mod wide {
     }
 
     /// Explicit 4-wide non-FMA AVX2 `(dot, right_norm_sq)` matching
-    /// [`super::cosine_f64_8`] bit-for-bit.
+    /// [`super::cosine_f64_8`] bit-for-bit over either an `&[f32]` slice or
+    /// validated canonical little-endian `f32` bytes (`x86_64` is always LE and
+    /// `_mm_loadu_ps` / `read_unaligned` handle unaligned addresses).
     ///
     /// # Safety
     ///
-    /// The CPU must support AVX2, and `q.len() == b.len()`.
+    /// The CPU must support AVX2, and `b_ptr` must be valid for reading
+    /// `q.len() * 4` bytes of valid canonical little-endian `f32` values.
     #[target_feature(enable = "avx2")]
-    unsafe fn cosine_slices_avx2(q: &[f32], b: &[f32]) -> (f64, f64) {
+    unsafe fn cosine_ptrs_avx2(q: &[f32], b_ptr: *const f32) -> (f64, f64) {
         let mut dot0 = _mm256_setzero_pd();
         let mut dot1 = _mm256_setzero_pd();
         let mut norm0 = _mm256_setzero_pd();
         let mut norm1 = _mm256_setzero_pd();
         let (q_blocks, q_tail) = q.as_chunks::<8>();
-        let (b_blocks, b_tail) = b.as_chunks::<8>();
-        for (qb, bb) in q_blocks.iter().zip(b_blocks) {
-            // SAFETY: `qb` and `bb` are `&[f32; 8]`, so offsets 0 and 4 each
-            // hold 4 valid `f32` values.
+        let mut b_cur = b_ptr;
+        for qb in q_blocks {
+            // SAFETY: `qb` holds 8 `f32`s and `b_cur` has at least 8 readable
+            // LE `f32` values remaining; `_mm_loadu_ps` supports unaligned pointers.
             let (q0, q1, b0, b1) = unsafe {
+                let b0 = _mm256_cvtps_pd(_mm_loadu_ps(b_cur));
+                let b1 = _mm256_cvtps_pd(_mm_loadu_ps(b_cur.add(4)));
+                b_cur = b_cur.add(8);
                 (
                     _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
                     _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
-                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().add(4))),
+                    b0,
+                    b1,
                 )
             };
             dot0 = _mm256_add_pd(dot0, _mm256_mul_pd(q0, b0));
@@ -1110,57 +1072,9 @@ mod wide {
             _mm256_storeu_pd(norm.as_mut_ptr(), norm0);
             _mm256_storeu_pd(norm.as_mut_ptr().add(4), norm1);
         }
-        for (k, (&qv, &bv)) in q_tail.iter().zip(b_tail).enumerate() {
-            let bv = f64::from(bv);
-            dot[k] += f64::from(qv) * bv;
-            norm[k] += bv * bv;
-        }
-        (reduce_lanes(dot), reduce_lanes(norm))
-    }
-
-    /// Explicit 4-wide non-FMA AVX2 `(dot, right_norm_sq)` directly over
-    /// validated canonical little-endian `f32` bytes (`x86_64` is always LE).
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support AVX2, and `raw_vector.len() == q.len() * 4`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn cosine_le_bytes_avx2(q: &[f32], raw_vector: &[u8]) -> (f64, f64) {
-        let mut dot0 = _mm256_setzero_pd();
-        let mut dot1 = _mm256_setzero_pd();
-        let mut norm0 = _mm256_setzero_pd();
-        let mut norm1 = _mm256_setzero_pd();
-        let (q_blocks, q_tail) = q.as_chunks::<8>();
-        let (r_blocks, r_tail_bytes) = raw_vector.as_chunks::<32>();
-        for (qb, rb) in q_blocks.iter().zip(r_blocks) {
-            let r_ptr = rb.as_ptr().cast::<f32>();
-            // SAFETY: `qb` holds 8 `f32`s and `rb` holds 32 validated LE `f32` bytes;
-            // `_mm_loadu_ps` supports unaligned byte addresses.
-            let (q0, q1, b0, b1) = unsafe {
-                (
-                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
-                    _mm256_cvtps_pd(_mm_loadu_ps(r_ptr)),
-                    _mm256_cvtps_pd(_mm_loadu_ps(r_ptr.add(4))),
-                )
-            };
-            dot0 = _mm256_add_pd(dot0, _mm256_mul_pd(q0, b0));
-            dot1 = _mm256_add_pd(dot1, _mm256_mul_pd(q1, b1));
-            norm0 = _mm256_add_pd(norm0, _mm256_mul_pd(b0, b0));
-            norm1 = _mm256_add_pd(norm1, _mm256_mul_pd(b1, b1));
-        }
-        let mut dot = [0.0_f64; 8];
-        let mut norm = [0.0_f64; 8];
-        // SAFETY: `dot` and `norm` have 8 `f64` elements; offsets 0 and 4 hold 4 each.
-        unsafe {
-            _mm256_storeu_pd(dot.as_mut_ptr(), dot0);
-            _mm256_storeu_pd(dot.as_mut_ptr().add(4), dot1);
-            _mm256_storeu_pd(norm.as_mut_ptr(), norm0);
-            _mm256_storeu_pd(norm.as_mut_ptr().add(4), norm1);
-        }
-        let r_tail = r_tail_bytes.as_chunks::<4>().0;
-        for (k, (&qv, &raw)) in q_tail.iter().zip(r_tail).enumerate() {
-            let bv = f64::from(f32::from_le_bytes(raw));
+        for (k, &qv) in q_tail.iter().enumerate() {
+            // SAFETY: `b_cur.add(k)` lies within the `q.len()` readable LE `f32` values.
+            let bv = f64::from(unsafe { b_cur.add(k).read_unaligned() });
             dot[k] += f64::from(qv) * bv;
             norm[k] += bv * bv;
         }
@@ -1297,7 +1211,7 @@ mod wide {
         }
         if matches!(q.metric, Metric::Cosine) {
             // SAFETY: caller guarantees AVX2 and lengths match above.
-            let (dot, record_norm_sq) = unsafe { cosine_slices_avx2(q.components, record) };
+            let (dot, record_norm_sq) = unsafe { cosine_ptrs_avx2(q.components, record.as_ptr()) };
             let record_norm = record_norm_sq.sqrt();
             let distance = finish_cosine_with_norm(dot, q.norm, record_norm)?;
             return Ok((distance, record_norm));
@@ -1355,7 +1269,8 @@ mod wide {
             validate_canonical_le_f32s(raw, q.components.len())?;
             // SAFETY: caller guarantees AVX2 and `validate_canonical_le_f32s`
             // verified `raw.len() == q.components.len() * 4`.
-            let (dot, record_norm_sq) = unsafe { cosine_le_bytes_avx2(q.components, raw) };
+            let (dot, record_norm_sq) =
+                unsafe { cosine_ptrs_avx2(q.components, raw.as_ptr().cast::<f32>()) };
             return finish_cosine_with_norm(dot, q.norm, record_norm_sq.sqrt());
         }
         q.distance_le_bytes_portable(raw)

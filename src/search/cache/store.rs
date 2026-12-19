@@ -1,23 +1,26 @@
 //! Byte-bounded tiered partition cache for [`super::PartitionCache`].
 //!
-//! Three independent typed [`ShardedClock`] body/record tiers plus an
-//! immutable `LeafCenter` tier share one `capacity_bytes` budget under strict
-//! eviction priority (`Internal` > `Leaf` > `LeafCenter` (capped at
-//! `(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`) >
-//! `Record`):
-//! - **Internal tier** (`N = 1`): internal routing bodies. A single shard
-//!   eliminates per-shard bin skew and oversized rejection for multi-MiB
-//!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
+//! Three independent typed 16-shard [`ShardedClock`] body/record tiers share
+//! one global `capacity_bytes` budget under strict eviction priority
+//! (`Internal` > `Leaf` > `Record`):
+//! - **Internal tier** (`N = 16`): `(level, Arc<InternalBody>)` routing bodies
+//!   without outer wrapper indirection, enforcing global `capacity_bytes`
+//!   across shards and returning older cached epochs on `StaleMiss` for
 //!   `ChildDelta` catch-up.
-//! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with any-epoch
-//!   peeks (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup
-//!   warm-wave reuse (`resolve_batch_with_peeked`).
+//! - **Leaf tier** (`N = 16`): `Arc<LeafBody>` entries with any-epoch peeks
+//!   (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup warm-wave
+//!   reuse (`resolve_leaf_batch_with_peeked`).
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
-//!   `f32` rerank vectors using only residual capacity left after `Internal`,
-//!   `Leaf`, and `LeafCenter`, gated lock-free before decoding so 1-hit rerank
-//!   misses avoid heap allocations and shard write locks.
-//! - **LeafCenter tier** (`N = 16`): immutable per-leaf encoding centers
-//!   installed on post-commit write misses and split starts/drains.
+//!   `f32` rerank vectors using only residual capacity left after `Internal`
+//!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
+//!   heap allocations and shard write locks.
+//!
+//! Three metadata tiers use independent clamped budgets (no global-tier
+//! eviction cascades or cross-tier atomic checks):
+//! - **LeafCenter tier** (`N = 16`, `(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`,
+//!   disabled when `capacity_bytes == 0`): immutable per-leaf encoding centers
+//!   installed on post-commit write misses and split starts/drains, falling
+//!   back to resident `LeafBody` centers on lookup.
 //! - **Root hint tier** (`N = 16`): advisory `(LogicalIndexId, TreeKey) ->
 //!   (TreeId, root)` hints. Readers validate a hint with `Header.is_root()` in
 //!   their own snapshot and record what they observe; the latest observation
@@ -42,14 +45,14 @@ use crate::search::rabitq::LeafCenter;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::PartitionHeader;
 
-use super::clock::{
-    ClockSlot, InstallSummary, ShardedClock, SlotItem, SlotKey, for_each_shard_group, shard_index,
+use super::clock::{ClockSlot, ShardedClock, SlotItem, SlotKey, for_each_shard_group, shard_index};
+use super::flight::{
+    Claim, FlightFollower, FlightKey, FlightLeader, FlightValue, InternalSingleflight,
 };
-use super::flight::{Claim, FlightFollower, FlightKey, FlightLeader, InternalSingleflight};
-use super::internal::{BodyEntries, CachedBody};
+use super::internal::{CachedInternal, InternalBody, internal_matches_header};
+use super::leaf::LeafBody;
 
-/// Number of cache-line-aligned shards for `Leaf`, `Record`, `LeafCenter`,
-/// `RootHint`, and `TreeKey` tiers.
+/// Number of cache-line-aligned shards across all cache tiers.
 pub(super) const NUM_SHARDS: usize = 16;
 
 /// Bounded immutable `LeafCenter` cache limits derived from `capacity_bytes`
@@ -139,52 +142,31 @@ impl SlotKey for TreeIdKey {
     }
 }
 
-/// Trims `tier` back under `capacity` against `total`, evicting entries outside
-/// `summary.protected` first and lifting protection only if needed.
-fn trim_tier_protected<K: SlotKey, V: Clone, const N: usize>(
-    tier: &ShardedClock<K, V, N>,
-    capacity: u64,
-    total: &impl Fn() -> u64,
-    summary: &InstallSummary,
-    evicted: &mut Vec<V>,
-) {
-    if total() <= capacity {
-        return;
-    }
-    let defer = (summary.touched_shards == 1).then_some(summary.last_shard);
-    if tier.used_bytes() > summary.installed_bytes {
-        tier.trim_excess(capacity, total, defer, Some(&summary.protected), evicted);
-    }
-    tier.trim_excess(capacity, total, None, None, evicted);
-}
-
-/// Installs `slots` into `tier`, skipping any larger than `capacity`, then
-/// trims the tier back under `capacity`, evicting other entries before the
-/// batch's own. `reject_same_epoch` decides whether a resident entry at the
-/// same epoch is kept (`true`) or replaced.
+/// Pre-evicts `tier` to make room for `slots`, installs them at `frequency = 1`,
+/// and runs one post-trim pass to stay bounded under concurrency.
 fn install_latest<K: SlotKey, V: Clone, const N: usize>(
     tier: &ShardedClock<K, V, N>,
     capacity: u64,
     slots: &mut [Option<SlotItem<K, V>>],
     reject_same_epoch: fn(&V, &V) -> bool,
 ) {
+    let mut batch_bytes = 0_u64;
     for slot in slots.iter_mut() {
-        if slot.as_ref().is_some_and(|item| item.bytes > capacity) {
-            *slot = None;
+        match slot.as_ref() {
+            Some(item) if item.bytes > capacity => *slot = None,
+            Some(item) => batch_bytes = batch_bytes.saturating_add(item.bytes),
+            None => {}
         }
+    }
+    if batch_bytes == 0 {
+        return;
     }
     let mut evicted = Vec::new();
     let total = || tier.used_bytes();
-    let summary = tier.install_slots(
-        slots,
-        capacity,
-        &total,
-        &|| true,
-        reject_same_epoch,
-        &mut evicted,
-    );
+    tier.trim_excess(capacity.saturating_sub(batch_bytes), &total, &mut evicted);
+    let summary = tier.install_slots(slots, reject_same_epoch, &mut evicted);
     if summary.installed > 0 {
-        trim_tier_protected(tier, capacity, &total, &summary, &mut evicted);
+        tier.trim_excess(capacity, &total, &mut evicted);
     }
     drop(evicted);
 }
@@ -205,8 +187,7 @@ const DOORKEEPER_MAX_BITS: usize = 4_194_304;
 const DOORKEEPER_BYTES_PER_BIT: u64 = 128;
 const DOORKEEPER_FILL_DIVISOR: usize = 8;
 
-/// Cache tier of one entry, indexing per-tier accounting and metric labels;
-/// body keys name only the [`BodyKind`] subset.
+/// Cache tier of one entry, indexing per-tier accounting and metric labels.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub(crate) enum PartitionKind {
@@ -226,90 +207,6 @@ impl PartitionKind {
     #[inline]
     pub(crate) const fn index(self) -> usize {
         self as usize
-    }
-}
-
-/// Tier of one cached partition body: the body subset of [`PartitionKind`],
-/// so a [`CacheKey`] can never name a record vector.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BodyKind {
-    /// A level-one body of Leaf Entries.
-    Leaf,
-    /// A body of Child Entries above level one.
-    Internal,
-}
-
-impl BodyKind {
-    /// Derives the body kind from the snapshot Header level; leaves are level one.
-    #[must_use]
-    pub(crate) const fn from_level(level: u32) -> Self {
-        if level == 1 {
-            Self::Leaf
-        } else {
-            Self::Internal
-        }
-    }
-
-    /// Returns the matching [`PartitionKind`] metric label tier.
-    #[inline]
-    pub(crate) const fn partition_kind(self) -> PartitionKind {
-        match self {
-            Self::Leaf => PartitionKind::Leaf,
-            Self::Internal => PartitionKind::Internal,
-        }
-    }
-}
-
-/// Identity of one cached partition body: its tier kind plus the
-/// `(index, tree_id, partition)` body key.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct CacheKey {
-    index: LogicalIndexId,
-    tree_id: TreeId,
-    partition: PartitionKey,
-    kind: BodyKind,
-}
-
-impl CacheKey {
-    /// Creates the cache key for one partition body.
-    #[must_use]
-    pub(crate) const fn new(
-        index: LogicalIndexId,
-        tree_id: TreeId,
-        partition: PartitionKey,
-        kind: BodyKind,
-    ) -> Self {
-        Self {
-            index,
-            tree_id,
-            partition,
-            kind,
-        }
-    }
-
-    #[inline]
-    const fn as_body_key(self) -> BodyKeyRef {
-        (self.index, self.tree_id, self.partition)
-    }
-
-    #[inline]
-    pub(super) const fn index(&self) -> LogicalIndexId {
-        self.index
-    }
-
-    #[inline]
-    pub(super) const fn kind(&self) -> BodyKind {
-        self.kind
-    }
-
-    #[inline]
-    pub(super) const fn tree_id(&self) -> TreeId {
-        self.tree_id
-    }
-
-    #[inline]
-    pub(super) const fn partition(&self) -> PartitionKey {
-        self.partition
     }
 }
 
@@ -512,7 +409,8 @@ const _: () = {
     assert!(size_of::<BodyKey>() == 24);
     assert!(size_of::<RecordIdKey>() <= 24);
     assert!(size_of::<CachedRecord>() <= 24);
-    assert!(size_of::<ClockSlot<BodyKey, Arc<CachedBody>>>() <= 72);
+    assert!(size_of::<ClockSlot<BodyKey, Arc<LeafBody>>>() <= 64);
+    assert!(size_of::<ClockSlot<BodyKey, (u32, Arc<InternalBody>)>>() <= 72);
     assert!(size_of::<ClockSlot<RecordKey, CachedRecord>>() <= 104);
 };
 
@@ -544,10 +442,20 @@ fn hash_key(
     }
 }
 
-/// Accounted byte footprint of one cached partition body entry.
+/// Accounted byte footprint of one cached [`LeafBody`] entry.
 #[inline]
-pub(crate) const fn body_entry_bytes(body_bytes: u64) -> u64 {
-    (size_of::<ClockSlot<BodyKey, Arc<CachedBody>>>() as u64).saturating_add(body_bytes)
+pub(crate) fn leaf_entry_bytes(body: &LeafBody) -> u64 {
+    (size_of::<ClockSlot<BodyKey, Arc<LeafBody>>>() as u64)
+        .saturating_add((2 * size_of::<usize>()) as u64)
+        .saturating_add(body.heap_bytes())
+}
+
+/// Accounted byte footprint of one cached [`InternalBody`] entry.
+#[inline]
+pub(crate) fn internal_entry_bytes(body: &InternalBody) -> u64 {
+    (size_of::<ClockSlot<BodyKey, (u32, Arc<InternalBody>)>>() as u64)
+        .saturating_add((2 * size_of::<usize>()) as u64)
+        .saturating_add(body.heap_bytes() as u64)
 }
 
 /// Accounted byte footprint of one cached canonical `f32` record vector entry.
@@ -688,24 +596,10 @@ impl RecordDoorkeeper {
     }
 }
 
-fn emit_oversized_metrics(kinds: impl IntoIterator<Item = PartitionKind>) {
-    let mut oversized = [0_u64; PartitionKind::ALL.len()];
-    for kind in kinds {
-        oversized[kind.index()] += 1;
-    }
-    for kind in PartitionKind::ALL {
-        metrics::cache_install_batch(
-            kind,
-            CacheInstallResult::SkippedOversized,
-            oversized[kind.index()],
-        );
-    }
-}
-
 /// Outcome of claiming committed `InternalBody` singleflight on [`PartitionCache`].
 pub(super) enum InternalFlightClaim<'a> {
     /// Another leader already installed the exact validated body in cache.
-    Resolved(Arc<CachedBody>),
+    Resolved(FlightValue),
     /// This caller owns loading and publishing the body.
     Leader(FlightLeader<'a>),
     /// Another task is already loading the exact same `(index, tree, partition, epoch)`.
@@ -714,19 +608,27 @@ pub(super) enum InternalFlightClaim<'a> {
     Private,
 }
 
-type BodySlotItem = Option<SlotItem<BodyKey, Arc<CachedBody>>>;
+/// Global byte-budgeted tier selector for unified table-driven eviction.
+#[derive(Clone, Copy)]
+enum GlobalTier {
+    Record,
+    Leaf,
+    Internal,
+}
 
 /// Byte-bounded, runtime-owned shared cache of decoded partition search bodies,
-/// canonical record vectors, and immutable `LeafCenter`s split into independent
-/// `Internal` (1-shard), `Leaf` (16-shard), `LeafCenter` (16-shard), and
-/// `Record` (16-shard + doorkeeper) tiers sharing one dynamic `capacity_bytes`
-/// budget (`Internal + Leaf + Record + LeafCenter <= capacity_bytes`).
+/// canonical record vectors, and independent metadata tiers (`LeafCenter`,
+/// `RootHint`, `TreeKey`).
+///
+/// The three global tiers — `Internal` (16-shard), `Leaf` (16-shard), and
+/// `Record` (16-shard + doorkeeper) — share one dynamic `capacity_bytes`
+/// budget (`Internal + Leaf + Record <= capacity_bytes`).
 pub(crate) struct PartitionCache {
     capacity_bytes: u64,
-    leaf_center_capacity_bytes: u64,
-    internal: ShardedClock<BodyKey, Arc<CachedBody>, 1>,
-    leaves: ShardedClock<BodyKey, Arc<CachedBody>, NUM_SHARDS>,
+    internal: ShardedClock<BodyKey, (u32, Arc<InternalBody>), NUM_SHARDS>,
+    leaves: ShardedClock<BodyKey, Arc<LeafBody>, NUM_SHARDS>,
     records: ShardedClock<RecordKey, CachedRecord, NUM_SHARDS>,
+    leaf_center_capacity_bytes: u64,
     leaf_centers: ShardedClock<BodyKey, Arc<LeafCenter>, NUM_SHARDS>,
     root_hint_capacity_bytes: u64,
     root_hints: ShardedClock<RootHintKey, RootHint, NUM_SHARDS>,
@@ -737,10 +639,10 @@ pub(crate) struct PartitionCache {
 }
 
 impl PartitionCache {
-    /// Creates a cache holding at most `capacity_bytes` across the body,
-    /// record, and `LeafCenter` tiers; zero disables those tiers (lookups and
-    /// installs skip locking and hashing). Root hint and Tree Key binding
-    /// tiers have their own clamped budgets.
+    /// Creates a cache holding at most `capacity_bytes` across the `Internal`,
+    /// `Leaf`, and `Record` tiers; zero disables those tiers and `LeafCenter`
+    /// (lookups and installs skip locking and hashing). `LeafCenter`, root
+    /// hint, and Tree Key binding tiers have independent clamped budgets.
     #[must_use]
     pub(crate) fn new(capacity_bytes: u64) -> Self {
         let leaf_center_capacity_bytes = if capacity_bytes == 0 {
@@ -756,10 +658,10 @@ impl PartitionCache {
         };
         Self {
             capacity_bytes,
-            leaf_center_capacity_bytes,
             internal: ShardedClock::new(),
             leaves: ShardedClock::new(),
             records: ShardedClock::new(),
+            leaf_center_capacity_bytes,
             leaf_centers: ShardedClock::new(),
             root_hint_capacity_bytes: tier_capacity(
                 capacity_bytes,
@@ -780,40 +682,107 @@ impl PartitionCache {
         }
     }
 
+    /// Evicts from `order` in priority order until `current_total_bytes() <= target_bytes`
+    /// (or every tier in `order` is empty), dropping evicted payloads outside all locks.
+    fn evict_to_budget(&self, target_bytes: u64, order: &[GlobalTier]) {
+        if self.current_total_bytes() <= target_bytes {
+            return;
+        }
+        let total = || self.current_total_bytes();
+        let mut evicted_records = Vec::new();
+        let mut evicted_leaves = Vec::new();
+        let mut evicted_internal = Vec::new();
+        for &tier in order {
+            if total() <= target_bytes {
+                break;
+            }
+            match tier {
+                GlobalTier::Record => {
+                    self.records
+                        .trim_excess(target_bytes, &total, &mut evicted_records);
+                }
+                GlobalTier::Leaf => {
+                    self.leaves
+                        .trim_excess(target_bytes, &total, &mut evicted_leaves);
+                }
+                GlobalTier::Internal => {
+                    self.internal
+                        .trim_excess(target_bytes, &total, &mut evicted_internal);
+                }
+            }
+        }
+        drop(evicted_records);
+        drop(evicted_leaves);
+        drop(evicted_internal);
+    }
+
+    /// Installs `slots` into one global-budgeted `tier`, pre-evicting along
+    /// `pre_order` to `capacity_bytes - batch_bytes`, inserting at
+    /// `frequency = 1`, post-trimming along `post_order`, and emitting
+    /// `ktann.cache.install` + `ktann.cache.bytes` metrics outside every lock.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "unifies pre-evict, shard-batched install, post-trim, and metrics across global tiers"
+    )]
+    fn install_global_slots<K: SlotKey, V: Clone>(
+        &self,
+        kind: PartitionKind,
+        tier: &ShardedClock<K, V, NUM_SHARDS>,
+        slots: &mut [Option<SlotItem<K, V>>],
+        batch_bytes: u64,
+        oversized: u64,
+        pre_order: &[GlobalTier],
+        post_order: &[GlobalTier],
+    ) {
+        let mut evicted = Vec::new();
+        let (installed, skipped_stale) = if slots.is_empty() {
+            (0, 0)
+        } else {
+            self.evict_to_budget(self.capacity_bytes.saturating_sub(batch_bytes), pre_order);
+            let s = tier.install_slots(slots, |_, _| false, &mut evicted);
+            drop(evicted);
+            if s.installed > 0 {
+                self.evict_to_budget(self.capacity_bytes, post_order);
+            }
+            (s.installed, s.skipped_stale)
+        };
+        metrics::cache_install_batch(kind, CacheInstallResult::Installed, installed);
+        metrics::cache_install_batch(kind, CacheInstallResult::SkippedStale, skipped_stale);
+        metrics::cache_install_batch(kind, CacheInstallResult::SkippedOversized, oversized);
+        if installed > 0 {
+            metrics::cache_bytes(self.current_total_bytes());
+        }
+    }
+
     /// Claims singleflight participation for one committed `InternalBody` miss
     /// without double-probing the `Internal` shard lock on uncontended misses.
-    ///
-    /// When `allow_lead` is `true`, claims leadership or attaches as a follower
-    /// in one flight-map lookup and performs a single post-claim cache probe on
-    /// leadership to close the install-then-remove window. When `allow_lead` is
-    /// `false` (callers with smaller scan page limits), attaches to an existing
-    /// leader if present, else checks the cache once and returns `Private`.
     pub(super) fn claim_internal(
         &self,
-        key: CacheKey,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
         header: PartitionHeader,
         allow_lead: bool,
     ) -> InternalFlightClaim<'_> {
-        debug_assert_eq!(key.kind(), BodyKind::Internal);
         if self.capacity_bytes == 0 {
             return InternalFlightClaim::Private;
         }
-        let flight_key = FlightKey::new(key, header.cache_epoch());
+        let flight_key = FlightKey::new(index, tree_id, partition, header.cache_epoch());
         if !allow_lead {
             if let Some(follower) = self.internal_flights.follow(flight_key) {
                 return InternalFlightClaim::Follower(follower);
             }
-            if let Some(body) = self.probe_internal_exact(key, header) {
-                return InternalFlightClaim::Resolved(body);
+            if let Some(value) = self.probe_internal_exact(index, tree_id, partition, header) {
+                return InternalFlightClaim::Resolved(value);
             }
             return InternalFlightClaim::Private;
         }
         match self.internal_flights.claim(flight_key) {
             Claim::Follower(follower) => InternalFlightClaim::Follower(follower),
             Claim::Leader(leader) => {
-                if let Some(body) = self.probe_internal_exact(key, header) {
-                    leader.complete(Arc::clone(&body));
-                    return InternalFlightClaim::Resolved(body);
+                if let Some(value) = self.probe_internal_exact(index, tree_id, partition, header) {
+                    leader.complete(value.clone());
+                    return InternalFlightClaim::Resolved(value);
                 }
                 InternalFlightClaim::Leader(leader)
             }
@@ -821,24 +790,24 @@ impl PartitionCache {
     }
 
     /// Silently probes whether `Internal` already caches an exact validated
-    /// body matching `header`, without emitting lookup metrics (each visit
-    /// records its lookup once in [`Self::lookup_batch`]).
+    /// body matching `header`, without emitting lookup metrics.
     pub(super) fn probe_internal_exact(
         &self,
-        key: CacheKey,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
         header: PartitionHeader,
-    ) -> Option<Arc<CachedBody>> {
-        debug_assert_eq!(key.kind(), BodyKind::Internal);
+    ) -> Option<FlightValue> {
         if self.capacity_bytes == 0 || self.internal.used_bytes() == 0 {
             return None;
         }
-        let bkey = key.as_body_key();
+        let bkey = (index, tree_id, partition);
         let hash = BodyKey::hash_ref(bkey);
-        let (body, _) = self
+        let (entry, _) = self
             .internal
-            .read_shard(0)
-            .lookup(hash, bkey, header.cache_epoch(), false);
-        body.filter(|cached| cached.matches_internal_header(header))
+            .read_shard(shard_index::<NUM_SHARDS>(hash))
+            .lookup(hash, bkey, header.cache_epoch());
+        entry.filter(|(level, body)| internal_matches_header(*level, body, header))
     }
 
     /// Returns the configured global byte capacity.
@@ -851,7 +820,6 @@ impl PartitionCache {
         self.internal
             .used_bytes()
             .saturating_add(self.leaves.used_bytes())
-            .saturating_add(self.leaf_centers.used_bytes())
     }
 
     #[inline]
@@ -863,21 +831,18 @@ impl PartitionCache {
     /// Peeks each `(tree_id, partition)` pair for a resident `Leaf` body at any
     /// epoch without emitting `ktann.cache.lookup` metrics, eagerly bumping the
     /// 2-bit Clock frequency of resident slots so warm hits avoid a second
-    /// shard lock in [`Self::resolve_batch_with_peeked`].
-    ///
-    /// Callers may reuse returned bodies only after validating
-    /// `body.epoch() == header.cache_epoch()` via [`Self::resolve_batch_with_peeked`].
+    /// shard lock in [`Self::resolve_leaf_batch_with_peeked`].
     #[must_use]
     pub(crate) fn peek_leaf_batch(
         &self,
         index: LogicalIndexId,
         len: usize,
         req_at: impl Fn(usize) -> (TreeId, PartitionKey),
-    ) -> Vec<Option<Arc<CachedBody>>> {
+    ) -> Vec<Option<(u64, Arc<LeafBody>)>> {
         if len == 0 || self.capacity_bytes == 0 {
             return vec![None; len];
         }
-        self.leaves.peek_batch(len, |i| {
+        self.leaves.peek_batch_with_epoch(len, |i| {
             let (tree_id, partition) = req_at(i);
             (index, tree_id, partition)
         })
@@ -908,17 +873,15 @@ impl PartitionCache {
             return Some(center);
         }
         if self.leaves.used_bytes() > 0
-            && let Some(body) = self.leaves.read_shard(shard).lookup_any_epoch(hash, bkey)
-            && let BodyEntries::Leaf { body: leaf } = body.entries()
+            && let Some(leaf) = self.leaves.read_shard(shard).lookup_any_epoch(hash, bkey)
         {
             return Some(Arc::clone(leaf.center_arc()));
         }
         None
     }
 
-    /// Publishes committed immutable `LeafCenter`s into the bounded center
-    /// tier accounted inside `capacity_bytes`, locking each touched shard at
-    /// most once.
+    /// Publishes committed immutable `LeafCenter`s into the dedicated bounded
+    /// center tier, locking each touched shard at most once.
     ///
     /// Callers must pass only centers read from or committed to durable storage
     /// (never uncommitted speculative writes from an in-flight transaction).
@@ -930,97 +893,33 @@ impl PartitionCache {
         if self.leaf_center_capacity_bytes == 0 {
             return;
         }
-        let internal_bytes = self.internal.used_bytes();
-        let batch_budget = self
-            .leaf_center_capacity_bytes
-            .min(self.capacity_bytes.saturating_sub(internal_bytes));
-        if batch_budget == 0 {
-            return;
-        }
-        let mut batch_bytes = 0_u64;
         let mut slots: Vec<_> = items
             .into_iter()
-            .filter_map(|(tree_id, partition, center)| {
+            .map(|(tree_id, partition, center)| {
                 let bytes = leaf_center_entry_bytes(center.heap_bytes());
-                let next_batch = batch_bytes.saturating_add(bytes);
-                if next_batch > batch_budget {
-                    return None;
-                }
-                batch_bytes = next_batch;
-                Some(latest_slot(
+                latest_slot(
                     BodyKey::from_parts(index, tree_id, partition),
                     bytes,
                     center,
-                ))
+                )
             })
             .collect();
-        if slots.is_empty() {
-            return;
-        }
-
-        let mut evicted_centers = Vec::new();
-        let mut evicted_records = Vec::new();
-        let mut evicted_bodies = Vec::new();
-        let center_cap = self.leaf_center_capacity_bytes;
-        let cap = self.capacity_bytes;
-        let center_total = || self.leaf_centers.used_bytes();
-        let total = || self.current_total_bytes();
-        // Centers are immutable, so a resident center is kept; local eviction
-        // enforces the dedicated `center_cap` ceiling inside the same lock.
-        let s = self.leaf_centers.install_slots(
-            &mut slots,
-            center_cap,
-            &center_total,
-            &|| true,
-            |_, _| true,
-            &mut evicted_centers,
-        );
-        if s.installed > 0 {
-            trim_tier_protected(
+        if !slots.is_empty() {
+            install_latest(
                 &self.leaf_centers,
-                center_cap,
-                &center_total,
-                &s,
-                &mut evicted_centers,
+                self.leaf_center_capacity_bytes,
+                &mut slots,
+                |_, _| true,
             );
-            if total() > cap {
-                // Evict Record -> unprotected LeafCenter -> Leaf -> protected
-                // LeafCenter without ever displacing Internal.
-                let defer = (s.touched_shards == 1).then_some(s.last_shard);
-                self.records
-                    .trim_excess(cap, &total, None, None, &mut evicted_records);
-                if total() > cap && self.leaf_centers.used_bytes() > s.installed_bytes {
-                    self.leaf_centers.trim_excess(
-                        cap,
-                        &total,
-                        defer,
-                        Some(&s.protected),
-                        &mut evicted_centers,
-                    );
-                }
-                self.leaves
-                    .trim_excess(cap, &total, None, None, &mut evicted_bodies);
-                self.leaf_centers
-                    .trim_excess(cap, &total, None, None, &mut evicted_centers);
-            }
-        }
-        drop(evicted_records);
-        drop(evicted_bodies);
-        drop(evicted_centers);
-        if s.installed > 0 {
-            metrics::cache_bytes(self.current_total_bytes());
         }
     }
 
     /// Evicts cached `LeafCenter`s, root hints, and Tree Key bindings
     /// belonging to a dropped Logical Index.
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
-        let freed_centers = self.leaf_centers.remove_matching(|key| key.index == index);
+        self.leaf_centers.remove_matching(|key| key.index == index);
         self.root_hints.remove_matching(|key| key.index == index);
         self.tree_keys.remove_matching(|key| key.index == index);
-        if freed_centers > 0 {
-            metrics::cache_bytes(self.current_total_bytes());
-        }
     }
 
     /// Returns the hinted `(TreeId, root)` of `(index, tree_key)`.
@@ -1098,299 +997,274 @@ impl PartitionCache {
         );
     }
 
-    /// Resolves a batch of `Leaf` and/or `Internal` body lookups in place,
-    /// reusing any pre-peeked `Leaf` bodies in `bodies` whose cached epoch
-    /// matches the snapshot header and falling back to shard lookups only for
-    /// misses, epoch mismatches, and `Internal` bodies.
+    /// Resolves a batch of `Leaf` body lookups in place, reusing any
+    /// pre-peeked `(epoch, Arc<LeafBody>)` whose cached epoch matches the
+    /// snapshot header and falling back to shard lookups only for misses or
+    /// epoch mismatches.
     ///
     /// Emits exact batched `ktann.cache.lookup` metrics outside locks.
-    pub(crate) fn resolve_batch_with_peeked(
+    pub(crate) fn resolve_leaf_batch_with_peeked(
         &self,
-        bodies: &mut [Option<Arc<CachedBody>>],
-        req_at: impl Fn(usize) -> (CacheKey, u64),
+        bodies: &mut [Option<(u64, Arc<LeafBody>)>],
+        req_at: impl Fn(usize) -> (LogicalIndexId, TreeId, PartitionKey, u64),
     ) {
         let len = bodies.len();
         if len == 0 {
             return;
         }
         if self.capacity_bytes == 0 {
-            let mut misses = [0_u64; PartitionKind::ALL.len()];
-            for (i, slot) in bodies.iter_mut().enumerate() {
+            for slot in bodies.iter_mut() {
                 *slot = None;
-                misses[req_at(i).0.kind.partition_kind().index()] += 1;
             }
-            for kind in PartitionKind::ALL {
-                metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
-            }
+            metrics::cache_lookup_batch(PartitionKind::Leaf, CacheLookupResult::Miss, len as u64);
             return;
         }
 
-        let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
-        if (0..len).all(|i| req_at(i).0.kind == BodyKind::Internal) {
-            self.lookup_internal_indices(0..len, &req_at, bodies, &mut counts);
-        } else {
-            let mut leaf_fallback = Vec::new();
-            let mut internal_fallback = Vec::new();
-            for (i, slot) in bodies.iter_mut().enumerate() {
-                let (key, epoch) = req_at(i);
-                if key.kind == BodyKind::Leaf
-                    && let Some(body) = slot.as_ref()
-                    && body.epoch() == epoch
-                    && matches!(body.entries(), BodyEntries::Leaf { .. })
-                {
-                    counts[PartitionKind::Leaf.index()][CacheLookupResult::Hit.index()] += 1;
-                    continue;
-                }
-                *slot = None;
-                match key.kind {
-                    BodyKind::Leaf => leaf_fallback.push(i),
-                    BodyKind::Internal => internal_fallback.push(i),
-                }
+        let mut counts = [0_u64; CacheLookupResult::ALL.len()];
+        let mut fallback = Vec::new();
+        for (i, slot) in bodies.iter_mut().enumerate() {
+            let (_, _, _, epoch) = req_at(i);
+            if slot
+                .as_ref()
+                .is_some_and(|(peek_epoch, _)| *peek_epoch == epoch)
+            {
+                counts[CacheLookupResult::Hit.index()] += 1;
+                continue;
             }
-
-            if !leaf_fallback.is_empty() {
-                for_each_shard_group::<NUM_SHARDS, _>(
-                    leaf_fallback.len(),
-                    &mut (&mut *bodies, &mut counts),
-                    |_, j| {
-                        let (key, _) = req_at(leaf_fallback[j]);
-                        Some(BodyKey::hash_ref(key.as_body_key()))
-                    },
-                    |(bodies, counts), s, group| {
-                        let shard = self.leaves.read_shard(s);
-                        for (j, hash) in group {
-                            let idx = leaf_fallback[j];
-                            let (key, epoch) = req_at(idx);
-                            let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
-                            bodies[idx] = val;
-                            counts[PartitionKind::Leaf.index()][result.index()] += 1;
-                        }
-                    },
-                );
-            }
-            if !internal_fallback.is_empty() {
-                self.lookup_internal_indices(internal_fallback, &req_at, bodies, &mut counts);
-            }
+            *slot = None;
+            fallback.push(i);
         }
 
-        for kind in PartitionKind::ALL {
-            for &result in CacheLookupResult::ALL {
-                metrics::cache_lookup_batch(kind, result, counts[kind.index()][result.index()]);
-            }
+        if !fallback.is_empty() {
+            for_each_shard_group::<NUM_SHARDS, _>(
+                fallback.len(),
+                &mut (&mut *bodies, &mut counts),
+                |_, j| {
+                    let (index, tree_id, partition, _) = req_at(fallback[j]);
+                    Some(BodyKey::hash_ref((index, tree_id, partition)))
+                },
+                |(bodies, counts), s, group| {
+                    let shard = self.leaves.read_shard(s);
+                    for (j, hash) in group {
+                        let idx = fallback[j];
+                        let (index, tree_id, partition, epoch) = req_at(idx);
+                        let (val, result) = shard.lookup(hash, (index, tree_id, partition), epoch);
+                        bodies[idx] = val.map(|leaf| (epoch, leaf));
+                        counts[result.index()] += 1;
+                    }
+                },
+            );
+        }
+
+        for &result in CacheLookupResult::ALL {
+            metrics::cache_lookup_batch(PartitionKind::Leaf, result, counts[result.index()]);
         }
     }
 
-    /// Looks up a batch of `Leaf` and/or `Internal` bodies, locking each
-    /// touched shard at most once and emitting batched `ktann.cache.lookup`
-    /// metrics outside locks.
+    /// Looks up a batch of `Internal` bodies, locking each touched shard at
+    /// most once and emitting batched `ktann.cache.lookup` metrics outside
+    /// locks.
     ///
     /// Equal epoch is `Hit`; older epoch is `StaleMiss` (returning the stale
-    /// body only for `Internal` `ChildDelta` catch-up); newer epoch is `Miss`.
+    /// [`CachedInternal`] for `ChildDelta` catch-up); newer epoch is `Miss`.
     #[must_use]
-    pub(crate) fn lookup_batch(
+    pub(crate) fn lookup_internal_batch(
         &self,
         len: usize,
-        req_at: impl Fn(usize) -> (CacheKey, u64),
-    ) -> Vec<Option<Arc<CachedBody>>> {
+        req_at: impl Fn(usize) -> (LogicalIndexId, TreeId, PartitionKey, u64),
+    ) -> Vec<Option<CachedInternal>> {
         let mut out = vec![None; len];
-        self.resolve_batch_with_peeked(&mut out, req_at);
+        if len == 0 {
+            return out;
+        }
+        if self.capacity_bytes == 0 || self.internal.used_bytes() == 0 {
+            metrics::cache_lookup_batch(
+                PartitionKind::Internal,
+                CacheLookupResult::Miss,
+                len as u64,
+            );
+            return out;
+        }
+
+        let mut counts = [0_u64; CacheLookupResult::ALL.len()];
+        for_each_shard_group::<NUM_SHARDS, _>(
+            len,
+            &mut (&mut out, &mut counts),
+            |_, i| {
+                let (index, tree_id, partition, _) = req_at(i);
+                Some(BodyKey::hash_ref((index, tree_id, partition)))
+            },
+            |(out, counts), s, group| {
+                let shard = self.internal.read_shard(s);
+                for (idx, hash) in group {
+                    let (index, tree_id, partition, epoch) = req_at(idx);
+                    let (entry, result) =
+                        shard.lookup_with_epoch(hash, (index, tree_id, partition), epoch, true);
+                    out[idx] = entry.map(|(cached_epoch, (level, body))| CachedInternal {
+                        epoch: cached_epoch,
+                        level,
+                        body,
+                    });
+                    counts[result.index()] += 1;
+                }
+            },
+        );
+        for &result in CacheLookupResult::ALL {
+            metrics::cache_lookup_batch(PartitionKind::Internal, result, counts[result.index()]);
+        }
         out
     }
 
-    fn lookup_internal_indices(
-        &self,
-        indices: impl IntoIterator<Item = usize>,
-        req_at: &impl Fn(usize) -> (CacheKey, u64),
-        out: &mut [Option<Arc<CachedBody>>],
-        counts: &mut [[u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()],
-    ) {
-        let shard = self.internal.read_shard(0);
-        for idx in indices {
-            let (key, epoch) = req_at(idx);
-            let bkey = key.as_body_key();
-            let (val, result) = shard.lookup(BodyKey::hash_ref(bkey), bkey, epoch, true);
-            out[idx] = val;
-            counts[PartitionKind::Internal.index()][result.index()] += 1;
-        }
-    }
-
-    /// Publishes one decoded `Leaf` or `Internal` body without batch-buffer
-    /// heap allocation.
+    /// Looks up a batch of `Leaf` bodies without pre-peeked entries, for tests.
     #[cfg(test)]
-    pub(crate) fn install(&self, key: CacheKey, body: Arc<CachedBody>) {
-        self.install_one(key, body);
+    #[must_use]
+    pub(super) fn lookup_leaf_batch(
+        &self,
+        len: usize,
+        req_at: impl Fn(usize) -> (LogicalIndexId, TreeId, PartitionKey, u64),
+    ) -> Vec<Option<Arc<LeafBody>>> {
+        let mut out = vec![None; len];
+        self.resolve_leaf_batch_with_peeked(&mut out, req_at);
+        out.into_iter()
+            .map(|slot| slot.map(|(_, body)| body))
+            .collect()
     }
 
-    fn install_one(&self, key: CacheKey, body: Arc<CachedBody>) {
-        let epoch = body.epoch();
-        let bytes = body_entry_bytes(body.bytes());
-        // Every entry is nonzero bytes, so this also skips a disabled cache.
-        if bytes > self.capacity_bytes {
+    /// Publishes one decoded `LeafBody`, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn install_leaf(
+        &self,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+        epoch: u64,
+        body: Arc<LeafBody>,
+    ) {
+        self.install_leaf_batch([(index, tree_id, partition, epoch, body)]);
+    }
+
+    /// Publishes one decoded `InternalBody`, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn install_internal(
+        &self,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+        epoch: u64,
+        level: u32,
+        body: Arc<InternalBody>,
+    ) {
+        self.install_internal_batch([(index, tree_id, partition, epoch, level, body)]);
+    }
+
+    /// Publishes a batch of decoded `LeafBody` entries, pre-evicting lower
+    /// tiers (`Record` -> `Leaf`), installing at `frequency = 1`, and running a
+    /// unified post-trim pass outside every lock.
+    pub(crate) fn install_leaf_batch(
+        &self,
+        items: impl IntoIterator<
+            Item = (LogicalIndexId, TreeId, PartitionKey, u64, Arc<LeafBody>),
+            IntoIter: ExactSizeIterator,
+        >,
+    ) {
+        let items = items.into_iter();
+        let len = items.len();
+        if len == 0 {
+            return;
+        }
+        if self.capacity_bytes == 0 {
             metrics::cache_install_batch(
-                key.kind.partition_kind(),
+                PartitionKind::Leaf,
                 CacheInstallResult::SkippedOversized,
-                1,
+                len as u64,
             );
             return;
         }
-        let bkey = BodyKey::from_parts(key.index, key.tree_id, key.partition);
-        let mut single = [Some(SlotItem {
-            key: bkey,
-            epoch,
-            bytes,
-            value: body,
-        })];
-        match key.kind {
-            BodyKind::Leaf => self.install_body_slices(&mut single, &mut [], [0; 3]),
-            BodyKind::Internal => self.install_body_slices(&mut [], &mut single, [0; 3]),
-        }
-    }
-
-    /// Publishes a batch of decoded `Leaf` and/or `Internal` bodies, locking
-    /// each touched shard at most once per wave and emitting metrics outside locks.
-    pub(crate) fn install_batch(
-        &self,
-        items: impl IntoIterator<Item = (CacheKey, Arc<CachedBody>), IntoIter: ExactSizeIterator>,
-    ) {
-        let mut items = items.into_iter();
-        match items.len() {
-            0 => return,
-            1 => {
-                if let Some((key, body)) = items.next() {
-                    self.install_one(key, body);
-                }
-                return;
-            }
-            _ => {}
-        }
-        if self.capacity_bytes == 0 {
-            emit_oversized_metrics(items.map(|(key, _)| key.kind.partition_kind()));
-            return;
-        }
-
-        let mut oversized = [0_u64; PartitionKind::ALL.len()];
-        let mut leaf_items = Vec::new();
-        let mut internal_items = Vec::new();
-        for (key, body) in items {
-            let epoch = body.epoch();
-            let bytes = body_entry_bytes(body.bytes());
+        let mut oversized = 0_u64;
+        let mut batch_bytes = 0_u64;
+        let mut slots = Vec::with_capacity(len);
+        for (index, tree_id, partition, epoch, body) in items {
+            let bytes = leaf_entry_bytes(&body);
             if bytes > self.capacity_bytes {
-                oversized[key.kind.partition_kind().index()] += 1;
+                oversized += 1;
                 continue;
             }
-            let bkey = BodyKey::from_parts(key.index, key.tree_id, key.partition);
-            let item = Some(SlotItem {
-                key: bkey,
+            batch_bytes = batch_bytes.saturating_add(bytes);
+            slots.push(Some(SlotItem {
+                key: BodyKey::from_parts(index, tree_id, partition),
                 epoch,
                 bytes,
                 value: body,
-            });
-            match key.kind {
-                BodyKind::Leaf => leaf_items.push(item),
-                BodyKind::Internal => internal_items.push(item),
-            }
+            }));
         }
-        self.install_body_slices(&mut leaf_items, &mut internal_items, oversized);
+        self.install_global_slots(
+            PartitionKind::Leaf,
+            &self.leaves,
+            &mut slots,
+            batch_bytes,
+            oversized,
+            &[GlobalTier::Record, GlobalTier::Leaf],
+            &[GlobalTier::Record, GlobalTier::Leaf, GlobalTier::Internal],
+        );
     }
 
-    fn install_body_slices(
+    /// Publishes a batch of decoded `InternalBody` entries, pre-evicting in
+    /// strict priority order (`Record` -> `Leaf` -> `Internal`), installing at
+    /// `frequency = 1`, and running a unified post-trim pass outside locks.
+    pub(crate) fn install_internal_batch(
         &self,
-        leaf_items: &mut [BodySlotItem],
-        internal_items: &mut [BodySlotItem],
-        oversized: [u64; PartitionKind::ALL.len()],
+        items: impl IntoIterator<
+            Item = (
+                LogicalIndexId,
+                TreeId,
+                PartitionKey,
+                u64,
+                u32,
+                Arc<InternalBody>,
+            ),
+            IntoIter: ExactSizeIterator,
+        >,
     ) {
-        let mut counts = [[0_u64; CacheInstallResult::ALL.len()]; PartitionKind::ALL.len()];
-        for kind in PartitionKind::ALL {
-            counts[kind.index()][CacheInstallResult::SkippedOversized.index()] =
-                oversized[kind.index()];
+        let items = items.into_iter();
+        let len = items.len();
+        if len == 0 {
+            return;
         }
-        let mut evicted_bodies = Vec::new();
-        let mut evicted_records = Vec::new();
-        let mut evicted_centers = Vec::new();
-        let mut any_installed = false;
-        let cap = self.capacity_bytes;
-        let total = || self.current_total_bytes();
-
-        if !leaf_items.is_empty() {
-            let s = self.leaves.install_slots(
-                leaf_items,
-                cap,
-                &total,
-                &|| self.records.used_bytes() == 0 && self.leaf_centers.used_bytes() == 0,
-                |_, _| false,
-                &mut evicted_bodies,
+        if self.capacity_bytes == 0 {
+            metrics::cache_install_batch(
+                PartitionKind::Internal,
+                CacheInstallResult::SkippedOversized,
+                len as u64,
             );
-            counts[PartitionKind::Leaf.index()][CacheInstallResult::Installed.index()] +=
-                s.installed;
-            counts[PartitionKind::Leaf.index()][CacheInstallResult::SkippedStale.index()] +=
-                s.skipped_stale;
-            if s.installed > 0 {
-                any_installed = true;
-                // Strict priority: Record -> LeafCenter -> unprotected Leaf -> Internal -> protected Leaf.
-                self.records
-                    .trim_excess(cap, &total, None, None, &mut evicted_records);
-                self.leaf_centers
-                    .trim_excess(cap, &total, None, None, &mut evicted_centers);
-                if total() > cap && self.leaves.used_bytes() > s.installed_bytes {
-                    let defer = (s.touched_shards == 1).then_some(s.last_shard);
-                    self.leaves.trim_excess(
-                        cap,
-                        &total,
-                        defer,
-                        Some(&s.protected),
-                        &mut evicted_bodies,
-                    );
-                }
-                self.internal
-                    .trim_excess(cap, &total, None, None, &mut evicted_bodies);
-                self.leaves
-                    .trim_excess(cap, &total, None, None, &mut evicted_bodies);
+            return;
+        }
+        let mut oversized = 0_u64;
+        let mut batch_bytes = 0_u64;
+        let mut slots = Vec::with_capacity(len);
+        for (index, tree_id, partition, epoch, level, body) in items {
+            let bytes = internal_entry_bytes(&body);
+            if bytes > self.capacity_bytes {
+                oversized += 1;
+                continue;
             }
+            batch_bytes = batch_bytes.saturating_add(bytes);
+            slots.push(Some(SlotItem {
+                key: BodyKey::from_parts(index, tree_id, partition),
+                epoch,
+                bytes,
+                value: (level, body),
+            }));
         }
-
-        if !internal_items.is_empty() {
-            let s = self.internal.install_slots(
-                internal_items,
-                cap,
-                &total,
-                &|| {
-                    self.records.used_bytes() == 0
-                        && self.leaf_centers.used_bytes() == 0
-                        && self.leaves.used_bytes() == 0
-                },
-                |_, _| false,
-                &mut evicted_bodies,
-            );
-            counts[PartitionKind::Internal.index()][CacheInstallResult::Installed.index()] +=
-                s.installed;
-            counts[PartitionKind::Internal.index()][CacheInstallResult::SkippedStale.index()] +=
-                s.skipped_stale;
-            if s.installed > 0 {
-                any_installed = true;
-                // Strict priority: Record -> LeafCenter -> Leaf -> unprotected Internal -> protected Internal.
-                self.records
-                    .trim_excess(cap, &total, None, None, &mut evicted_records);
-                self.leaf_centers
-                    .trim_excess(cap, &total, None, None, &mut evicted_centers);
-                self.leaves
-                    .trim_excess(cap, &total, None, None, &mut evicted_bodies);
-                trim_tier_protected(&self.internal, cap, &total, &s, &mut evicted_bodies);
-            }
-        }
-
-        // Drop evicted payloads outside every lock.
-        drop(evicted_records);
-        drop(evicted_centers);
-        drop(evicted_bodies);
-
-        for kind in PartitionKind::ALL {
-            for &result in CacheInstallResult::ALL {
-                metrics::cache_install_batch(kind, result, counts[kind.index()][result.index()]);
-            }
-        }
-        if any_installed {
-            metrics::cache_bytes(self.current_total_bytes());
-        }
+        const ALL: [GlobalTier; 3] = [GlobalTier::Record, GlobalTier::Leaf, GlobalTier::Internal];
+        self.install_global_slots(
+            PartitionKind::Internal,
+            &self.internal,
+            &mut slots,
+            batch_bytes,
+            oversized,
+            &ALL,
+            &ALL,
+        );
     }
 
     /// Looks up `len` epoch-validated canonical `f32` `VectorRecord` entries
@@ -1425,7 +1299,7 @@ impl PartitionCache {
                 for (idx, hash) in group {
                     let (tree_id, partition, record_id, epoch) = key_at(idx);
                     let (val, result) =
-                        shard.lookup(hash, (index, tree_id, partition, record_id), epoch, false);
+                        shard.lookup(hash, (index, tree_id, partition, record_id), epoch);
                     out[idx] = val;
                     counts[result.index()] += 1;
                 }
@@ -1452,9 +1326,9 @@ impl PartitionCache {
 
     /// Lock-free pre-decode admission gate for one `PartitionKind::Record` miss.
     ///
-    /// Rejects immediately when `Internal`, `Leaf`, and `LeafCenter` leave no
-    /// residual capacity; otherwise admits on 1st touch while free space
-    /// remains and requires a 2nd doorkeeper touch once full.
+    /// Rejects immediately when `Internal` and `Leaf` leave no residual
+    /// capacity; otherwise admits on 1st touch while free space remains and
+    /// requires a 2nd doorkeeper touch once full.
     #[inline]
     pub(crate) fn should_admit_record(
         &self,
@@ -1484,11 +1358,16 @@ impl PartitionCache {
             return;
         }
         if self.capacity_bytes == 0 {
-            emit_oversized_metrics(std::iter::repeat_n(PartitionKind::Record, items.len()));
+            metrics::cache_install_batch(
+                PartitionKind::Record,
+                CacheInstallResult::SkippedOversized,
+                items.len() as u64,
+            );
             return;
         }
 
         let mut oversized = 0_u64;
+        let mut batch_bytes = 0_u64;
         let non_record = self.non_record_bytes();
         let mut slots = Vec::with_capacity(items.len());
         for item in items {
@@ -1500,6 +1379,7 @@ impl PartitionCache {
             if non_record.saturating_add(bytes) > self.capacity_bytes {
                 continue;
             }
+            batch_bytes = batch_bytes.saturating_add(bytes);
             let key =
                 RecordKey::from_parts(item.index, item.tree_id, item.partition, item.record_id);
             slots.push(Some(SlotItem {
@@ -1510,41 +1390,15 @@ impl PartitionCache {
             }));
         }
 
-        let mut evicted = Vec::new();
-        let cap = self.capacity_bytes;
-        let total = || self.current_total_bytes();
-        let s = self.records.install_slots(
+        self.install_global_slots(
+            PartitionKind::Record,
+            &self.records,
             &mut slots,
-            cap,
-            &total,
-            &|| true,
-            |_, _| false,
-            &mut evicted,
-        );
-        if s.installed > 0 {
-            // Lift protection rather than ever evicting higher-priority tiers.
-            trim_tier_protected(&self.records, cap, &total, &s, &mut evicted);
-        }
-        drop(evicted);
-
-        metrics::cache_install_batch(
-            PartitionKind::Record,
-            CacheInstallResult::Installed,
-            s.installed,
-        );
-        metrics::cache_install_batch(
-            PartitionKind::Record,
-            CacheInstallResult::SkippedStale,
-            s.skipped_stale,
-        );
-        metrics::cache_install_batch(
-            PartitionKind::Record,
-            CacheInstallResult::SkippedOversized,
+            batch_bytes,
             oversized,
+            &[GlobalTier::Record],
+            &[GlobalTier::Record],
         );
-        if s.installed > 0 {
-            metrics::cache_bytes(self.current_total_bytes());
-        }
     }
 
     /// Publishes a batch of record vectors gated through [`Self::should_admit_record`].
@@ -1554,7 +1408,11 @@ impl PartitionCache {
             return;
         }
         if self.capacity_bytes == 0 {
-            emit_oversized_metrics(std::iter::repeat_n(PartitionKind::Record, items.len()));
+            metrics::cache_install_batch(
+                PartitionKind::Record,
+                CacheInstallResult::SkippedOversized,
+                items.len() as u64,
+            );
             return;
         }
         let mut pending_bytes = 0_u64;
@@ -1605,9 +1463,15 @@ impl PartitionCache {
     }
 
     #[cfg(test)]
-    pub(super) fn internal_flight_followers(&self, key: CacheKey, epoch: u64) -> usize {
+    pub(super) fn internal_flight_followers(
+        &self,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+        epoch: u64,
+    ) -> usize {
         self.internal_flights
-            .follower_count(FlightKey::new(key, epoch))
+            .follower_count(FlightKey::new(index, tree_id, partition, epoch))
     }
 
     #[cfg(test)]
@@ -1623,10 +1487,7 @@ impl PartitionCache {
         self.leaf_centers.assert_invariants();
         assert_eq!(
             self.current_total_bytes(),
-            self.internal.used_bytes()
-                + self.leaves.used_bytes()
-                + self.records.used_bytes()
-                + self.leaf_centers.used_bytes()
+            self.internal.used_bytes() + self.leaves.used_bytes() + self.records.used_bytes()
         );
         assert!(self.current_total_bytes() <= self.capacity_bytes);
         assert!(self.leaf_centers.used_bytes() <= self.leaf_center_capacity_bytes);

@@ -62,7 +62,7 @@ impl<'a> I8CodeRef<'a> {
 pub(crate) enum CodeData<'a> {
     /// Contiguous signed `i8` codes (`dimension` bytes).
     I8(&'a [i8]),
-    /// Canonical block-128 / 64 / 32 / sequential-pair packed `u4` nibbles
+    /// Canonical block-128 + sequential-pair packed `u4` nibbles
     /// (`dimension.div_ceil(2)` bytes).
     U4(&'a [u8]),
 }
@@ -231,6 +231,17 @@ impl CentroidQuery {
         Ok(())
     }
 
+    /// Quantizes `vector` in place for argmin/top-k placement
+    /// ([`Self::argmin_score`]), skipping the query-constant `||x||^2` norm.
+    #[inline]
+    pub(crate) fn reload_for_argmin(&mut self, vector: &[f32]) -> Result<()> {
+        let (header, code_sum) = codec::quantize_i8_into(vector, &mut self.codes)?;
+        self.scale = header.scale;
+        self.code_sum = code_sum;
+        self.norm_sq = 0.0;
+        Ok(())
+    }
+
     /// Loads an already-quantized `I8` or `U4` centroid code directly into this
     /// buffer without dequantizing to `f32` or re-quantizing.
     #[inline]
@@ -295,6 +306,27 @@ impl CentroidQuery {
     pub(crate) fn dot_batch_i8(&self, codes: &[i8], out: &mut [i32]) {
         self.kernel
             .dot_batch(&self.codes, self.code_sum, codes, out);
+    }
+
+    /// Computes exact integer dots against `indices.len()` indexed rows in
+    /// contiguous `I8` `codes`.
+    #[inline]
+    pub(crate) fn dot_batch_i8_indexed(&self, codes: &[i8], indices: &[u32], out: &mut [i32]) {
+        self.kernel
+            .dot_batch_indexed(&self.codes, self.code_sum, codes, indices, out);
+    }
+
+    /// Converts one exact integer dot for the currently loaded query into its
+    /// argmin ranking score (`||ĉ||^2 - 2 <x̂, ĉ>` when `l2`, else `-<x̂, ĉ>`).
+    #[inline(always)]
+    pub(crate) fn argmin_score(
+        &self,
+        l2: bool,
+        right_scale: f32,
+        right_norm_sq: f64,
+        dot: i32,
+    ) -> f64 {
+        CentroidDot::argmin_score_with_scales(l2, self.scale, right_scale, right_norm_sq, dot)
     }
 
     /// Computes exact integer dots against `out.len()` contiguous canonical
@@ -371,91 +403,6 @@ impl CentroidDot {
         } else {
             -scaled
         }
-    }
-}
-
-/// Reusable zero-allocation `i8` routing query buffer for batch argmin/top-k
-/// placement (Bulk Build scatter routing).
-///
-/// Reuses one owned `i8` code buffer and one detected [`CodeDot`] kernel across
-/// vectors. Ranks `L2` / `InnerProduct` placement by `||ĉ||^2 - 2 <x̂, ĉ>`
-/// (dropping the query-constant `||x||^2` term and `.max(0.0)` clamping so
-/// nearby centers cannot spuriously tie at zero) and `Cosine` by `-<x̂, ĉ>`.
-#[derive(Clone)]
-pub(crate) struct CentroidQueryBuf {
-    scale: f32,
-    code_sum: i32,
-    codes: Box<[i8]>,
-    kernel: CodeDot,
-}
-
-impl CentroidQueryBuf {
-    /// Allocates one reusable query buffer for `dimension` and detects the
-    /// fastest supported [`CodeDot`] kernel once.
-    pub(crate) fn new(dimension: usize) -> Result<Self> {
-        CentroidFormat::I8.encoded_len(dimension)?;
-        let mut codes = Vec::new();
-        codes
-            .try_reserve_exact(dimension)
-            .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-        codes.resize(dimension, 0);
-        Ok(Self {
-            scale: 0.0,
-            code_sum: 0,
-            codes: codes.into_boxed_slice(),
-            kernel: CodeDot::detect(),
-        })
-    }
-
-    /// Replaces the detected kernel, for cross-kernel parity tests.
-    #[cfg(test)]
-    pub(super) fn with_kernel(mut self, kernel: CodeDot) -> Self {
-        self.kernel = kernel;
-        self
-    }
-
-    /// Quantizes one finite preprocessed vector into this buffer in place.
-    #[inline]
-    pub(crate) fn load(&mut self, vector: &[f32]) -> Result<()> {
-        let (header, code_sum) = codec::quantize_i8_into(vector, &mut self.codes)?;
-        self.scale = header.scale;
-        self.code_sum = code_sum;
-        Ok(())
-    }
-
-    /// Computes exact integer dots of the currently loaded vector against
-    /// `out.len()` contiguous `I8` centroid codes (`codes.len() == out.len() * dim`).
-    #[inline]
-    pub(crate) fn dot_batch_i8(&self, codes: &[i8], out: &mut [i32]) {
-        self.kernel
-            .dot_batch(&self.codes, self.code_sum, codes, out);
-    }
-
-    /// Computes exact integer dots of the currently loaded vector against
-    /// `indices.len()` indexed rows in contiguous `I8` `codes`.
-    #[inline]
-    pub(crate) fn dot_batch_i8_indexed(&self, codes: &[i8], indices: &[u32], out: &mut [i32]) {
-        self.kernel
-            .dot_batch_indexed(&self.codes, self.code_sum, codes, indices, out);
-    }
-
-    /// Converts one exact integer dot for the currently loaded query into its
-    /// argmin ranking score (`||ĉ||^2 - 2 <x̂, ĉ>` when `l2`, else `-<x̂, ĉ>`).
-    #[inline(always)]
-    pub(crate) fn argmin_score(
-        &self,
-        l2: bool,
-        right_scale: f32,
-        right_norm_sq: f64,
-        dot: i32,
-    ) -> f64 {
-        CentroidDot::argmin_score_with_scales(l2, self.scale, right_scale, right_norm_sq, dot)
-    }
-}
-
-impl fmt::Debug for CentroidQueryBuf {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("CentroidQueryBuf([REDACTED])")
     }
 }
 
@@ -850,10 +797,10 @@ mod tests {
             };
 
             for kernel in CodeDot::supported() {
-                let mut buf = CentroidQueryBuf::new(dimension)
+                let mut buf = CentroidQuery::new_reusable(dimension)
                     .unwrap()
                     .with_kernel(kernel);
-                buf.load(&query_vec).unwrap();
+                buf.reload_for_argmin(&query_vec).unwrap();
                 let mut full_dots = vec![i32::MIN; row_count];
                 buf.dot_batch_i8(&packed, &mut full_dots);
                 assert_eq!(full_dots, expected_all, "{kernel:?} dim={dimension}");
