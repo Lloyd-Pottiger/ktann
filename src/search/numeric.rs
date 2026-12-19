@@ -10,10 +10,13 @@
 //! strictly in fixed eight-chain `f64`.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
-use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
+use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result, VectorPrecision};
 use crate::storage::values::PartitionCentroid;
+use crate::storage::values::wire::{
+    f16_bits_to_f32_finite, quantize_f16_widened_into, validate_canonical_le_f32s,
+    validate_canonical_le_vector,
+};
 
 use super::cache::CachedRecord;
 use super::rabitq::{CentroidQuery, CodeRef, LeafCenter};
@@ -118,6 +121,7 @@ impl MetricKernel {
         self,
         query: &'a [f32],
         norm: f64,
+        precision: VectorPrecision,
     ) -> ExactQuery<'a> {
         debug_assert_eq!(query.len(), self.dimension);
         debug_assert!(query.iter().all(|component| component.is_finite()));
@@ -125,6 +129,7 @@ impl MetricKernel {
         ExactQuery {
             components: query,
             metric: self.metric,
+            precision,
             norm,
             #[cfg(target_arch = "x86_64")]
             isa: WideIsa::detect(),
@@ -299,6 +304,57 @@ impl VectorKernel {
         }
         self.preprocess_validated_into(vector, out)?;
         Ok(())
+    }
+
+    /// Quantizes (when `precision == F16`), validates, metric-preprocesses, and
+    /// rotates a caller vector into caller-reused `out`, guaranteeing routing
+    /// and RaBitQ encoding observe the exact persisted element values.
+    pub(crate) fn preprocess_for_precision_into(
+        &self,
+        precision: VectorPrecision,
+        vector: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        match precision {
+            VectorPrecision::F32 => self.preprocess_into(vector, out),
+            VectorPrecision::F16 => {
+                if out.len() != self.dimension() {
+                    return Err(vector_error(VectorSource::Caller));
+                }
+                quantize_f16_widened_into(vector, out)?;
+                self.preprocess_validated_in_place(out)
+            }
+        }
+    }
+
+    /// Quantizes (when `precision == F16`), validates, metric-preprocesses, and
+    /// rotates a caller vector into a newly allocated routing buffer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn preprocess_for_precision(
+        &self,
+        precision: VectorPrecision,
+        vector: &[f32],
+    ) -> Result<Box<[f32]>> {
+        let mut processed = vec![0.0_f32; self.dimension()];
+        self.preprocess_for_precision_into(precision, vector, &mut processed)?;
+        Ok(processed.into_boxed_slice())
+    }
+
+    /// Metric-preprocesses and rotates a vector whose exact dimension and
+    /// finiteness are already guaranteed (e.g. widened from canonical `F16` or
+    /// validated persistent `VectorRecord` bytes) in place.
+    pub(crate) fn preprocess_validated_in_place(&self, buf: &mut [f32]) -> Result<()> {
+        debug_assert_eq!(buf.len(), self.dimension());
+        debug_assert!(buf.iter().all(|component| component.is_finite()));
+        if matches!(self.metric(), Metric::Cosine) {
+            let norm = self.metric.norm_validated(buf);
+            if !norm.is_finite() || norm == 0.0 {
+                return Err(vector_error(VectorSource::Caller));
+            }
+            normalize_in_place(buf, norm, VectorSource::Caller)?;
+        }
+        self.rotation
+            .apply_in_place(buf, || vector_error(VectorSource::Caller))
     }
 
     /// Validates, metric-preprocesses, and rotates a caller vector.
@@ -595,21 +651,21 @@ fn cosine_f64_8(
 /// query and two equal-length records.
 ///
 /// Executes the exact same per-lane operations and reduction order as two
-/// independent [`sum_f64_8`] calls; on `x86_64` with AVX2, `wide` provides
-/// explicit 4-wide non-FMA `f64` kernels so LLVM never emits cross-accumulator
-/// SLP shuffles.
+/// independent [`sum_f64_8`] calls; on `x86_64` with AVX2 (and F16C for
+/// binary16), `wide` provides explicit 4-wide non-FMA `f64` kernels so LLVM
+/// never emits cross-accumulator SLP shuffles.
 #[inline(always)]
 fn sum_pair_f64_8(
     query: &[f32],
-    left: &[f32],
-    right: &[f32],
+    a_blocks: impl Iterator<Item = [f32; 8]>,
+    a_tail: impl Iterator<Item = f32>,
+    b_blocks: impl Iterator<Item = [f32; 8]>,
+    b_tail: impl Iterator<Item = f32>,
     term: impl Fn(f64, f64) -> f64,
 ) -> (f64, f64) {
     let mut lanes_a = [0.0_f64; 8];
     let mut lanes_b = [0.0_f64; 8];
     let (q_blocks, q_tail) = query.as_chunks::<8>();
-    let (a_blocks, a_tail) = left.as_chunks::<8>();
-    let (b_blocks, b_tail) = right.as_chunks::<8>();
     for ((q, a), b) in q_blocks.iter().zip(a_blocks).zip(b_blocks) {
         let q = q.map(f64::from);
         let a = a.map(f64::from);
@@ -619,12 +675,52 @@ fn sum_pair_f64_8(
             lanes_b[k] += term(q[k], b[k]);
         }
     }
-    for (k, ((&q, &a), &b)) in q_tail.iter().zip(a_tail).zip(b_tail).enumerate() {
+    for (k, ((&q, a), b)) in q_tail.iter().zip(a_tail).zip(b_tail).enumerate() {
         let q = f64::from(q);
         lanes_a[k] += term(q, f64::from(a));
         lanes_b[k] += term(q, f64::from(b));
     }
     (reduce_lanes(lanes_a), reduce_lanes(lanes_b))
+}
+
+#[inline(always)]
+fn le_blocks<'a, const BLOCK: usize, const ELEM: usize>(
+    raw: &'a [u8],
+    decode: impl Fn([u8; ELEM]) -> f32 + Copy + 'a,
+) -> (
+    impl Iterator<Item = [f32; 8]> + 'a,
+    impl Iterator<Item = f32> + 'a,
+) {
+    let (blocks, tail) = raw.as_chunks::<BLOCK>();
+    (
+        blocks.iter().map(move |block| {
+            let words = block.as_chunks::<ELEM>().0;
+            std::array::from_fn(|i| decode(words[i]))
+        }),
+        tail.as_chunks::<ELEM>().0.iter().copied().map(decode),
+    )
+}
+
+#[inline(always)]
+fn f32_le_blocks(
+    raw: &[u8],
+) -> (
+    impl Iterator<Item = [f32; 8]> + '_,
+    impl Iterator<Item = f32> + '_,
+) {
+    le_blocks::<32, 4>(raw, f32::from_le_bytes)
+}
+
+#[inline(always)]
+fn f16_le_blocks(
+    raw: &[u8],
+) -> (
+    impl Iterator<Item = [f32; 8]> + '_,
+    impl Iterator<Item = f32> + '_,
+) {
+    le_blocks::<16, 2>(raw, |bytes| {
+        f16_bits_to_f32_finite(u16::from_le_bytes(bytes))
+    })
 }
 
 #[inline(always)]
@@ -673,15 +769,16 @@ fn squared_norm_8(vector: &[f32]) -> f64 {
 /// Product, and `1 - cos` for Cosine) so L2 `.sqrt()` runs only on the final
 /// `<= k` winners via [`Self::public_distance`].
 ///
-/// Single-accumulator paths run the same safe Rust on every path (compiled
-/// under AVX2 on `x86_64` via `WideIsa`); dual-accumulator paths (paired
-/// cached scoring and cold Cosine `(dot, norm_sq)`) use explicit 4-wide
-/// non-FMA AVX2 `f64` intrinsics on `x86_64`. IEEE element-wise operations
-/// without FMA contraction and the fixed reduction order keep rankings
-/// bit-identical across paths.
+/// Single-accumulator `F32` paths compile safe Rust under AVX2 on `x86_64` via
+/// `WideIsa`; dual-accumulator `F32` paths (paired cached scoring and cold
+/// Cosine `(dot, norm_sq)`) and all `F16` paths when F16C is supported use
+/// explicit 4-wide non-FMA AVX2 `f64` intrinsics (with F16C widening for
+/// `F16`). IEEE element-wise operations without FMA contraction and the fixed
+/// reduction order keep rankings bit-identical across paths.
 pub(crate) struct ExactQuery<'a> {
     components: &'a [f32],
     metric: Metric,
+    precision: VectorPrecision,
     norm: f64,
     #[cfg(target_arch = "x86_64")]
     isa: WideIsa,
@@ -698,30 +795,17 @@ impl ExactQuery<'_> {
         }
     }
 
-    /// Scores a validated finite record of the query dimension, returning its
-    /// deterministic exact ranking value.
+    /// Scores a validated finite `f32` record of the query dimension, returning
+    /// its deterministic exact ranking value (portable reference oracle).
     #[cfg(test)]
     pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<f64> {
-        #[cfg(target_arch = "x86_64")]
-        return wide::distance_validated(self, record);
-        #[cfg(not(target_arch = "x86_64"))]
-        return self.distance_validated_portable(record);
-    }
-
-    /// Scores a validated finite record and returns `(ranking, exact_norm)`,
-    /// where `exact_norm` is the validated fixed eight-chain `f64` Euclidean
-    /// norm for `Metric::Cosine` (`0.0` for `L2`/`InnerProduct`). Computes the
-    /// norm in the same single pass as `distance_validated` with zero extra work.
-    pub(crate) fn distance_validated_with_norm(&self, record: &[f32]) -> Result<(f64, f64)> {
-        #[cfg(target_arch = "x86_64")]
-        return wide::distance_validated_with_norm(self, record);
-        #[cfg(not(target_arch = "x86_64"))]
-        return self.distance_validated_with_norm_portable(record);
+        self.distance_validated_with_norm_portable(record)
+            .map(|(ranking, _)| ranking)
     }
 
     /// Scores a cached record reusing its precomputed exact `f64` norm on
     /// `Metric::Cosine` (halving exact-rerank FLOPs while remaining bit-identical
-    /// to [`Self::distance_validated_with_norm`]).
+    /// to [`Self::distance_le_bytes_with_norm`]).
     pub(crate) fn distance_cached(&self, record: &CachedRecord) -> Result<f64> {
         #[cfg(target_arch = "x86_64")]
         return wide::distance_cached(self, record);
@@ -747,21 +831,32 @@ impl ExactQuery<'_> {
     /// record vector (up to 4 lines = 256 bytes) so hardware stream prefetchers
     /// engage without saturating Line Fill Buffers.
     #[inline]
-    pub(crate) fn prefetch_head(&self, record: &[f32]) {
+    pub(crate) fn prefetch_head(&self, raw_vector: &[u8]) {
         #[cfg(target_arch = "x86_64")]
-        wide::prefetch_head(self, record);
+        wide::prefetch_head(self, raw_vector);
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = record;
+        let _ = raw_vector;
     }
 
-    /// Validates canonical little-endian `f32` bytes (rejecting NaN, +/-Inf,
-    /// and `-0.0` fail-closed as `Corruption`) and computes exact eight-chain
-    /// `f64` ranking directly over raw persistent vector bytes.
+    /// Validates canonical little-endian vector bytes for this query's
+    /// `VectorPrecision` (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as
+    /// `Corruption`) and computes exact eight-chain `f64` ranking directly over
+    /// raw persistent vector bytes.
+    #[cfg(test)]
     pub(crate) fn distance_le_bytes(&self, raw_vector: &[u8]) -> Result<f64> {
+        self.distance_le_bytes_with_norm(raw_vector)
+            .map(|(ranking, _)| ranking)
+    }
+
+    /// Validates canonical little-endian vector bytes and returns
+    /// `(ranking, exact_norm)`, where `exact_norm` is the validated fixed
+    /// eight-chain `f64` Euclidean norm for `Metric::Cosine` (`0.0` for
+    /// `L2`/`InnerProduct`).
+    pub(crate) fn distance_le_bytes_with_norm(&self, raw_vector: &[u8]) -> Result<(f64, f64)> {
         #[cfg(target_arch = "x86_64")]
-        return wide::distance_le_bytes(self, raw_vector);
+        return wide::distance_le_bytes_with_norm(self, raw_vector);
         #[cfg(not(target_arch = "x86_64"))]
-        return self.distance_le_bytes_portable(raw_vector);
+        return self.distance_le_bytes_with_norm_portable(raw_vector);
     }
 
     /// Replaces the detected path, for cross-path parity tests.
@@ -779,11 +874,13 @@ impl ExactQuery<'_> {
     }
 
     #[inline(always)]
-    fn distance_validated_portable(&self, record: &[f32]) -> Result<f64> {
-        self.distance_validated_with_norm_portable(record)
-            .map(|(ranking, _)| ranking)
+    fn expected_byte_len(&self) -> usize {
+        self.precision
+            .encoded_vector_bytes(self.components.len())
+            .unwrap_or(usize::MAX)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn distance_validated_with_norm_portable(&self, record: &[f32]) -> Result<(f64, f64)> {
         if record.len() != self.components.len() {
@@ -795,21 +892,34 @@ impl ExactQuery<'_> {
 
     #[inline(always)]
     fn distance_cached_portable(&self, record: &CachedRecord) -> Result<f64> {
-        let vec = record.vector();
-        if vec.len() != self.components.len() {
+        let raw = record.bytes();
+        if raw.len() != self.expected_byte_len() {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        if matches!(self.metric, Metric::Cosine) {
-            let (r_blocks, r_tail) = vec.as_chunks::<8>();
-            let dot = sum_f64_8(
-                self.components,
-                r_blocks.iter().copied(),
-                r_tail.iter().copied(),
-                |q, b| q * b,
-            );
-            return finish_cosine_with_norm(dot, self.norm, record.norm());
+        match self.precision {
+            VectorPrecision::F32 => {
+                let (blocks, tail) = f32_le_blocks(raw);
+                self.score_cached_blocks(blocks, tail, record.norm())
+            }
+            VectorPrecision::F16 => {
+                let (blocks, tail) = f16_le_blocks(raw);
+                self.score_cached_blocks(blocks, tail, record.norm())
+            }
         }
-        self.distance_validated_portable(vec)
+    }
+
+    #[inline(always)]
+    fn score_cached_blocks(
+        &self,
+        blocks: impl Iterator<Item = [f32; 8]>,
+        tail: impl Iterator<Item = f32>,
+        record_norm: f64,
+    ) -> Result<f64> {
+        if matches!(self.metric, Metric::Cosine) {
+            let dot = sum_f64_8(self.components, blocks, tail, |q, b| q * b);
+            return finish_cosine_with_norm(dot, self.norm, record_norm);
+        }
+        self.score_blocks(blocks, tail).map(|(ranking, _)| ranking)
     }
 
     #[inline(always)]
@@ -818,43 +928,94 @@ impl ExactQuery<'_> {
         left: &CachedRecord,
         right: &CachedRecord,
     ) -> Result<(f64, f64)> {
-        let a = left.vector();
-        let b = right.vector();
-        if a.len() != self.components.len() || b.len() != self.components.len() {
+        let a = left.bytes();
+        let b = right.bytes();
+        let expected = self.expected_byte_len();
+        if a.len() != expected || b.len() != expected {
             return Err(Error::new(ErrorKind::Corruption));
         }
+        match self.precision {
+            VectorPrecision::F32 => {
+                let (ab, at) = f32_le_blocks(a);
+                let (bb, bt) = f32_le_blocks(b);
+                self.score_pair_blocks(ab, at, bb, bt, left.norm(), right.norm())
+            }
+            VectorPrecision::F16 => {
+                let (ab, at) = f16_le_blocks(a);
+                let (bb, bt) = f16_le_blocks(b);
+                self.score_pair_blocks(ab, at, bb, bt, left.norm(), right.norm())
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn score_pair_blocks(
+        &self,
+        a_blocks: impl Iterator<Item = [f32; 8]>,
+        a_tail: impl Iterator<Item = f32>,
+        b_blocks: impl Iterator<Item = [f32; 8]>,
+        b_tail: impl Iterator<Item = f32>,
+        left_norm: f64,
+        right_norm: f64,
+    ) -> Result<(f64, f64)> {
         match self.metric {
-            Metric::L2 => Ok(sum_pair_f64_8(self.components, a, b, |q, v| {
-                let d = q - v;
-                d * d
-            })),
+            Metric::L2 => Ok(sum_pair_f64_8(
+                self.components,
+                a_blocks,
+                a_tail,
+                b_blocks,
+                b_tail,
+                |q, v| {
+                    let d = q - v;
+                    d * d
+                },
+            )),
             Metric::InnerProduct => {
-                let (da, db) = sum_pair_f64_8(self.components, a, b, |q, v| q * v);
+                let (da, db) = sum_pair_f64_8(
+                    self.components,
+                    a_blocks,
+                    a_tail,
+                    b_blocks,
+                    b_tail,
+                    |q, v| q * v,
+                );
                 Ok((-da, -db))
             }
             Metric::Cosine => {
-                let (da, db) = sum_pair_f64_8(self.components, a, b, |q, v| q * v);
+                let (da, db) = sum_pair_f64_8(
+                    self.components,
+                    a_blocks,
+                    a_tail,
+                    b_blocks,
+                    b_tail,
+                    |q, v| q * v,
+                );
                 Ok((
-                    finish_cosine_with_norm(da, self.norm, left.norm())?,
-                    finish_cosine_with_norm(db, self.norm, right.norm())?,
+                    finish_cosine_with_norm(da, self.norm, left_norm)?,
+                    finish_cosine_with_norm(db, self.norm, right_norm)?,
                 ))
             }
         }
     }
 
     #[inline(always)]
-    fn distance_le_bytes_portable(&self, raw_vector: &[u8]) -> Result<f64> {
-        validate_canonical_le_f32s(raw_vector, self.components.len())?;
-        let (r_blocks, r_tail_bytes) = raw_vector.as_chunks::<32>();
-        let r_tail = r_tail_bytes.as_chunks::<4>().0;
-        self.score_blocks(
-            r_blocks.iter().map(|block| {
-                let words = block.as_chunks::<4>().0;
-                std::array::from_fn(|i| f32::from_le_bytes(words[i]))
-            }),
-            r_tail.iter().copied().map(f32::from_le_bytes),
-        )
-        .map(|(ranking, _)| ranking)
+    fn distance_le_bytes_with_norm_portable(&self, raw_vector: &[u8]) -> Result<(f64, f64)> {
+        validate_canonical_le_vector(self.precision, raw_vector, self.components.len())?;
+        self.score_validated_le_bytes_portable(raw_vector)
+    }
+
+    #[inline(always)]
+    fn score_validated_le_bytes_portable(&self, raw_vector: &[u8]) -> Result<(f64, f64)> {
+        match self.precision {
+            VectorPrecision::F32 => {
+                let (blocks, tail) = f32_le_blocks(raw_vector);
+                self.score_blocks(blocks, tail)
+            }
+            VectorPrecision::F16 => {
+                let (blocks, tail) = f16_le_blocks(raw_vector);
+                self.score_blocks(blocks, tail)
+            }
+        }
     }
 
     #[inline(always)]
@@ -897,15 +1058,19 @@ enum WideIsa {
     Portable,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx2F16c,
 }
 
 #[cfg(any(test, target_arch = "x86_64"))]
 impl WideIsa {
-    /// Returns the AVX2 path when the running CPU supports it; `std` caches
-    /// detection.
+    /// Returns the widest supported non-FMA path; `std` caches detection.
+    #[cfg(target_arch = "x86_64")]
     fn detect() -> Self {
-        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
+            if std::arch::is_x86_feature_detected!("f16c") {
+                return Self::Avx2F16c;
+            }
             return Self::Avx2;
         }
         Self::Portable
@@ -914,69 +1079,66 @@ impl WideIsa {
     /// Every path the running CPU supports, for parity tests.
     #[cfg(test)]
     fn supported() -> Vec<Self> {
-        let mut all = vec![Self::Portable];
-        if Self::detect() != Self::Portable {
-            all.push(Self::detect());
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut all = vec![Self::Portable];
+            if std::arch::is_x86_feature_detected!("avx2") {
+                all.push(Self::Avx2);
+                if std::arch::is_x86_feature_detected!("f16c") {
+                    all.push(Self::Avx2F16c);
+                }
+            }
+            all
         }
-        all
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            vec![Self::Portable]
+        }
     }
 }
 
-/// Exact reranking entry points compiled with AVX2. Single-accumulator paths
-/// inline the portable safe Rust under AVX2; dual-accumulator paths (paired
-/// cached scoring and cold Cosine `(dot, norm_sq)`) use explicit 4-wide non-FMA
-/// AVX2 `f64` intrinsics so LLVM never emits cross-accumulator SLP shuffles,
-/// while preserving exact per-lane IEEE order and bit-identity with portable.
-/// `prefetch_head_avx2` only issues cache hints and produces no output.
+/// Exact reranking entry points compiled with AVX2 (and F16C for binary16
+/// widening). Single-accumulator `F32` paths inline safe Rust under AVX2;
+/// dual-accumulator `F32` paths (paired cached scoring and cold Cosine
+/// `(dot, norm_sq)`) and all `F16` paths under AVX2+F16C use explicit 4-wide
+/// non-FMA AVX2 `f64` intrinsics so LLVM never emits cross-accumulator SLP
+/// shuffles, while preserving exact per-lane IEEE order and bit-identity with
+/// portable. `prefetch_head_avx2` only issues cache hints and produces no output.
 #[cfg(target_arch = "x86_64")]
 #[expect(
     unsafe_code,
-    reason = "runtime-dispatched x86 AVX2 target-feature entry points and non-FMA f64 kernels for exact reranking"
+    reason = "runtime-dispatched x86 AVX2+F16C target-feature entry points and non-FMA f64 kernels for exact reranking"
 )]
 mod wide {
     use std::arch::x86_64::{
-        _MM_HINT_T0, _mm_loadu_ps, _mm_prefetch, _mm256_add_pd, _mm256_cvtps_pd, _mm256_mul_pd,
-        _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+        __m128i, __m256d, _MM_HINT_T0, _mm_and_si128, _mm_cmpeq_epi16, _mm_cvtph_ps,
+        _mm_loadl_epi64, _mm_loadu_ps, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_prefetch, _mm_set1_epi16, _mm_setzero_si128, _mm_unpackhi_epi64, _mm256_add_pd,
+        _mm256_cvtps_pd, _mm256_mul_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
     };
 
-    use crate::api::{Error, ErrorKind, Metric};
+    use crate::api::{Error, ErrorKind, Metric, VectorPrecision};
 
     use super::{
-        CachedRecord, ExactQuery, Result, WideIsa, finish_cosine_with_norm, reduce_lanes,
-        validate_canonical_le_f32s,
+        CachedRecord, ExactQuery, Result, WideIsa, f16_bits_to_f32_finite, f32_le_blocks,
+        finish_cosine_with_norm, reduce_lanes, validate_canonical_le_f32s,
     };
-
-    /// Dispatches [`ExactQuery::distance_validated`] to the detected path.
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn distance_validated(q: &ExactQuery<'_>, record: &[f32]) -> Result<f64> {
-        match q.isa {
-            WideIsa::Portable => q.distance_validated_portable(record),
-            // SAFETY: `WideIsa::detect` confirmed AVX2.
-            WideIsa::Avx2 => unsafe { distance_validated_avx2(q, record) },
-        }
-    }
-
-    /// Dispatches [`ExactQuery::distance_validated_with_norm`] to the detected path.
-    #[inline]
-    pub(super) fn distance_validated_with_norm(
-        q: &ExactQuery<'_>,
-        record: &[f32],
-    ) -> Result<(f64, f64)> {
-        match q.isa {
-            WideIsa::Portable => q.distance_validated_with_norm_portable(record),
-            // SAFETY: `WideIsa::detect` confirmed AVX2.
-            WideIsa::Avx2 => unsafe { distance_validated_with_norm_avx2(q, record) },
-        }
-    }
 
     /// Dispatches [`ExactQuery::distance_cached`] to the detected path.
     #[inline]
     pub(super) fn distance_cached(q: &ExactQuery<'_>, record: &CachedRecord) -> Result<f64> {
-        match q.isa {
-            WideIsa::Portable => q.distance_cached_portable(record),
+        match (q.isa, q.precision) {
+            (WideIsa::Portable, _) | (WideIsa::Avx2, VectorPrecision::F16) => {
+                q.distance_cached_portable(record)
+            }
             // SAFETY: `WideIsa::detect` confirmed AVX2.
-            WideIsa::Avx2 => unsafe { distance_cached_avx2(q, record) },
+            (WideIsa::Avx2 | WideIsa::Avx2F16c, VectorPrecision::F32) => unsafe {
+                distance_cached_f32_avx2(q, record)
+            },
+            // SAFETY: `WideIsa::detect` confirmed AVX2 and F16C.
+            (WideIsa::Avx2F16c, VectorPrecision::F16) => unsafe {
+                distance_cached_f16_avx2_f16c(q, record)
+            },
         }
     }
 
@@ -987,75 +1149,149 @@ mod wide {
         left: &CachedRecord,
         right: &CachedRecord,
     ) -> Result<(f64, f64)> {
-        match q.isa {
-            WideIsa::Portable => q.distance_pair_cached_portable(left, right),
+        match (q.isa, q.precision) {
+            (WideIsa::Portable, _) | (WideIsa::Avx2, VectorPrecision::F16) => {
+                q.distance_pair_cached_portable(left, right)
+            }
             // SAFETY: `WideIsa::detect` confirmed AVX2.
-            WideIsa::Avx2 => unsafe { distance_pair_cached_avx2(q, left, right) },
+            (WideIsa::Avx2 | WideIsa::Avx2F16c, VectorPrecision::F32) => unsafe {
+                distance_pair_cached_f32_avx2(q, left, right)
+            },
+            // SAFETY: `WideIsa::detect` confirmed AVX2 and F16C.
+            (WideIsa::Avx2F16c, VectorPrecision::F16) => unsafe {
+                distance_pair_cached_f16_avx2_f16c(q, left, right)
+            },
         }
     }
 
-    /// Dispatches [`ExactQuery::distance_le_bytes`] to the detected path.
+    /// Dispatches [`ExactQuery::distance_le_bytes_with_norm`] to the detected path.
     #[inline]
-    pub(super) fn distance_le_bytes(q: &ExactQuery<'_>, raw: &[u8]) -> Result<f64> {
-        match q.isa {
-            WideIsa::Portable => q.distance_le_bytes_portable(raw),
+    pub(super) fn distance_le_bytes_with_norm(
+        q: &ExactQuery<'_>,
+        raw: &[u8],
+    ) -> Result<(f64, f64)> {
+        match (q.isa, q.precision) {
+            (WideIsa::Portable, _) | (WideIsa::Avx2, VectorPrecision::F16) => {
+                q.distance_le_bytes_with_norm_portable(raw)
+            }
             // SAFETY: `WideIsa::detect` confirmed AVX2.
-            WideIsa::Avx2 => unsafe { distance_le_bytes_avx2(q, raw) },
+            (WideIsa::Avx2 | WideIsa::Avx2F16c, VectorPrecision::F32) => unsafe {
+                distance_le_f32_bytes_with_norm_avx2(q, raw)
+            },
+            // SAFETY: `WideIsa::detect` confirmed AVX2 and F16C.
+            (WideIsa::Avx2F16c, VectorPrecision::F16) => unsafe {
+                distance_le_f16_bytes_with_norm_avx2_f16c(q, raw)
+            },
         }
     }
 
     /// Dispatches [`ExactQuery::prefetch_head`] to the detected path.
     #[inline]
-    pub(super) fn prefetch_head(q: &ExactQuery<'_>, record: &[f32]) {
+    pub(super) fn prefetch_head(q: &ExactQuery<'_>, raw_vector: &[u8]) {
         match q.isa {
             WideIsa::Portable => {}
             // SAFETY: `WideIsa::detect` confirmed AVX2.
-            WideIsa::Avx2 => unsafe { prefetch_head_avx2(record) },
+            WideIsa::Avx2 | WideIsa::Avx2F16c => unsafe { prefetch_head_avx2(raw_vector) },
         }
     }
 
-    /// Issues `prefetcht0` on the leading 4 cache lines (256 bytes) of `record`,
-    /// priming hardware L2 stream prefetchers without overflowing LFBs.
+    /// Issues `prefetcht0` on the leading 4 cache lines (256 bytes) of
+    /// `raw_vector`, priming hardware L2 stream prefetchers without overflowing LFBs.
     ///
     /// # Safety
     ///
     /// The CPU must support AVX2 (which implies SSE).
     #[target_feature(enable = "avx2")]
-    unsafe fn prefetch_head_avx2(record: &[f32]) {
-        for line in record.chunks(16).take(4) {
+    unsafe fn prefetch_head_avx2(raw_vector: &[u8]) {
+        for line in raw_vector.chunks(64).take(4) {
             _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast());
         }
     }
 
-    /// Explicit 4-wide non-FMA AVX2 `(dot, right_norm_sq)` matching
-    /// [`super::cosine_f64_8`] bit-for-bit over either an `&[f32]` slice or
-    /// validated canonical little-endian `f32` bytes (`x86_64` is always LE and
-    /// `_mm_loadu_ps` / `read_unaligned` handle unaligned addresses).
+    /// Loads 8 canonical little-endian binary16 elements via two 64-bit F16C
+    /// conversions (`vcvtph2ps xmm, qword [mem]`, avoiding `vextractf128` port-5
+    /// pressure) and widens them losslessly to two 4-wide `f64` AVX2 registers.
     ///
     /// # Safety
     ///
-    /// The CPU must support AVX2, and `b_ptr` must be valid for reading
-    /// `q.len() * 4` bytes of valid canonical little-endian `f32` values.
+    /// The CPU must support AVX2 and F16C.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn load_f16x8_pd(block: &[u8; 16]) -> (__m256d, __m256d) {
+        // SAFETY: `block` is `[u8; 16]`, so offsets 0 and 8 each hold 8 readable bytes.
+        let lo = _mm_cvtph_ps(unsafe { _mm_loadl_epi64(block.as_ptr().cast()) });
+        let hi = _mm_cvtph_ps(unsafe { _mm_loadl_epi64(block.as_ptr().add(8).cast()) });
+        (_mm256_cvtps_pd(lo), _mm256_cvtps_pd(hi))
+    }
+
+    /// Loads 8 little-endian binary16 elements, accumulates canonicality errors
+    /// (`NaN`/`±Inf`/`-0.0`) into `invalid`, and widens them to two 4-wide `f64`
+    /// registers in one memory read.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and F16C.
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn load_and_check_f16x8_pd(
+        block: &[u8; 16],
+        exp_mask: __m128i,
+        neg_zero: __m128i,
+        invalid: &mut __m128i,
+    ) -> (__m256d, __m256d) {
+        // SAFETY: `block` is `[u8; 16]`, valid for an unaligned 16-byte load.
+        let half = unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
+        let non_finite = _mm_cmpeq_epi16(_mm_and_si128(half, exp_mask), exp_mask);
+        let is_neg_zero = _mm_cmpeq_epi16(half, neg_zero);
+        *invalid = _mm_or_si128(*invalid, _mm_or_si128(non_finite, is_neg_zero));
+        let lo = _mm_cvtph_ps(half);
+        let hi = _mm_cvtph_ps(_mm_unpackhi_epi64(half, half));
+        (_mm256_cvtps_pd(lo), _mm256_cvtps_pd(hi))
+    }
+
+    /// Finishes a paired cached metric score from raw two-way sums.
+    #[inline(always)]
+    fn finish_pair_metric(
+        q: &ExactQuery<'_>,
+        da: f64,
+        db: f64,
+        left_norm: f64,
+        right_norm: f64,
+    ) -> Result<(f64, f64)> {
+        match q.metric {
+            Metric::L2 => Ok((da, db)),
+            Metric::InnerProduct => Ok((-da, -db)),
+            Metric::Cosine => Ok((
+                finish_cosine_with_norm(da, q.norm, left_norm)?,
+                finish_cosine_with_norm(db, q.norm, right_norm)?,
+            )),
+        }
+    }
+
+    /// Explicit 4-wide non-FMA AVX2 `(dot, right_norm_sq)` matching
+    /// [`super::cosine_f64_8`] bit-for-bit over validated canonical
+    /// little-endian `f32` bytes (unaligned loads supported).
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
-    unsafe fn cosine_ptrs_avx2(q: &[f32], b_ptr: *const f32) -> (f64, f64) {
+    unsafe fn cosine_f32_bytes_avx2(q: &[f32], raw: &[u8]) -> (f64, f64) {
         let mut dot0 = _mm256_setzero_pd();
         let mut dot1 = _mm256_setzero_pd();
         let mut norm0 = _mm256_setzero_pd();
         let mut norm1 = _mm256_setzero_pd();
         let (q_blocks, q_tail) = q.as_chunks::<8>();
-        let mut b_cur = b_ptr;
-        for qb in q_blocks {
-            // SAFETY: `qb` holds 8 `f32`s and `b_cur` has at least 8 readable
-            // LE `f32` values remaining; `_mm_loadu_ps` supports unaligned pointers.
+        let (b_blocks, b_tail) = raw.as_chunks::<32>();
+        for (qb, bb) in q_blocks.iter().zip(b_blocks) {
+            // SAFETY: `qb` holds 8 `f32`s and `bb` holds 32 bytes; `_mm_loadu_ps`
+            // supports unaligned addresses.
             let (q0, q1, b0, b1) = unsafe {
-                let b0 = _mm256_cvtps_pd(_mm_loadu_ps(b_cur));
-                let b1 = _mm256_cvtps_pd(_mm_loadu_ps(b_cur.add(4)));
-                b_cur = b_cur.add(8);
                 (
                     _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
                     _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
-                    b0,
-                    b1,
+                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().cast())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().add(16).cast())),
                 )
             };
             dot0 = _mm256_add_pd(dot0, _mm256_mul_pd(q0, b0));
@@ -1072,102 +1308,197 @@ mod wide {
             _mm256_storeu_pd(norm.as_mut_ptr(), norm0);
             _mm256_storeu_pd(norm.as_mut_ptr().add(4), norm1);
         }
-        for (k, &qv) in q_tail.iter().enumerate() {
-            // SAFETY: `b_cur.add(k)` lies within the `q.len()` readable LE `f32` values.
-            let bv = f64::from(unsafe { b_cur.add(k).read_unaligned() });
+        let b_tail = b_tail.as_chunks::<4>().0;
+        for (k, (&qv, &bv)) in q_tail.iter().zip(b_tail).enumerate() {
+            let bv = f64::from(f32::from_le_bytes(bv));
             dot[k] += f64::from(qv) * bv;
             norm[k] += bv * bv;
         }
         (reduce_lanes(dot), reduce_lanes(norm))
     }
 
-    /// Two-way interleaved 4-wide non-FMA AVX2 dot products sharing query loads
-    /// and matching two independent [`super::sum_f64_8`] dot calls bit-for-bit.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support AVX2, and `q.len() == a.len() == b.len()`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn dot_pair_avx2(q: &[f32], a: &[f32], b: &[f32]) -> (f64, f64) {
-        let mut a0 = _mm256_setzero_pd();
-        let mut a1 = _mm256_setzero_pd();
-        let mut b0 = _mm256_setzero_pd();
-        let mut b1 = _mm256_setzero_pd();
-        let (q_blocks, q_tail) = q.as_chunks::<8>();
-        let (a_blocks, a_tail) = a.as_chunks::<8>();
-        let (b_blocks, b_tail) = b.as_chunks::<8>();
-        for ((qb, ab), bb) in q_blocks.iter().zip(a_blocks).zip(b_blocks) {
-            // SAFETY: `qb`, `ab`, `bb` are `&[f32; 8]`, so offsets 0 and 4 each
-            // hold 4 valid `f32` values.
-            let (q0, q1, av0, av1, bv0, bv1) = unsafe {
-                (
-                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
-                    _mm256_cvtps_pd(_mm_loadu_ps(ab.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(ab.as_ptr().add(4))),
-                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().add(4))),
-                )
-            };
-            a0 = _mm256_add_pd(a0, _mm256_mul_pd(q0, av0));
-            a1 = _mm256_add_pd(a1, _mm256_mul_pd(q1, av1));
-            b0 = _mm256_add_pd(b0, _mm256_mul_pd(q0, bv0));
-            b1 = _mm256_add_pd(b1, _mm256_mul_pd(q1, bv1));
-        }
-        let mut lanes_a = [0.0_f64; 8];
-        let mut lanes_b = [0.0_f64; 8];
-        // SAFETY: `lanes_a` and `lanes_b` have 8 `f64` elements; offsets 0 and 4 hold 4 each.
-        unsafe {
-            _mm256_storeu_pd(lanes_a.as_mut_ptr(), a0);
-            _mm256_storeu_pd(lanes_a.as_mut_ptr().add(4), a1);
-            _mm256_storeu_pd(lanes_b.as_mut_ptr(), b0);
-            _mm256_storeu_pd(lanes_b.as_mut_ptr().add(4), b1);
-        }
-        for (k, ((&qv, &av), &bv)) in q_tail.iter().zip(a_tail).zip(b_tail).enumerate() {
-            let qv = f64::from(qv);
-            lanes_a[k] += qv * f64::from(av);
-            lanes_b[k] += qv * f64::from(bv);
-        }
-        (reduce_lanes(lanes_a), reduce_lanes(lanes_b))
-    }
-
-    /// Two-way interleaved 4-wide non-FMA AVX2 squared L2 distances sharing
-    /// query loads and matching two independent [`super::sum_f64_8`] L2 calls
+    /// Explicit 4-wide non-FMA AVX2+F16C `(dot, right_norm_sq)` with fused
+    /// single-pass canonical binary16 validation, matching [`super::cosine_f64_8`]
     /// bit-for-bit.
     ///
     /// # Safety
     ///
-    /// The CPU must support AVX2, and `q.len() == a.len() == b.len()`.
+    /// The CPU must support AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn cosine_f16_bytes_validate_avx2_f16c(q: &[f32], raw: &[u8]) -> Result<(f64, f64)> {
+        if raw.len() != q.len().saturating_mul(2) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let exp_mask = _mm_set1_epi16(0x7c00_u16 as i16);
+        let neg_zero = _mm_set1_epi16(0x8000_u16 as i16);
+        let mut invalid = _mm_setzero_si128();
+        let mut dot0 = _mm256_setzero_pd();
+        let mut dot1 = _mm256_setzero_pd();
+        let mut norm0 = _mm256_setzero_pd();
+        let mut norm1 = _mm256_setzero_pd();
+        let (q_blocks, q_tail) = q.as_chunks::<8>();
+        let (b_blocks, b_tail) = raw.as_chunks::<16>();
+        for (qb, bb) in q_blocks.iter().zip(b_blocks) {
+            // SAFETY: `qb` holds 8 `f32`s and `bb` holds 16 bytes; caller guarantees AVX2+F16C.
+            let (q0, q1, (b0, b1)) = unsafe {
+                (
+                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
+                    load_and_check_f16x8_pd(bb, exp_mask, neg_zero, &mut invalid),
+                )
+            };
+            dot0 = _mm256_add_pd(dot0, _mm256_mul_pd(q0, b0));
+            dot1 = _mm256_add_pd(dot1, _mm256_mul_pd(q1, b1));
+            norm0 = _mm256_add_pd(norm0, _mm256_mul_pd(b0, b0));
+            norm1 = _mm256_add_pd(norm1, _mm256_mul_pd(b1, b1));
+        }
+        let mut dot = [0.0_f64; 8];
+        let mut norm = [0.0_f64; 8];
+        // SAFETY: `dot` and `norm` have 8 `f64` elements; offsets 0 and 4 hold 4 each.
+        unsafe {
+            _mm256_storeu_pd(dot.as_mut_ptr(), dot0);
+            _mm256_storeu_pd(dot.as_mut_ptr().add(4), dot1);
+            _mm256_storeu_pd(norm.as_mut_ptr(), norm0);
+            _mm256_storeu_pd(norm.as_mut_ptr().add(4), norm1);
+        }
+        let mut invalid_tail = 0_u16;
+        let b_tail = b_tail.as_chunks::<2>().0;
+        for (k, (&qv, &bb)) in q_tail.iter().zip(b_tail).enumerate() {
+            let bits = u16::from_le_bytes(bb);
+            let bad = u16::from((bits & 0x7c00) == 0x7c00) | u16::from(bits == 0x8000);
+            invalid_tail |= bad;
+            if bad == 0 {
+                let bv = f64::from(f16_bits_to_f32_finite(bits));
+                dot[k] += f64::from(qv) * bv;
+                norm[k] += bv * bv;
+            }
+        }
+        if _mm_movemask_epi8(invalid) != 0 || invalid_tail != 0 {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        Ok((reduce_lanes(dot), reduce_lanes(norm)))
+    }
+
+    /// Explicit 4-wide non-FMA AVX2+F16C single-record dot or squared-L2 sum
+    /// matching [`super::sum_f64_8`] bit-for-bit over little-endian binary16
+    /// bytes, optionally fusing canonical validation in the same memory pass.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn sum_f16_bytes_avx2_f16c<const L2: bool, const VALIDATE: bool>(
+        q: &[f32],
+        raw: &[u8],
+    ) -> Result<f64> {
+        if raw.len() != q.len().saturating_mul(2) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let exp_mask = _mm_set1_epi16(0x7c00_u16 as i16);
+        let neg_zero = _mm_set1_epi16(0x8000_u16 as i16);
+        let mut invalid = _mm_setzero_si128();
+        let mut s0 = _mm256_setzero_pd();
+        let mut s1 = _mm256_setzero_pd();
+        let (q_blocks, q_tail) = q.as_chunks::<8>();
+        let (b_blocks, b_tail) = raw.as_chunks::<16>();
+        for (qb, bb) in q_blocks.iter().zip(b_blocks) {
+            // SAFETY: `qb` holds 8 `f32`s and `bb` holds 16 bytes; caller guarantees AVX2+F16C.
+            let (q0, q1, (b0, b1)) = unsafe {
+                let widened = if VALIDATE {
+                    load_and_check_f16x8_pd(bb, exp_mask, neg_zero, &mut invalid)
+                } else {
+                    load_f16x8_pd(bb)
+                };
+                (
+                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
+                    widened,
+                )
+            };
+            if L2 {
+                let d0 = _mm256_sub_pd(q0, b0);
+                let d1 = _mm256_sub_pd(q1, b1);
+                s0 = _mm256_add_pd(s0, _mm256_mul_pd(d0, d0));
+                s1 = _mm256_add_pd(s1, _mm256_mul_pd(d1, d1));
+            } else {
+                s0 = _mm256_add_pd(s0, _mm256_mul_pd(q0, b0));
+                s1 = _mm256_add_pd(s1, _mm256_mul_pd(q1, b1));
+            }
+        }
+        let mut lanes = [0.0_f64; 8];
+        // SAFETY: `lanes` holds 8 `f64` elements.
+        unsafe {
+            _mm256_storeu_pd(lanes.as_mut_ptr(), s0);
+            _mm256_storeu_pd(lanes.as_mut_ptr().add(4), s1);
+        }
+        let mut invalid_tail = 0_u16;
+        let b_tail = b_tail.as_chunks::<2>().0;
+        for (k, (&qv, &bb)) in q_tail.iter().zip(b_tail).enumerate() {
+            let bits = u16::from_le_bytes(bb);
+            if VALIDATE {
+                let bad = u16::from((bits & 0x7c00) == 0x7c00) | u16::from(bits == 0x8000);
+                invalid_tail |= bad;
+                if bad != 0 {
+                    continue;
+                }
+            }
+            let qv = f64::from(qv);
+            let bv = f64::from(f16_bits_to_f32_finite(bits));
+            lanes[k] += if L2 {
+                let d = qv - bv;
+                d * d
+            } else {
+                qv * bv
+            };
+        }
+        if VALIDATE && (_mm_movemask_epi8(invalid) != 0 || invalid_tail != 0) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        Ok(reduce_lanes(lanes))
+    }
+
+    /// Two-way interleaved 4-wide non-FMA AVX2 dot or squared-L2 sums over
+    /// validated canonical little-endian `f32` bytes.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
-    unsafe fn l2_pair_avx2(q: &[f32], a: &[f32], b: &[f32]) -> (f64, f64) {
+    unsafe fn pair_f32_bytes_avx2<const L2: bool>(q: &[f32], a: &[u8], b: &[u8]) -> (f64, f64) {
         let mut a0 = _mm256_setzero_pd();
         let mut a1 = _mm256_setzero_pd();
         let mut b0 = _mm256_setzero_pd();
         let mut b1 = _mm256_setzero_pd();
         let (q_blocks, q_tail) = q.as_chunks::<8>();
-        let (a_blocks, a_tail) = a.as_chunks::<8>();
-        let (b_blocks, b_tail) = b.as_chunks::<8>();
+        let (a_blocks, a_tail) = a.as_chunks::<32>();
+        let (b_blocks, b_tail) = b.as_chunks::<32>();
         for ((qb, ab), bb) in q_blocks.iter().zip(a_blocks).zip(b_blocks) {
-            // SAFETY: `qb`, `ab`, `bb` are `&[f32; 8]`, so offsets 0 and 4 each
-            // hold 4 valid `f32` values.
+            // SAFETY: `qb` holds 8 `f32`s and `ab`/`bb` hold 32 bytes each.
             let (q0, q1, av0, av1, bv0, bv1) = unsafe {
                 (
                     _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
                     _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
-                    _mm256_cvtps_pd(_mm_loadu_ps(ab.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(ab.as_ptr().add(4))),
-                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr())),
-                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().add(4))),
+                    _mm256_cvtps_pd(_mm_loadu_ps(ab.as_ptr().cast())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(ab.as_ptr().add(16).cast())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().cast())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(bb.as_ptr().add(16).cast())),
                 )
             };
-            let da0 = _mm256_sub_pd(q0, av0);
-            let da1 = _mm256_sub_pd(q1, av1);
-            let db0 = _mm256_sub_pd(q0, bv0);
-            let db1 = _mm256_sub_pd(q1, bv1);
-            a0 = _mm256_add_pd(a0, _mm256_mul_pd(da0, da0));
-            a1 = _mm256_add_pd(a1, _mm256_mul_pd(da1, da1));
-            b0 = _mm256_add_pd(b0, _mm256_mul_pd(db0, db0));
-            b1 = _mm256_add_pd(b1, _mm256_mul_pd(db1, db1));
+            if L2 {
+                let da0 = _mm256_sub_pd(q0, av0);
+                let da1 = _mm256_sub_pd(q1, av1);
+                let db0 = _mm256_sub_pd(q0, bv0);
+                let db1 = _mm256_sub_pd(q1, bv1);
+                a0 = _mm256_add_pd(a0, _mm256_mul_pd(da0, da0));
+                a1 = _mm256_add_pd(a1, _mm256_mul_pd(da1, da1));
+                b0 = _mm256_add_pd(b0, _mm256_mul_pd(db0, db0));
+                b1 = _mm256_add_pd(b1, _mm256_mul_pd(db1, db1));
+            } else {
+                a0 = _mm256_add_pd(a0, _mm256_mul_pd(q0, av0));
+                a1 = _mm256_add_pd(a1, _mm256_mul_pd(q1, av1));
+                b0 = _mm256_add_pd(b0, _mm256_mul_pd(q0, bv0));
+                b1 = _mm256_add_pd(b1, _mm256_mul_pd(q1, bv1));
+            }
         }
         let mut lanes_a = [0.0_f64; 8];
         let mut lanes_b = [0.0_f64; 8];
@@ -1178,12 +1509,94 @@ mod wide {
             _mm256_storeu_pd(lanes_b.as_mut_ptr(), b0);
             _mm256_storeu_pd(lanes_b.as_mut_ptr().add(4), b1);
         }
+        let a_tail = a_tail.as_chunks::<4>().0;
+        let b_tail = b_tail.as_chunks::<4>().0;
         for (k, ((&qv, &av), &bv)) in q_tail.iter().zip(a_tail).zip(b_tail).enumerate() {
             let qv = f64::from(qv);
-            let da = qv - f64::from(av);
-            let db = qv - f64::from(bv);
-            lanes_a[k] += da * da;
-            lanes_b[k] += db * db;
+            let av = f64::from(f32::from_le_bytes(av));
+            let bv = f64::from(f32::from_le_bytes(bv));
+            if L2 {
+                let da = qv - av;
+                let db = qv - bv;
+                lanes_a[k] += da * da;
+                lanes_b[k] += db * db;
+            } else {
+                lanes_a[k] += qv * av;
+                lanes_b[k] += qv * bv;
+            }
+        }
+        (reduce_lanes(lanes_a), reduce_lanes(lanes_b))
+    }
+
+    /// Two-way interleaved 4-wide non-FMA AVX2+F16C dot or squared-L2 sums over
+    /// validated canonical little-endian binary16 bytes.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn pair_f16_bytes_avx2_f16c<const L2: bool>(
+        q: &[f32],
+        a: &[u8],
+        b: &[u8],
+    ) -> (f64, f64) {
+        let mut a0 = _mm256_setzero_pd();
+        let mut a1 = _mm256_setzero_pd();
+        let mut b0 = _mm256_setzero_pd();
+        let mut b1 = _mm256_setzero_pd();
+        let (q_blocks, q_tail) = q.as_chunks::<8>();
+        let (a_blocks, a_tail) = a.as_chunks::<16>();
+        let (b_blocks, b_tail) = b.as_chunks::<16>();
+        for ((qb, ab), bb) in q_blocks.iter().zip(a_blocks).zip(b_blocks) {
+            // SAFETY: `qb` holds 8 `f32`s and `ab`/`bb` hold 16 bytes each.
+            let (q0, q1, (av0, av1), (bv0, bv1)) = unsafe {
+                (
+                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr())),
+                    _mm256_cvtps_pd(_mm_loadu_ps(qb.as_ptr().add(4))),
+                    load_f16x8_pd(ab),
+                    load_f16x8_pd(bb),
+                )
+            };
+            if L2 {
+                let da0 = _mm256_sub_pd(q0, av0);
+                let da1 = _mm256_sub_pd(q1, av1);
+                let db0 = _mm256_sub_pd(q0, bv0);
+                let db1 = _mm256_sub_pd(q1, bv1);
+                a0 = _mm256_add_pd(a0, _mm256_mul_pd(da0, da0));
+                a1 = _mm256_add_pd(a1, _mm256_mul_pd(da1, da1));
+                b0 = _mm256_add_pd(b0, _mm256_mul_pd(db0, db0));
+                b1 = _mm256_add_pd(b1, _mm256_mul_pd(db1, db1));
+            } else {
+                a0 = _mm256_add_pd(a0, _mm256_mul_pd(q0, av0));
+                a1 = _mm256_add_pd(a1, _mm256_mul_pd(q1, av1));
+                b0 = _mm256_add_pd(b0, _mm256_mul_pd(q0, bv0));
+                b1 = _mm256_add_pd(b1, _mm256_mul_pd(q1, bv1));
+            }
+        }
+        let mut lanes_a = [0.0_f64; 8];
+        let mut lanes_b = [0.0_f64; 8];
+        // SAFETY: `lanes_a` and `lanes_b` have 8 `f64` elements; offsets 0 and 4 hold 4 each.
+        unsafe {
+            _mm256_storeu_pd(lanes_a.as_mut_ptr(), a0);
+            _mm256_storeu_pd(lanes_a.as_mut_ptr().add(4), a1);
+            _mm256_storeu_pd(lanes_b.as_mut_ptr(), b0);
+            _mm256_storeu_pd(lanes_b.as_mut_ptr().add(4), b1);
+        }
+        let a_tail = a_tail.as_chunks::<2>().0;
+        let b_tail = b_tail.as_chunks::<2>().0;
+        for (k, ((&qv, &av), &bv)) in q_tail.iter().zip(a_tail).zip(b_tail).enumerate() {
+            let qv = f64::from(qv);
+            let av = f64::from(f16_bits_to_f32_finite(u16::from_le_bytes(av)));
+            let bv = f64::from(f16_bits_to_f32_finite(u16::from_le_bytes(bv)));
+            if L2 {
+                let da = qv - av;
+                let db = qv - bv;
+                lanes_a[k] += da * da;
+                lanes_b[k] += db * db;
+            } else {
+                lanes_a[k] += qv * av;
+                lanes_b[k] += qv * bv;
+            }
         }
         (reduce_lanes(lanes_a), reduce_lanes(lanes_b))
     }
@@ -1191,134 +1604,165 @@ mod wide {
     /// # Safety
     ///
     /// The CPU must support AVX2.
-    #[cfg(test)]
     #[target_feature(enable = "avx2")]
-    unsafe fn distance_validated_avx2(q: &ExactQuery<'_>, record: &[f32]) -> Result<f64> {
-        // SAFETY: caller guarantees AVX2 support.
-        unsafe { distance_validated_with_norm_avx2(q, record) }.map(|(ranking, _)| ranking)
-    }
-
-    /// # Safety
-    ///
-    /// The CPU must support AVX2.
-    #[target_feature(enable = "avx2")]
-    unsafe fn distance_validated_with_norm_avx2(
-        q: &ExactQuery<'_>,
-        record: &[f32],
-    ) -> Result<(f64, f64)> {
-        if record.len() != q.components.len() {
+    unsafe fn distance_cached_f32_avx2(q: &ExactQuery<'_>, record: &CachedRecord) -> Result<f64> {
+        let raw = record.bytes();
+        if raw.len() != q.components.len().saturating_mul(4) {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        if matches!(q.metric, Metric::Cosine) {
-            // SAFETY: caller guarantees AVX2 and lengths match above.
-            let (dot, record_norm_sq) = unsafe { cosine_ptrs_avx2(q.components, record.as_ptr()) };
-            let record_norm = record_norm_sq.sqrt();
-            let distance = finish_cosine_with_norm(dot, q.norm, record_norm)?;
-            return Ok((distance, record_norm));
+        let (blocks, tail) = f32_le_blocks(raw);
+        q.score_cached_blocks(blocks, tail, record.norm())
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn distance_cached_f16_avx2_f16c(
+        q: &ExactQuery<'_>,
+        record: &CachedRecord,
+    ) -> Result<f64> {
+        let raw = record.bytes();
+        match q.metric {
+            // SAFETY: caller guarantees AVX2+F16C.
+            Metric::L2 => unsafe { sum_f16_bytes_avx2_f16c::<true, false>(q.components, raw) },
+            // SAFETY: caller guarantees AVX2+F16C.
+            Metric::InnerProduct => {
+                unsafe { sum_f16_bytes_avx2_f16c::<false, false>(q.components, raw) }.map(|d| -d)
+            }
+            Metric::Cosine => {
+                // SAFETY: caller guarantees AVX2+F16C.
+                let dot = unsafe { sum_f16_bytes_avx2_f16c::<false, false>(q.components, raw) }?;
+                finish_cosine_with_norm(dot, q.norm, record.norm())
+            }
         }
-        q.distance_validated_with_norm_portable(record)
     }
 
     /// # Safety
     ///
     /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
-    unsafe fn distance_cached_avx2(q: &ExactQuery<'_>, record: &CachedRecord) -> Result<f64> {
-        q.distance_cached_portable(record)
-    }
-
-    /// # Safety
-    ///
-    /// The CPU must support AVX2.
-    #[target_feature(enable = "avx2")]
-    unsafe fn distance_pair_cached_avx2(
+    unsafe fn distance_pair_cached_f32_avx2(
         q: &ExactQuery<'_>,
         left: &CachedRecord,
         right: &CachedRecord,
     ) -> Result<(f64, f64)> {
-        let a = left.vector();
-        let b = right.vector();
-        if a.len() != q.components.len() || b.len() != q.components.len() {
+        let a = left.bytes();
+        let b = right.bytes();
+        let expected = q.components.len().saturating_mul(4);
+        if a.len() != expected || b.len() != expected {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        match q.metric {
-            // SAFETY: caller guarantees AVX2 and all three lengths match above.
-            Metric::L2 => Ok(unsafe { l2_pair_avx2(q.components, a, b) }),
-            Metric::InnerProduct => {
-                // SAFETY: caller guarantees AVX2 and all three lengths match above.
-                let (da, db) = unsafe { dot_pair_avx2(q.components, a, b) };
-                Ok((-da, -db))
-            }
-            Metric::Cosine => {
-                // SAFETY: caller guarantees AVX2 and all three lengths match above.
-                let (da, db) = unsafe { dot_pair_avx2(q.components, a, b) };
-                Ok((
-                    finish_cosine_with_norm(da, q.norm, left.norm())?,
-                    finish_cosine_with_norm(db, q.norm, right.norm())?,
-                ))
-            }
+        // SAFETY: caller guarantees AVX2.
+        let (da, db) = match q.metric {
+            Metric::L2 => unsafe { pair_f32_bytes_avx2::<true>(q.components, a, b) },
+            Metric::InnerProduct | Metric::Cosine => unsafe {
+                pair_f32_bytes_avx2::<false>(q.components, a, b)
+            },
+        };
+        finish_pair_metric(q, da, db, left.norm(), right.norm())
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn distance_pair_cached_f16_avx2_f16c(
+        q: &ExactQuery<'_>,
+        left: &CachedRecord,
+        right: &CachedRecord,
+    ) -> Result<(f64, f64)> {
+        let a = left.bytes();
+        let b = right.bytes();
+        let expected = q.components.len().saturating_mul(2);
+        if a.len() != expected || b.len() != expected {
+            return Err(Error::new(ErrorKind::Corruption));
         }
+        // SAFETY: caller guarantees AVX2+F16C.
+        let (da, db) = match q.metric {
+            Metric::L2 => unsafe { pair_f16_bytes_avx2_f16c::<true>(q.components, a, b) },
+            Metric::InnerProduct | Metric::Cosine => unsafe {
+                pair_f16_bytes_avx2_f16c::<false>(q.components, a, b)
+            },
+        };
+        finish_pair_metric(q, da, db, left.norm(), right.norm())
     }
 
     /// # Safety
     ///
     /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
-    unsafe fn distance_le_bytes_avx2(q: &ExactQuery<'_>, raw: &[u8]) -> Result<f64> {
+    unsafe fn distance_le_f32_bytes_with_norm_avx2(
+        q: &ExactQuery<'_>,
+        raw: &[u8],
+    ) -> Result<(f64, f64)> {
+        validate_canonical_le_f32s(raw, q.components.len())?;
         if matches!(q.metric, Metric::Cosine) {
-            validate_canonical_le_f32s(raw, q.components.len())?;
-            // SAFETY: caller guarantees AVX2 and `validate_canonical_le_f32s`
-            // verified `raw.len() == q.components.len() * 4`.
-            let (dot, record_norm_sq) =
-                unsafe { cosine_ptrs_avx2(q.components, raw.as_ptr().cast::<f32>()) };
-            return finish_cosine_with_norm(dot, q.norm, record_norm_sq.sqrt());
+            // SAFETY: caller guarantees AVX2.
+            let (dot, record_norm_sq) = unsafe { cosine_f32_bytes_avx2(q.components, raw) };
+            let record_norm = record_norm_sq.sqrt();
+            let distance = finish_cosine_with_norm(dot, q.norm, record_norm)?;
+            return Ok((distance, record_norm));
         }
-        q.distance_le_bytes_portable(raw)
+        let (blocks, tail) = f32_le_blocks(raw);
+        q.score_blocks(blocks, tail)
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 and F16C.
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn distance_le_f16_bytes_with_norm_avx2_f16c(
+        q: &ExactQuery<'_>,
+        raw: &[u8],
+    ) -> Result<(f64, f64)> {
+        match q.metric {
+            // SAFETY: caller guarantees AVX2+F16C.
+            Metric::L2 => Ok((
+                unsafe { sum_f16_bytes_avx2_f16c::<true, true>(q.components, raw) }?,
+                0.0,
+            )),
+            // SAFETY: caller guarantees AVX2+F16C.
+            Metric::InnerProduct => Ok((
+                -unsafe { sum_f16_bytes_avx2_f16c::<false, true>(q.components, raw) }?,
+                0.0,
+            )),
+            Metric::Cosine => {
+                // SAFETY: caller guarantees AVX2+F16C.
+                let (dot, record_norm_sq) =
+                    unsafe { cosine_f16_bytes_validate_avx2_f16c(q.components, raw) }?;
+                let record_norm = record_norm_sq.sqrt();
+                let distance = finish_cosine_with_norm(dot, q.norm, record_norm)?;
+                Ok((distance, record_norm))
+            }
+        }
     }
 }
 
-/// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
-/// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`).
-///
-/// Kept separate from the `f64` distance reduction so both this flat `u32`
-/// bitmask scan and the downstream `f64` accumulation auto-vectorize cleanly
-/// without LLVM SLP lane gathers or register spills.
-#[inline(always)]
-fn validate_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<()> {
-    if raw_vector.len() != dim.saturating_mul(4) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let (chunks, _) = raw_vector.as_chunks::<4>();
-    let mut invalid = 0_u32;
-    for &bytes in chunks {
-        let bits = u32::from_le_bytes(bytes);
-        invalid |= u32::from((bits & 0x7f80_0000) == 0x7f80_0000) | u32::from(bits == 0x8000_0000);
-    }
-    if invalid != 0 {
-        return Err(Error::new(ErrorKind::Corruption));
+/// Validates that `raw_vector` holds `dst.len()` canonical little-endian vector
+/// elements for `precision` (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as
+/// `Corruption`) and decodes/widens them directly into `dst` without allocating.
+pub(crate) fn decode_canonical_le_vector_into(
+    precision: VectorPrecision,
+    raw_vector: &[u8],
+    dst: &mut [f32],
+) -> Result<()> {
+    validate_canonical_le_vector(precision, raw_vector, dst.len())?;
+    match precision {
+        VectorPrecision::F32 => {
+            let (chunks, _) = raw_vector.as_chunks::<4>();
+            for (out, &bytes) in dst.iter_mut().zip(chunks) {
+                *out = f32::from_le_bytes(bytes);
+            }
+        }
+        VectorPrecision::F16 => {
+            let (chunks, _) = raw_vector.as_chunks::<2>();
+            for (out, &bytes) in dst.iter_mut().zip(chunks) {
+                *out = f16_bits_to_f32_finite(u16::from_le_bytes(bytes));
+            }
+        }
     }
     Ok(())
-}
-
-/// Validates that `raw_vector` holds `dst.len()` canonical little-endian `f32`
-/// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`)
-/// and decodes them directly into `dst` without allocating.
-pub(crate) fn decode_canonical_le_f32s_into(raw_vector: &[u8], dst: &mut [f32]) -> Result<()> {
-    validate_canonical_le_f32s(raw_vector, dst.len())?;
-    let (chunks, _) = raw_vector.as_chunks::<4>();
-    for (out, &bytes) in dst.iter_mut().zip(chunks) {
-        *out = f32::from_le_bytes(bytes);
-    }
-    Ok(())
-}
-
-/// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
-/// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`)
-/// and decodes them into an exact-sized `Arc<[f32]>` in one allocation.
-pub(crate) fn decode_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<Arc<[f32]>> {
-    validate_canonical_le_f32s(raw_vector, dim)?;
-    let (chunks, _) = raw_vector.as_chunks::<4>();
-    Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 #[inline(always)]
@@ -1920,7 +2364,7 @@ mod tests {
                     unaligned.push(0xAA);
                     unaligned.extend_from_slice(&raw);
                     let reference = kernel
-                        .exact_query_from_validated(&query, norm)
+                        .exact_query_from_validated(&query, norm, VectorPrecision::F32)
                         .with_isa(WideIsa::Portable);
                     let want = reference.distance_validated(&record).unwrap();
                     assert_eq!(
@@ -1929,7 +2373,7 @@ mod tests {
                     );
                     for isa in WideIsa::supported() {
                         let exact = kernel
-                            .exact_query_from_validated(&query, norm)
+                            .exact_query_from_validated(&query, norm, VectorPrecision::F32)
                             .with_isa(isa);
                         assert_eq!(
                             exact.distance_validated(&record).unwrap().to_bits(),
@@ -1972,14 +2416,17 @@ mod tests {
                 let kernel = MetricKernel::new(dimension, metric).unwrap();
                 let query: Vec<f32> = (0..dimension).map(|_| next()).collect();
                 let q_norm = kernel.norm_validated(&query);
-                let left_vec: Arc<[f32]> = (0..dimension).map(|_| next()).collect();
-                let right_vec: Arc<[f32]> = (0..dimension).map(|_| next()).collect();
+                let left_vec: Vec<f32> = (0..dimension).map(|_| next()).collect();
+                let right_vec: Vec<f32> = (0..dimension).map(|_| next()).collect();
+                let left_bytes: Arc<[u8]> = left_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let right_bytes: Arc<[u8]> =
+                    right_vec.iter().flat_map(|v| v.to_le_bytes()).collect();
 
                 let reference = kernel
-                    .exact_query_from_validated(&query, q_norm)
+                    .exact_query_from_validated(&query, q_norm, VectorPrecision::F32)
                     .with_isa(WideIsa::Portable);
-                let (want_l, norm_l) = reference.distance_validated_with_norm(&left_vec).unwrap();
-                let (want_r, norm_r) = reference.distance_validated_with_norm(&right_vec).unwrap();
+                let (want_l, norm_l) = reference.distance_le_bytes_with_norm(&left_bytes).unwrap();
+                let (want_r, norm_r) = reference.distance_le_bytes_with_norm(&right_bytes).unwrap();
                 assert_eq!(
                     want_l.to_bits(),
                     reference.distance_validated(&left_vec).unwrap().to_bits()
@@ -1996,16 +2443,16 @@ mod tests {
                     assert_eq!(norm_r, 0.0);
                 }
 
-                let cached_l = CachedRecord::new(Arc::clone(&left_vec), norm_l);
-                let cached_r = CachedRecord::new(Arc::clone(&right_vec), norm_r);
+                let cached_l = CachedRecord::new(Arc::clone(&left_bytes), norm_l);
+                let cached_r = CachedRecord::new(Arc::clone(&right_bytes), norm_r);
 
                 for isa in WideIsa::supported() {
                     let exact = kernel
-                        .exact_query_from_validated(&query, q_norm)
+                        .exact_query_from_validated(&query, q_norm, VectorPrecision::F32)
                         .with_isa(isa);
-                    exact.prefetch_head(cached_l.vector());
+                    exact.prefetch_head(cached_l.bytes());
                     let (got_l, got_norm_l) =
-                        exact.distance_validated_with_norm(&left_vec).unwrap();
+                        exact.distance_le_bytes_with_norm(&left_bytes).unwrap();
                     assert_eq!(got_l.to_bits(), want_l.to_bits());
                     assert_eq!(got_norm_l.to_bits(), norm_l.to_bits());
                     assert_eq!(
@@ -2025,6 +2472,73 @@ mod tests {
                         "pair right {isa:?} {metric:?} dim={dimension}"
                     );
                 }
+
+                // F16 exact rerank matches widened-f32 oracle bit-for-bit across all paths.
+                let left_f16: Vec<u16> = left_vec
+                    .iter()
+                    .map(|&v| crate::storage::values::wire::f32_to_canonical_f16_bits(v).unwrap())
+                    .collect();
+                let right_f16: Vec<u16> = right_vec
+                    .iter()
+                    .map(|&v| crate::storage::values::wire::f32_to_canonical_f16_bits(v).unwrap())
+                    .collect();
+                let left_f16_bytes: Arc<[u8]> =
+                    left_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let right_f16_bytes: Arc<[u8]> =
+                    right_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let left_widened: Vec<f32> = left_f16
+                    .iter()
+                    .map(|&b| f16_bits_to_f32_finite(b))
+                    .collect();
+                let right_widened: Vec<f32> = right_f16
+                    .iter()
+                    .map(|&b| f16_bits_to_f32_finite(b))
+                    .collect();
+                let (want16_l, norm16_l) = reference
+                    .distance_validated_with_norm_portable(&left_widened)
+                    .unwrap();
+                let (want16_r, norm16_r) = reference
+                    .distance_validated_with_norm_portable(&right_widened)
+                    .unwrap();
+                let mut unaligned16 = Vec::with_capacity(left_f16_bytes.len() + 1);
+                unaligned16.push(0xAA);
+                unaligned16.extend_from_slice(&left_f16_bytes);
+                let cached16_l = CachedRecord::new(Arc::clone(&left_f16_bytes), norm16_l);
+                let cached16_r = CachedRecord::new(Arc::clone(&right_f16_bytes), norm16_r);
+
+                for isa in WideIsa::supported() {
+                    let exact16 = kernel
+                        .exact_query_from_validated(&query, q_norm, VectorPrecision::F16)
+                        .with_isa(isa);
+                    exact16.prefetch_head(cached16_l.bytes());
+                    let (got_l, got_norm_l) = exact16
+                        .distance_le_bytes_with_norm(&left_f16_bytes)
+                        .unwrap();
+                    assert_eq!(
+                        got_l.to_bits(),
+                        want16_l.to_bits(),
+                        "f16 {isa:?} {metric:?} dim={dimension}"
+                    );
+                    assert_eq!(got_norm_l.to_bits(), norm16_l.to_bits());
+                    assert_eq!(
+                        exact16
+                            .distance_le_bytes(&unaligned16[1..])
+                            .unwrap()
+                            .to_bits(),
+                        want16_l.to_bits(),
+                        "f16 unaligned {isa:?} {metric:?} dim={dimension}"
+                    );
+                    assert_eq!(
+                        exact16.distance_cached(&cached16_l).unwrap().to_bits(),
+                        want16_l.to_bits(),
+                        "f16 cached {isa:?} {metric:?} dim={dimension}"
+                    );
+                    let (pl, pr) = exact16
+                        .distance_pair_cached(&cached16_l, &cached16_r)
+                        .unwrap();
+                    assert_eq!(pl.to_bits(), want16_l.to_bits(), "f16 pair left {isa:?}");
+                    assert_eq!(pr.to_bits(), want16_r.to_bits(), "f16 pair right {isa:?}");
+                }
             }
         }
 
@@ -2032,16 +2546,27 @@ mod tests {
         let cos = MetricKernel::new(4, Metric::Cosine).unwrap();
         let query = [1.0_f32, 2.0, 3.0, 4.0];
         let q_norm = cos.norm_validated(&query);
-        let good = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0, 0.0]), 1.0);
-        let short = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0]), 1.0);
-        let zero = CachedRecord::new(Arc::from([0.0_f32; 4]), 0.0);
-        let bogus_zero_norm = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0, 0.0]), 0.0);
-        let bogus_nan_norm = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0, 0.0]), f64::NAN);
+        let unit_f32: Arc<[u8]> = [1.0_f32, 0.0, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let short_f32: Arc<[u8]> = [1.0_f32, 0.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let zero_f32: Arc<[u8]> = [0.0_f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let good = CachedRecord::new(Arc::clone(&unit_f32), 1.0);
+        let short = CachedRecord::new(short_f32, 1.0);
+        let zero = CachedRecord::new(zero_f32, 0.0);
+        let bogus_zero_norm = CachedRecord::new(Arc::clone(&unit_f32), 0.0);
+        let bogus_nan_norm = CachedRecord::new(unit_f32, f64::NAN);
         for isa in WideIsa::supported() {
-            let exact = cos.exact_query_from_validated(&query, q_norm).with_isa(isa);
+            let exact = cos
+                .exact_query_from_validated(&query, q_norm, VectorPrecision::F32)
+                .with_isa(isa);
             assert_eq!(
                 exact
-                    .distance_validated_with_norm(short.vector())
+                    .distance_le_bytes_with_norm(short.bytes())
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Corruption
@@ -2059,6 +2584,138 @@ mod tests {
                     exact.distance_pair_cached(bad, &good).unwrap_err().kind(),
                     ErrorKind::Corruption
                 );
+            }
+        }
+        // F16 cached/pair error paths and noncanonical bytes in both 8-wide SIMD
+        // body lanes and scalar tail lanes fail closed as Corruption.
+        let cos11 = MetricKernel::new(11, Metric::Cosine).unwrap();
+        let query11: Vec<f32> = (0..11).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let q11_norm = cos11.norm_validated(&query11);
+        let unit_f16: Arc<[u8]> = (0..11)
+            .flat_map(|i| (if i == 0 { 0x3c00_u16 } else { 0x0000_u16 }).to_le_bytes())
+            .collect();
+        let short_f16: Arc<[u8]> = unit_f16[..20].into();
+        let odd_f16: Arc<[u8]> = unit_f16[..21].into();
+        let zero_f16: Arc<[u8]> = vec![0_u8; 22].into();
+        let good16 = CachedRecord::new(Arc::clone(&unit_f16), 1.0);
+        let short16_rec = CachedRecord::new(short_f16, 1.0);
+        let odd16_rec = CachedRecord::new(odd_f16, 1.0);
+        let zero16_rec = CachedRecord::new(zero_f16, 0.0);
+        let bogus16_zero_norm = CachedRecord::new(Arc::clone(&unit_f16), 0.0);
+        let bogus16_nan_norm = CachedRecord::new(Arc::clone(&unit_f16), f64::NAN);
+        for isa in WideIsa::supported() {
+            let exact16 = cos11
+                .exact_query_from_validated(&query11, q11_norm, VectorPrecision::F16)
+                .with_isa(isa);
+            for bad_rec in [
+                &short16_rec,
+                &odd16_rec,
+                &zero16_rec,
+                &bogus16_zero_norm,
+                &bogus16_nan_norm,
+            ] {
+                assert_eq!(
+                    exact16.distance_cached(bad_rec).unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+                assert_eq!(
+                    exact16
+                        .distance_pair_cached(&good16, bad_rec)
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Corruption
+                );
+                assert_eq!(
+                    exact16
+                        .distance_pair_cached(bad_rec, &good16)
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Corruption
+                );
+            }
+            // Corrupt bits in SIMD body (slot 3) and scalar tail (slot 10), across all metrics.
+            for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+                let km = MetricKernel::new(11, metric).unwrap();
+                let qn = if metric == Metric::Cosine {
+                    q11_norm
+                } else {
+                    0.0
+                };
+                let ex = km
+                    .exact_query_from_validated(&query11, qn, VectorPrecision::F16)
+                    .with_isa(isa);
+                for slot in [3_usize, 10] {
+                    for bad_bits in [0x8000_u16, 0x7c00, 0xfc00, 0x7c01, 0xffff] {
+                        let mut raw = unit_f16.to_vec();
+                        raw[slot * 2..slot * 2 + 2].copy_from_slice(&bad_bits.to_le_bytes());
+                        assert_eq!(
+                            ex.distance_le_bytes(&raw).unwrap_err().kind(),
+                            ErrorKind::Corruption
+                        );
+                    }
+                }
+                assert_eq!(
+                    ex.distance_le_bytes(&unit_f16[..21]).unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+            }
+        }
+
+        // Binary16 boundary values (subnormals, min normal, max finite, +0.0) and
+        // `-0.0` query lanes stay bit-identical across all WideIsa paths in both
+        // 8-wide SIMD body lanes and scalar tail lanes.
+        let boundary_bits: [u16; 11] = [
+            0x0000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x8400, 0x3c00, 0xbc00, 0x7bff, 0xfbff,
+        ];
+        let right_bits: [u16; 11] = [
+            0x03ff, 0x83ff, 0x0001, 0x8001, 0x7bff, 0xfbff, 0x0000, 0x0400, 0x8400, 0x0001, 0x8001,
+        ];
+        let boundary_query: [f32; 11] = [
+            -0.0, 1.0, -2.5, 0.0, 0.125, -0.5, 3.0, -1.0, 0.25, 0.001, -0.001,
+        ];
+        let lb: Arc<[u8]> = boundary_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let rb: Arc<[u8]> = right_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let lw: Vec<f32> = boundary_bits
+            .iter()
+            .map(|&b| f16_bits_to_f32_finite(b))
+            .collect();
+        let rw: Vec<f32> = right_bits
+            .iter()
+            .map(|&b| f16_bits_to_f32_finite(b))
+            .collect();
+        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+            let km = MetricKernel::new(11, metric).unwrap();
+            let qn = km.norm_validated(&boundary_query);
+            let reference = km
+                .exact_query_from_validated(&boundary_query, qn, VectorPrecision::F32)
+                .with_isa(WideIsa::Portable);
+            let (want_l, norm_l) = reference
+                .distance_validated_with_norm_portable(&lw)
+                .unwrap();
+            let (want_r, norm_r) = reference
+                .distance_validated_with_norm_portable(&rw)
+                .unwrap();
+            let cl = CachedRecord::new(Arc::clone(&lb), norm_l);
+            let cr = CachedRecord::new(Arc::clone(&rb), norm_r);
+            for isa in WideIsa::supported() {
+                let ex = km
+                    .exact_query_from_validated(&boundary_query, qn, VectorPrecision::F16)
+                    .with_isa(isa);
+                let (got_l, got_nl) = ex.distance_le_bytes_with_norm(&lb).unwrap();
+                assert_eq!(
+                    got_l.to_bits(),
+                    want_l.to_bits(),
+                    "boundary {isa:?} {metric:?}"
+                );
+                assert_eq!(got_nl.to_bits(), norm_l.to_bits());
+                assert_eq!(
+                    ex.distance_cached(&cl).unwrap().to_bits(),
+                    want_l.to_bits(),
+                    "boundary cached {isa:?} {metric:?}"
+                );
+                let (pl, pr) = ex.distance_pair_cached(&cl, &cr).unwrap();
+                assert_eq!(pl.to_bits(), want_l.to_bits(), "boundary pair l {isa:?}");
+                assert_eq!(pr.to_bits(), want_r.to_bits(), "boundary pair r {isa:?}");
             }
         }
     }

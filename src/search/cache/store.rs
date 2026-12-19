@@ -195,7 +195,7 @@ pub(crate) enum PartitionKind {
     Leaf = 0,
     /// A partition above level one holding Child Entries.
     Internal = 1,
-    /// Validated canonical `f32` vector for one `VectorRecord` belonging to a leaf epoch.
+    /// Validated canonical vector bytes (`f32` or `f16`) for one `VectorRecord` belonging to a leaf epoch.
     Record = 2,
 }
 
@@ -258,30 +258,31 @@ impl RecordIdKey {
     }
 }
 
-/// Snapshot-validated canonical `f32` vector cached under
-/// [`PartitionKind::Record`], paired with its exact fixed eight-chain `f64`
-/// Euclidean norm (`squared_norm_8(&vector).sqrt()`) for Cosine indexes (`0.0`
-/// for non-Cosine indexes).
+/// Snapshot-validated canonical vector bytes (`f32` or `f16` according to the
+/// owning index's `VectorPrecision`) cached under [`PartitionKind::Record`],
+/// paired with its exact fixed eight-chain `f64` Euclidean norm for Cosine
+/// indexes (`0.0` for non-Cosine indexes).
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct CachedRecord {
-    vector: Arc<[f32]>,
+    vector: Arc<[u8]>,
     norm: f64,
 }
 
 impl CachedRecord {
-    /// Wraps a validated canonical vector and its exact `f64` norm.
+    /// Wraps validated canonical little-endian vector bytes and their exact
+    /// `f64` norm.
     ///
     /// Cosine indexes must supply the validated positive finite norm from
-    /// `ExactQuery::distance_validated_with_norm`; non-Cosine indexes pass `0.0`.
+    /// `ExactQuery::distance_le_bytes_with_norm`; non-Cosine indexes pass `0.0`.
     #[inline]
-    pub(crate) fn new(vector: Arc<[f32]>, norm: f64) -> Self {
+    pub(crate) fn new(vector: Arc<[u8]>, norm: f64) -> Self {
         Self { vector, norm }
     }
 
-    /// Returns the validated canonical `f32` vector components.
+    /// Returns the validated canonical little-endian vector bytes.
     #[inline]
-    pub(crate) fn vector(&self) -> &[f32] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.vector
     }
 
@@ -292,14 +293,14 @@ impl CachedRecord {
         self.norm
     }
 
-    /// Returns the cached vector length.
+    /// Returns the cached vector payload length in bytes.
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub(crate) fn byte_len(&self) -> usize {
         self.vector.len()
     }
 }
 
-/// One snapshot-validated canonical `f32` vector from a leaf, ready for batch
+/// One snapshot-validated canonical record vector from a leaf, ready for batch
 /// installation into [`PartitionCache`].
 pub(crate) struct CachedRecordInstall {
     pub(crate) index: LogicalIndexId,
@@ -458,12 +459,12 @@ pub(crate) fn internal_entry_bytes(body: &InternalBody) -> u64 {
         .saturating_add(body.heap_bytes() as u64)
 }
 
-/// Accounted byte footprint of one cached canonical `f32` record vector entry.
+/// Accounted byte footprint of one cached canonical record vector entry.
 ///
 /// Short Record IDs (`<= INLINE_RECORD_ID_MAX`) live inline inside
 /// [`RecordKey`]; only longer IDs allocate an external `Box<[u8]>`.
 #[must_use]
-pub(crate) const fn record_entry_bytes(record_id_bytes: usize, dimension: usize) -> u64 {
+pub(crate) const fn record_entry_bytes(record_id_bytes: usize, vector_bytes: usize) -> u64 {
     let heap_id_bytes = if record_id_bytes <= INLINE_RECORD_ID_MAX {
         0
     } else {
@@ -471,9 +472,9 @@ pub(crate) const fn record_entry_bytes(record_id_bytes: usize, dimension: usize)
     };
     (size_of::<ClockSlot<RecordKey, CachedRecord>>() as u64)
         .saturating_add(heap_id_bytes)
-        // `Arc<[f32]>` control header (strong + weak reference counts).
+        // `Arc<[u8]>` control header (strong + weak reference counts).
         .saturating_add((2 * size_of::<usize>()) as u64)
-        .saturating_add((dimension as u64).saturating_mul(size_of::<f32>() as u64))
+        .saturating_add(vector_bytes as u64)
 }
 
 /// Accounted byte footprint of one root hint entry.
@@ -1267,7 +1268,7 @@ impl PartitionCache {
         );
     }
 
-    /// Looks up `len` epoch-validated canonical `f32` `VectorRecord` entries
+    /// Looks up `len` epoch-validated canonical `VectorRecord` entries
     /// into caller-reused `out`, bypassing hashing and shard locks when no
     /// records are resident and avoiding per-chunk request/result allocations.
     pub(crate) fn lookup_record_batch_into<'a>(
@@ -1310,7 +1311,7 @@ impl PartitionCache {
         }
     }
 
-    /// Looks up a batch of epoch-validated canonical `f32` `VectorRecord`
+    /// Looks up a batch of epoch-validated canonical `VectorRecord`
     /// entries, for unit tests.
     #[cfg(test)]
     #[must_use]
@@ -1371,7 +1372,7 @@ impl PartitionCache {
         let non_record = self.non_record_bytes();
         let mut slots = Vec::with_capacity(items.len());
         for item in items {
-            let bytes = record_entry_bytes(item.record_id.len(), item.record.len());
+            let bytes = record_entry_bytes(item.record_id.len(), item.record.byte_len());
             if bytes > self.capacity_bytes {
                 oversized += 1;
                 continue;
@@ -1419,7 +1420,7 @@ impl PartitionCache {
         let mut admitted = Vec::with_capacity(items.len());
         let mut oversized = 0_u64;
         for item in items {
-            let bytes = record_entry_bytes(item.record_id.len(), item.record.len());
+            let bytes = record_entry_bytes(item.record_id.len(), item.record.byte_len());
             if bytes > self.capacity_bytes {
                 oversized += 1;
                 continue;

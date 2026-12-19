@@ -2,22 +2,34 @@
 
 use std::cmp::Ordering;
 
-use crate::api::{DataType, Error, FieldSchema, MAX_STRING_BYTES, Result, Value};
+use crate::api::{DataType, Error, FieldSchema, MAX_STRING_BYTES, Result, Value, VectorPrecision};
 
 use super::wire::{Decoder, Encoder};
 
-pub(super) fn encode_vector(encoder: &mut Encoder, dimension: usize, vector: &[f32]) -> Result<()> {
+pub(super) fn encode_vector(
+    encoder: &mut Encoder,
+    precision: VectorPrecision,
+    dimension: usize,
+    vector: &[f32],
+) -> Result<()> {
     if vector.len() != dimension {
         return Err(Error::invalid_argument());
     }
-    encoder.f32s_le(vector)
+    match precision {
+        VectorPrecision::F32 => encoder.f32s_le(vector),
+        VectorPrecision::F16 => encoder.f16s_le(vector),
+    }
 }
 
 pub(super) fn decode_vector<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
+    precision: VectorPrecision,
     dimension: usize,
 ) -> Result<Box<[f32]>> {
-    decoder.canonical_f32s(dimension)
+    match precision {
+        VectorPrecision::F32 => decoder.canonical_f32s(dimension),
+        VectorPrecision::F16 => decoder.canonical_f16s_as_f32(dimension),
+    }
 }
 
 /// Encodes schema-directed typed fields without a redundant count prefix

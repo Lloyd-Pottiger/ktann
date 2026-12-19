@@ -301,9 +301,11 @@ async fn search_attempt<B: Backend>(
     let approx_duration = approximate_started.elapsed();
 
     let reranking_started = Instant::now();
-    let exact_query = prepared
-        .kernel
-        .exact_query_from_validated(&prepared.vector, prepared.exact_query_norm);
+    let exact_query = prepared.kernel.exact_query_from_validated(
+        &prepared.vector,
+        prepared.exact_query_norm,
+        handle_manifest.config().vector_precision(),
+    );
     let rerank = exact_rerank_validated(
         &mut txn,
         cache,
@@ -355,11 +357,15 @@ async fn project_hit_records<T: ReadOps>(
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let include_payload = projection.includes_payload();
-    let dimension = txn.require_manifest()?.config().dimension();
+    let config = txn.require_manifest()?.config();
+    let vector_bytes = config
+        .vector_precision()
+        .encoded_vector_bytes(config.dimension())
+        .unwrap_or(usize::MAX);
     let batch = if include_payload {
         PAYLOAD_PROJECTION_BATCH
     } else {
-        record_load_batch(dimension)
+        record_load_batch(vector_bytes)
     };
     let mut ids = Vec::with_capacity(batch.min(hits.len()));
     for chunk in hits.chunks_mut(batch) {

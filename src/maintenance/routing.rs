@@ -157,7 +157,7 @@ pub async fn route_leaf<T: ReadOps>(
 ) -> Result<Option<Route>> {
     let manifest = txn.require_manifest()?;
     let kernel = manifest.vector_kernel()?;
-    let routing = kernel.preprocess(vector)?;
+    let routing = kernel.preprocess_for_precision(manifest.config().vector_precision(), vector)?;
     let Some(tree) = tree_manifest::read_tree_manifest(txn, tree_key).await? else {
         return Ok(None);
     };
@@ -211,7 +211,7 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     }
     let manifest = txn.require_manifest()?;
     let kernel = manifest.vector_kernel()?;
-    let routing = kernel.preprocess(vector)?;
+    let routing = kernel.preprocess_for_precision(manifest.config().vector_precision(), vector)?;
     let root_hint = manifest
         .is_zero_tree_key()
         .then_some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT));

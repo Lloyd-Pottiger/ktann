@@ -74,10 +74,48 @@ impl VectorRecord {
         Ok(Bytes::from(encoder.finish()?))
     }
 
+    /// Widens the canonical encoded vector prefix of a `VectorRecord` produced
+    /// by [`Self::encode_parts`] into `dst` (matching `manifest.config().dimension()`),
+    /// keeping wire framing offsets encapsulated inside `storage::values`.
+    pub(crate) fn decode_encoded_vector_into(
+        manifest: &IndexManifest,
+        encoded: &[u8],
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let config = manifest.config();
+        let dim = config.dimension();
+        if dst.len() != dim {
+            return Err(Error::invalid_argument());
+        }
+        let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, encoded)?;
+        let byte_count = config
+            .vector_precision()
+            .encoded_vector_bytes(dim)
+            .ok_or_else(Error::corruption)?;
+        let raw_vec = decoder.take(byte_count)?;
+        match config.vector_precision() {
+            crate::api::VectorPrecision::F32 => {
+                for (out, &bytes) in dst.iter_mut().zip(raw_vec.as_chunks::<4>().0) {
+                    *out = f32::from_le_bytes(bytes);
+                }
+            }
+            crate::api::VectorPrecision::F16 => {
+                for (out, &bytes) in dst.iter_mut().zip(raw_vec.as_chunks::<2>().0) {
+                    *out = super::wire::f16_bits_to_f32_finite(u16::from_le_bytes(bytes));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes a canonical framed `VectorRecord` for `manifest`.
     pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
         let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes.as_ref())?;
-        let vector = decode_vector(&mut decoder, manifest.config().dimension())?;
+        let vector = decode_vector(
+            &mut decoder,
+            manifest.config().vector_precision(),
+            manifest.config().dimension(),
+        )?;
         let fields = decode_fields(&mut decoder, manifest.config().fields())?;
         decoder.finish()?;
         Ok(Self::new(vector, fields))
@@ -85,7 +123,7 @@ impl VectorRecord {
 
     /// Validates a canonical `VectorRecord` frame, vector byte length, trailing
     /// filter fields, and exact byte exhaustion over a borrowed slice, then
-    /// invokes `f` on the raw little-endian `f32` vector byte slice.
+    /// invokes `f` on the raw little-endian vector byte slice.
     pub(crate) fn decode_with<R>(
         manifest: &IndexManifest,
         bytes: impl AsRef<[u8]>,
@@ -95,8 +133,8 @@ impl VectorRecord {
         let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes)?;
         let byte_count = manifest
             .config()
-            .dimension()
-            .checked_mul(4)
+            .vector_precision()
+            .encoded_vector_bytes(manifest.config().dimension())
             .ok_or_else(Error::corruption)?;
         let vec_start = decoder.position();
         let _ = decoder.take(byte_count)?;
@@ -286,7 +324,12 @@ fn encode_vector_record_parts(
     vector: &[f32],
     fields: &[Value],
 ) -> Result<()> {
-    encode_vector(encoder, manifest.config().dimension(), vector)?;
+    encode_vector(
+        encoder,
+        manifest.config().vector_precision(),
+        manifest.config().dimension(),
+        vector,
+    )?;
     encode_fields(encoder, manifest.config().fields(), fields)
 }
 
@@ -306,7 +349,10 @@ pub(super) fn validate_and_project_vector_record(
     leaf_fields_out: &mut Encoder,
     tree_key_out: &mut Vec<u8>,
 ) -> Result<std::result::Result<[u8; 32], ()>> {
-    decoder.validate_canonical_f32s(manifest.config().dimension())?;
+    decoder.validate_canonical_vector(
+        manifest.config().vector_precision(),
+        manifest.config().dimension(),
+    )?;
     leaf_fields_out.clear();
     tree_key_out.clear();
 

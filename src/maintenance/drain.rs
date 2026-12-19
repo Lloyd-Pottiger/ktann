@@ -14,7 +14,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::numeric::decode_canonical_le_f32s_into;
+use crate::search::numeric::decode_canonical_le_vector_into;
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys;
@@ -342,16 +342,19 @@ pub(super) async fn for_each_leaf_routing_vector<'a, T: ReadOps>(
         return Ok(());
     }
     let dim = manifest.config().dimension();
-    let mut raw_scratch = vec![0.0_f32; dim];
     let mut routing_scratch = vec![0.0_f32; dim];
     let kernel = manifest.vector_kernel()?;
     let raw_records = txn.batch_get_raw_records(ids).await?;
     for (slot, maybe_raw) in raw_records.into_iter().enumerate() {
         let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         VectorRecord::decode_with(manifest, &raw, |raw_vec| {
-            decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
+            decode_canonical_le_vector_into(
+                manifest.config().vector_precision(),
+                raw_vec,
+                &mut routing_scratch,
+            )?;
             kernel
-                .preprocess_into(&raw_scratch, &mut routing_scratch)
+                .preprocess_validated_in_place(&mut routing_scratch)
                 .map_err(|_| Error::new(ErrorKind::Corruption))
         })?;
         on_vector(slot, &routing_scratch)?;

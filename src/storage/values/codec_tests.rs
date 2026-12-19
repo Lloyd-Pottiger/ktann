@@ -2,6 +2,7 @@
 
 use crate::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, TreeId, Value,
+    VectorPrecision,
 };
 use crate::storage::keys::TreeKey;
 use crate::storage::test_support::{id, pk, tid};
@@ -125,7 +126,8 @@ fn namespace_and_manifest_golden_bytes() {
     let mut expected = vec![0x02, 0x00, 0x01, 0x00];
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&1_u32.to_be_bytes());
-    expected.push(0x00);
+    expected.push(0x00); // metric = L2
+    expected.push(0x00); // vector_precision = F32
     expected.extend_from_slice(&0_u16.to_be_bytes());
     expected.extend_from_slice(&0_u16.to_be_bytes());
     expected.extend_from_slice(&16_u32.to_be_bytes());
@@ -169,6 +171,27 @@ fn index_value_family_golden_bytes() {
             .encode(&manifest)
             .expect("encode"),
         b"\x04\x00\x00\xc0\x3f"
+    );
+    let f16_manifest = IndexManifest::new(
+        IndexLifecycle::Active,
+        id(2),
+        IndexConfig::new(1, Metric::L2)
+            .expect("valid config")
+            .with_vector_precision(VectorPrecision::F16),
+        [0; 32],
+    )
+    .expect("valid f16 manifest");
+    assert_eq!(
+        VectorRecord::new(vec![1.5_f32], Vec::<Value>::new())
+            .encode(&f16_manifest)
+            .expect("encode f16"),
+        b"\x04\x00\x3e"
+    );
+    assert_eq!(
+        VectorRecord::decode(&f16_manifest, b"\x04\x00\x3e")
+            .expect("decode f16")
+            .vector(),
+        &[1.5_f32]
     );
     assert_eq!(
         OpaquePayload::new(Bytes::from_static(b"abc"))
@@ -650,6 +673,34 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
         bytes[1..5].copy_from_slice(&invalid.to_bits().to_le_bytes());
         assert_corrupt(VectorRecord::decode(&manifest, &bytes));
     }
+    let f16_manifest = IndexManifest::new(
+        IndexLifecycle::Active,
+        id(2),
+        IndexConfig::new(1, Metric::L2)
+            .expect("valid config")
+            .with_vector_precision(VectorPrecision::F16),
+        [0; 32],
+    )
+    .expect("valid f16 manifest");
+    let mut bad_precision = f16_manifest.encode().expect("encode f16 manifest");
+    // `[tag 0x02][version u16][lifecycle u8][id u64][dim u32][metric u8][precision u8]`.
+    assert_eq!(bad_precision[17], 0x01);
+    bad_precision[17] = 0x02;
+    assert_corrupt(IndexManifest::decode(&bad_precision));
+    assert_eq!(
+        VectorRecord::new(vec![65_520.0_f32], Vec::<Value>::new())
+            .encode(&f16_manifest)
+            .expect_err("f16 overflow must fail closed")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    for invalid_f16 in [0x8000_u16, 0x7c00, 0xfc00, 0x7c01, 0xffff] {
+        let mut bytes = vec![0x04];
+        bytes.extend_from_slice(&invalid_f16.to_le_bytes());
+        assert_corrupt(VectorRecord::decode(&f16_manifest, &bytes));
+    }
+    assert_corrupt(VectorRecord::decode(&f16_manifest, b"\x04\x00"));
+    assert_corrupt(VectorRecord::decode(&f16_manifest, b"\x04\x00\x00\x00"));
 
     let payload = OpaquePayload::new(Bytes::new()).expect("valid payload");
     let mut bytes = payload.encode().expect("encode");

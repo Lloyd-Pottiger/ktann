@@ -173,3 +173,39 @@ dropped
 open-index
 ----
 error: IndexNotFound
+
+# --- VectorPrecision::F16: CRUD, quantization, overflow rejection, search, verify, restart ---
+new-index dimension=4 metric=Cosine precision=F16
+----
+created index "index"
+
+insert
+f0: [1.0004,-0.0,-0.000000001,0.5]
+f1: [0.25,0.5,0.75,1.0]
+ovf: [65520.0,0.0,0.0,0.0]
+udf: [0.00000001,0.00000001,0.00000001,0.00000001]
+----
+f0: ok
+f1: ok
+ovf: error InvalidArgument
+udf: error InvalidArgument
+
+batch-get verbose
+f0
+----
+f0: vec=[1,0,0,0.5] fields=[] payload=not-loaded
+
+search k=2 vector=[1.0,0.0,0.0,0.5]
+----
+f0: 0.0000
+f1: 0.5101
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=2
+
+restart
+----
+restarted
+
+verify
+----
+verify: complete=true issues=0 records=2 trees=1 partitions=1 max_level=1
+

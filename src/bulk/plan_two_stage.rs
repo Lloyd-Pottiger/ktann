@@ -889,7 +889,11 @@ where
         else {
             continue;
         };
-        kernel.preprocess_into(record.vector(), &mut rot_vec)?;
+        kernel.preprocess_for_precision_into(
+            config.vector_precision(),
+            record.vector(),
+            &mut rot_vec,
+        )?;
         let bucket = if super_centers.len() <= 1 {
             *bucket_start
         } else {

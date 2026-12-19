@@ -1,6 +1,6 @@
 //! Independent numeric reference and query fixtures shared by core tests.
 
-use crate::api::Metric;
+use crate::api::{Metric, VectorPrecision};
 
 use super::numeric::{ExactQuery, MetricKernel};
 
@@ -57,13 +57,13 @@ pub(crate) fn reference_f32_8(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Builds an [`ExactQuery`] the way search preparation does for an already
-/// validated caller vector.
+/// Builds an [`ExactQuery`] for `F32` storage the way search preparation does
+/// for an already validated caller vector.
 pub(crate) fn exact_query(kernel: MetricKernel, query: &[f32]) -> ExactQuery<'_> {
     let norm = if kernel.metric() == Metric::Cosine {
         kernel.norm_validated(query)
     } else {
         0.0
     };
-    kernel.exact_query_from_validated(query, norm)
+    kernel.exact_query_from_validated(query, norm, VectorPrecision::F32)
 }

@@ -15,7 +15,7 @@ use super::data::{
     encode_fields, encode_typed_value, encode_vector, validate_fields, visit_typed_value_bytes,
 };
 use super::record::{OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_record_id};
-use super::wire::{Decoder, Encoder};
+use super::wire::{Decoder, Encoder, visit_canonical_vector_le_bytes};
 use super::{IndexManifest, TAG_LEAF_ENTRY, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD};
 
 /// Projects the canonical `TreeKey` from positional `fields` using checked indexing.
@@ -37,8 +37,12 @@ pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Re
 
 /// Exact encoded serving `VectorRecord` value length for a validated `Record`, without allocating.
 pub(crate) fn encoded_vector_record_len(config: &IndexConfig, record: &Record) -> Result<usize> {
-    // Tag byte (`TAG_VECTOR_RECORD`) + vector (`dim * 4`) + encoded fields.
-    let mut len = 1_usize.saturating_add(config.dimension().saturating_mul(4));
+    // Tag byte (`TAG_VECTOR_RECORD`) + vector (`dim * element_bytes`) + encoded fields.
+    let vector_bytes = config
+        .vector_precision()
+        .encoded_vector_bytes(config.dimension())
+        .unwrap_or(usize::MAX);
+    let mut len = 1_usize.saturating_add(vector_bytes);
     for (schema, value) in config.fields().iter().zip(record.fields()) {
         visit_typed_value_bytes(schema.data_type(), schema.is_nullable(), value, |bytes| {
             len = len.saturating_add(bytes.len());
@@ -47,10 +51,23 @@ pub(crate) fn encoded_vector_record_len(config: &IndexConfig, record: &Record) -
     Ok(len)
 }
 
-/// Estimated raw record byte footprint (ID + `VectorRecord` body + optional `OpaquePayload`)
-/// for resident-mode memory sizing and sub-batching.
+/// Converts a serving `VectorRecord` wire length into the corresponding
+/// in-memory `Record` body estimate (`Record::vector` always holds `Arc<[f32]>`
+/// in RAM regardless of `VectorPrecision`).
+pub(crate) const fn resident_record_body_bytes(
+    config: &IndexConfig,
+    encoded_rec_len: usize,
+) -> usize {
+    let extra_ram_per_dim =
+        size_of::<f32>().saturating_sub(config.vector_precision().element_bytes());
+    encoded_rec_len.saturating_add(config.dimension().saturating_mul(extra_ram_per_dim))
+}
+
+/// Estimated in-memory raw record byte footprint (ID + in-memory `Arc<[f32]>`
+/// vector & fields + optional `OpaquePayload`) for resident-mode memory sizing
+/// and scatter chunking.
 pub(crate) fn estimated_record_bytes(config: &IndexConfig, record: &Record) -> Result<usize> {
-    let rec_len = encoded_vector_record_len(config, record)?;
+    let rec_len = resident_record_body_bytes(config, encoded_vector_record_len(config, record)?);
     let pay_len = record
         .payload()
         .map_or(0, |p| p.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN));
@@ -95,7 +112,12 @@ pub(crate) fn encode_serving_parts(
 
     let mut rec_enc = Encoder::raw();
     rec_enc.u8(TAG_VECTOR_RECORD);
-    encode_vector(&mut rec_enc, config.dimension(), record.vector())?;
+    encode_vector(
+        &mut rec_enc,
+        config.vector_precision(),
+        config.dimension(),
+        record.vector(),
+    )?;
     let fields_start = rec_enc.len();
     encode_fields(&mut rec_enc, config.fields(), record.fields())?;
     let rec_vec = rec_enc.finish()?;
@@ -174,7 +196,7 @@ pub(crate) fn decode_spill_frame(
     if decoder.u8()? != TAG_VECTOR_RECORD {
         return Err(Error::corruption());
     }
-    decoder.validate_canonical_f32s(config.dimension())?;
+    decoder.validate_canonical_vector(config.vector_precision(), config.dimension())?;
     let fields_start = decoder.position();
     validate_fields(&mut decoder, config.fields())?;
     let record_end = decoder.position();
@@ -242,7 +264,27 @@ pub(crate) fn peek_record_id(reader: &mut impl Read) -> Result<Bytes> {
 /// conservation checks. Covering the payload makes every attempt that writes a record write the same
 /// `OpaquePayload` presence and bytes, which `EmitRecords`' blind puts (it never deletes)
 /// rely on.
+/// Fingerprints the source record a Bulk Build Leaf Entry is coded from and
+/// writes its persisted (`f32`-widened) vector into `widened_out` in one pass,
+/// avoiding double `f32 -> f16` quantization during Bulk Build scatter.
+pub(crate) fn record_fingerprint_and_widen_into(
+    config: &IndexConfig,
+    record: &Record,
+    widened_out: &mut [f32],
+) -> Result<u64> {
+    fingerprint_record(config, record, Some(widened_out))
+}
+
+#[cfg(test)]
 pub(crate) fn record_fingerprint(config: &IndexConfig, record: &Record) -> Result<u64> {
+    fingerprint_record(config, record, None)
+}
+
+fn fingerprint_record(
+    config: &IndexConfig,
+    record: &Record,
+    widened_out: Option<&mut [f32]>,
+) -> Result<u64> {
     let mut hasher = Xxh3::new();
     match record.payload() {
         Some(payload) => {
@@ -256,19 +298,12 @@ pub(crate) fn record_fingerprint(config: &IndexConfig, record: &Record) -> Resul
         None => hasher.update(&0_u64.to_le_bytes()),
     }
     hasher.update(&[TAG_VECTOR_RECORD]);
-    // Canonical persistent vector bits: little-endian `f32`, `-0.0` stored as `+0.0`.
-    let mut buf = [0_u8; 256];
-    for chunk in record.vector().chunks(buf.len() / 4) {
-        for (dst, &component) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
-            let bits = if component == 0.0 {
-                0
-            } else {
-                component.to_bits()
-            };
-            *dst = bits.to_le_bytes();
-        }
-        hasher.update(&buf[..chunk.len() * 4]);
-    }
+    visit_canonical_vector_le_bytes(
+        config.vector_precision(),
+        record.vector(),
+        widened_out,
+        |chunk| hasher.update(chunk),
+    )?;
     for (schema, value) in config.fields().iter().zip(record.fields()) {
         visit_typed_value_bytes(schema.data_type(), schema.is_nullable(), value, |bytes| {
             hasher.update(bytes);
@@ -349,7 +384,7 @@ pub(crate) fn leaf_entry_value(row_fields: &[u8], rabitq: &[u8]) -> Result<Bytes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DataType, FieldId, FieldSchema, Metric};
+    use crate::api::{DataType, FieldId, FieldSchema, Metric, VectorPrecision};
     use crate::storage::test_support::test_manifest;
 
     /// The Scatter-side record fingerprint equals the fingerprint of the same record's
@@ -373,82 +408,134 @@ mod tests {
             .with_tree_key_fields(vec![FieldId(0)])
             .unwrap();
         let vector_only = IndexConfig::new(dim, Metric::L2).unwrap();
-        for config in [plain, keyed, vector_only] {
-            let manifest = test_manifest(1, config.clone(), [0; 32]);
-            let field_values = |k: i64, tag: &str| {
-                if config.fields().is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Value::I64(k), Value::string(tag).unwrap()]
-                }
-            };
-            let record = |vector: &[f32], values: Vec<Value>, payload: Option<&[u8]>| {
-                let record =
-                    Record::new(Bytes::from_static(b"id"), vector.to_vec(), values).unwrap();
-                match payload {
-                    Some(payload) => record
-                        .with_payload(Bytes::copy_from_slice(payload))
-                        .unwrap(),
-                    None => record,
-                }
-            };
-            for payload in [None, Some(&b""[..]), Some(&b"payload"[..])] {
-                let mut vector: Vec<f32> = (0..dim).map(|i| i as f32 * 0.25 - 3.0).collect();
-                vector[7] = -0.0;
-                let values = field_values(4, "a");
-                let scatter_fp = |vector: &[f32], values: Vec<Value>, payload: Option<&[u8]>| {
-                    record_fingerprint(&config, &record(vector, values, payload)).unwrap()
+        for base_config in [plain, keyed, vector_only] {
+            for precision in [VectorPrecision::F32, VectorPrecision::F16] {
+                let config = base_config.clone().with_vector_precision(precision);
+                let manifest = test_manifest(1, config.clone(), [0; 32]);
+                let field_values = |k: i64, tag: &str| {
+                    if config.fields().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Value::I64(k), Value::string(tag).unwrap()]
+                    }
                 };
-                let parts =
-                    encode_serving_parts(&manifest, &mut record(&vector, values.clone(), payload))
-                        .unwrap();
-                let fingerprint = parts.fingerprint();
-                assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
-                if !manifest.leaf_field_schemas().is_empty() {
-                    let packed = encode_leaf_row_fields(&manifest, &values).unwrap();
-                    assert_eq!(parts.leaf_fields, packed[1..]);
-                }
-
-                let frame = encode_spill_frame(&manifest, b"id", &parts).unwrap();
-                let (id, spilled) =
-                    decode_spill_frame(&manifest, Bytes::from(frame.clone())).unwrap();
-                assert_eq!(id, &b"id"[..]);
-                assert_eq!(spilled.leaf_fields, parts.leaf_fields);
-                assert_eq!(spilled.record, parts.record);
-                assert_eq!(spilled.payload, parts.payload);
-                assert_eq!(spilled.fingerprint(), fingerprint);
-                // `[u16 id length][id][VectorRecord tag]` precede the first vector component.
-                let vector_start = 2 + b"id".len() + 1;
-                let mut nan_vector = frame.clone();
-                nan_vector[vector_start..vector_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                for bad in [
-                    frame[..frame.len() - 1].to_vec(),
-                    [&frame[..], &[0xff_u8][..]].concat(),
-                    nan_vector,
-                ] {
+                let record = |vector: &[f32], values: Vec<Value>, payload: Option<&[u8]>| {
+                    let record =
+                        Record::new(Bytes::from_static(b"id"), vector.to_vec(), values).unwrap();
+                    match payload {
+                        Some(payload) => record
+                            .with_payload(Bytes::copy_from_slice(payload))
+                            .unwrap(),
+                        None => record,
+                    }
+                };
+                for payload in [None, Some(&b""[..]), Some(&b"payload"[..])] {
+                    let mut vector: Vec<f32> = (0..dim).map(|i| i as f32 * 0.25 - 3.0).collect();
+                    vector[7] = -0.0;
+                    if precision == VectorPrecision::F16 {
+                        vector[8] = -1.0e-9; // underflows to -0.0 -> canonical +0.0
+                    }
+                    let values = field_values(4, "a");
+                    let scatter_fp =
+                        |vector: &[f32], values: Vec<Value>, payload: Option<&[u8]>| {
+                            record_fingerprint(&config, &record(vector, values, payload)).unwrap()
+                        };
+                    let parts = encode_serving_parts(
+                        &manifest,
+                        &mut record(&vector, values.clone(), payload),
+                    )
+                    .unwrap();
+                    let fingerprint = parts.fingerprint();
+                    assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
+                    let mut widened = vec![0.0_f32; dim];
+                    let fused_fp = record_fingerprint_and_widen_into(
+                        &config,
+                        &record(&vector, values.clone(), payload),
+                        &mut widened,
+                    )
+                    .unwrap();
+                    assert_eq!(fused_fp, fingerprint);
+                    let decoded_rec =
+                        crate::storage::values::VectorRecord::decode(&manifest, &parts.record)
+                            .unwrap();
+                    assert_eq!(widened.as_slice(), decoded_rec.vector());
                     assert_eq!(
-                        decode_spill_frame(&manifest, Bytes::from(bad))
-                            .err()
-                            .unwrap()
-                            .kind(),
-                        ErrorKind::Corruption
+                        encoded_vector_record_len(
+                            &config,
+                            &record(&vector, values.clone(), payload)
+                        )
+                        .unwrap(),
+                        parts.record.len()
                     );
-                }
+                    let est =
+                        estimated_record_bytes(&config, &record(&vector, values.clone(), payload))
+                            .unwrap();
+                    let extra_ram = dim * (size_of::<f32>() - precision.element_bytes());
+                    assert_eq!(
+                        est,
+                        b"id".len()
+                            + parts.record.len()
+                            + extra_ram
+                            + parts.payload.as_ref().map_or(0, Bytes::len)
+                    );
+                    if !manifest.leaf_field_schemas().is_empty() {
+                        let packed = encode_leaf_row_fields(&manifest, &values).unwrap();
+                        assert_eq!(parts.leaf_fields, packed[1..]);
+                    }
 
-                vector[7] = 0.0;
-                assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
-                for other in [None, Some(&b""[..]), Some(&b"payloae"[..])] {
-                    if other != payload {
-                        assert_ne!(scatter_fp(&vector, values.clone(), other), fingerprint);
+                    let frame = encode_spill_frame(&manifest, b"id", &parts).unwrap();
+                    let (id, spilled) =
+                        decode_spill_frame(&manifest, Bytes::from(frame.clone())).unwrap();
+                    assert_eq!(id, &b"id"[..]);
+                    assert_eq!(spilled.leaf_fields, parts.leaf_fields);
+                    assert_eq!(spilled.record, parts.record);
+                    assert_eq!(spilled.payload, parts.payload);
+                    assert_eq!(spilled.fingerprint(), fingerprint);
+                    // `[u16 id length][id][VectorRecord tag]` precede the first vector component.
+                    let vector_start = 2 + b"id".len() + 1;
+                    let mut nan_vector = frame.clone();
+                    match precision {
+                        VectorPrecision::F32 => {
+                            nan_vector[vector_start..vector_start + 4]
+                                .copy_from_slice(&f32::NAN.to_le_bytes());
+                        }
+                        VectorPrecision::F16 => {
+                            nan_vector[vector_start..vector_start + 2]
+                                .copy_from_slice(&0x7c01_u16.to_le_bytes());
+                        }
                     }
-                }
-                if !config.fields().is_empty() {
-                    for changed in [field_values(4, "b"), field_values(5, "a")] {
-                        assert_ne!(scatter_fp(&vector, changed, payload), fingerprint);
+                    for bad in [
+                        frame[..frame.len() - 1].to_vec(),
+                        [&frame[..], &[0xff_u8][..]].concat(),
+                        nan_vector,
+                    ] {
+                        assert_eq!(
+                            decode_spill_frame(&manifest, Bytes::from(bad))
+                                .err()
+                                .unwrap()
+                                .kind(),
+                            ErrorKind::Corruption
+                        );
                     }
+
+                    vector[7] = 0.0;
+                    if precision == VectorPrecision::F16 {
+                        vector[8] = 0.0;
+                    }
+                    assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
+                    for other in [None, Some(&b""[..]), Some(&b"payloae"[..])] {
+                        if other != payload {
+                            assert_ne!(scatter_fp(&vector, values.clone(), other), fingerprint);
+                        }
+                    }
+                    if !config.fields().is_empty() {
+                        for changed in [field_values(4, "b"), field_values(5, "a")] {
+                            assert_ne!(scatter_fp(&vector, changed, payload), fingerprint);
+                        }
+                    }
+                    vector[dim - 1] += 1.0;
+                    assert_ne!(scatter_fp(&vector, values, payload), fingerprint);
                 }
-                vector[dim - 1] += 1.0;
-                assert_ne!(scatter_fp(&vector, values, payload), fingerprint);
             }
         }
     }

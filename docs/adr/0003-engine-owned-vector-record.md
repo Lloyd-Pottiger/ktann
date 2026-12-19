@@ -1,6 +1,7 @@
 # Store an engine-owned Vector Record with the index
 
-KTANN owns and versions the Vector Record containing the original `f32` vector
+KTANN owns and versions the Vector Record containing the vector (`f32` by
+default, or opt-in canonical IEEE 754 binary16 via `VectorPrecision::F16`)
 and typed filter fields, while an optional Opaque Payload is stored separately
 and fetched only explicitly. The Vector Record, Opaque Payload, Record Location,
 and affected index entries commit in the same backend transaction; this rejects

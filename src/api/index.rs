@@ -13,11 +13,12 @@ use crate::storage::backend::Backend;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexLifecycle, IndexManifest};
 
+use super::operation::validate_mutations_for_precision;
 use super::{
     Error, ErrorKind, GetOptions, IndexConfig, IndexName, LogicalIndexId, Mutation,
     MutationOutcome, OperationOptions, PartitionKey, Record, Result, SearchOutcome, SearchRequest,
     StoredRecord, UpsertResult, Value, VerifyOptions, VerifyReport, VerifyShardRange,
-    VerifyShardSummary, validate_id, validate_ids, validate_mutations,
+    VerifyShardSummary, validate_id, validate_ids,
 };
 
 /// A cheap cloneable handle to one Active Logical Index.
@@ -447,7 +448,12 @@ impl<B: Backend> Index<B> {
     /// configuration before any storage work.
     fn validate(&self, mutations: &mut [Mutation]) -> Result<()> {
         let config = self.manifest.config();
-        validate_mutations(mutations, config.dimension(), config.fields())
+        validate_mutations_for_precision(
+            mutations,
+            config.dimension(),
+            config.vector_precision(),
+            config.fields(),
+        )
     }
 
     /// Runs one validated single-mutation batch and returns its one outcome.

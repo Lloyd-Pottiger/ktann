@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_FIELDS,
-    Metric, Result,
+    Metric, Result, VectorPrecision,
 };
 use crate::search::numeric::VectorKernel;
 
@@ -424,6 +424,7 @@ fn encode_index_manifest_parts(
     encoder.u64(logical_index_id.get());
     encoder.u32(u32::try_from(config.dimension()).map_err(|_| Error::invalid_argument())?);
     encoder.u8(encode_metric(config.metric()));
+    encoder.u8(encode_vector_precision(config.vector_precision()));
     encoder.u16(u16::try_from(config.fields().len()).map_err(|_| Error::invalid_argument())?);
     for field in config.fields() {
         encoder.sized_u8_bytes(field.name().as_bytes())?;
@@ -459,6 +460,7 @@ pub(crate) fn decode_index_manifest<B: AsRef<[u8]>>(
     let logical_index_id = decoder.logical_index_id()?;
     let dimension = usize::try_from(decoder.u32()?).map_err(|_| Error::corruption())?;
     let metric = decode_metric(decoder.u8()?)?;
+    let vector_precision = decode_vector_precision(decoder.u8()?)?;
     let field_count = usize::from(decoder.u16()?);
     if field_count > MAX_FIELDS {
         return Err(Error::corruption());
@@ -490,6 +492,7 @@ pub(crate) fn decode_index_manifest<B: AsRef<[u8]>>(
     let internal_maximum = decoder.u32()?;
     let rotation_seed = decoder.array::<ROTATION_SEED_BYTES>()?;
     let config = IndexConfig::new(dimension, metric)
+        .map(|config| config.with_vector_precision(vector_precision))
         .and_then(|config| config.with_tree_key_fields(tree_key_fields))
         .and_then(|config| config.with_fields(fields))
         .and_then(|config| config.with_leaf_partition_entries(minimum, maximum))
@@ -514,6 +517,21 @@ fn decode_metric(tag: u8) -> Result<Metric> {
         0 => Ok(Metric::L2),
         1 => Ok(Metric::Cosine),
         2 => Ok(Metric::InnerProduct),
+        _ => Err(Error::corruption()),
+    }
+}
+
+const fn encode_vector_precision(precision: VectorPrecision) -> u8 {
+    match precision {
+        VectorPrecision::F32 => 0,
+        VectorPrecision::F16 => 1,
+    }
+}
+
+fn decode_vector_precision(tag: u8) -> Result<VectorPrecision> {
+    match tag {
+        0 => Ok(VectorPrecision::F32),
+        1 => Ok(VectorPrecision::F16),
         _ => Err(Error::corruption()),
     }
 }

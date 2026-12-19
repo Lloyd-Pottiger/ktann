@@ -265,8 +265,8 @@ fn route_records_stream(
             Bytes::new()
         };
 
-        kernel.preprocess_into(record.vector(), &mut rot_vec)?;
-        let record_fp = source::record_fingerprint(config, &record)?;
+        let record_fp = source::record_fingerprint_and_widen_into(config, &record, &mut rot_vec)?;
+        kernel.preprocess_validated_in_place(&mut rot_vec)?;
         let shard = match heavy_idx {
             Some(h_idx) => plan.route_heavy_one(
                 kernel,

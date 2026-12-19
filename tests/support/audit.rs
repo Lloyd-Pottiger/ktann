@@ -368,7 +368,10 @@ pub async fn run<B: Backend>(
             let stored = VectorRecord::decode(&manifest, rec_raw)
                 .map_err(|error| format!("decode record: {error:?}"))?;
             let modeled = &model[id];
-            if stored.vector() != &*modeled.vector || stored.fields() != &*modeled.fields {
+            let expected_raw = VectorRecord::new(modeled.vector.to_vec(), modeled.fields.to_vec())
+                .encode(&manifest)
+                .map_err(|error| format!("encode modeled record: {error:?}"))?;
+            if rec_raw.as_ref() != expected_raw.as_slice() || stored.fields() != &*modeled.fields {
                 return Err("stored record body disagrees with the model".to_string());
             }
             let entry_raw = entries[position]
