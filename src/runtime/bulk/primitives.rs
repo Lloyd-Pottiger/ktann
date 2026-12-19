@@ -114,6 +114,23 @@ fn decode_tree_uppers(
     Ok(decoded)
 }
 
+fn decode_checked_chunks<I>(
+    chunks: I,
+    check: &dyn Fn() -> Result<()>,
+    mut decode_chunk: impl FnMut(&Bytes) -> Result<()>,
+) -> Result<()>
+where
+    I: IntoIterator<Item = Result<Bytes>>,
+{
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            check()?;
+        }
+        decode_chunk(&chunk?)?;
+    }
+    Ok(())
+}
+
 /// Runs one Wave 0 `EmitShard` Build Unit under `grant` over plain concatenable row chunks,
 /// checking the writer fence before decoding and validating row count and ownership before
 /// bumping `UnitAttempt` or writing.
@@ -130,74 +147,47 @@ where
     B: Backend,
     I: IntoIterator<Item = Result<Bytes>> + Send + 'static,
 {
-    let (env, shard) = preflight_unit(bulk, index, grant, &map, unit, options, |kind| match kind {
-        UnitKind::EmitShard { shard } => Some(shard),
-        _ => None,
-    })
-    .await?;
-
-    let hard_limits = bulk.backend().hard_limits();
-    let parallelism = options.parallelism;
-    let (manifest, map_c) = (index.clone(), map.clone());
-    let (heavy_trees, kernel, prepared) = env
-        .spawn_cpu(move |ctrl| {
-            let check = || crate::runtime::check_control(ctrl);
-            let heavy_trees = map_c.bind(&manifest)?;
-            let expected = map_c
+    let plan = map.plan_digest();
+    let dim = index.config().dimension();
+    let (attempt, (tally, locations, upper)) = run_context_unit(
+        bulk,
+        index,
+        grant,
+        map,
+        unit,
+        options,
+        |kind| match kind {
+            UnitKind::EmitShard { shard } => Some(shard),
+            _ => None,
+        },
+        move |shard, ctx, check| {
+            let expected = ctx
+                .map
                 .shard_rows()
                 .get(shard as usize)
                 .copied()
                 .filter(|&n| n > 0)
                 .ok_or_else(Error::invalid_argument)?;
-            let mut decoded = ShardRows::new(manifest.config().dimension());
-            for (idx, chunk) in rows.into_iter().enumerate() {
-                if idx.is_multiple_of(256) {
-                    check()?;
-                }
-                let chunk = chunk?;
-                decode_shard_slice(&chunk, &manifest, &mut decoded, Some(expected), &check)?;
-            }
+            let mut decoded = ShardRows::new(ctx.manifest.config().dimension());
+            decode_checked_chunks(rows, check, |chunk| {
+                decode_shard_slice(chunk, ctx.manifest, &mut decoded, Some(expected), check)
+            })?;
             if decoded.rows.len() as u64 != expected {
                 return Err(Error::invalid_argument());
             }
-            let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
-            let ctx = UnitContext {
-                manifest: &manifest,
-                kernel: &kernel,
-                map: &map_c,
-                heavy_trees: &heavy_trees,
-                hard_limits,
-                parallelism,
-            };
-            let prepared = ctx.prepare_shard(shard, decoded, &check)?;
-            Ok((heavy_trees, kernel, prepared))
-        })
-        .await?;
-
-    let plan = map.plan_digest();
-    let dim = index.config().dimension();
-    let (manifest, map_c, heavy_c) = (index.clone(), map.clone(), Arc::clone(&heavy_trees));
-    let (attempt, (tally, locations, upper)) =
-        run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
-            let ctx = UnitContext {
-                manifest: &manifest,
-                kernel: &kernel,
-                map: &map_c,
-                heavy_trees: &heavy_c,
-                hard_limits,
-                parallelism,
-            };
-            let out = ctx.emit_shard(prepared, unit_sender, &|| {
-                crate::runtime::check_control(ctrl)
-            })?;
+            Ok((shard, ctx.prepare_shard(shard, decoded, check)?))
+        },
+        move |(shard, prepared), ctx, unit_sender, check| {
+            let out = ctx.emit_shard(prepared, unit_sender, check)?;
             let locations = encode_shard_locations_by_bucket(&out.locations)?;
             let upper = out
                 .upper
                 .map(|(tree, entries)| ShardUpper::new(plan, tree, shard, dim, &entries))
                 .transpose()?;
             Ok((out.tally, locations, upper))
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(ShardOutput {
         receipt: tally.into_receipt(grant, unit, attempt),
         locations,
@@ -217,12 +207,59 @@ pub(crate) async fn emit_tree_top<B: Backend>(
     uppers: Vec<ShardUpper>,
     options: &BulkWorkerOptions,
 ) -> Result<UnitReceipt> {
-    let (env, tree) = preflight_unit(bulk, index, grant, &map, unit, options, |kind| match kind {
-        UnitKind::EmitTreeTop { tree } => Some(tree),
-        _ => None,
-    })
+    let (attempt, tally) = run_context_unit(
+        bulk,
+        index,
+        grant,
+        map,
+        unit,
+        options,
+        |kind| match kind {
+            UnitKind::EmitTreeTop { tree } => Some(tree),
+            _ => None,
+        },
+        move |tree, ctx, check| {
+            let decoded =
+                decode_tree_uppers(ctx.map, tree, ctx.manifest.config().dimension(), uppers)?;
+            ctx.prepare_tree_top(tree, decoded, check)
+        },
+        move |prepared, ctx, unit_sender, check| ctx.emit_tree_top(&prepared, unit_sender, check),
+    )
     .await?;
+    Ok(tally.into_receipt(grant, unit, attempt))
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared prepare-and-emit driver for EmitShard and EmitTreeTop units"
+)]
+async fn run_context_unit<B, K, P, R>(
+    bulk: &mut BulkContext<'_, B>,
+    index: &IndexManifest,
+    grant: WriterGrant,
+    map: ShardMap,
+    unit: u32,
+    options: &BulkWorkerOptions,
+    match_kind: impl FnOnce(UnitKind) -> Option<K>,
+    prepare: impl FnOnce(K, &UnitContext<'_>, &(dyn Fn() -> Result<()> + Sync)) -> Result<P>
+    + Send
+    + 'static,
+    emit: impl FnOnce(
+        P,
+        &UnitContext<'_>,
+        &UnitChunkSender<B>,
+        &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<R>
+    + Send
+    + 'static,
+) -> Result<(UnitAttempt, R)>
+where
+    B: Backend,
+    K: Send + 'static,
+    P: Send + 'static,
+    R: Send + 'static,
+{
+    let (env, key) = preflight_unit(bulk, index, grant, &map, unit, options, match_kind).await?;
     let hard_limits = bulk.backend().hard_limits();
     let parallelism = options.parallelism;
     let (manifest, map_c) = (index.clone(), map.clone());
@@ -230,7 +267,6 @@ pub(crate) async fn emit_tree_top<B: Backend>(
         .spawn_cpu(move |ctrl| {
             let check = || crate::runtime::check_control(ctrl);
             let heavy_trees = map_c.bind(&manifest)?;
-            let decoded = decode_tree_uppers(&map_c, tree, manifest.config().dimension(), uppers)?;
             let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
             let ctx = UnitContext {
                 manifest: &manifest,
@@ -240,28 +276,25 @@ pub(crate) async fn emit_tree_top<B: Backend>(
                 hard_limits,
                 parallelism,
             };
-            let prepared = ctx.prepare_tree_top(tree, decoded, &check)?;
+            let prepared = prepare(key, &ctx, &check)?;
             Ok((heavy_trees, kernel, prepared))
         })
         .await?;
 
     let (manifest, map_c, heavy_c) = (index.clone(), map.clone(), Arc::clone(&heavy_trees));
-    let (attempt, tally) =
-        run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
-            let ctx = UnitContext {
-                manifest: &manifest,
-                kernel: &kernel,
-                map: &map_c,
-                heavy_trees: &heavy_c,
-                hard_limits,
-                parallelism,
-            };
-            ctx.emit_tree_top(&prepared, unit_sender, &|| {
-                crate::runtime::check_control(ctrl)
-            })
-        })
-        .await?;
-    Ok(tally.into_receipt(grant, unit, attempt))
+    run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
+        let check = || crate::runtime::check_control(ctrl);
+        let ctx = UnitContext {
+            manifest: &manifest,
+            kernel: &kernel,
+            map: &map_c,
+            heavy_trees: &heavy_c,
+            hard_limits,
+            parallelism,
+        };
+        emit(prepared, &ctx, unit_sender, &check)
+    })
+    .await
 }
 
 /// Runs one Wave 1 `EmitRecords` Build Unit under `grant`, checking the writer fence before
@@ -306,13 +339,9 @@ where
                 .filter(|&n| n > 0)
                 .ok_or_else(Error::invalid_argument)?;
             let mut locs = BucketLocations::default();
-            for (idx, chunk) in locations.into_iter().enumerate() {
-                if idx.is_multiple_of(256) {
-                    check()?;
-                }
-                let chunk = chunk?;
-                decode_shard_locations(&chunk, &manifest, &mut locs, Some(expected), &check)?;
-            }
+            decode_checked_chunks(locations, &check, |chunk| {
+                decode_shard_locations(chunk, &manifest, &mut locs, Some(expected), &check)
+            })?;
             if locs.len() as u64 != expected {
                 return Err(Error::invalid_argument());
             }

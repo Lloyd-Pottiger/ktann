@@ -623,45 +623,21 @@ impl TopologyLedger {
         }
     }
 
-    /// Notes one decoded partition Header.
-    pub(super) fn absorb_header(
+    /// Opens `(tree_id, partition)` and runs `f` against its active [`PartitionFacts`].
+    pub(super) fn with_partition(
         &mut self,
         cx: &mut Context<'_>,
         tree_id: TreeId,
         partition: PartitionKey,
-        header: StoredHeader,
+        f: impl FnOnce(&mut PartitionFacts, &mut Context<'_>, [u8; 32]),
     ) {
         self.open_partition(cx, tree_id, partition);
-        if let Some(facts) = self.current.as_mut() {
-            facts.absorb_header(header);
+        if cx.truncated() {
+            return;
         }
-    }
-
-    /// Notes one decoded Leaf Counter.
-    pub(super) fn absorb_leaf_counter(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_id: TreeId,
-        partition: PartitionKey,
-        counter: LeafCounter,
-    ) {
-        self.open_partition(cx, tree_id, partition);
+        let hash = self.tree_key_hash_for(tree_id);
         if let Some(facts) = self.current.as_mut() {
-            facts.absorb_leaf_counter(counter);
-        }
-    }
-
-    /// Notes one decoded `LeafCenter`, which must precede the leaf's entries.
-    pub(super) fn absorb_leaf_center(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_id: TreeId,
-        partition: PartitionKey,
-        center: LeafCenter,
-    ) {
-        self.open_partition(cx, tree_id, partition);
-        if let Some(facts) = self.current.as_mut() {
-            facts.absorb_leaf_center(center);
+            f(facts, cx, hash);
         }
     }
 
@@ -675,17 +651,12 @@ impl TopologyLedger {
         item: LeafEntryItem<'_>,
     ) {
         let (tree_id, partition, id) = (item.tree_id, item.partition, item.id);
-        self.open_partition(cx, tree_id, partition);
-        if cx.truncated() {
-            return;
-        }
-        let hash = self.tree_key_hash_for(tree_id);
-        if let Some(facts) = self.current.as_mut() {
+        self.with_partition(cx, tree_id, partition, |facts, cx, hash| {
             facts.absorb_leaf_entry(cx, hash, id);
-        }
-        if let Some(records) = records {
-            records.observe_leaf_entry(hash, tree_id, partition, id, item.fields_bytes);
-        }
+            if let Some(records) = records {
+                records.observe_leaf_entry(hash, tree_id, partition, id, item.fields_bytes);
+            }
+        });
     }
 
     /// Notes one validated Child Entry: validates its partition-local digest and
@@ -714,26 +685,6 @@ impl TopologyLedger {
                 .edges
                 .rhs
                 .add(edge_hash(tree_id, child, child_level));
-        }
-    }
-
-    /// Notes one decoded `ChildDelta` epoch and optional inline centroid format
-    /// under `partition`.
-    pub(super) fn absorb_child_delta(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_id: TreeId,
-        partition: PartitionKey,
-        epoch: u64,
-        added_format: Option<CentroidFormat>,
-    ) {
-        self.open_partition(cx, tree_id, partition);
-        if cx.truncated() {
-            return;
-        }
-        let hash = self.tree_key_hash_for(tree_id);
-        if let Some(facts) = self.current.as_mut() {
-            facts.absorb_child_delta(cx, hash, epoch, added_format);
         }
     }
 

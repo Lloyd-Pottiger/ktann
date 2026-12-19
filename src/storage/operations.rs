@@ -21,8 +21,8 @@ use bytes::Bytes;
 use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result, TreeId};
 
 use super::backend::{
-    AdmissionBudget, BulkRun, CommitStart, HardLimits, Mutation, ReadOps, ScanItem, ScanLimits,
-    ScanPage, TransactionSize, WriteTxn, add_le,
+    AdmissionBudget, BulkRun, CommitStart, HardLimits, Mutation, MutationOp, ReadOps, ScanItem,
+    ScanLimits, ScanPage, TransactionSize, WriteTxn, add_le,
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
@@ -176,13 +176,12 @@ impl LogicalRange {
         start_tid: u64,
         end_tid: u64,
     ) -> Result<Self> {
-        if manifest.is_zero_tree_key() || start_tid >= end_tid {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self::bind(
+        Self::bind_tree_id_slice(
             manifest,
-            keys::tree_id_leaf_counter_range(manifest.logical_index_id(), start_tid, end_tid),
-        ))
+            start_tid,
+            end_tid,
+            keys::tree_id_leaf_counter_range,
+        )
     }
 
     /// Selects the half-open `[start_tid, end_tid)` `TreeReverse` (`0x04`) slice
@@ -192,13 +191,7 @@ impl LogicalRange {
         start_tid: u64,
         end_tid: u64,
     ) -> Result<Self> {
-        if manifest.is_zero_tree_key() || start_tid >= end_tid {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self::bind(
-            manifest,
-            keys::tree_id_reverse_range(manifest.logical_index_id(), start_tid, end_tid),
-        ))
+        Self::bind_tree_id_slice(manifest, start_tid, end_tid, keys::tree_id_reverse_range)
     }
 
     /// Selects the half-open `[start_tid, end_tid)` `Partition` (`0x05`) slice
@@ -208,12 +201,21 @@ impl LogicalRange {
         start_tid: u64,
         end_tid: u64,
     ) -> Result<Self> {
+        Self::bind_tree_id_slice(manifest, start_tid, end_tid, keys::tree_id_partition_range)
+    }
+
+    fn bind_tree_id_slice(
+        manifest: &IndexManifest,
+        start_tid: u64,
+        end_tid: u64,
+        build: fn(LogicalIndexId, u64, u64) -> KeyRange,
+    ) -> Result<Self> {
         if manifest.is_zero_tree_key() || start_tid >= end_tid {
             return Err(Error::invalid_argument());
         }
         Ok(Self::bind(
             manifest,
-            keys::tree_id_partition_range(manifest.logical_index_id(), start_tid, end_tid),
+            build(manifest.logical_index_id(), start_tid, end_tid),
         ))
     }
 
@@ -441,12 +443,14 @@ impl fmt::Debug for LogicalScanCursor {
 }
 
 /// One decoded key/value item returned by a logical scan.
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 #[derive(Clone, PartialEq)]
 pub struct LogicalScanItem {
     key: LogicalKey,
     value: PersistentValue,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 impl LogicalScanItem {
     /// Returns the decoded Logical Key.
     #[must_use]
@@ -468,6 +472,7 @@ impl LogicalScanItem {
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 impl fmt::Debug for LogicalScanItem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -479,14 +484,17 @@ impl fmt::Debug for LogicalScanItem {
 }
 
 /// One bounded decoded page from a logical scan.
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 #[derive(Clone, PartialEq)]
 pub struct LogicalScanPage {
     items: Vec<LogicalScanItem>,
     next_cursor: Option<LogicalScanCursor>,
 }
 
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 impl LogicalScanPage {
     /// Returns the ordered decoded items.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn items(&self) -> &[LogicalScanItem] {
         &self.items
@@ -507,19 +515,20 @@ impl LogicalScanPage {
     }
 
     /// Consumes the page and returns its continuation, if any.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn into_next_cursor(self) -> Option<LogicalScanCursor> {
         self.next_cursor
     }
 
     /// Consumes the page and returns its owned items and continuation.
-    #[cfg(any(test, feature = "test-support", feature = "benchmark"))]
     #[must_use]
     pub fn into_parts(self) -> (Vec<LogicalScanItem>, Option<LogicalScanCursor>) {
         (self.items, self.next_cursor)
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 impl fmt::Debug for LogicalScanPage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -567,10 +576,6 @@ impl<'manifest> LogicalBinding<'manifest> {
             schema: TreeKeySchema::for_index(manifest),
             allow_name_mapping: true,
         }
-    }
-
-    fn tree_key_types(&self) -> &[DataType] {
-        self.schema.types()
     }
 
     fn codec(&self) -> ValueCodec<'manifest> {
@@ -724,6 +729,7 @@ fn take_validated_scan_page(
 
 /// Decodes one raw page against its effective raw range and exact logical
 /// range, deriving the continuation fail-closed without cloning values.
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 fn decode_scan_page(
     binding: &LogicalBinding<'_>,
     range: &LogicalRange,
@@ -732,7 +738,7 @@ fn decode_scan_page(
 ) -> Result<LogicalScanPage> {
     let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
     let mut items = Vec::with_capacity(raw_items.len());
-    let tree_key_types = binding.tree_key_types();
+    let tree_key_types = binding.schema.types();
     let codec = binding.codec();
     for item in raw_items {
         let (key_bytes, value_bytes) = item.into_parts();
@@ -759,26 +765,33 @@ pub(crate) fn validate_raw_scan_page(
     Ok((items, next_cursor))
 }
 
-async fn batch_scan_mapped<T: ReadOps, P>(
+async fn batch_get_and_scan_raw_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
+    encoded_keys: Vec<Bytes>,
     legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
     limits: ScanLimits,
-    mut map_page: impl FnMut(&LogicalRange, &KeyRange, ScanPage) -> Result<P>,
-) -> Result<Vec<P>> {
+) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
+    let expected_keys = encoded_keys.len();
     let mut raw_ranges = Vec::with_capacity(legs.len());
     for (range, cursor) in legs {
         raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
     }
-    let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
-    if raw_pages.len() != legs.len() {
+    let (values, raw_pages) = raw
+        .batch_get_and_scan(encoded_keys, &raw_ranges, limits)
+        .await?;
+    if values.len() != expected_keys || raw_pages.len() != legs.len() {
         return Err(Error::new(ErrorKind::Backend));
     }
-    legs.iter()
+    let pages = legs
+        .iter()
         .zip(&raw_ranges)
         .zip(raw_pages)
-        .map(|((&(range, _), raw_range), raw_page)| map_page(range, raw_range, raw_page))
-        .collect()
+        .map(|((&(range, _), raw_range), raw_page)| {
+            validate_raw_scan_page(range, raw_range, raw_page)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((values, pages))
 }
 
 async fn scan_raw_validated_logical<T: ReadOps>(
@@ -804,10 +817,27 @@ async fn batch_scan_raw_validated_logical<T: ReadOps>(
         &[(range, cursor)] => Ok(vec![
             scan_raw_validated_logical(raw, binding, range, cursor, limits).await?,
         ]),
-        many => batch_scan_mapped(raw, binding, many, limits, validate_raw_scan_page).await,
+        many => {
+            let mut raw_ranges = Vec::with_capacity(many.len());
+            for (range, cursor) in many {
+                raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
+            }
+            let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
+            if raw_pages.len() != many.len() {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            many.iter()
+                .zip(&raw_ranges)
+                .zip(raw_pages)
+                .map(|((&(range, _), raw_range), raw_page)| {
+                    validate_raw_scan_page(range, raw_range, raw_page)
+                })
+                .collect()
+        }
     }
 }
 
+#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
 async fn scan_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
@@ -818,19 +848,6 @@ async fn scan_logical<T: ReadOps>(
     let raw_range = scan_raw_range(binding, range, cursor)?;
     let raw_page = raw.scan(&raw_range, limits).await?;
     decode_scan_page(binding, range, &raw_range, raw_page)
-}
-
-#[cfg(any(test, feature = "test-support"))]
-async fn batch_scan_logical<T: ReadOps>(
-    raw: &mut T,
-    binding: &LogicalBinding<'_>,
-    legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-    limits: ScanLimits,
-) -> Result<Vec<LogicalScanPage>> {
-    batch_scan_mapped(raw, binding, legs, limits, |range, raw_range, raw_page| {
-        decode_scan_page(binding, range, raw_range, raw_page)
-    })
-    .await
 }
 
 /// The closed read of one existing Vector Record group.
@@ -1112,45 +1129,8 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         } else {
             self.encode_meta_keys_slab(manifest, meta_keys)?
         };
-        let expected_keys = encoded_keys.len();
-        let mut raw_ranges = Vec::with_capacity(legs.len());
-        for (range, cursor) in legs {
-            raw_ranges.push(scan_raw_range(&self.binding, range, *cursor)?);
-        }
-        let (values, raw_pages) = self
-            .raw
-            .batch_get_and_scan(encoded_keys, &raw_ranges, limits)
-            .await?;
-        if values.len() != expected_keys || raw_pages.len() != legs.len() {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-        let pages = legs
-            .iter()
-            .zip(&raw_ranges)
-            .zip(raw_pages)
-            .map(|((&(range, _), raw_range), raw_page)| {
-                validate_raw_scan_page(range, raw_range, raw_page)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok((values, pages))
-    }
-
-    /// Reads one Vector Record group from this transaction's snapshot.
-    ///
-    /// Returns `None` when the Record ID is absent: neither the Vector Record
-    /// nor its Record Location exists. A Record ID with only one side of the
-    /// Record/Location pair present is [`ErrorKind::Corruption`], as is an
-    /// Opaque Payload without its Vector Record.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn read_record_group(
-        &mut self,
-        id: Bytes,
-        include_payload: bool,
-    ) -> Result<Option<RecordGroupRead>> {
-        let mut groups = self
-            .read_record_groups(std::slice::from_ref(&id), include_payload)
-            .await?;
-        groups.pop().ok_or_else(|| Error::new(ErrorKind::Backend))
+        batch_get_and_scan_raw_logical(&mut self.raw, &self.binding, encoded_keys, legs, limits)
+            .await
     }
 
     /// Reads Vector Record groups in input order while preserving duplicates.
@@ -1185,21 +1165,6 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Scans one bounded typed page from each leg, preserving input order.
-    ///
-    /// Every `(range, cursor)` leg is read exactly like [`Self::scan`]: the
-    /// cursor must be bound to its range, and each page is validated and
-    /// decoded fail-closed. The result has one page per leg; an empty input
-    /// succeeds with an empty result.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn batch_scan(
-        &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
-        limits: ScanLimits,
-    ) -> Result<Vec<LogicalScanPage>> {
-        batch_scan_logical(&mut self.raw, &self.binding, legs, limits).await
-    }
-
     /// Scans one bounded raw page from `range`, enforcing range-bound,
     /// strict-monotonicity, and advancing-cursor checks without allocating
     /// `LogicalKey` or `PersistentValue` wrappers.
@@ -1224,26 +1189,10 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     }
 }
 
-/// One buffered point write in a [`MutationBuilder`].
-#[derive(Clone)]
-enum PendingWrite {
-    Put(Bytes),
-    Delete,
-    /// A commutative little-endian add operand ([`Mutation::Add`]).
-    Add(Bytes),
-}
-
-impl PendingWrite {
-    /// The buffered value or operand bytes, `None` for a delete.
-    fn value(&self) -> Option<&Bytes> {
-        match self {
-            Self::Put(bytes) | Self::Add(bytes) => Some(bytes),
-            Self::Delete => None,
-        }
-    }
-
-    fn value_len(&self) -> usize {
-        self.value().map_or(0, Bytes::len)
+fn op_value(op: &MutationOp) -> Option<&Bytes> {
+    match op {
+        MutationOp::Put(bytes) | MutationOp::Add(bytes) => Some(bytes),
+        MutationOp::Delete => None,
     }
 }
 
@@ -1252,7 +1201,7 @@ pub struct MutationBuilder<'manifest> {
     binding: LogicalBinding<'manifest>,
     hard_limits: HardLimits,
     budget: AdmissionBudget,
-    entries: BTreeMap<Bytes, PendingWrite>,
+    entries: BTreeMap<Bytes, MutationOp>,
     size: TransactionSize,
 }
 
@@ -1314,7 +1263,7 @@ impl<'manifest> MutationBuilder<'manifest> {
             .try_fold(0_usize, |total, (key, write)| {
                 let item = mutation_affected_bytes(
                     key.len(),
-                    write.value_len(),
+                    op_value(write).map_or(0, Bytes::len),
                     self.budget.mutation_key_overhead_bytes,
                 )?;
                 total
@@ -1332,7 +1281,7 @@ impl<'manifest> MutationBuilder<'manifest> {
     pub fn put(&mut self, key: LogicalKey, value: PersistentValue) -> Result<()> {
         let encoded_key = self.encode_key(&key)?;
         let encoded_value = Bytes::from(self.binding.codec().encode_for_key(&key, &value)?);
-        self.queue(encoded_key, PendingWrite::Put(encoded_value))
+        self.queue(encoded_key, MutationOp::Put(encoded_value))
     }
 
     /// Queues pre-validated canonical value bytes verbatim for `key`,
@@ -1354,13 +1303,13 @@ impl<'manifest> MutationBuilder<'manifest> {
                 .is_ok(),
             "put_raw_validated requires canonical encoded value matching key and bound manifest"
         );
-        self.queue(encoded_key, PendingWrite::Put(encoded_value))
+        self.queue(encoded_key, MutationOp::Put(encoded_value))
     }
 
     /// Queues a typed delete, superseding an earlier mutation to the same key.
     pub fn delete(&mut self, key: LogicalKey) -> Result<()> {
         let encoded_key = self.encode_key(&key)?;
-        self.queue(encoded_key, PendingWrite::Delete)
+        self.queue(encoded_key, MutationOp::Delete)
     }
 
     /// Queues one commutative change to a leaf's `LeafCounter`, folding into an
@@ -1382,26 +1331,22 @@ impl<'manifest> MutationBuilder<'manifest> {
         let encoded_key = self.encode_key(&key)?;
         let operand = delta.operand();
         let write = match self.entries.get(&encoded_key) {
-            None => PendingWrite::Add(operand),
-            Some(PendingWrite::Add(previous)) => {
-                PendingWrite::Add(add_le(Some(previous), &operand))
-            }
-            Some(PendingWrite::Put(previous)) => {
-                PendingWrite::Put(add_le(Some(previous), &operand))
-            }
-            Some(PendingWrite::Delete) => return Err(Error::new(ErrorKind::Corruption)),
+            None => MutationOp::Add(operand),
+            Some(MutationOp::Add(previous)) => MutationOp::Add(add_le(Some(previous), &operand)),
+            Some(MutationOp::Put(previous)) => MutationOp::Put(add_le(Some(previous), &operand)),
+            Some(MutationOp::Delete) => return Err(Error::new(ErrorKind::Corruption)),
         };
         self.queue(encoded_key, write)
     }
 
     /// Coalesces mutations by key while charging only their final buffered footprint.
     /// Admission failure leaves both the previous mutation and its accounting unchanged.
-    fn queue(&mut self, key: Bytes, write: PendingWrite) -> Result<()> {
-        check_hard_limits(self.hard_limits, &key, write.value())?;
-        let new_bytes = mutation_bytes(&key, write.value())?;
+    fn queue(&mut self, key: Bytes, write: MutationOp) -> Result<()> {
+        check_hard_limits(self.hard_limits, &key, op_value(&write))?;
+        let new_bytes = mutation_bytes(&key, op_value(&write))?;
         let next = match self.entries.entry(key) {
             Entry::Occupied(mut entry) => {
-                let old_bytes = mutation_bytes(entry.key(), entry.get().value())?;
+                let old_bytes = mutation_bytes(entry.key(), op_value(entry.get()))?;
                 let bytes = self
                     .size
                     .bytes
@@ -1430,9 +1375,9 @@ impl<'manifest> MutationBuilder<'manifest> {
         self.entries
             .into_iter()
             .map(|(key, write)| match write {
-                PendingWrite::Put(value) => Mutation::Put { key, value },
-                PendingWrite::Delete => Mutation::Delete { key },
-                PendingWrite::Add(operand) => Mutation::Add { key, operand },
+                MutationOp::Put(value) => Mutation::Put { key, value },
+                MutationOp::Delete => Mutation::Delete { key },
+                MutationOp::Add(operand) => Mutation::Add { key, operand },
             })
             .collect()
     }
@@ -1540,17 +1485,7 @@ impl<T> WriteLogicalTxn<'static, T> {
     /// serving keys require an index-bound transaction.
     #[must_use]
     pub fn bootstrap(raw: T, hard_limits: HardLimits, budget: AdmissionBudget) -> Self {
-        Self {
-            raw,
-            binding: LogicalBinding::bootstrap(),
-            hard_limits,
-            budget,
-            size: TransactionSize::default(),
-            clear_ranges: 0,
-            affected_bytes: 0,
-            read_cache: BTreeMap::new(),
-            protected: BTreeSet::new(),
-        }
+        Self::new(raw, LogicalBinding::bootstrap(), hard_limits, budget)
     }
 
     /// Rebinds a bootstrap write transaction to atomically drop one Logical Index,
@@ -1582,9 +1517,23 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         hard_limits: HardLimits,
         budget: AdmissionBudget,
     ) -> Self {
+        Self::new(
+            raw,
+            LogicalBinding::for_index(manifest),
+            hard_limits,
+            budget,
+        )
+    }
+
+    fn new(
+        raw: T,
+        binding: LogicalBinding<'manifest>,
+        hard_limits: HardLimits,
+        budget: AdmissionBudget,
+    ) -> Self {
         Self {
             raw,
-            binding: LogicalBinding::for_index(manifest),
+            binding,
             hard_limits,
             budget,
             size: TransactionSize::default(),
@@ -1709,6 +1658,20 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         check().unwrap_or(false)
     }
 
+    fn clear_range_cost(&self, range: &LogicalRange) -> Result<(usize, usize)> {
+        let start_len = range.raw.start().len();
+        let end_len = range.raw.end().len();
+        let bytes = start_len
+            .checked_add(end_len)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let affected = clear_range_affected_bytes(
+            start_len,
+            end_len,
+            self.budget.mutation_key_overhead_bytes,
+        )?;
+        Ok((bytes, affected))
+    }
+
     /// Checks whether applying `builder` plus an optional trailing `clear_range`
     /// fits within this transaction's remaining mutation count, physical mutation
     /// bytes (including adapter per-key overhead), and conservative affected-data
@@ -1718,16 +1681,12 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         builder: &MutationBuilder<'_>,
         clear_range: Option<&LogicalRange>,
     ) -> bool {
-        let overhead = self.budget.mutation_key_overhead_bytes;
         let check = || -> Option<bool> {
             let clear_count = usize::from(clear_range.is_some());
             let extra_mutations = builder.size.mutations.checked_add(clear_count)?;
             let (clear_bytes, clear_endpoints, clear_affected) = match clear_range {
                 Some(range) => {
-                    let start_len = range.raw.start().len();
-                    let end_len = range.raw.end().len();
-                    let bytes = start_len.checked_add(end_len)?;
-                    let affected = clear_range_affected_bytes(start_len, end_len, overhead).ok()?;
+                    let (bytes, affected) = self.clear_range_cost(range).ok()?;
                     (bytes, 2, affected)
                 }
                 None => (0, 0, 0),
@@ -1957,6 +1916,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 
     /// Scans one bounded typed page from this transaction's snapshot.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn scan(
         &mut self,
         range: &LogicalRange,
@@ -1976,27 +1936,18 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> Result<Vec<RawScanPage>> {
         let encoded = encode_input_keys(&self.binding, keys)?;
-        let mut raw_ranges = Vec::with_capacity(legs.len());
-        for (range, cursor) in legs {
-            raw_ranges.push(scan_raw_range(&self.binding, range, *cursor)?);
-        }
-        let (values, raw_pages) = self
-            .raw
-            .batch_get_and_scan(encoded.clone(), &raw_ranges, limits)
-            .await?;
-        if values.len() != encoded.len() || raw_pages.len() != legs.len() {
-            return Err(Error::new(ErrorKind::Backend));
-        }
+        let (values, pages) = batch_get_and_scan_raw_logical(
+            &mut self.raw,
+            &self.binding,
+            encoded.clone(),
+            legs,
+            limits,
+        )
+        .await?;
         for (key, value) in encoded.into_iter().zip(values) {
             self.read_cache.entry(key).or_insert(value);
         }
-        legs.iter()
-            .zip(&raw_ranges)
-            .zip(raw_pages)
-            .map(|((&(range, _), raw_range), raw_page)| {
-                validate_raw_scan_page(range, raw_range, raw_page)
-            })
-            .collect()
+        Ok(pages)
     }
 
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
@@ -2047,15 +1998,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             self.binding.validate_range(range).ok()?;
             check_hard_limits(self.hard_limits, range.raw.start(), None).ok()?;
             check_hard_limits(self.hard_limits, range.raw.end(), None).ok()?;
-            let start_len = range.raw.start().len();
-            let end_len = range.raw.end().len();
-            let logical_bytes = start_len.checked_add(end_len)?;
-            let affected = clear_range_affected_bytes(
-                start_len,
-                end_len,
-                self.budget.mutation_key_overhead_bytes,
-            )
-            .ok()?;
+            let (logical_bytes, affected) = self.clear_range_cost(range).ok()?;
             Some(self.can_stage(1, logical_bytes, 2, affected))
         };
         check().unwrap_or(false)
@@ -2082,7 +2025,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             || builder.hard_limits.max_value_bytes > self.hard_limits.max_value_bytes
         {
             for (key, write) in &builder.entries {
-                check_hard_limits(self.hard_limits, key, write.value())?;
+                check_hard_limits(self.hard_limits, key, op_value(write))?;
             }
         }
         let next =
@@ -2097,7 +2040,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         let Some((next, next_affected)) = self.prepare_apply(&builder)? else {
             return Ok(());
         };
-        let written: Vec<(Bytes, PendingWrite)> = builder
+        let written: Vec<(Bytes, MutationOp)> = builder
             .entries
             .iter()
             .map(|(key, write)| (key.clone(), write.clone()))
@@ -2217,15 +2160,15 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     /// later read observes exactly these bytes (read-your-writes) without
     /// another backend call; an add drops the entry so a later read observes
     /// the backend's sum.
-    fn cache_write(&mut self, key: Bytes, write: &PendingWrite) {
+    fn cache_write(&mut self, key: Bytes, write: &MutationOp) {
         match write {
-            PendingWrite::Put(value) => {
+            MutationOp::Put(value) => {
                 self.read_cache.insert(key, Some(value.clone()));
             }
-            PendingWrite::Delete => {
+            MutationOp::Delete => {
                 self.read_cache.insert(key, None);
             }
-            PendingWrite::Add(_) => {
+            MutationOp::Add(_) => {
                 self.read_cache.remove(&key);
             }
         }
@@ -2234,18 +2177,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     /// Clears one typed range transactionally.
     pub async fn clear_range(&mut self, range: &LogicalRange) -> Result<()> {
         self.binding.validate_range(range)?;
-        let bytes = range
-            .raw
-            .start()
-            .len()
-            .checked_add(range.raw.end().len())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let (bytes, range_affected) = self.clear_range_cost(range)?;
         let next = self.size.with_charge(1, bytes, self.budget)?;
-        let range_affected = clear_range_affected_bytes(
-            range.raw.start().len(),
-            range.raw.end().len(),
-            self.budget.mutation_key_overhead_bytes,
-        )?;
         let next_affected = self.add_affected(range_affected)?;
         self.raw.clear_range(&range.raw).await?;
         self.affected_bytes = next_affected;
@@ -2701,79 +2634,6 @@ mod tests {
             raw_builder.into_backend_mutations(),
             typed_builder.into_backend_mutations()
         );
-    }
-
-    #[test]
-    fn encode_input_keys_dedups_repeated_tree_keys_and_rejects_invalid_ones() {
-        use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
-        use crate::storage::test_support::id;
-
-        let fields = vec![FieldSchema::new("tenant", DataType::I64).expect("field")];
-        let config = IndexConfig::new(2, Metric::L2)
-            .expect("config")
-            .with_fields(fields)
-            .expect("fields")
-            .with_tree_key_fields(vec![FieldId(0)])
-            .expect("tree key");
-        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
-        let binding = LogicalBinding::for_index(&manifest);
-        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
-        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
-        let invalid = TreeKey::encode(&[], &[]).unwrap();
-
-        let keys = vec![
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tk1.clone(),
-            },
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tk1.clone(),
-            },
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tk2.clone(),
-            },
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tk1.clone(),
-            },
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tk2.clone(),
-            },
-        ];
-        let batch = encode_input_keys(&binding, &keys).expect("valid batch");
-        let individual: Vec<Bytes> = keys
-            .iter()
-            .map(|key| encode_input_key(&binding, key).expect("valid key"))
-            .collect();
-        assert_eq!(batch, individual);
-
-        // An invalid TreeKey is rejected regardless of position in the batch.
-        for pos in 0..=2 {
-            let mut bad_keys = vec![
-                LogicalKey::TreeManifest {
-                    index: id(1),
-                    tree_key: tk1.clone(),
-                },
-                LogicalKey::TreeManifest {
-                    index: id(1),
-                    tree_key: tk2.clone(),
-                },
-            ];
-            bad_keys.insert(
-                pos,
-                LogicalKey::TreeManifest {
-                    index: id(1),
-                    tree_key: invalid.clone(),
-                },
-            );
-            assert_eq!(
-                encode_input_keys(&binding, &bad_keys).unwrap_err().kind(),
-                ErrorKind::InvalidArgument
-            );
-        }
     }
 
     #[tokio::test]

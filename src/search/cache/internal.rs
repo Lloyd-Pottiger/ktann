@@ -281,6 +281,32 @@ impl InternalBody {
         self.codes.format()
     }
 
+    /// Computes inner products between `query` and child centroids `start..end`
+    /// into `dots`, dispatching across `I8` and `U4` code layouts.
+    #[inline]
+    pub(crate) fn dot_tile(
+        &self,
+        query: &crate::search::rabitq::CentroidQuery,
+        start: usize,
+        end: usize,
+        dots: &mut [i32],
+    ) {
+        let dim = self.dimension;
+        match &self.codes {
+            InternalCodes::I8(i8_codes) => {
+                query.dot_batch_i8(&i8_codes[start * dim..end * dim], dots);
+            }
+            InternalCodes::U4(packed) => {
+                let stride = dim.div_ceil(2);
+                query.dot_batch_u4(
+                    &packed[start * stride..end * stride],
+                    &self.code_norms[start..end],
+                    dots,
+                );
+            }
+        }
+    }
+
     /// Applies strictly ascending, disjoint `(net_removed, fetched_added)`
     /// delta sets, failing closed with `Corruption` on count, format,
     /// membership, or digest disagreement with the expected snapshot
@@ -416,13 +442,6 @@ impl InternalBody {
     #[must_use]
     pub(crate) fn keys(&self) -> &[PartitionKey] {
         &self.keys
-    }
-
-    /// Returns the contiguous packed centroid codes (`I8` or `U4`).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn codes(&self) -> &InternalCodes {
-        &self.codes
     }
 
     /// Returns the per-child centroid dequantization scales.
@@ -738,37 +757,11 @@ impl CachedBody {
             && self.internal_level() == Some(header.level())
     }
 
-    /// Returns the validated contiguous `Arc<InternalBody>` matching `header`
-    /// and `dimension`, failing closed with `Corruption` on mismatch.
-    pub(crate) fn internal_body_arc(
+    fn validated_internal_arc(
         &self,
         header: PartitionHeader,
         dimension: usize,
-    ) -> Result<Arc<InternalBody>> {
-        if !self.matches_internal_header(header) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        match &self.entries {
-            BodyEntries::Internal { body, .. }
-                if body.dimension() == dimension
-                    && body.format()
-                        == CentroidFormat::for_child_level(dimension, header.level()) =>
-            {
-                Ok(Arc::clone(body))
-            }
-            BodyEntries::Internal { .. } | BodyEntries::Leaf { .. } => {
-                Err(Error::new(ErrorKind::Corruption))
-            }
-        }
-    }
-
-    /// Returns the validated contiguous [`InternalBody`] matching `header` and
-    /// `dimension`, failing closed with `Corruption` on mismatch.
-    pub(crate) fn internal_body(
-        &self,
-        header: PartitionHeader,
-        dimension: usize,
-    ) -> Result<&InternalBody> {
+    ) -> Result<&Arc<InternalBody>> {
         if !self.matches_internal_header(header) {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -784,5 +777,27 @@ impl CachedBody {
                 Err(Error::new(ErrorKind::Corruption))
             }
         }
+    }
+
+    /// Returns the validated contiguous `Arc<InternalBody>` matching `header`
+    /// and `dimension`, failing closed with `Corruption` on mismatch.
+    pub(crate) fn internal_body_arc(
+        &self,
+        header: PartitionHeader,
+        dimension: usize,
+    ) -> Result<Arc<InternalBody>> {
+        self.validated_internal_arc(header, dimension)
+            .map(Arc::clone)
+    }
+
+    /// Returns the validated contiguous [`InternalBody`] matching `header` and
+    /// `dimension`, failing closed with `Corruption` on mismatch.
+    pub(crate) fn internal_body(
+        &self,
+        header: PartitionHeader,
+        dimension: usize,
+    ) -> Result<&InternalBody> {
+        self.validated_internal_arc(header, dimension)
+            .map(Arc::as_ref)
     }
 }

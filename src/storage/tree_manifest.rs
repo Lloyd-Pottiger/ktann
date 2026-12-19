@@ -70,25 +70,11 @@ impl KeyReservation {
         PartitionKey::from_non_zero(self.next)
     }
 
-    /// Returns the last reserved ID as a [`PartitionKey`], inclusive.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn last_partition(self) -> PartitionKey {
-        PartitionKey::from_non_zero(self.last)
-    }
-
     /// Returns the first reserved ID as a [`TreeId`].
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn next_tree_id(self) -> TreeId {
         TreeId::from_non_zero(self.next)
-    }
-
-    /// Returns the number of reserved IDs.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn count(self) -> u64 {
-        self.last.get() - self.next.get() + 1
     }
 }
 

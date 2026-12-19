@@ -56,9 +56,6 @@ const SPILL_WRITE_BUF_BYTES: usize = 32 * 1024;
 /// Buffered reader size for sequential spill split and read passes.
 const SPILL_READ_BUF_BYTES: usize = 64 * 1024;
 
-/// Upper cap for whole-file scratch write buffers.
-const SCRATCH_WRITE_BUF_MAX: usize = 256 * 1024;
-
 /// Target frame size for `vec` spill writes and mid-scatter promotion flushes, bounding
 /// both the promotion `Encoder` and Wave 0 `stream_frames` buffers.
 const SPILL_VEC_FRAME_BYTES: usize = 1024 * 1024;
@@ -101,7 +98,7 @@ fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()>
 
 /// Test-only file-open and peak-simultaneous-FD tracker (zero-sized in production builds).
 #[derive(Clone, Default)]
-struct FdTracker {
+pub(crate) struct FdTracker {
     #[cfg(test)]
     state: Arc<FdTrackerState>,
 }
@@ -251,7 +248,7 @@ impl QuotaState {
 /// Tracks simultaneous and cumulative spill-scratch bytes against `scratch_bytes`,
 /// reserving bytes before writing and updating live totals in `O(1)` on writes, appends,
 /// and removals.
-struct ScratchQuota {
+pub(crate) struct ScratchQuota {
     limit: u64,
     state: Mutex<QuotaState>,
 }
@@ -301,49 +298,16 @@ impl ScratchQuota {
         st.written = st.written.saturating_add(additional_bytes);
     }
 
-    fn write_exact(
-        &self,
-        path: &Path,
-        expected_bytes: u64,
-        check: &dyn Fn() -> Result<()>,
-        write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
-    ) -> Result<u64> {
+    fn write_bytes(&self, path: &Path, body: &[u8], check: &dyn Fn() -> Result<()>) -> Result<()> {
         check()?;
-        {
-            let mut st = self.lock_state();
-            let credit = st.files.get(path).copied().unwrap_or(0);
-            let projected = st
-                .live_bytes()?
-                .saturating_sub(credit)
-                .checked_add(expected_bytes)
-                .filter(|&n| n <= self.limit)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            st.reserved = st
-                .reserved
-                .checked_add(expected_bytes)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            st.peak = st.peak.max(projected);
-        }
-        let buf_cap = usize::try_from(expected_bytes)
-            .unwrap_or(SCRATCH_WRITE_BUF_MAX)
-            .clamp(64, SCRATCH_WRITE_BUF_MAX);
-        let written = write_scratch_file(path, buf_cap, write_fn);
-        let mut st = self.lock_state();
-        st.reserved = st.reserved.saturating_sub(expected_bytes);
-        let prev = st.files.remove(path).unwrap_or(0);
-        st.committed = st.committed.saturating_sub(prev);
-        let actual = written?;
-        if actual != expected_bytes {
+        let len = body.len() as u64;
+        self.reserve_append(len)?;
+        let res = fs::write(path, body).map_err(io_error);
+        if res.is_err() {
             let _ = fs::remove_file(path);
-            return Err(Error::corruption());
         }
-        st.files.insert(path.to_path_buf(), actual);
-        st.committed = st.committed.saturating_add(actual);
-        if let Ok(live) = st.live_bytes() {
-            st.peak = st.peak.max(live);
-        }
-        st.written = st.written.saturating_add(actual);
-        Ok(actual)
+        self.finish_append(path, len, res.is_ok());
+        res
     }
 
     fn release_path(&self, path: &Path) {
@@ -365,42 +329,6 @@ impl ScratchQuota {
     fn live(&self) -> u64 {
         self.lock_state().committed
     }
-}
-
-fn write_scratch_file(
-    path: &Path,
-    buf_cap: usize,
-    write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
-) -> Result<u64> {
-    let result = (|| -> Result<u64> {
-        let file = File::create(path).map_err(io_error)?;
-        let mut writer = BufWriter::with_capacity(buf_cap, file);
-        write_fn(&mut writer)?;
-        writer.flush().map_err(io_error)?;
-        let file = writer.into_inner().map_err(|e| io_error(e.into_error()))?;
-        Ok(file.metadata().map_err(io_error)?.len())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
-}
-
-/// Writes `body` into one process-private scratch file under `quota` without checksumming.
-fn write_scratch_bytes(
-    path: &Path,
-    body: &[u8],
-    quota: &ScratchQuota,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<u64> {
-    quota.write_exact(path, body.len() as u64, check, |w| {
-        w.write_all(body).map_err(io_error)
-    })
-}
-
-/// Reads an entire process-private scratch file.
-fn read_scratch_bytes(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).map_err(io_error)
 }
 
 /// Removes `path` if it exists and releases its quota bytes.
@@ -849,7 +777,7 @@ impl SpilledShuffle {
 }
 
 /// One materialized batch of `<= 64` consecutive partitions with ready-to-read spill files.
-struct SpillBatch {
+pub(crate) struct SpillBatch {
     range: Range<u32>,
     files: Vec<Vec<PathBuf>>,
     fds: FdTracker,
@@ -969,7 +897,7 @@ impl Drop for SortedSpillRecords {
 }
 
 /// Flat 2-level spill batch iterator (zero recursion; at most 1 split pass per L0 group).
-enum SpillBatchIter {
+pub(crate) enum SpillBatchIter {
     Direct(Option<SpillBatch>),
     TwoLevel {
         dir: PathBuf,
@@ -1242,17 +1170,13 @@ impl ShuffleStore {
                     let shuffle_guard = read_rwlock(vec_shuffle);
                     let shuffle = shuffle_guard.as_ref().ok_or_else(Error::corruption)?;
                     for (s, slot) in vec_shards.iter().enumerate() {
-                        let rows = lock_mutex(slot);
-                        if rows.rows.is_empty() {
-                            continue;
-                        }
-                        write_shard_rows_chunked(
+                        append_vec_shard(
                             &mut buf,
                             manifest,
-                            &rows,
-                            SPILL_VEC_FRAME_BYTES,
+                            shuffle,
+                            s as u32,
+                            &lock_mutex(slot),
                             check,
-                            |slice| shuffle.append(s as u32, slice, check),
                         )?;
                     }
                 }
@@ -1351,17 +1275,7 @@ impl ShuffleStore {
                     let guard = read_rwlock(vec_shuffle);
                     let shuffle = guard.as_ref().ok_or_else(Error::corruption)?;
                     for (s, rows) in rows_by_shard.into_iter().enumerate() {
-                        if rows.rows.is_empty() {
-                            continue;
-                        }
-                        write_shard_rows_chunked(
-                            &mut buf,
-                            manifest,
-                            &rows,
-                            SPILL_VEC_FRAME_BYTES,
-                            check,
-                            |slice| shuffle.append(s as u32, slice, check),
-                        )?;
+                        append_vec_shard(&mut buf, manifest, shuffle, s as u32, &rows, check)?;
                     }
                     return Ok(());
                 }
@@ -1371,10 +1285,8 @@ impl ShuffleStore {
 
     /// Flushes scatter writers so later stages do not share FDs with them.
     pub(crate) fn finish_scatter(&self) -> Result<()> {
-        if let ShuffleBackend::Spilled { vec_shuffle, .. } = &*read_rwlock(&self.backend)
-            && let Some(s) = write_rwlock(vec_shuffle).as_ref()
-        {
-            s.flush_and_close()?;
+        if let ShuffleBackend::Spilled { vec_shuffle, .. } = &*read_rwlock(&self.backend) {
+            flush_shuffle(vec_shuffle)?;
         }
         Ok(())
     }
@@ -1392,27 +1304,23 @@ impl ShuffleStore {
                 for (orig, &dst) in remap.iter().enumerate() {
                     src_by_dst[dst as usize].push(orig as u32);
                 }
-                Ok(VecShuffleCursor(VecShuffleCursorKind::InMemory(Some(
-                    src_by_dst,
-                ))))
+                Ok(VecShuffleCursor::InMemory(Some(src_by_dst)))
             }
             ShuffleBackend::Spilled { vec_shuffle, .. } => {
                 let shuffle = write_rwlock(vec_shuffle)
                     .take()
                     .ok_or_else(Error::corruption)?;
-                Ok(VecShuffleCursor(VecShuffleCursorKind::Spilled(
+                Ok(VecShuffleCursor::Spilled(
                     shuffle.into_batches(Some(remap), check)?,
-                )))
+                ))
             }
         }
     }
 
     /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 64`.
     fn flush_locations(&self) -> Result<()> {
-        if let ShuffleBackend::Spilled { loc_shuffle, .. } = &*read_rwlock(&self.backend)
-            && let Some(s) = write_rwlock(loc_shuffle).as_ref()
-        {
-            s.flush_and_close()?;
+        if let ShuffleBackend::Spilled { loc_shuffle, .. } = &*read_rwlock(&self.backend) {
+            flush_shuffle(loc_shuffle)?;
         }
         Ok(())
     }
@@ -1467,8 +1375,7 @@ impl ShuffleStore {
                 let path = dir.join(format!("upper-{tree:06}-{shard:06}.bin"));
                 let mut w = Encoder::raw();
                 write_shard_upper(&mut w, dim, &entries)?;
-                write_scratch_bytes(&path, w.as_bytes(), quota, check)?;
-                Ok(())
+                quota.write_bytes(&path, w.as_bytes(), check)
             }
         }
     }
@@ -1485,7 +1392,7 @@ impl ShuffleStore {
                 .ok_or_else(Error::corruption),
             ShuffleBackend::Spilled { dir, quota, .. } => {
                 let path = dir.join(format!("upper-{tree:06}-{shard:06}.bin"));
-                let raw = read_scratch_bytes(&path)?;
+                let raw = fs::read(&path).map_err(io_error)?;
                 let entries = decode_shard_upper(&raw, dim)?;
                 remove_scratch_file(&path, quota)?;
                 Ok(entries)
@@ -1504,12 +1411,7 @@ impl ShuffleStore {
                 }
                 Ok(())
             }
-            ShuffleBackend::Spilled { loc_shuffle, .. } => {
-                if let Some(s) = write_rwlock(loc_shuffle).as_ref() {
-                    s.flush_and_close()?;
-                }
-                Ok(())
-            }
+            ShuffleBackend::Spilled { loc_shuffle, .. } => flush_shuffle(loc_shuffle),
         }
     }
 
@@ -1590,9 +1492,9 @@ impl ShuffleStore {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<RecordShuffleCursor> {
         match &*read_rwlock(&self.backend) {
-            ShuffleBackend::InMemory { .. } => Ok(RecordShuffleCursor(
-                RecordShuffleCursorKind::InMemory(Some(0..id_buckets)),
-            )),
+            ShuffleBackend::InMemory { .. } => {
+                Ok(RecordShuffleCursor::InMemory(Some(0..id_buckets)))
+            }
             ShuffleBackend::Spilled {
                 loc_shuffle,
                 rec_shuffle,
@@ -1604,12 +1506,10 @@ impl ShuffleStore {
                 let loc = write_rwlock(loc_shuffle)
                     .take()
                     .ok_or_else(Error::corruption)?;
-                Ok(RecordShuffleCursor(RecordShuffleCursorKind::Spilled(
-                    Box::new((
-                        rec.into_batches(None, check)?,
-                        loc.into_batches(None, check)?,
-                    )),
-                )))
+                Ok(RecordShuffleCursor::Spilled(Box::new((
+                    rec.into_batches(None, check)?,
+                    loc.into_batches(None, check)?,
+                ))))
             }
         }
     }
@@ -1632,22 +1532,43 @@ impl ShuffleStore {
     }
 }
 
+fn append_vec_shard(
+    buf: &mut Encoder,
+    manifest: &IndexManifest,
+    shuffle: &SpilledShuffle,
+    shard: u32,
+    rows: &ShardRows,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    if rows.rows.is_empty() {
+        return Ok(());
+    }
+    write_shard_rows_chunked(buf, manifest, rows, SPILL_VEC_FRAME_BYTES, check, |slice| {
+        shuffle.append(shard, slice, check)
+    })
+}
+
+fn flush_shuffle(slot: &RwLock<Option<Box<SpilledShuffle>>>) -> Result<()> {
+    if let Some(s) = write_rwlock(slot).as_ref() {
+        s.flush_and_close()?;
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Uniform Batch Cursors (`VecShuffleCursor` & `RecordShuffleCursor`)
 // ============================================================================
 
-enum VecShuffleBatchKind {
+pub(crate) enum VecShuffleBatch {
     InMemory(Vec<Vec<u32>>),
     Spilled(SpillBatch),
 }
 
-pub(crate) struct VecShuffleBatch(VecShuffleBatchKind);
-
 impl VecShuffleBatch {
     pub(crate) fn range(&self) -> Range<u32> {
-        match &self.0 {
-            VecShuffleBatchKind::InMemory(src_by_dst) => 0..src_by_dst.len() as u32,
-            VecShuffleBatchKind::Spilled(b) => b.range.clone(),
+        match self {
+            Self::InMemory(src_by_dst) => 0..src_by_dst.len() as u32,
+            Self::Spilled(b) => b.range.clone(),
         }
     }
 
@@ -1661,11 +1582,8 @@ impl VecShuffleBatch {
         let dim = manifest.config().dimension();
         let mut rows = ShardRows::new(dim);
         let backend = read_rwlock(&store.backend);
-        match (&self.0, &*backend) {
-            (
-                VecShuffleBatchKind::InMemory(src_by_dst),
-                ShuffleBackend::InMemory { vec_shards, .. },
-            ) => {
+        match (self, &*backend) {
+            (Self::InMemory(src_by_dst), ShuffleBackend::InMemory { vec_shards, .. }) => {
                 for &src in src_by_dst
                     .get(shard as usize)
                     .ok_or_else(Error::corruption)?
@@ -1679,7 +1597,7 @@ impl VecShuffleBatch {
                 }
                 Ok(rows)
             }
-            (VecShuffleBatchKind::Spilled(batch), ShuffleBackend::Spilled { quota, .. }) => {
+            (Self::Spilled(batch), ShuffleBackend::Spilled { quota, .. }) => {
                 batch.consume_frames(shard, quota, check, |raw| {
                     decode_shard_slice(raw, manifest, &mut rows, None, check)
                 })?;
@@ -1690,12 +1608,10 @@ impl VecShuffleBatch {
     }
 }
 
-enum VecShuffleCursorKind {
+pub(crate) enum VecShuffleCursor {
     InMemory(Option<Vec<Vec<u32>>>),
     Spilled(SpillBatchIter),
 }
-
-pub(crate) struct VecShuffleCursor(VecShuffleCursorKind);
 
 impl VecShuffleCursor {
     pub(crate) fn next_batch(
@@ -1703,15 +1619,11 @@ impl VecShuffleCursor {
         store: &ShuffleStore,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<VecShuffleBatch>> {
-        match &mut self.0 {
-            VecShuffleCursorKind::InMemory(slot) => Ok(slot
-                .take()
-                .map(|v| VecShuffleBatch(VecShuffleBatchKind::InMemory(v)))),
-            VecShuffleCursorKind::Spilled(iter) => {
+        match self {
+            Self::InMemory(slot) => Ok(slot.take().map(VecShuffleBatch::InMemory)),
+            Self::Spilled(iter) => {
                 store.flush_locations()?;
-                Ok(iter
-                    .next_batch(check)?
-                    .map(|b| VecShuffleBatch(VecShuffleBatchKind::Spilled(b))))
+                Ok(iter.next_batch(check)?.map(VecShuffleBatch::Spilled))
             }
         }
     }
@@ -1724,18 +1636,16 @@ pub(crate) enum BucketRecords {
     Spilled(SortedSpillRecords),
 }
 
-enum RecordShuffleBatchKind {
+pub(crate) enum RecordShuffleBatch {
     InMemory(Range<u32>),
     Spilled(SpillBatch, SpillBatch),
 }
 
-pub(crate) struct RecordShuffleBatch(RecordShuffleBatchKind);
-
 impl RecordShuffleBatch {
     pub(crate) fn range(&self) -> Range<u32> {
-        match &self.0 {
-            RecordShuffleBatchKind::InMemory(r) => r.clone(),
-            RecordShuffleBatchKind::Spilled(rec, _) => rec.range.clone(),
+        match self {
+            Self::InMemory(r) => r.clone(),
+            Self::Spilled(rec, _) => rec.range.clone(),
         }
     }
 
@@ -1748,8 +1658,8 @@ impl RecordShuffleBatch {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let backend = read_rwlock(&store.backend);
-        match (&self.0, &*backend) {
-            (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
+        match (self, &*backend) {
+            (Self::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
                 out.append(&mut lock_mutex(
                     loc_buckets
                         .get(bucket as usize)
@@ -1757,10 +1667,11 @@ impl RecordShuffleBatch {
                 ));
                 Ok(())
             }
-            (RecordShuffleBatchKind::Spilled(_, loc), ShuffleBackend::Spilled { quota, .. }) => loc
-                .consume_frames(bucket, quota, check, |raw| {
+            (Self::Spilled(_, loc), ShuffleBackend::Spilled { quota, .. }) => {
+                loc.consume_frames(bucket, quota, check, |raw| {
                     decode_shard_locations(raw, manifest, out, None, check)
-                }),
+                })
+            }
             _ => Err(Error::corruption()),
         }
     }
@@ -1772,8 +1683,8 @@ impl RecordShuffleBatch {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<BucketRecords> {
         let backend = read_rwlock(&store.backend);
-        match (&self.0, &*backend) {
-            (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { rec_buckets, .. }) => {
+        match (self, &*backend) {
+            (Self::InMemory(_), ShuffleBackend::InMemory { rec_buckets, .. }) => {
                 let mut guard = lock_mutex(rec_buckets);
                 let mut recs = std::mem::take(
                     guard
@@ -1783,7 +1694,7 @@ impl RecordShuffleBatch {
                 recs.sort_unstable_by(|a, b| a.id().cmp(b.id()));
                 Ok(BucketRecords::InMemory(recs))
             }
-            (RecordShuffleBatchKind::Spilled(rec, _), ShuffleBackend::Spilled { quota, .. }) => {
+            (Self::Spilled(rec, _), ShuffleBackend::Spilled { quota, .. }) => {
                 Ok(BucketRecords::Spilled(rec.open_sorted_records(
                     bucket,
                     Arc::clone(quota),
@@ -1795,29 +1706,25 @@ impl RecordShuffleBatch {
     }
 }
 
-enum RecordShuffleCursorKind {
+pub(crate) enum RecordShuffleCursor {
     InMemory(Option<Range<u32>>),
     Spilled(Box<(SpillBatchIter, SpillBatchIter)>),
 }
-
-pub(crate) struct RecordShuffleCursor(RecordShuffleCursorKind);
 
 impl RecordShuffleCursor {
     pub(crate) fn next_batch(
         &mut self,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<RecordShuffleBatch>> {
-        match &mut self.0 {
-            RecordShuffleCursorKind::InMemory(slot) => Ok(slot
-                .take()
-                .map(|r| RecordShuffleBatch(RecordShuffleBatchKind::InMemory(r)))),
-            RecordShuffleCursorKind::Spilled(pair) => {
+        match self {
+            Self::InMemory(slot) => Ok(slot.take().map(RecordShuffleBatch::InMemory)),
+            Self::Spilled(pair) => {
                 let rec = pair.0.next_batch(check)?;
                 let loc = pair.1.next_batch(check)?;
                 match (rec, loc) {
-                    (Some(r), Some(l)) if r.range == l.range => Ok(Some(RecordShuffleBatch(
-                        RecordShuffleBatchKind::Spilled(r, l),
-                    ))),
+                    (Some(r), Some(l)) if r.range == l.range => {
+                        Ok(Some(RecordShuffleBatch::Spilled(r, l)))
+                    }
                     (None, None) => Ok(None),
                     _ => Err(Error::corruption()),
                 }

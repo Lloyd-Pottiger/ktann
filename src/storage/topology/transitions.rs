@@ -244,17 +244,24 @@ pub async fn split_or_expose<T: WriteTxn>(
         && split.source_header.cache_epoch() == plan.snapshot_epoch
     {
         let manifest = txn.require_manifest()?;
-        let staged = stage_atomic_leaf_split(txn, manifest, tree_id, &split, plan);
-        // The atomic split moves exactly the snapshot entries, so it fences the
-        // source's counter: any concurrent membership change aborts it. An
-        // over-budget complete split exposes in the same transaction instead.
-        let fence = [leaf_counter_key(
-            manifest.logical_index_id(),
-            tree_id,
-            source,
-        )];
-        if let Some(outcome) = apply_if_admitted(txn, staged, &fence).await? {
-            return Ok(outcome);
+        match stage_atomic_leaf_split(txn, manifest, tree_id, &split, plan) {
+            Ok((mutations, clear_range, outcome))
+                if txn.can_apply_with_clear(&mutations, Some(&clear_range)) =>
+            {
+                // The atomic split moves exactly the snapshot entries, so it fences the
+                // source's counter: any concurrent membership change aborts it.
+                txn.protect(&[leaf_counter_key(
+                    manifest.logical_index_id(),
+                    tree_id,
+                    source,
+                )])?;
+                txn.apply_final(mutations).await?;
+                txn.clear_range(&clear_range).await?;
+                return Ok(outcome);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::LimitExceeded => {}
+            Err(error) => return Err(error),
         }
     }
     apply_expose_split_locked(txn, tree_id, &split)
@@ -318,21 +325,13 @@ async fn lock_split_source<'c, T: WriteTxn>(
     }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let zero_tree_key = manifest.is_zero_tree_key();
 
     // Coalesce the root-split TreeManifest (zero-Tree-Key) or TreeReverse
     // (keyed) lookup into RTT 1 alongside `[Header(source), LeafCounter(source)]`;
     // keyed indexes then read `TreeManifest` once the Tree Key is known.
     if new_root.is_some() {
         let [header_key, counter_key] = header_keys(index, tree_id, source);
-        let third_key = if zero_tree_key {
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: TreeKey::encode(&[], &[])?,
-            }
-        } else {
-            LogicalKey::TreeReverse { index, tree_id }
-        };
+        let third_key = root_warm_key(manifest, tree_id)?;
         let _ = txn
             .batch_get_raw_plain(vec![header_key, counter_key, third_key])
             .await?;
@@ -390,25 +389,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
 
     let parent = if source_header.is_root() {
         let new_root = new_root.ok_or_else(Error::invalid_argument)?;
-        let tree_key = if zero_tree_key {
-            if tree_id != TreeId::INITIAL {
-                return Err(Error::corruption());
-            }
-            TreeKey::encode(&[], &[])?
-        } else {
-            tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?
-        };
-        let tree_manifest = expect_tree_manifest(
-            txn.get_for_update(LogicalKey::TreeManifest {
-                index,
-                tree_key: tree_key.clone(),
-            })
-            .await?,
-        )?
-        .ok_or_else(Error::corruption)?;
-        if tree_manifest.tree_id() != tree_id || tree_manifest.root() != source {
-            return Err(Error::corruption());
-        }
+        let tree_key = lock_root_tree_manifest(txn, manifest, tree_id, source).await?;
         SplitParent::NewRoot { new_root, tree_key }
     } else {
         let (parent, parent_header, edge) =
@@ -629,7 +610,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     tree_id: TreeId,
     split: &SplitTargets<'_>,
     plan: &AtomicLeafSplitPlan<'_>,
-) -> Result<(MutationBuilder<'manifest>, Option<LogicalRange>, SplitStart)> {
+) -> Result<(MutationBuilder<'manifest>, LogicalRange, SplitStart)> {
     let index = manifest.logical_index_id();
     let SplitTargets {
         source,
@@ -716,13 +697,8 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
 
     // Stage source retirement before the parent membership edit so `ChildDelta`
     // is the last point write staged into `mutations`.
-    let clear_range = Some(stage_source_retirement(
-        &mut mutations,
-        manifest,
-        tree_id,
-        source,
-        source_header,
-    )?);
+    let clear_range =
+        stage_source_retirement(&mut mutations, manifest, tree_id, source, source_header)?;
 
     // Switch topology and retire the source (both root and non-root).
     let added = split.pairs();
@@ -746,7 +722,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 after,
                 &added,
                 Some(source),
-                clear_range.as_ref(),
+                Some(&clear_range),
             )?;
             (None, Some((*parent, *before, after)))
         }
@@ -1014,7 +990,7 @@ pub async fn finalize_split<T: WriteTxn>(
     let incoming = resolve_and_lock_parent(txn, tree_id, source, header, &[]).await?;
     let (parent, parent_before, parent_after) =
         stage_remove_incoming_edge(txn, &mut mutations, manifest, tree_id, source, incoming)?;
-    apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header, false).await?;
     Ok(FinalizeOutcome::Finalized {
         targets: promoted_targets,
         updated_parent: (parent, parent_before, parent_after),
@@ -1218,12 +1194,7 @@ pub async fn atomic_merge<T: WriteTxn>(
     };
     let (parent, _, parent_after) =
         stage_remove_incoming_edge(txn, &mut mutations, manifest, tree_id, source, incoming)?;
-    let clear_range = stage_source_retirement(&mut mutations, manifest, tree_id, source, header)?;
-    if !txn.can_apply_with_clear(&mutations, Some(&clear_range)) {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    txn.apply_final(mutations).await?;
-    txn.clear_range(&clear_range).await?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header, true).await?;
     Ok(AtomicMergeOutcome::Completed {
         updated_parent: (parent, parent_after),
         target_followups,
@@ -1261,18 +1232,10 @@ pub async fn collapse_root<T: WriteTxn>(
 ) -> Result<CollapseRootOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let zero_tree_key = manifest.is_zero_tree_key();
 
     // Coalesce root Header with TreeManifest (zero-Tree-Key) or TreeReverse
     // (keyed) into RTT 1.
-    let third_key = if zero_tree_key {
-        LogicalKey::TreeManifest {
-            index,
-            tree_key: TreeKey::encode(&[], &[])?,
-        }
-    } else {
-        LogicalKey::TreeReverse { index, tree_id }
-    };
+    let third_key = root_warm_key(manifest, tree_id)?;
     let _ = txn
         .batch_get_raw_plain(vec![
             LogicalKey::Header {
@@ -1295,25 +1258,7 @@ pub async fn collapse_root<T: WriteTxn>(
         return Ok(CollapseRootOutcome::NotEligible);
     }
 
-    let tree_key = if zero_tree_key {
-        if tree_id != TreeId::INITIAL {
-            return Err(Error::corruption());
-        }
-        TreeKey::encode(&[], &[])?
-    } else {
-        tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?
-    };
-    let tree_manifest = expect_tree_manifest(
-        txn.get_for_update(LogicalKey::TreeManifest {
-            index,
-            tree_key: tree_key.clone(),
-        })
-        .await?,
-    )?
-    .ok_or_else(Error::corruption)?;
-    if tree_manifest.tree_id() != tree_id || tree_manifest.root() != root {
-        return Err(Error::corruption());
-    }
+    let tree_key = lock_root_tree_manifest(txn, manifest, tree_id, root).await?;
 
     let child_range = LogicalRange::child_entries(manifest, tree_id, root)?;
     let mut pages = txn
@@ -1372,7 +1317,7 @@ pub async fn collapse_root<T: WriteTxn>(
     } else {
         maintenance_hints::stage_delete(&mut mutations, index, tree_id, child)?;
     }
-    apply_remove_source_prefix(txn, mutations, manifest, tree_id, root, header).await?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_id, root, header, false).await?;
     Ok(CollapseRootOutcome::Collapsed {
         new_root: child,
         new_root_header,
@@ -1380,28 +1325,49 @@ pub async fn collapse_root<T: WriteTxn>(
     })
 }
 
-/// Applies one staged atomic transition when it fits the transaction's
-/// admission budget, returning `Ok(None)` so the caller can take its
-/// multi-transaction path in the same transaction otherwise. `LimitExceeded`
-/// while staging means the staged transition does not fit this transaction.
-async fn apply_if_admitted<T: WriteTxn, O>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    staged: Result<(MutationBuilder<'_>, Option<LogicalRange>, O)>,
-    fence: &[LogicalKey],
-) -> Result<Option<O>> {
-    match staged {
-        Ok((mutations, clear, outcome)) if txn.can_apply_with_clear(&mutations, clear.as_ref()) => {
-            txn.protect(fence)?;
-            txn.apply_final(mutations).await?;
-            if let Some(range) = clear {
-                txn.clear_range(&range).await?;
-            }
-            Ok(Some(outcome))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == ErrorKind::LimitExceeded => Ok(None),
-        Err(error) => Err(error),
+/// Returns the RTT-1 prefetch key for a root transition (`TreeManifest` on a
+/// zero-Tree-Key index, otherwise `TreeReverse`).
+fn root_warm_key(manifest: &IndexManifest, tree_id: TreeId) -> Result<LogicalKey> {
+    let index = manifest.logical_index_id();
+    if manifest.is_zero_tree_key() {
+        Ok(LogicalKey::TreeManifest {
+            index,
+            tree_key: TreeKey::encode(&[], &[])?,
+        })
+    } else {
+        Ok(LogicalKey::TreeReverse { index, tree_id })
     }
+}
+
+/// Resolves `tree_id`'s canonical `TreeKey`, update-protects its `TreeManifest`,
+/// and verifies that it binds `(tree_id, expected_root)`.
+async fn lock_root_tree_manifest<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    expected_root: PartitionKey,
+) -> Result<TreeKey> {
+    let index = manifest.logical_index_id();
+    let tree_key = if manifest.is_zero_tree_key() {
+        if tree_id != TreeId::INITIAL {
+            return Err(Error::corruption());
+        }
+        TreeKey::encode(&[], &[])?
+    } else {
+        tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?
+    };
+    let tree_manifest = expect_tree_manifest(
+        txn.get_for_update(LogicalKey::TreeManifest {
+            index,
+            tree_key: tree_key.clone(),
+        })
+        .await?,
+    )?
+    .ok_or_else(Error::corruption)?;
+    if tree_manifest.tree_id() != tree_id || tree_manifest.root() != expected_root {
+        return Err(Error::corruption());
+    }
+    Ok(tree_key)
 }
 
 /// Reads a completing source's view with its exact count protected
@@ -1516,8 +1482,12 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
+    check_budget: bool,
 ) -> Result<()> {
     let clear_range = stage_source_retirement(&mut mutations, manifest, tree_id, source, header)?;
+    if check_budget && !txn.can_apply_with_clear(&mutations, Some(&clear_range)) {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
     txn.apply_final(mutations).await?;
     txn.clear_range(&clear_range).await?;
     Ok(())

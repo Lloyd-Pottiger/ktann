@@ -12,12 +12,9 @@ use crate::api::{
 use crate::storage::keys::TreeKey;
 
 use super::data::{
-    encode_fields, encode_typed_value, encode_vector, validate_fields, validate_vector,
-    visit_typed_value_bytes,
+    encode_fields, encode_typed_value, encode_vector, validate_fields, visit_typed_value_bytes,
 };
-use super::record::{
-    OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_opaque_payload_bytes, encode_record_id,
-};
+use super::record::{OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_record_id};
 use super::wire::{Decoder, Encoder};
 use super::{IndexManifest, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD, ValueKind};
 
@@ -115,7 +112,7 @@ pub(crate) fn encode_serving_parts(
 
     let payload = if let Some(raw_payload) = record.payload() {
         let mut enc = Encoder::new(ValueKind::OpaquePayload);
-        encode_opaque_payload_bytes(&mut enc, raw_payload)?;
+        enc.sized_bytes(raw_payload, MAX_PAYLOAD_BYTES)?;
         Some(Bytes::from(enc.finish()?))
     } else {
         None
@@ -177,7 +174,7 @@ pub(crate) fn decode_spill_frame(
     if decoder.u8()? != TAG_VECTOR_RECORD {
         return Err(Error::corruption());
     }
-    validate_vector(&mut decoder, config.dimension())?;
+    decoder.validate_canonical_f32s(config.dimension())?;
     let fields_start = decoder.position();
     validate_fields(&mut decoder, config.fields())?;
     let record_end = decoder.position();

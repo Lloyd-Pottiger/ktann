@@ -711,22 +711,19 @@ impl BodyWave {
         let mut followers = Vec::new();
         for PlannedLeg { slot, leg, leader } in legs {
             match leg {
-                GroupLeg::Scan(decoder) => {
-                    let (key, body) = decoder.finish()?;
+                GroupLeg::Scan(_) | GroupLeg::CatchUp { .. } => {
+                    let (key, body) = match leg {
+                        GroupLeg::Scan(decoder) => decoder.finish()?,
+                        GroupLeg::CatchUp { scan, .. } => (
+                            scan.key,
+                            caught_up
+                                .next()
+                                .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+                        ),
+                        _ => unreachable!(),
+                    };
                     if cache.is_some() {
                         installs.push((key, Arc::clone(&body)));
-                    }
-                    if let Some(leader) = leader {
-                        completed_leaders.push((leader, Arc::clone(&body)));
-                    }
-                    bodies[slot] = Some(body);
-                }
-                GroupLeg::CatchUp { scan, .. } => {
-                    let body = caught_up
-                        .next()
-                        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                    if cache.is_some() {
-                        installs.push((scan.key, Arc::clone(&body)));
                     }
                     if let Some(leader) = leader {
                         completed_leaders.push((leader, Arc::clone(&body)));
@@ -940,33 +937,25 @@ impl ChildDeltaFold {
             added_centroids,
             removed,
         } = delta.into_parts();
-        match added_centroids {
-            Some(centroids) => {
-                for (child, centroid) in added.into_iter().zip(centroids) {
-                    if centroid.format() != self.expected_format
-                        || self.removed.contains(&child)
-                        || self.cancelled.contains(&child)
-                        || self.added.contains_key(&child)
-                    {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    self.inline_bytes = self.inline_bytes.saturating_add(self.per_centroid_bytes);
-                    if self.inline_bytes > self.max_inline_bytes {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    self.added.insert(child, Some(centroid));
+        let mut centroids = added_centroids.map(IntoIterator::into_iter);
+        for child in added {
+            let centroid = centroids.as_mut().and_then(Iterator::next);
+            if centroid
+                .as_ref()
+                .is_some_and(|c| c.format() != self.expected_format)
+                || self.removed.contains(&child)
+                || self.cancelled.contains(&child)
+                || self.added.contains_key(&child)
+            {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            if centroid.is_some() {
+                self.inline_bytes = self.inline_bytes.saturating_add(self.per_centroid_bytes);
+                if self.inline_bytes > self.max_inline_bytes {
+                    return Err(Error::new(ErrorKind::Corruption));
                 }
             }
-            None => {
-                for child in added {
-                    if self.removed.contains(&child)
-                        || self.cancelled.contains(&child)
-                        || self.added.insert(child, None).is_some()
-                    {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                }
-            }
+            self.added.insert(child, centroid);
         }
         for child in removed {
             if self.cancelled.contains(&child) {

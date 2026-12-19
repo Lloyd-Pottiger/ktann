@@ -12,10 +12,8 @@ use ktann::api::{
     RuntimeConfig, SearchRequest, Value, VerifyOptions,
 };
 use ktann::storage::WriteLogicalTxn;
-use ktann::storage::backend::{
-    AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage, WriteTxn,
-};
-use ktann::storage::keys::{self, KeyRange};
+use ktann::storage::backend::{Backend, HardLimits, WriteTxn};
+use ktann::storage::keys;
 use ktann::storage::values::{
     IndexLifecycle, IndexManifest, OpaquePayload, PersistentValue, RecordLocation, ValueCodec,
     VectorRecord,
@@ -23,7 +21,7 @@ use ktann::storage::values::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::seed_named_index;
+use crate::support::builders::{raw_put, seed_named_index};
 use crate::support::{MemoryBackend, TestConfig};
 
 fn backend(config: TestConfig) -> MemoryBackend {
@@ -120,14 +118,6 @@ async fn seed_record(
     txn.commit().await.expect("commit record");
 }
 
-async fn put_raw(backend: &MemoryBackend, key: Vec<u8>, value: Vec<u8>) {
-    let mut raw = backend.begin_write().await.expect("begin write");
-    raw.put(Bytes::from(key), Bytes::from(value))
-        .await
-        .expect("put raw value");
-    raw.commit().await.expect("commit raw value");
-}
-
 async fn put_manifest(backend: &MemoryBackend, manifest: IndexManifest) {
     let raw = backend.begin_write().await.expect("begin write");
     let limits = backend.hard_limits();
@@ -182,83 +172,12 @@ async fn fixture(shared: MemoryBackend) -> Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn get_returns_canonical_record_and_closed_payload_projection() {
-    let fixture = fixture(backend(TestConfig::default())).await;
-
-    let record = fixture
-        .index
-        .get(Bytes::from_static(b"alpha"), GetOptions::default())
-        .await
-        .expect("get succeeds")
-        .expect("record exists");
-    assert_eq!(record.id(), &Bytes::from_static(b"alpha"));
-    assert_eq!(record.vector(), &[1.0_f32, 2.0]);
-    assert_eq!(record.fields(), &[Value::I64(1)]);
-    assert_eq!(record.payload(), &PayloadProjection::NotLoaded);
-
-    let with_payload = fixture
-        .index
-        .get(
-            Bytes::from_static(b"alpha"),
-            GetOptions::default().with_payload(),
-        )
-        .await
-        .expect("get succeeds")
-        .expect("record exists");
-    assert_eq!(
-        with_payload.payload(),
-        &PayloadProjection::Present(Bytes::from_static(b"a-payload"))
-    );
-
-    // A requested but absent payload is `Absent`; an existing empty payload is
-    // still `Present`.
-    let absent_payload = fixture
-        .index
-        .get(
-            Bytes::from_static(b"beta"),
-            GetOptions::default().with_payload(),
-        )
-        .await
-        .expect("get succeeds")
-        .expect("record exists");
-    assert_eq!(absent_payload.payload(), &PayloadProjection::Absent);
-
-    let empty_payload = fixture
-        .index
-        .get(
-            Bytes::from_static(b"gamma"),
-            GetOptions::default().with_payload(),
-        )
-        .await
-        .expect("get succeeds")
-        .expect("record exists");
-    assert_eq!(
-        empty_payload.payload(),
-        &PayloadProjection::Present(Bytes::new())
-    );
-
-    // Absent Record IDs return `Ok(None)`.
-    assert!(
-        fixture
-            .index
-            .get(
-                Bytes::from_static(b"missing"),
-                GetOptions::default().with_payload()
-            )
-            .await
-            .expect("get succeeds")
-            .is_none()
-    );
-
-    fixture.runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batch_get_preserves_order_duplicates_and_absence() {
+async fn batch_get_preserves_order_duplicates_absence_empty_payload_and_mixed_tree_keys() {
     let fixture = fixture(backend(TestConfig::default())).await;
 
     let ids = vec![
         Bytes::from_static(b"missing"),
+        Bytes::from_static(b"gamma"),
         Bytes::from_static(b"alpha"),
         Bytes::from_static(b"alpha"),
         Bytes::from_static(b"beta"),
@@ -268,21 +187,26 @@ async fn batch_get_preserves_order_duplicates_and_absence() {
         .batch_get(ids, GetOptions::default().with_payload())
         .await
         .expect("batch_get succeeds");
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 5);
     assert!(records[0].is_none());
-    let alpha = records[1].as_ref().expect("alpha exists");
+    let gamma = records[1].as_ref().expect("gamma exists");
+    assert_eq!(gamma.fields(), &[Value::I64(3)]);
+    assert_eq!(gamma.payload(), &PayloadProjection::Present(Bytes::new()));
+    let alpha = records[2].as_ref().expect("alpha exists");
     assert_eq!(alpha.id(), &Bytes::from_static(b"alpha"));
+    assert_eq!(alpha.fields(), &[Value::I64(1)]);
     assert_eq!(
         alpha.payload(),
         &PayloadProjection::Present(Bytes::from_static(b"a-payload"))
     );
-    let duplicate = records[2].as_ref().expect("duplicate alpha exists");
+    let duplicate = records[3].as_ref().expect("duplicate alpha exists");
     assert_eq!(duplicate.id(), alpha.id());
     assert_eq!(duplicate.vector(), alpha.vector());
     assert_eq!(duplicate.fields(), alpha.fields());
     assert_eq!(duplicate.payload(), alpha.payload());
-    let beta = records[3].as_ref().expect("beta exists");
+    let beta = records[4].as_ref().expect("beta exists");
     assert_eq!(beta.id(), &Bytes::from_static(b"beta"));
+    assert_eq!(beta.fields(), &[Value::I64(2)]);
     assert_eq!(beta.payload(), &PayloadProjection::Absent);
 
     // An empty batch succeeds with an empty result without backend access.
@@ -294,29 +218,6 @@ async fn batch_get_preserves_order_duplicates_and_absence() {
             .expect("empty batch succeeds")
             .is_empty()
     );
-
-    fixture.runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batch_get_decodes_mixed_tree_keys() {
-    let fixture = fixture(backend(TestConfig::default())).await;
-
-    let ids = vec![
-        Bytes::from_static(b"gamma"),
-        Bytes::from_static(b"alpha"),
-        Bytes::from_static(b"beta"),
-    ];
-    let records = fixture
-        .index
-        .batch_get(ids, GetOptions::default())
-        .await
-        .expect("batch_get succeeds");
-    let buckets = records
-        .iter()
-        .map(|record| record.as_ref().expect("record exists").fields()[0].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(buckets, vec![Value::I64(3), Value::I64(1), Value::I64(2)]);
 
     fixture.runtime.shutdown().await.expect("shutdown");
 }
@@ -469,10 +370,10 @@ async fn unsupported_manifest_format_fails_reads_closed() {
         .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
         .expect("encode manifest");
     bytes[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
-    put_raw(
+    raw_put(
         &shared,
         keys::manifest_key(manifest.logical_index_id()),
-        bytes,
+        Bytes::from(bytes),
     )
     .await;
 
@@ -646,11 +547,11 @@ async fn malformed_record_value_trailing_bytes_is_corruption() {
         )))
         .expect("encode record");
     value.push(0xFF);
-    put_raw(
+    raw_put(
         &shared,
         keys::record_key(manifest.logical_index_id(), &Bytes::from_static(b"shown"))
             .expect("record key"),
-        value,
+        Bytes::from(value),
     )
     .await;
 
@@ -939,113 +840,41 @@ impl FaultingReadBackend {
         self.controls.scan_calls.load(Ordering::Acquire)
     }
 
+    fn hook(&self) -> crate::support::hook_backend::HookBackend {
+        use crate::support::hook_backend::{HookBackend, ReadHookEvent};
+        let c1 = Arc::clone(&self.controls);
+        let c2 = Arc::clone(&self.controls);
+        HookBackend::new(self.inner.clone())
+            .on_before_read(move || {
+                let controls = Arc::clone(&c1);
+                async move {
+                    let call_number = controls.begin_read_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                    if let Some((reached, release)) = controls.take_pause(call_number) {
+                        reached.notify_one();
+                        release.notified().await;
+                    }
+                    controls.check(ReadFaultPoint::BeginRead)
+                }
+            })
+            .on_read_op(move |event| {
+                let res = match event {
+                    ReadHookEvent::Get(_) => c2.check(ReadFaultPoint::Get),
+                    ReadHookEvent::BatchGet(_) => c2.check(ReadFaultPoint::BatchGet),
+                    ReadHookEvent::Scan(_) => {
+                        c2.scan_calls.fetch_add(1, Ordering::AcqRel);
+                        c2.check(ReadFaultPoint::Scan)
+                    }
+                    ReadHookEvent::BatchScan(_) => c2.check(ReadFaultPoint::BatchScan),
+                    ReadHookEvent::BatchGetAndScan(_, _) => {
+                        c2.check(ReadFaultPoint::BatchGetAndScan)
+                    }
+                };
+                Box::pin(std::future::ready(res))
+            })
+    }
+
     fn active_transactions(&self) -> usize {
         self.inner.active_transactions()
-    }
-}
-
-struct FaultingReadTxn<'a> {
-    inner: <MemoryBackend as Backend>::ReadTxn<'a>,
-    controls: &'a ReadFaultControls,
-}
-
-impl ReadOps for FaultingReadTxn<'_> {
-    async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
-        self.controls.check(ReadFaultPoint::Get)?;
-        self.inner.get(key).await
-    }
-
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
-        self.controls.check(ReadFaultPoint::BatchGet)?;
-        self.inner.batch_get(keys).await
-    }
-
-    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> ktann::api::Result<ScanPage> {
-        self.controls.scan_calls.fetch_add(1, Ordering::AcqRel);
-        self.controls.check(ReadFaultPoint::Scan)?;
-        self.inner.scan(range, limits).await
-    }
-
-    async fn batch_scan(
-        &mut self,
-        ranges: &[KeyRange],
-        limits: ScanLimits,
-    ) -> ktann::api::Result<Vec<ScanPage>> {
-        self.controls.check(ReadFaultPoint::BatchScan)?;
-        self.inner.batch_scan(ranges, limits).await
-    }
-
-    async fn batch_get_and_scan(
-        &mut self,
-        keys: Vec<Bytes>,
-        ranges: &[KeyRange],
-        limits: ScanLimits,
-    ) -> ktann::api::Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-        self.controls.check(ReadFaultPoint::BatchGetAndScan)?;
-        self.inner.batch_get_and_scan(keys, ranges, limits).await
-    }
-}
-
-impl ReadTxn for FaultingReadTxn<'_> {}
-
-impl Backend for FaultingReadBackend {
-    type ReadTxn<'a>
-        = FaultingReadTxn<'a>
-    where
-        Self: 'a;
-
-    type WriteTxn<'a>
-        = <MemoryBackend as Backend>::WriteTxn<'a>
-    where
-        Self: 'a;
-
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-
-    type BulkRunWriter<'a>
-        = <MemoryBackend as Backend>::BulkRunWriter<'a>
-    where
-        Self: 'a;
-
-    fn hard_limits(&self) -> HardLimits {
-        self.inner.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.inner.admission_budget()
-    }
-
-    async fn sync_commits(&self) -> ktann::api::Result<()> {
-        self.inner.sync_commits().await
-    }
-
-    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-        self.inner.begin_bulk_run()
-    }
-
-    async fn shutdown(&self) {
-        self.inner.shutdown().await;
-    }
-
-    async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
-        let call_number = self
-            .controls
-            .begin_read_calls
-            .fetch_add(1, Ordering::AcqRel)
-            + 1;
-        if let Some((reached, release)) = self.controls.take_pause(call_number) {
-            reached.notify_one();
-            release.notified().await;
-        }
-        self.controls.check(ReadFaultPoint::BeginRead)?;
-        let inner = self.inner.begin_read().await?;
-        Ok(FaultingReadTxn {
-            inner,
-            controls: self.controls.as_ref(),
-        })
-    }
-
-    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-        self.inner.begin_write().await
     }
 }
 
@@ -1060,9 +889,9 @@ fn retry_runtime(
     backend: FaultingReadBackend,
     attempts: u32,
     backoff: Duration,
-) -> ktann::runtime::Runtime<FaultingReadBackend> {
+) -> ktann::runtime::Runtime<crate::support::hook_backend::HookBackend> {
     ktann::runtime::Runtime::new(
-        backend,
+        backend.hook(),
         RuntimeConfig::read_only()
             .with_attempts(attempts, attempts)
             .expect("valid attempts")

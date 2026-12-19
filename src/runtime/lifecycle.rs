@@ -20,7 +20,7 @@ use crate::api::{
 };
 use crate::observe::labels::Operation;
 use crate::observe::{metrics, trace};
-use crate::storage::backend::{Backend, WriteTxn};
+use crate::storage::backend::{Backend, ReadOps, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, PersistentValue,
@@ -381,25 +381,35 @@ enum ReservationAttempt {
 
 /// Resolves an uncertain reservation from a fresh snapshot. Bulk recovery must
 /// match the attempted ID so name reuse cannot retarget it.
+async fn read_named_manifest<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    name: &IndexName,
+    missing_kind: ErrorKind,
+    expected_id: Option<LogicalIndexId>,
+) -> Result<IndexManifest> {
+    let entry = match txn
+        .get(LogicalKey::IndexNameDirectory(name.clone()))
+        .await?
+    {
+        Some(PersistentValue::IndexNameEntry(entry)) => entry,
+        None => return Err(Error::new(missing_kind)),
+        Some(_) => return Err(Error::new(ErrorKind::Corruption)),
+    };
+    if expected_id.is_some_and(|id| id != entry.logical_index_id()) {
+        return Err(Error::new(missing_kind));
+    }
+    read_manifest(txn, entry.logical_index_id()).await
+}
+
 async fn recover_create<B: Backend>(
     backend: &B,
     name: &IndexName,
     config: &IndexConfig,
     build_id: Option<LogicalIndexId>,
 ) -> Result<IndexManifest> {
-    let raw = backend.begin_read().await?;
-    let mut txn = ReadLogicalTxn::bootstrap(raw);
-    let name_key = LogicalKey::IndexNameDirectory(name.clone());
-    let Some(existing) = txn.get(name_key).await? else {
-        return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
-    };
-    let PersistentValue::IndexNameEntry(entry) = existing else {
-        return Err(Error::new(ErrorKind::Corruption));
-    };
-    if build_id.is_some_and(|id| id != entry.logical_index_id()) {
-        return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
-    }
-    let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
+    let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+    let manifest =
+        read_named_manifest(&mut txn, name, ErrorKind::CommitOutcomeUnknown, build_id).await?;
     if let Some(id) = build_id {
         let stored = txn.get(LogicalKey::BuildState(id)).await?;
         return classify_build(manifest, config, stored);
@@ -440,16 +450,8 @@ pub(crate) async fn open_index<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<IndexManifest> {
     retry_read(options, retry, || async move {
-        let raw = backend.begin_read().await?;
-        let mut txn = ReadLogicalTxn::bootstrap(raw);
-        let name_key = LogicalKey::IndexNameDirectory(name.clone());
-        let Some(existing) = txn.get(name_key).await? else {
-            return Err(Error::new(ErrorKind::IndexNotFound));
-        };
-        let PersistentValue::IndexNameEntry(entry) = existing else {
-            return Err(Error::new(ErrorKind::Corruption));
-        };
-        let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
+        let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+        let manifest = read_named_manifest(&mut txn, name, ErrorKind::IndexNotFound, None).await?;
         match manifest.lifecycle() {
             IndexLifecycle::Active => Ok(manifest),
             IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
@@ -614,21 +616,13 @@ pub(crate) async fn open_build<B: Backend>(
 ) -> Result<IndexManifest> {
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let entry = match txn
-            .get(LogicalKey::IndexNameDirectory(name.clone()))
-            .await?
-        {
-            Some(PersistentValue::IndexNameEntry(entry)) => entry,
-            None => return Err(Error::new(ErrorKind::IndexNotFound)),
-            _ => return Err(Error::new(ErrorKind::Corruption)),
-        };
-        let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
+        let manifest = read_named_manifest(&mut txn, name, ErrorKind::IndexNotFound, None).await?;
         match manifest.lifecycle() {
             IndexLifecycle::Active => return Err(Error::invalid_argument()),
             IndexLifecycle::Building => {}
         }
         match txn
-            .get(LogicalKey::BuildState(entry.logical_index_id()))
+            .get(LogicalKey::BuildState(manifest.logical_index_id()))
             .await?
         {
             Some(PersistentValue::BuildState(_)) => Ok(manifest),

@@ -590,6 +590,47 @@ fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
     encode_light_pool(w, plan.light_pool.as_ref())
 }
 
+pub(super) fn decode_heavy_trees_and_light_pool<T>(
+    r: &mut Decoder<Bytes>,
+    manifest: &IndexManifest,
+    empty: bool,
+    min_tree_bytes: usize,
+    mut decode_one: impl FnMut(&mut Decoder<Bytes>, usize, u32) -> Result<T>,
+    tree_key_of: impl Fn(&T) -> &[u8],
+    shard_count_of: impl Fn(&T) -> u32,
+) -> Result<(Vec<T>, Option<LightPool>, u32)> {
+    let n = r.count(min_tree_bytes)?;
+    if n > MAX_TOTAL_SHARDS {
+        return Err(Error::corruption());
+    }
+    let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+    let mut heavy_trees: Vec<T> = Vec::new();
+    heavy_trees.try_reserve_exact(n).map_err(limit)?;
+    let mut next_shard = 0_u32;
+    for tree_idx in 0..n {
+        let tree = decode_one(r, tree_idx, next_shard)?;
+        if heavy_trees
+            .last()
+            .is_some_and(|prev| tree_key_of(prev) >= tree_key_of(&tree))
+        {
+            return Err(Error::corruption());
+        }
+        next_shard = next_shard
+            .checked_add(shard_count_of(&tree))
+            .ok_or_else(Error::corruption)?;
+        heavy_trees.push(tree);
+    }
+    let (light_pool, total_shards) = decode_light_pool(
+        r,
+        manifest,
+        next_shard,
+        empty,
+        !heavy_trees.is_empty(),
+        heavy_trees.iter().map(tree_key_of),
+    )?;
+    Ok((heavy_trees, light_pool, total_shards))
+}
+
 fn decode_shard_plan_body(
     r: &mut Decoder<Bytes>,
     manifest: &IndexManifest,
@@ -604,34 +645,14 @@ fn decode_shard_plan_body(
     // 4 (tree_key len) + 4 (shard_start) + 4 (shard_count) + 4 (centers len)
     // + entry_len (1 center) + 1 (has_salted_spans) + 4 (super_centers len) + 4 (super_children len).
     let min_heavy_bytes = 25_usize.saturating_add(entry_len);
-    let n = r.count(min_heavy_bytes)?;
-    if n > MAX_TOTAL_SHARDS {
-        return Err(Error::corruption());
-    }
-    let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
-    let mut heavy_trees: Vec<HeavyTreePlan> = Vec::new();
-    heavy_trees.try_reserve_exact(n).map_err(limit)?;
-    let mut next_shard = 0_u32;
-    for _ in 0..n {
-        let heavy = decode_heavy_tree_plan(r, manifest, next_shard)?;
-        if heavy_trees
-            .last()
-            .is_some_and(|prev| prev.tree_key.as_bytes() >= heavy.tree_key.as_bytes())
-        {
-            return Err(Error::corruption());
-        }
-        next_shard = next_shard
-            .checked_add(heavy.shard_count)
-            .ok_or_else(Error::corruption)?;
-        heavy_trees.push(heavy);
-    }
-    let (light_pool, total_shards) = decode_light_pool(
+    let (heavy_trees, light_pool, total_shards) = decode_heavy_trees_and_light_pool(
         r,
         manifest,
-        next_shard,
         empty,
-        !heavy_trees.is_empty(),
-        heavy_trees.iter().map(|h| h.tree_key.as_bytes()),
+        min_heavy_bytes,
+        |r, _, next_shard| decode_heavy_tree_plan(r, manifest, next_shard),
+        |h| h.tree_key.as_bytes(),
+        |h| h.shard_count,
     )?;
     Ok(ShardPlan {
         id_bounds,

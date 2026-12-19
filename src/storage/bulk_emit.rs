@@ -291,15 +291,7 @@ fn flush_tails_coalesced<'b, B: Backend>(
     tails: impl IntoIterator<Item = ChunkBuffer<'b, B>>,
     flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
 ) -> Result<()> {
-    struct InlineTail {
-        budget: AdmissionBudget,
-        base_affected: usize,
-        kvs: Vec<(Bytes, Bytes)>,
-        bytes: usize,
-        affected: usize,
-    }
-
-    let mut acc: Option<InlineTail> = None;
+    let mut acc = None;
     for tail in tails {
         match tail.storage {
             BufferStorage::Bulk(writer) => {
@@ -312,51 +304,38 @@ fn flush_tails_coalesced<'b, B: Backend>(
                 bytes,
                 affected,
                 ..
-            } => {
-                if kvs.is_empty() {
-                    continue;
-                }
-                let next = InlineTail {
-                    budget: tail.budget,
-                    base_affected: tail.base_affected,
-                    kvs,
-                    bytes,
-                    affected,
-                };
-                match acc.as_mut() {
-                    None => acc = Some(next),
-                    Some(cur) => {
-                        let last = cur.kvs.last().expect("non-empty").0.as_ref();
-                        let first = next.kvs[0].0.as_ref();
-                        if last >= first {
-                            return Err(Error::corruption());
-                        }
-                        let extra_affected = next.affected.saturating_sub(next.base_affected);
-                        let fits = cur.kvs.len().saturating_add(next.kvs.len())
-                            <= cur.budget.max_mutations
-                            && cur
-                                .bytes
-                                .checked_add(next.bytes)
-                                .is_some_and(|b| b <= cur.budget.max_mutation_bytes)
-                            && cur
-                                .affected
-                                .checked_add(extra_affected)
-                                .is_some_and(|a| a <= MAX_TXN_AFFECTED_BYTES);
-                        if fits {
-                            cur.bytes += next.bytes;
-                            cur.affected += extra_affected;
-                            cur.kvs.extend(next.kvs);
-                        } else {
-                            let prev = acc.replace(next).expect("occupied");
-                            flush(EmittedBatch::Chunk(prev.kvs))?;
-                        }
+            } if !kvs.is_empty() => match acc.as_mut() {
+                None => acc = Some((tail.budget, kvs, bytes, affected)),
+                Some((budget, cur_kvs, cur_bytes, cur_affected)) => {
+                    let last = cur_kvs.last().expect("non-empty").0.as_ref();
+                    if last >= kvs[0].0.as_ref() {
+                        return Err(Error::corruption());
+                    }
+                    let extra_affected = affected.saturating_sub(tail.base_affected);
+                    let fits = cur_kvs.len().saturating_add(kvs.len()) <= budget.max_mutations
+                        && cur_bytes
+                            .checked_add(bytes)
+                            .is_some_and(|b| b <= budget.max_mutation_bytes)
+                        && cur_affected
+                            .checked_add(extra_affected)
+                            .is_some_and(|a| a <= MAX_TXN_AFFECTED_BYTES);
+                    if fits {
+                        *cur_bytes += bytes;
+                        *cur_affected += extra_affected;
+                        cur_kvs.extend(kvs);
+                    } else {
+                        let (_, prev_kvs, _, _) = acc
+                            .replace((tail.budget, kvs, bytes, affected))
+                            .expect("occupied");
+                        flush(EmittedBatch::Chunk(prev_kvs))?;
                     }
                 }
-            }
+            },
+            BufferStorage::Inline { .. } => {}
         }
     }
-    if let Some(last) = acc {
-        flush(EmittedBatch::Chunk(last.kvs))?;
+    if let Some((_, last_kvs, _, _)) = acc {
+        flush(EmittedBatch::Chunk(last_kvs))?;
     }
     Ok(())
 }
@@ -1850,7 +1829,8 @@ mod tests {
     #[test]
     fn tree_batch_emitter_promotes_overflowing_families_to_bulk_runs_and_keeps_small_tails_inline()
     {
-        use crate::storage::backend::{BulkRun, BulkRunWriter, ReadOps, ReadTxn, WriteTxn};
+        use crate::storage::backend::{BulkRun, BulkRunWriter};
+        use crate::storage::test_support::FailingTxn;
 
         struct StubRun {
             kvs: Vec<(Bytes, Bytes)>,
@@ -1898,76 +1878,13 @@ mod tests {
             }
         }
 
-        struct StubTxn;
-
-        impl ReadOps for StubTxn {
-            async fn get(&mut self, _key: Bytes) -> Result<Option<Bytes>> {
-                Ok(None)
-            }
-
-            async fn batch_get(&mut self, _keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                Ok(Vec::new())
-            }
-
-            async fn scan(
-                &mut self,
-                _range: &crate::storage::keys::KeyRange,
-                limits: crate::storage::backend::ScanLimits,
-            ) -> Result<crate::storage::backend::ScanPage> {
-                Ok(crate::storage::backend::ScanPageBuilder::new(limits)?.terminal())
-            }
-
-            async fn batch_scan(
-                &mut self,
-                _ranges: &[crate::storage::keys::KeyRange],
-                _limits: crate::storage::backend::ScanLimits,
-            ) -> Result<Vec<crate::storage::backend::ScanPage>> {
-                Ok(Vec::new())
-            }
-        }
-
-        impl ReadTxn for StubTxn {}
-
-        impl WriteTxn for StubTxn {
-            type BulkRun = StubRun;
-
-            fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
-                Ok(())
-            }
-
-            fn protect_range(&mut self, _range: &crate::storage::keys::KeyRange) -> Result<()> {
-                Ok(())
-            }
-
-            async fn batch_mutate(
-                &mut self,
-                _mutations: Vec<crate::storage::backend::Mutation>,
-            ) -> Result<()> {
-                Ok(())
-            }
-
-            async fn ingest_bulk_run(&mut self, _run: &StubRun) -> Result<()> {
-                Ok(())
-            }
-
-            async fn clear_range(&mut self, _range: &crate::storage::keys::KeyRange) -> Result<()> {
-                Ok(())
-            }
-
-            async fn commit_with(self, start: crate::storage::backend::CommitStart) -> Result<()> {
-                start.begin()
-            }
-
-            async fn rollback(self) {}
-        }
-
         struct BulkCapableBackend {
             roll_at: usize,
         }
 
         impl Backend for BulkCapableBackend {
-            type ReadTxn<'backend> = StubTxn;
-            type WriteTxn<'backend> = StubTxn;
+            type ReadTxn<'backend> = FailingTxn<StubRun>;
+            type WriteTxn<'backend> = FailingTxn<StubRun>;
             type BulkRun = StubRun;
             type BulkRunWriter<'backend> = StubWriter;
 
@@ -1990,12 +1907,12 @@ mod tests {
                 }))
             }
 
-            async fn begin_read(&self) -> Result<StubTxn> {
-                Ok(StubTxn)
+            async fn begin_read(&self) -> Result<FailingTxn<StubRun>> {
+                Ok(FailingTxn::new())
             }
 
-            async fn begin_write(&self) -> Result<StubTxn> {
-                Ok(StubTxn)
+            async fn begin_write(&self) -> Result<FailingTxn<StubRun>> {
+                Ok(FailingTxn::new())
             }
         }
 

@@ -613,6 +613,12 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
     assert!(promoted.is_root());
     assert_eq!(promoted.level(), 2);
     assert_eq!(promoted.entry_count(), other_before.entry_count() + 1);
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, root, &retry())
+            .await
+            .expect("re-drive retired root"),
+        merge::Advance::Idle
+    );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -775,80 +781,10 @@ async fn atomic_merge_removes_exact_source_prefix_and_updates_parent() {
     assert_eq!(header_of(&backend, &manifest, &key, right).await, None);
     assert_eq!(state_of(&backend, &manifest, &key, right).await, None);
     assert!(!hint_of(&backend, &manifest, &key, right).await);
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advance_converges_cold_merge_and_is_idempotent_after_completion() {
-    let backend = backend();
-    let TwoLeafTree {
-        runtime,
-        index,
-        manifest,
-        key,
-        tree_id,
-        root,
-        left,
-        right,
-        mut records,
-    } = two_leaf_tree(&backend).await;
-    trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-
-    // A settled partition and a never-created partition have nothing to do.
     assert_eq!(
         merge::advance(&backend, &manifest, tree_id, right, &retry())
             .await
-            .expect("settled"),
-        merge::Advance::Idle
-    );
-    assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, pk(99), &retry())
-            .await
-            .expect("unknown partition is idle"),
-        merge::Advance::Idle
-    );
-
-    // One advance pass merges `left` atomically and leaves `root` with 1 child.
-    let ops_before = backend.operation_counts();
-    let completed = merge::advance(&backend, &manifest, tree_id, left, &retry())
-        .await
-        .expect("advance");
-    let ops_after = backend.operation_counts();
-    assert_eq!(completed, merge::Advance::Completed);
-    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
-    assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
-    assert_eq!(
-        header_of(&backend, &manifest, &key, root)
-            .await
-            .expect("root")
-            .entry_count(),
-        1
-    );
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    // Re-driving on the retired source reports Idle, never spurious Corruption.
-    assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, left, &retry())
-            .await
             .expect("re-drive retired source"),
-        merge::Advance::Idle
-    );
-
-    // Collapsing the single-child root promotes `right`, and re-driving the
-    // retired root reports Idle.
-    assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, root, &retry())
-            .await
-            .expect("collapse root"),
-        merge::Advance::Completed
-    );
-    assert_eq!(root_of(&backend, &manifest, &key).await, right);
-    assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, root, &retry())
-            .await
-            .expect("re-drive retired root"),
         merge::Advance::Idle
     );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;

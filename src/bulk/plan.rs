@@ -448,90 +448,65 @@ pub(super) fn allocate_spans(counts: &[usize], total_shards: usize) -> Vec<u32> 
     };
     let mut current: usize = spans.iter().sum();
 
-    if current > total_shards {
+    if current != total_shards {
+        let shrink = current > total_shards;
         #[derive(Clone, Copy, Eq, PartialEq)]
-        struct ShrinkKey {
+        struct SpanKey {
             idx: usize,
             count: usize,
             span: usize,
+            shrink: bool,
         }
 
-        impl Ord for ShrinkKey {
+        impl Ord for SpanKey {
             fn cmp(&self, other: &Self) -> Ordering {
-                let lhs = (self.count as u128) * (other.span as u128);
-                let rhs = (other.count as u128) * (self.span as u128);
-                rhs.cmp(&lhs)
-                    .then_with(|| self.span.cmp(&other.span))
-                    .then_with(|| self.idx.cmp(&other.idx))
+                let adj = usize::from(!self.shrink);
+                let lhs = (self.count as u128) * ((other.span + adj) as u128);
+                let rhs = (other.count as u128) * ((self.span + adj) as u128);
+                if self.shrink {
+                    rhs.cmp(&lhs)
+                        .then_with(|| self.span.cmp(&other.span))
+                        .then_with(|| self.idx.cmp(&other.idx))
+                } else {
+                    lhs.cmp(&rhs)
+                        .then_with(|| self.count.cmp(&other.count))
+                        .then_with(|| other.idx.cmp(&self.idx))
+                }
             }
         }
 
-        impl PartialOrd for ShrinkKey {
+        impl PartialOrd for SpanKey {
             fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
                 Some(self.cmp(other))
             }
         }
 
-        let mut heap: BinaryHeap<ShrinkKey> = spans
+        let mut heap: BinaryHeap<SpanKey> = spans
             .iter()
             .enumerate()
-            .filter(|&(_, &s)| s > 1)
-            .map(|(idx, &span)| ShrinkKey {
+            .filter(|&(_, &s)| !shrink || s > 1)
+            .map(|(idx, &span)| SpanKey {
                 idx,
                 count: counts[idx],
                 span,
+                shrink,
             })
             .collect();
-        while current > total_shards {
+        while current != total_shards {
             let Some(mut entry) = heap.pop() else {
                 break;
             };
-            entry.span -= 1;
+            if shrink {
+                entry.span -= 1;
+                current -= 1;
+            } else {
+                entry.span += 1;
+                current += 1;
+            }
             spans[entry.idx] = entry.span;
-            current -= 1;
-            if entry.span > 1 {
+            if !shrink || entry.span > 1 {
                 heap.push(entry);
             }
-        }
-    } else if current < total_shards {
-        #[derive(Clone, Copy, Eq, PartialEq)]
-        struct GrowKey {
-            idx: usize,
-            count: usize,
-            span: usize,
-        }
-
-        impl Ord for GrowKey {
-            fn cmp(&self, other: &Self) -> Ordering {
-                let lhs = (self.count as u128) * ((other.span + 1) as u128);
-                let rhs = (other.count as u128) * ((self.span + 1) as u128);
-                lhs.cmp(&rhs)
-                    .then_with(|| self.count.cmp(&other.count))
-                    .then_with(|| other.idx.cmp(&self.idx))
-            }
-        }
-
-        impl PartialOrd for GrowKey {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        let mut heap: BinaryHeap<GrowKey> = spans
-            .iter()
-            .enumerate()
-            .map(|(idx, &span)| GrowKey {
-                idx,
-                count: counts[idx],
-                span,
-            })
-            .collect();
-        while current < total_shards {
-            let mut entry = heap.pop().expect("non-empty spans");
-            entry.span += 1;
-            spans[entry.idx] = entry.span;
-            current += 1;
-            heap.push(entry);
         }
     }
     spans.into_iter().map(|s| s as u32).collect()
@@ -1080,6 +1055,175 @@ pub(super) fn finish_light_pool(
     Ok((light_pool, total_shards))
 }
 
+pub(super) fn hash_threshold(numer: u128, denom: u128) -> u128 {
+    let denom = denom.max(1);
+    if numer >= denom {
+        u128::MAX
+    } else {
+        (u128::MAX / denom).saturating_mul(numer)
+    }
+}
+
+pub(super) struct SampleReservoir {
+    pub seen: u64,
+    pub samples: Vec<(Bytes, TreeKey, usize)>,
+    pub vec_slab: Vec<f32>,
+    pub sample_meta_bytes: u64,
+    pub sample_record_bytes: u64,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared deterministic sample reservoir binds stream, manifest, kernel, cap/threshold policy, footprint flag, and cancellation"
+)]
+pub(super) fn collect_sample_reservoir(
+    sample: impl IntoIterator<Item = Result<Record>>,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    floor_cap: usize,
+    max_sample_cap: usize,
+    admit_threshold: Option<u128>,
+    final_cap_for: impl FnOnce(u64) -> usize,
+    collect_local: bool,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<SampleReservoir> {
+    let config = manifest.config();
+    let dim = config.dimension();
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
+    let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
+    let mut tree_keys: Vec<Option<TreeKey>> = Vec::new();
+    let mut vec_slab: Vec<f32> = Vec::new();
+    let mut row_footprints: Vec<(u64, u64)> = Vec::new();
+    let mut below_threshold = 0_usize;
+    let mut seen = 0_u64;
+
+    for item in sample {
+        if seen.is_multiple_of(256) {
+            check()?;
+        }
+        let mut record = item?;
+        record.validate(dim, config.fields())?;
+        seen = seen
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let id = record.id();
+        let hash = xxh3_128_with_seed(id, SAMPLE_SEED);
+
+        let under_threshold = admit_threshold.is_some_and(|threshold| hash <= threshold);
+        let evict_for_insert = if heap.len() < floor_cap {
+            false
+        } else if admit_threshold.is_none() {
+            if heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1)) {
+                true
+            } else {
+                continue;
+            }
+        } else if under_threshold {
+            if below_threshold < floor_cap {
+                // At least one heap entry has `hash > threshold`, so `peek()` is strictly
+                // larger than this sub-threshold record; replace it in place.
+                true
+            } else if heap.len() < max_sample_cap {
+                false
+            } else if heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1)) {
+                true
+            } else {
+                continue;
+            }
+        } else if below_threshold < floor_cap
+            && heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1))
+        {
+            true
+        } else {
+            continue;
+        };
+
+        let tree_key = source::project_tree_key(manifest, record.fields())?;
+        let fp = if collect_local {
+            let leaf_fields_len = if has_leaf_fields {
+                source::encoded_leaf_row_fields_len(manifest, record.fields())? as u64
+            } else {
+                0
+            };
+            let meta_len = (tree_key.as_bytes().len() as u64)
+                .saturating_add(id.len() as u64)
+                .saturating_add(leaf_fields_len);
+            let rec_len = source::estimated_record_bytes(config, &record)? as u64;
+            (meta_len, rec_len)
+        } else {
+            (0, 0)
+        };
+        let id_owned = id.clone();
+        let slot = if evict_for_insert {
+            let evicted = heap.pop().expect("non-empty heap").2;
+            kernel.preprocess_into(
+                record.vector(),
+                &mut vec_slab[evicted * dim..(evicted + 1) * dim],
+            )?;
+            tree_keys[evicted] = Some(tree_key);
+            if collect_local {
+                row_footprints[evicted] = fp;
+            }
+            evicted
+        } else {
+            let slot = tree_keys.len();
+            let vec_start = vec_slab.len();
+            vec_slab.resize(vec_start + dim, 0.0);
+            kernel.preprocess_into(record.vector(), &mut vec_slab[vec_start..vec_start + dim])?;
+            tree_keys.push(Some(tree_key));
+            if collect_local {
+                row_footprints.push(fp);
+            }
+            slot
+        };
+        if under_threshold {
+            below_threshold = below_threshold.saturating_add(1);
+        }
+        heap.push(SampleKey(hash, id_owned, slot));
+    }
+
+    if seen == 0 {
+        return Ok(SampleReservoir {
+            seen: 0,
+            samples: Vec::new(),
+            vec_slab,
+            sample_meta_bytes: 0,
+            sample_record_bytes: 0,
+        });
+    }
+
+    let final_cap = final_cap_for(seen);
+    while heap.len() > final_cap {
+        let evicted = heap.pop().expect("non-empty heap").2;
+        tree_keys[evicted] = None;
+    }
+
+    let mut sample_meta_bytes = 0_u64;
+    let mut sample_record_bytes = 0_u64;
+    let mut samples: Vec<(Bytes, TreeKey, usize)> = heap
+        .into_vec()
+        .into_iter()
+        .map(|SampleKey(_, id, slot)| {
+            let tk = tree_keys[slot].take().expect("occupied slot");
+            if collect_local {
+                let (meta_len, rec_len) = row_footprints[slot];
+                sample_meta_bytes = sample_meta_bytes.saturating_add(meta_len);
+                sample_record_bytes = sample_record_bytes.saturating_add(rec_len);
+            }
+            (id, tk, slot)
+        })
+        .collect();
+    samples.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    Ok(SampleReservoir {
+        seen,
+        samples,
+        vec_slab,
+        sample_meta_bytes,
+        sample_record_bytes,
+    })
+}
+
 impl ShardPlan {
     /// Builds a deterministic coarse shard and Record-ID-bucket plan from a caller-provided
     /// sample stream of source records, returning `(plan, footprint)`.
@@ -1110,7 +1254,6 @@ impl ShardPlan {
     ) -> Result<(Self, SampleFootprint)> {
         check()?;
         let config = manifest.config();
-        let dim = config.dimension();
         let sizing = ShardSizing::new(config, worker_memory_bytes)?;
         let kernel = manifest.vector_kernel()?;
 
@@ -1127,132 +1270,37 @@ impl ShardPlan {
                 .max(SHARD_PLAN_SAMPLES_PER_SHARD.saturating_mul(2))
                 .min(max_sample_cap),
         };
-        let admit_threshold: u128 = {
-            let numer = (SHARD_PLAN_SAMPLES_PER_SHARD as u128).saturating_mul(2);
-            let denom = (sizing.base_target_shard_rows as u128).max(1);
-            if numer >= denom {
-                u128::MAX
-            } else {
-                (u128::MAX / denom).saturating_mul(numer)
-            }
-        };
-
+        let admit_threshold = hash_threshold(
+            (SHARD_PLAN_SAMPLES_PER_SHARD as u128).saturating_mul(2),
+            sizing.base_target_shard_rows as u128,
+        );
         let collect_local = footprint_mode == FootprintMode::LocalDriver;
-        let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-        let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
-        let mut tree_keys: Vec<Option<TreeKey>> = Vec::new();
-        let mut vec_slab: Vec<f32> = Vec::new();
-        let mut row_footprints: Vec<(u64, u64)> = Vec::new();
-        let mut below_threshold = 0_usize;
-        let mut seen = 0_u64;
-
-        for item in sample {
-            if seen.is_multiple_of(256) {
-                check()?;
-            }
-            let mut record = item?;
-            record.validate(dim, config.fields())?;
-            seen = seen
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            let id = record.id();
-            let hash = xxh3_128_with_seed(id, SAMPLE_SEED);
-
-            let under_threshold = hash <= admit_threshold;
-            let evict_for_insert = if heap.len() < floor_cap {
-                false
-            } else if under_threshold {
-                if below_threshold < floor_cap {
-                    // At least one heap entry has `hash > threshold`, so `peek()` is strictly
-                    // larger than this sub-threshold record; replace it in place.
-                    true
-                } else if heap.len() < max_sample_cap {
-                    false
-                } else if heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1)) {
-                    true
-                } else {
-                    continue;
-                }
-            } else if below_threshold < floor_cap
-                && heap.peek().is_some_and(|max| (hash, id) < (max.0, &max.1))
-            {
-                true
-            } else {
-                continue;
-            };
-
-            let tree_key = source::project_tree_key(manifest, record.fields())?;
-            let fp = if collect_local {
-                let leaf_fields_len = if has_leaf_fields {
-                    source::encoded_leaf_row_fields_len(manifest, record.fields())? as u64
-                } else {
-                    0
-                };
-                let meta_len = (tree_key.as_bytes().len() as u64)
-                    .saturating_add(id.len() as u64)
-                    .saturating_add(leaf_fields_len);
-                let rec_len = source::estimated_record_bytes(config, &record)? as u64;
-                (meta_len, rec_len)
-            } else {
-                (0, 0)
-            };
-            let id_owned = id.clone();
-            let slot = if evict_for_insert {
-                let evicted = heap.pop().expect("non-empty heap").2;
-                kernel.preprocess_into(
-                    record.vector(),
-                    &mut vec_slab[evicted * dim..(evicted + 1) * dim],
-                )?;
-                tree_keys[evicted] = Some(tree_key);
-                if collect_local {
-                    row_footprints[evicted] = fp;
-                }
-                evicted
-            } else {
-                let slot = tree_keys.len();
-                let vec_start = vec_slab.len();
-                vec_slab.resize(vec_start + dim, 0.0);
-                kernel
-                    .preprocess_into(record.vector(), &mut vec_slab[vec_start..vec_start + dim])?;
-                tree_keys.push(Some(tree_key));
-                if collect_local {
-                    row_footprints.push(fp);
-                }
-                slot
-            };
-            if under_threshold {
-                below_threshold = below_threshold.saturating_add(1);
-            }
-            heap.push(SampleKey(hash, id_owned, slot));
-        }
-
-        if seen == 0 {
+        let reservoir = collect_sample_reservoir(
+            sample,
+            manifest,
+            kernel,
+            floor_cap,
+            max_sample_cap,
+            Some(admit_threshold),
+            |seen| {
+                let total = estimated_items.map_or(seen, |est| est.max(seen));
+                sizing.sample_cap_for(total, sample_items, config)
+            },
+            collect_local,
+            check,
+        )?;
+        if reservoir.seen == 0 {
             return Ok((Self::default(), SampleFootprint::default()));
         }
 
+        let SampleReservoir {
+            seen,
+            samples,
+            vec_slab,
+            sample_meta_bytes,
+            sample_record_bytes,
+        } = reservoir;
         let total_items = estimated_items.map_or(seen, |est| est.max(seen));
-        let final_cap = sizing.sample_cap_for(total_items, sample_items, config);
-        while heap.len() > final_cap {
-            let evicted = heap.pop().expect("non-empty heap").2;
-            tree_keys[evicted] = None;
-        }
-
-        let mut sample_meta_bytes = 0_u64;
-        let mut sample_record_bytes = 0_u64;
-        let mut samples: Vec<(Bytes, TreeKey, usize)> = heap
-            .into_vec()
-            .into_iter()
-            .map(|SampleKey(_, id, slot)| {
-                let tk = tree_keys[slot].take().expect("occupied slot");
-                if collect_local {
-                    let (meta_len, rec_len) = row_footprints[slot];
-                    sample_meta_bytes = sample_meta_bytes.saturating_add(meta_len);
-                    sample_record_bytes = sample_record_bytes.saturating_add(rec_len);
-                }
-                (id, tk, slot)
-            })
-            .collect();
-        samples.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let sample_len = samples.len().max(1) as u64;
 
         let layout = prepare_plan_layout(
@@ -1887,24 +1935,22 @@ pub(super) fn train_and_finalize_i8_spans(
             Ok(())
         };
 
+    let mut gather_and_push =
+        |group: usize, fallback: Option<I8CodeRef<'_>>, want: usize| -> Result<()> {
+            let members = &group_order[group_offsets[group]..group_offsets[group + 1]];
+            subset_buf.clear();
+            subset_buf.reserve(members.len().saturating_mul(dim));
+            for &row_idx in members {
+                subset_buf.extend_from_slice(&flat_train[row_idx * dim..(row_idx + 1) * dim]);
+            }
+            push_subset(&subset_buf, fallback, want)
+        };
     for (slot, (&orig_c, &want)) in heavy_indices.iter().zip(heavy_budgets).enumerate() {
         check()?;
-        let members = &group_order[group_offsets[slot]..group_offsets[slot + 1]];
-        subset_buf.clear();
-        subset_buf.reserve(members.len().saturating_mul(dim));
-        for &row_idx in members {
-            subset_buf.extend_from_slice(&flat_train[row_idx * dim..(row_idx + 1) * dim]);
-        }
-        push_subset(&subset_buf, Some(centers.code_ref(orig_c)), want as usize)?;
+        gather_and_push(slot, Some(centers.code_ref(orig_c)), want as usize)?;
     }
     if has_normal_rows {
-        let members = &group_order[group_offsets[normal_group]..group_offsets[normal_group + 1]];
-        subset_buf.clear();
-        subset_buf.reserve(members.len().saturating_mul(dim));
-        for &row_idx in members {
-            subset_buf.extend_from_slice(&flat_train[row_idx * dim..(row_idx + 1) * dim]);
-        }
-        push_subset(&subset_buf, None, normal_budget)?;
+        gather_and_push(normal_group, None, normal_budget)?;
     }
 
     let (final_centers, final_spans) = out_centers.dedup_with_spans(&out_spans)?;
@@ -3120,48 +3166,10 @@ mod tests {
             })
             .collect();
 
-        // Small `sample_items = 16` at `N = 16,385` exercises the `ceil(N / 16,384) = 2`
-        // jump (`final_cap = 256`), where `floor_cap = max(16, 256)` guarantees exact parity.
-        let (plan_none, fp_none) = ShardPlan::build_from_sample(
-            records.iter().cloned().map(Ok),
-            None,
-            &manifest,
-            16,
-            64 << 20,
-            2,
-            FootprintMode::Skip,
-            &|| Ok(()),
-        )
-        .unwrap();
-        let (plan_exact, fp_exact) = ShardPlan::build_from_sample(
-            records.iter().cloned().map(Ok),
-            Some(u64::from(n)),
-            &manifest,
-            16,
-            64 << 20,
-            2,
-            FootprintMode::Skip,
-            &|| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(fp_none.seen, u64::from(n));
-        assert_eq!(fp_exact.seen, u64::from(n));
-        assert_eq!(plan_none.total_shards, plan_exact.total_shards);
-        assert_eq!(plan_none.id_bounds, plan_exact.id_bounds);
-        assert_eq!(plan_none.heavy_trees.len(), plan_exact.heavy_trees.len());
-        for (a, b) in plan_none.heavy_trees.iter().zip(&plan_exact.heavy_trees) {
-            assert_eq!(a.shard_count, b.shard_count);
-            assert_eq!(a.centers.scales, b.centers.scales);
-            assert_eq!(a.centers.code_norms, b.centers.code_norms);
-            assert_eq!(a.centers.codes, b.centers.codes);
-        }
-
-        // Underestimated `Some(est < seen)` (including `Some(0)`) grows seamlessly via
-        // threshold admission and matches `Some(N)` / `None` byte-identically on the full stream.
-        for est in [0_u64, 5, 100] {
-            let (plan_under, fp_under) = ShardPlan::build_from_sample(
+        let build_plan = |est: Option<u64>| {
+            ShardPlan::build_from_sample(
                 records.iter().cloned().map(Ok),
-                Some(est),
+                est,
                 &manifest,
                 16,
                 64 << 20,
@@ -3169,11 +3177,20 @@ mod tests {
                 FootprintMode::Skip,
                 &|| Ok(()),
             )
-            .unwrap();
-            assert_eq!(fp_under.seen, u64::from(n));
-            assert_eq!(plan_under.total_shards, plan_exact.total_shards);
-            assert_eq!(plan_under.id_bounds, plan_exact.id_bounds);
-            for (a, b) in plan_under.heavy_trees.iter().zip(&plan_exact.heavy_trees) {
+            .unwrap()
+        };
+        let (plan_exact, fp_exact) = build_plan(Some(u64::from(n)));
+        assert_eq!(fp_exact.seen, u64::from(n));
+
+        // `None` and underestimated `Some(est < seen)` (including `Some(0)`) match `Some(N)`
+        // byte-identically on the full stream.
+        for est in [None, Some(0_u64), Some(5), Some(100)] {
+            let (plan, fp) = build_plan(est);
+            assert_eq!(fp.seen, u64::from(n));
+            assert_eq!(plan.total_shards, plan_exact.total_shards);
+            assert_eq!(plan.id_bounds, plan_exact.id_bounds);
+            assert_eq!(plan.heavy_trees.len(), plan_exact.heavy_trees.len());
+            for (a, b) in plan.heavy_trees.iter().zip(&plan_exact.heavy_trees) {
                 assert_eq!(a.shard_count, b.shard_count);
                 assert_eq!(a.centers.scales, b.centers.scales);
                 assert_eq!(a.centers.code_norms, b.centers.code_norms);
@@ -3209,122 +3226,70 @@ mod tests {
         let manifest = building_manifest(dim, Metric::L2, 23);
         let kernel = manifest.vector_kernel().unwrap();
 
-        // 1. 100% exact duplicates collapse to 1 `i8` center with `span == k` and scatter evenly.
         let n = 1_024_usize;
         let k = 16_usize;
+        let ids: Vec<[u8; 8]> = (0..n as u64).map(u64::to_be_bytes).collect();
+        let mut scratch = RouteScratch::new(dim).unwrap();
+        let mut route_counts = |trained: TrainedHeavyCenters, rows: &[f32]| -> Vec<usize> {
+            let plan = ShardPlan {
+                id_bounds: vec![Bytes::from_static(b"m")],
+                heavy_trees: vec![HeavyTreePlan {
+                    tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                    shard_start: 0,
+                    shard_count: k as u32,
+                    centers: trained.centers,
+                    shard_offsets: trained.shard_offsets,
+                    super_centers: trained.super_centers,
+                    super_children: trained.super_children,
+                }],
+                light_pool: None,
+                total_shards: k as u32,
+            };
+            let mut counts = vec![0_usize; k];
+            for (i, row) in rows.chunks_exact(dim).enumerate() {
+                counts[plan
+                    .route_heavy_one(kernel, 0, row, &ids[i], &mut scratch)
+                    .unwrap() as usize] += 1;
+            }
+            counts
+        };
+
+        // 1. 100% exact duplicates collapse to 1 `i8` center with `span == k` and scatter evenly.
         let all_zero = vec![0.0_f32; n * dim];
         let trained =
             train_and_finalize_heavy_tree(kernel, &all_zero, k, 8, 2, &|| Ok(())).unwrap();
         assert_eq!(trained.centers.len(), 1);
         assert_eq!(trained.shard_offsets, vec![0, k as u32]);
         assert!(trained.super_centers.is_empty() && trained.super_children.is_empty());
-
-        let plan = ShardPlan {
-            id_bounds: vec![Bytes::from_static(b"m")],
-            heavy_trees: vec![HeavyTreePlan {
-                tree_key: TreeKey::encode(&[], &[]).unwrap(),
-                shard_start: 0,
-                shard_count: k as u32,
-                centers: trained.centers,
-                shard_offsets: trained.shard_offsets,
-                super_centers: trained.super_centers,
-                super_children: trained.super_children,
-            }],
-            light_pool: None,
-            total_shards: k as u32,
-        };
-        let ids: Vec<[u8; 8]> = (0..n as u64).map(u64::to_be_bytes).collect();
-        let mut scratch = RouteScratch::new(dim).unwrap();
-        let mut counts = vec![0_usize; k];
-        for (i, row) in all_zero.chunks_exact(dim).enumerate() {
-            let s = plan
-                .route_heavy_one(kernel, 0, row, &ids[i], &mut scratch)
-                .unwrap();
-            counts[s as usize] += 1;
-        }
+        let counts = route_counts(trained, &all_zero);
         assert!(counts.iter().all(|c| (32..=128).contains(c)), "{counts:?}");
 
-        // 2. 50% exact duplicates + 50% distinct spread vectors -> balanced across `k` shards.
+        // 2-3. 50% exact duplicates and 50% near-duplicates (`1e-5` tangential) both stay balanced.
         let mut mixed = Vec::with_capacity(n * dim);
-        for i in 0..n {
-            if i < n / 2 {
-                mixed.extend(std::iter::repeat_n(0.0_f32, dim));
-            } else {
-                for d in 0..dim {
-                    let v = (((i * 2654435761 + d * 40503) % 1000) as f32) - 500.0;
-                    mixed.push(v);
-                }
-            }
-        }
-        let mixed_trained =
-            train_and_finalize_heavy_tree(kernel, &mixed, k, 8, 2, &|| Ok(())).unwrap();
-        assert!(!mixed_trained.shard_offsets.is_empty());
-        assert_eq!(*mixed_trained.shard_offsets.last().unwrap(), k as u32);
-        let mixed_plan = ShardPlan {
-            id_bounds: vec![Bytes::from_static(b"m")],
-            heavy_trees: vec![HeavyTreePlan {
-                tree_key: TreeKey::encode(&[], &[]).unwrap(),
-                shard_start: 0,
-                shard_count: k as u32,
-                centers: mixed_trained.centers,
-                shard_offsets: mixed_trained.shard_offsets,
-                super_centers: mixed_trained.super_centers,
-                super_children: mixed_trained.super_children,
-            }],
-            light_pool: None,
-            total_shards: k as u32,
-        };
-        let mut m_counts = vec![0_usize; k];
-        for (i, row) in mixed.chunks_exact(dim).enumerate() {
-            let s = mixed_plan
-                .route_heavy_one(kernel, 0, row, &ids[i], &mut scratch)
-                .unwrap();
-            m_counts[s as usize] += 1;
-        }
-        let max_m = *m_counts.iter().max().unwrap();
-        assert!(max_m <= (n / k) * 3, "skewed counts={m_counts:?}");
-
-        // 3. 50% near-duplicates differing only tangentially by `1e-5` (distinct `f32` vectors
-        //    that collapse to one identical `i8` code) also stay balanced via post-`i8` salting.
         let mut near_dup = Vec::with_capacity(n * dim);
         for i in 0..n {
             if i < n / 2 {
+                mixed.extend(std::iter::repeat_n(0.0_f32, dim));
                 let eps = ((i % 73) as f32) * 1e-5;
                 near_dup.push(100.0);
                 near_dup.extend(std::iter::repeat_n(eps, dim - 1));
             } else {
                 for d in 0..dim {
-                    let v = (((i * 1103515245 + d * 12345) % 1000) as f32) - 500.0;
-                    near_dup.push(v);
+                    mixed.push((((i * 2654435761 + d * 40503) % 1000) as f32) - 500.0);
+                    near_dup.push((((i * 1103515245 + d * 12345) % 1000) as f32) - 500.0);
                 }
             }
         }
-        let nd_trained =
-            train_and_finalize_heavy_tree(kernel, &near_dup, k, 8, 2, &|| Ok(())).unwrap();
-        assert!(!nd_trained.shard_offsets.is_empty());
-        let nd_plan = ShardPlan {
-            id_bounds: vec![Bytes::from_static(b"m")],
-            heavy_trees: vec![HeavyTreePlan {
-                tree_key: TreeKey::encode(&[], &[]).unwrap(),
-                shard_start: 0,
-                shard_count: k as u32,
-                centers: nd_trained.centers,
-                shard_offsets: nd_trained.shard_offsets,
-                super_centers: nd_trained.super_centers,
-                super_children: nd_trained.super_children,
-            }],
-            light_pool: None,
-            total_shards: k as u32,
-        };
-        let mut nd_counts = vec![0_usize; k];
-        for (i, row) in near_dup.chunks_exact(dim).enumerate() {
-            let s = nd_plan
-                .route_heavy_one(kernel, 0, row, &ids[i], &mut scratch)
-                .unwrap();
-            nd_counts[s as usize] += 1;
+        for (label, rows) in [("skewed", &mixed), ("near-dup", &near_dup)] {
+            let t = train_and_finalize_heavy_tree(kernel, rows, k, 8, 2, &|| Ok(())).unwrap();
+            assert!(!t.shard_offsets.is_empty());
+            assert_eq!(*t.shard_offsets.last().unwrap(), k as u32);
+            let c = route_counts(t, rows);
+            assert!(
+                *c.iter().max().unwrap() <= (n / k) * 3,
+                "{label} counts={c:?}"
+            );
         }
-        let max_nd = *nd_counts.iter().max().unwrap();
-        assert!(max_nd <= (n / k) * 3, "near-dup counts={nd_counts:?}");
 
         // 4. `compute_shard_remap` merges an underfull salted shard into its same-center sibling
         //    even when a distant center has a lower shard index.

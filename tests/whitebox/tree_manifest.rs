@@ -246,15 +246,26 @@ async fn reservations_are_monotonic_disjoint_and_persistent() {
     create_tree_on(&backend, &manifest, &key).await;
 
     let first = reserve_on(&backend, &manifest, &key, 2).await;
-    assert_eq!(first.next_partition(), pk(3));
-    assert_eq!(first.last_partition(), pk(4));
-    assert_eq!(first.count(), 2);
+    assert_eq!((first.next_raw(), first.last_raw()), (3, 4));
     let second = reserve_on(&backend, &manifest, &key, 3).await;
-    assert_eq!(second.next_partition(), pk(5));
-    assert_eq!(second.last_partition(), pk(7));
-    assert_eq!(second.count(), 3);
+    assert_eq!((second.next_raw(), second.last_raw()), (5, 7));
 
     assert_eq!(read_allocator(&backend, &manifest).await.high_water(), 7);
+    let mut txn = write_txn(&backend, &manifest).await;
+    assert_eq!(
+        tree_manifest::reserve_keys(&mut txn, 0)
+            .await
+            .expect_err("zero count")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    txn.rollback().await;
+    assert_eq!(
+        tree_manifest::read_tree_manifest(&mut read_txn(&backend, &manifest).await, &tree_key(2))
+            .await
+            .expect("absent read"),
+        None
+    );
 }
 
 #[tokio::test]
@@ -289,8 +300,10 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
     let final_range = tree_manifest::reserve_keys(&mut txn, 5)
         .await
         .expect("exact final range");
-    assert_eq!(final_range.next_partition(), pk(u64::MAX - 4));
-    assert_eq!(final_range.count(), 5);
+    assert_eq!(
+        (final_range.next_raw(), final_range.last_raw()),
+        (u64::MAX - 4, u64::MAX)
+    );
     txn.commit().await.expect("commit");
 
     let mut txn = write_txn(&backend, &manifest).await;
@@ -299,36 +312,6 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
         .expect_err("space exhausted");
     assert_eq!(error.kind(), ErrorKind::IdExhausted);
     txn.rollback().await;
-}
-
-#[tokio::test]
-async fn reservation_rejects_zero_counts_and_reads_absent_trees_as_none() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    seed_key_allocator(&backend, &manifest).await;
-    let key = tree_key(1);
-
-    {
-        let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, &[0.0])
-            .await
-            .expect("create");
-        txn.commit().await.expect("commit");
-    }
-
-    let mut txn = write_txn(&backend, &manifest).await;
-    let error = tree_manifest::reserve_keys(&mut txn, 0)
-        .await
-        .expect_err("zero count");
-    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-    txn.rollback().await;
-
-    assert_eq!(
-        tree_manifest::read_tree_manifest(&mut read_txn(&backend, &manifest).await, &tree_key(2),)
-            .await
-            .expect("absent read"),
-        None
-    );
 }
 
 #[tokio::test]
@@ -423,10 +406,11 @@ async fn concurrent_reservations_partition_the_keyspace() {
     let mut expected_next = 3_u64;
     let mut total = 0_u64;
     for reservation in &reservations {
+        let count = reservation.last_raw() - reservation.next_raw() + 1;
         assert_eq!(reservation.next_raw(), expected_next);
-        assert_eq!(reservation.count(), u64::from(PER_TASK));
-        total += reservation.count();
-        expected_next += reservation.count();
+        assert_eq!(count, u64::from(PER_TASK));
+        total += count;
+        expected_next += count;
     }
     assert_eq!(total, TASKS * u64::from(PER_TASK));
 
@@ -437,73 +421,36 @@ async fn concurrent_reservations_partition_the_keyspace() {
 }
 
 #[tokio::test]
-async fn corruption_fails_closed_on_directory_reads() {
+async fn corruption_and_wrong_value_kind_fail_closed_on_directory_reads() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
+    create_tree_on(&backend, &manifest, &key).await;
 
-    {
-        let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key, &[0.0])
-            .await
-            .expect("create");
-        txn.commit().await.expect("commit");
-    }
-
-    // Overwrite the Tree Manifest with garbage bytes through the raw seam.
-    {
-        let mut raw = backend.begin_write().await.expect("begin write");
-        raw.put(
-            Bytes::from(keys::tree_manifest_key(id(7), &key)),
-            Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
-        )
-        .await
-        .expect("raw put");
-        raw.commit().await.expect("commit");
-    }
-
-    let mut txn = read_txn(&backend, &manifest).await;
-    let error = tree_manifest::read_tree_manifest(&mut txn, &key)
-        .await
-        .expect_err("garbage manifest");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-}
-
-#[tokio::test]
-async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    seed_key_allocator(&backend, &manifest).await;
-    let key = tree_key(1);
-
-    let mut txn = write_txn(&backend, &manifest).await;
-    tree_manifest::create_tree(&mut txn, &key, &[0.0])
-        .await
-        .expect("create");
-    txn.commit().await.expect("commit");
-
-    // The typed layer rejects a wrong-kind value on the encode path, so the
-    // test injects one through the raw backend seam with a canonical encoding.
-    let encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
+    let wrong_kind = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header"),
         )))
         .expect("encode header");
-    let mut raw = backend.begin_write().await.expect("begin write");
-    raw.put(
-        Bytes::from(keys::tree_manifest_key(id(7), &key)),
-        Bytes::from(encoded),
-    )
-    .await
-    .expect("raw put");
-    raw.commit().await.expect("commit");
-
-    let mut txn = read_txn(&backend, &manifest).await;
-    let error = tree_manifest::read_tree_manifest(&mut txn, &key)
+    for bad in [vec![0xde, 0xad, 0xbe, 0xef], wrong_kind] {
+        let mut raw = backend.begin_write().await.expect("begin write");
+        raw.put(
+            Bytes::from(keys::tree_manifest_key(id(7), &key)),
+            Bytes::from(bad),
+        )
         .await
-        .expect_err("wrong value kind");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
+        .expect("raw put");
+        raw.commit().await.expect("commit");
+        let mut txn = read_txn(&backend, &manifest).await;
+        assert_eq!(
+            tree_manifest::read_tree_manifest(&mut txn, &key)
+                .await
+                .expect_err("corrupt directory entry")
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

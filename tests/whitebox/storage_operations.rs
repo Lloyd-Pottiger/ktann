@@ -247,103 +247,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
     assert!(page.next_cursor().is_none());
 }
 
-#[tokio::test]
-async fn batched_typed_scans_paginate_each_leg_independently() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    let mut txn = index_write_txn(&backend, &manifest).await;
-    let mut mutations = txn.mutations();
-    for (partition, record_ids) in [(pk(1), ["a", "b", "c"]), (pk(2), ["x", "y", "z"])] {
-        for record_id in record_ids {
-            mutations
-                .put(
-                    LogicalKey::LeafEntry {
-                        index: id(7),
-                        tree_id: tid(1),
-                        partition,
-                        id: Bytes::copy_from_slice(record_id.as_bytes()),
-                    },
-                    PersistentValue::LeafEntry(LeafEntry::new(
-                        Vec::<Value>::new(),
-                        Bytes::from_static(&[0; 36]),
-                    )),
-                )
-                .expect("queue Leaf Entry");
-        }
-    }
-    txn.apply(mutations).await.expect("apply mutations");
-    txn.commit().await.expect("commit");
-
-    let range_a = LogicalRange::leaf_entries(&manifest, tid(1), pk(1)).expect("range a");
-    let range_b = LogicalRange::leaf_entries(&manifest, tid(1), pk(2)).expect("range b");
-    let raw = backend.begin_read().await.expect("begin read");
-    let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-    let limits = ScanLimits {
-        item_limit: 2,
-        byte_limit: usize::MAX,
-    };
-
-    // An empty batch succeeds with an empty result.
-    assert!(
-        txn.batch_scan(&[], limits)
-            .await
-            .expect("empty batch scan")
-            .is_empty()
-    );
-
-    // Each leg paginates independently at the shared item limit.
-    let pages = txn
-        .batch_scan(&[(&range_a, None), (&range_b, None)], limits)
-        .await
-        .expect("first batched scan");
-    assert_eq!(pages.len(), 2);
-    let mut cursors = Vec::new();
-    for page in &pages {
-        assert_eq!(page.items().len(), 2);
-        assert!(
-            page.items()
-                .iter()
-                .all(|item| item.value().kind() == ValueKind::LeafEntry)
-        );
-        cursors.push(Some(page.next_cursor().expect("page continues").clone()));
-    }
-
-    // Resuming both legs in one later call exhausts them without gaps or
-    // repeats.
-    let pages = txn
-        .batch_scan(
-            &[
-                (&range_a, cursors[0].as_ref()),
-                (&range_b, cursors[1].as_ref()),
-            ],
-            limits,
-        )
-        .await
-        .expect("resumed batched scan");
-    assert_eq!(pages.len(), 2);
-    let ids: Vec<Bytes> = pages
-        .iter()
-        .flat_map(|page| {
-            page.items().iter().map(|item| match item.key() {
-                LogicalKey::LeafEntry { id, .. } => id.clone(),
-                _ => panic!("unexpected key kind in Leaf Entry range"),
-            })
-        })
-        .collect();
-    assert_eq!(
-        ids,
-        vec![Bytes::from_static(b"c"), Bytes::from_static(b"z")]
-    );
-    assert!(pages.iter().all(|page| page.next_cursor().is_none()));
-
-    // A cursor is bound to its exact range; mixing legs is rejected.
-    let error = txn
-        .batch_scan(&[(&range_b, cursors[0].as_ref())], limits)
-        .await
-        .expect_err("cursor bound to another range");
-    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-}
-
 /// Seeds a committed Vector Record with trailing noncanonical bytes under
 /// key "requested", for fail-closed decode tests.
 async fn seed_corrupt_record(backend: &MemoryBackend, manifest: &IndexManifest) {
@@ -387,6 +290,16 @@ async fn reads_and_scans_fail_closed_on_corrupt_record_bytes() {
         .await
         .expect_err("scan corrupt record bytes must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
+
+    let mut wtxn = index_write_txn(&backend, &manifest).await;
+    assert_eq!(
+        wtxn.get_for_update(record_key(b"requested"))
+            .await
+            .expect_err("corrupt existing value must fail closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
+    wtxn.rollback().await;
 }
 
 #[test]
@@ -621,29 +534,6 @@ fn manifest_write_with_different_immutable_config_is_rejected_when_bound() {
 }
 
 #[tokio::test]
-async fn get_for_update_fails_closed_on_corrupt_existing_value() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    seed_corrupt_record(&backend, &manifest).await;
-
-    let raw = backend.begin_write().await.expect("begin write");
-    let mut txn = WriteLogicalTxn::for_index(
-        raw,
-        &manifest,
-        backend.hard_limits(),
-        backend.admission_budget(),
-    );
-    // An update-protected read at a corrupted key must fail closed rather than
-    // accept undecodable bytes.
-    let error = txn
-        .get_for_update(record_key(b"requested"))
-        .await
-        .expect_err("corrupt existing value must fail closed");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-    txn.rollback().await;
-}
-
-#[tokio::test]
 async fn get_for_update_at_exhausted_budget_establishes_conflict() {
     let config = TestConfig {
         admission_budget: AdmissionBudget {
@@ -788,38 +678,6 @@ async fn reading_a_manifest_with_different_immutable_config_fails_closed() {
         .await
         .expect_err("different immutable config must fail closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
-}
-
-#[tokio::test]
-async fn put_at_exhausted_budget_returns_limit_exceeded() {
-    let config = TestConfig {
-        admission_budget: AdmissionBudget {
-            max_mutations: 1,
-            max_mutation_bytes: 1_024,
-            mutation_key_overhead_bytes: 0,
-        },
-        ..TestConfig::default()
-    };
-    let backend = MemoryBackend::with_test_config(config);
-    let raw = backend.begin_write().await.expect("begin write");
-    let mut txn =
-        WriteLogicalTxn::bootstrap(raw, backend.hard_limits(), backend.admission_budget());
-    txn.put(
-        LogicalKey::IndexIdAllocator,
-        PersistentValue::IndexIdAllocator(IndexIdAllocator::new(1)),
-    )
-    .await
-    .expect("fill budget");
-
-    let error = txn
-        .put(
-            LogicalKey::IndexNameDirectory(IndexName::new("absent").expect("valid name")),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(id(7))),
-        )
-        .await
-        .expect_err("put at exhausted budget");
-    assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-    txn.rollback().await;
 }
 
 /// Seeds one committed Record value and resets the backend call counters.

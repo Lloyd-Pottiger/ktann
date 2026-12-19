@@ -230,17 +230,8 @@ pub(super) fn validate_and_project_vector_record(
     Ok(Ok(tree_key_hash_bytes(tree_key_out)))
 }
 
-pub(super) fn validate_opaque_payload<B: AsRef<[u8]>>(decoder: &mut Decoder<B>) -> Result<()> {
-    let _ = decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
-    Ok(())
-}
-
 pub(super) fn encode_opaque_payload(encoder: &mut Encoder, payload: &OpaquePayload) -> Result<()> {
-    encode_opaque_payload_bytes(encoder, payload.as_bytes())
-}
-
-pub(super) fn encode_opaque_payload_bytes(encoder: &mut Encoder, payload: &[u8]) -> Result<()> {
-    encoder.sized_bytes(payload, MAX_PAYLOAD_BYTES)
+    encoder.sized_bytes(payload.as_bytes(), MAX_PAYLOAD_BYTES)
 }
 
 pub(super) fn decode_opaque_payload(decoder: &mut Decoder) -> Result<OpaquePayload> {

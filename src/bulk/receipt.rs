@@ -647,14 +647,11 @@ impl UnitReceipt {
                 w.u8(2);
                 w.sized_u32_bytes(tree_key)?;
                 w.u64(tree_id.get());
-                match upper_partitions {
-                    None => w.bool(false),
-                    Some((lo, hi)) => {
-                        w.bool(true);
-                        w.u64(lo.get());
-                        w.u64(hi.get());
-                    }
-                }
+                w.opt(upper_partitions.as_ref(), |w, (lo, hi)| {
+                    w.u64(lo.get());
+                    w.u64(hi.get());
+                    Ok(())
+                })?;
                 w.u64(*kvs);
                 w.bytes(&partition_digest.to_be_bytes());
                 w.bytes(&child_digest.to_be_bytes());
@@ -725,11 +722,7 @@ impl UnitReceipt {
             2 => UnitTally::TreeTop {
                 tree_key: r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?,
                 tree_id: r.tree_id()?,
-                upper_partitions: if r.bool()? {
-                    Some((r.partition_key()?, r.partition_key()?))
-                } else {
-                    None
-                },
+                upper_partitions: r.opt(|r| Ok((r.partition_key()?, r.partition_key()?)))?,
                 kvs: r.u64()?,
                 partition_digest: MultisetDigest::from_be_bytes(r.array()?),
                 child_digest: MultisetDigest::from_be_bytes(r.array()?),

@@ -143,38 +143,6 @@ async fn upsert_moves_across_tree_keys_preserving_membership() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batch_mutate_is_all_or_nothing_on_item_failure() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = make_index(&runtime).await;
-
-    index.insert(record(&rid(1), 1.0, 1)).await.expect("insert");
-    let keys_before = backend.db_key_count();
-
-    let error = index
-        .batch_mutate(vec![
-            Mutation::Insert(record(&rid(2), 2.0, 1)),
-            Mutation::Insert(record(&rid(1), 9.0, 1)),
-        ])
-        .await
-        .expect_err("duplicate Record ID at position 1");
-    assert_eq!(error.kind(), ErrorKind::RecordAlreadyExists);
-    assert_eq!(error.position(), Some(1));
-
-    // The first item's mutation is rolled back with the failed batch, and the
-    // duplicate target's committed record is unchanged.
-    assert_record_absent(&index, &rid(2)).await;
-    let stored = index
-        .get(rid(1), GetOptions::default())
-        .await
-        .expect("get 1")
-        .expect("record 1 exists");
-    assert_eq!(stored.vector(), &[1.0, 0.0]);
-    assert_eq!(stored.fields(), &[Value::I64(1)]);
-    assert_eq!(backend.db_key_count(), keys_before);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_batch_reports_earliest_item_error_in_input_order() {
     let backend = backend(TestConfig::default());
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
@@ -407,37 +375,6 @@ async fn backend_admission_limits_are_enforced() {
         .await
         .expect_err("the mutation exceeds the admission budget");
     assert_eq!(error.kind(), ErrorKind::LimitExceeded);
-    assert_record_absent(&index, &rid(1)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mutations_work_on_an_index_without_tree_key_fields() {
-    let backend = backend(TestConfig::default());
-    let runtime = make_runtime(backend.clone());
-    let index = runtime
-        .create_index(
-            "fieldless",
-            IndexConfig::new(2, Metric::L2).expect("valid config"),
-        )
-        .await
-        .expect("create index");
-
-    let record =
-        |x: f32| Record::new(rid(1), Arc::from([x, 0.0_f32]), Vec::new()).expect("valid record");
-    index.insert(record(1.0)).await.expect("insert");
-    let stored = index
-        .get(rid(1), GetOptions::default())
-        .await
-        .expect("get")
-        .expect("record exists");
-    assert_eq!(stored.vector(), &[1.0, 0.0]);
-    assert!(stored.fields().is_empty());
-
-    assert_eq!(
-        index.upsert(record(2.0)).await.expect("upsert"),
-        UpsertResult::Replaced
-    );
-    assert!(index.delete(rid(1)).await.expect("delete"));
     assert_record_absent(&index, &rid(1)).await;
 }
 

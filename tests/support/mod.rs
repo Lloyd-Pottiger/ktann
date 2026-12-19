@@ -20,6 +20,7 @@ pub use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 
 pub mod audit;
 pub mod builders;
+pub mod hook_backend;
 pub mod oracle;
 mod rng;
 pub mod topology_probe;

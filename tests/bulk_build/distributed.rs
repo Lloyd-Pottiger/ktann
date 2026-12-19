@@ -10,7 +10,7 @@ use ktann::api::{
     LogicalIndexId, Metric, PartitionKey, PayloadProjection, Record, RuntimeConfig, SampledSource,
     TreeId,
 };
-use ktann::bulk::{BuildPlan, BuildSpec, ShardMap, UnitKind, UnitReceipt};
+use ktann::bulk::{BuildSpec, ShardMap, UnitKind, UnitReceipt, WriterGrant};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
@@ -431,128 +431,6 @@ async fn payload_drift_fails_and_leaves_no_stale_payload() {
     cluster.shutdown().await;
 }
 
-/// Re-claiming the same Shard Map fences stale writers while keeping its serving data,
-/// switching to a different Shard Map atomically clears serving data and `UnitAttempt`
-/// rows, and foreign plans are refused before writing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
-    let cluster = Cluster::new(true, 200).await;
-    let prepared = cluster.engine.prepare().await.unwrap();
-    let old = cluster.job().claim(&prepared.map).await.unwrap();
-    // The old epoch commits its first wave, then a new driver re-claims the same map.
-    let first_wave: Vec<u32> = prepared
-        .map
-        .units()
-        .iter()
-        .filter(|u| u.wave == 0)
-        .map(|u| u.id)
-        .collect();
-    for &unit in &first_wave {
-        cluster
-            .engine
-            .run_unit(&prepared, &old, unit, unit as usize)
-            .await
-            .unwrap();
-    }
-    let wave0_kvs = cluster.serving().await;
-    assert!(!wave0_kvs.is_empty());
-    let same_map_grant = cluster.job().claim(&prepared.map).await.unwrap();
-    assert_eq!(same_map_grant.map_epoch(), old.map_epoch());
-    assert!(same_map_grant.epoch() > old.epoch());
-    assert_eq!(
-        cluster.serving().await,
-        wave0_kvs,
-        "same-map re-claim preserves committed serving data"
-    );
-    for &unit in &first_wave {
-        assert_eq!(
-            cluster
-                .engine
-                .run_unit(&prepared, &old, unit, 0)
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::BulkBuildSuperseded
-        );
-    }
-
-    // A Shard Map from a different build plan is refused under `same_map_grant`, and
-    // claiming it atomically clears the old map's serving data and `UnitAttempt` keys.
-    let other = Engine {
-        workers: cluster.engine.workers.clone(),
-        records: Arc::clone(&cluster.engine.records),
-        build_options: cluster
-            .engine
-            .build_options
-            .with_refinement_rounds(u8::from(
-                cluster.engine.build_options.refinement_rounds() == 0,
-            ))
-            .unwrap(),
-        options: vec![cluster.engine.options[0].clone()],
-    };
-    let mut foreign: Prepared = other.prepare().await.unwrap();
-    // Neither job accepts the other's Shard Map.
-    let rt = &cluster.runtimes[0];
-    let twin = rt
-        .start_bulk_build("twin", config(Metric::L2, true))
-        .await
-        .unwrap();
-    let twin_map = Engine {
-        workers: vec![twin.clone()],
-        records: Arc::clone(&cluster.engine.records),
-        build_options: cluster.engine.build_options,
-        options: cluster.engine.options.clone(),
-    }
-    .prepare()
-    .await
-    .unwrap()
-    .map;
-    assert_eq!(
-        cluster.job().claim(&twin_map).await.unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
-    assert_eq!(
-        twin.claim(&prepared.map).await.unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
-    twin.abort().await.unwrap();
-    assert_ne!(foreign.map.digest(), prepared.map.digest());
-    assert_eq!(
-        other
-            .run_unit(&foreign, &same_map_grant, 0, 0)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-
-    let foreign_grant = cluster.job().claim(&foreign.map).await.unwrap();
-    assert_eq!(foreign_grant.map_epoch(), foreign_grant.epoch());
-    assert!(foreign_grant.map_epoch() > same_map_grant.map_epoch());
-    assert!(
-        cluster.serving().await.is_empty(),
-        "different-map claim atomically clears old map serving data"
-    );
-    assert_eq!(
-        cluster
-            .engine
-            .run_unit(&prepared, &same_map_grant, first_wave[0], 0)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::BulkBuildSuperseded
-    );
-    assert!(cluster.serving().await.is_empty(), "stale writer is fenced");
-
-    let receipts = other
-        .run_units(&mut foreign, &foreign_grant, Faults::default())
-        .await
-        .unwrap();
-    let index = cluster.job().publish(receipts).await.unwrap();
-    assert_verified(&index, Some(200)).await;
-    cluster.shutdown().await;
-}
-
 /// Primitives reject foreign, misrouted, missing, double-counted, and conflicting inputs
 /// before any write, without failing the build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -560,9 +438,8 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     let cluster = Cluster::new(false, 1_500).await;
     let mut prepared = cluster.engine.prepare().await.unwrap();
     let job = cluster.job();
-    let spec = &prepared.spec;
     let options = &cluster.engine.options[0];
-    let (plan, map) = (&prepared.plan, &prepared.map);
+    let map = &prepared.map;
     let shard_unit = map
         .units()
         .iter()
@@ -577,45 +454,6 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .find(|&(&s, _)| map.shard_unit(s) != Some(shard_unit))
         .map(|(_, b)| b.clone())
         .unwrap();
-
-    // Tampered bytes and a foreign format version are rejected at token decode.
-    let mut tampered = map.to_bytes().to_vec();
-    let mid = tampered.len() / 2;
-    tampered[mid] ^= 1;
-    assert_eq!(
-        ShardMap::from_bytes(tampered.into()).unwrap_err().kind(),
-        ErrorKind::Corruption
-    );
-    let mut version = plan.to_bytes().to_vec();
-    version[8] ^= 0x40;
-    assert_eq!(
-        BuildPlan::from_bytes(version.into()).unwrap_err().kind(),
-        ErrorKind::UnsupportedFormat
-    );
-
-    // Summaries: speculative duplicate collapses; empty summary list fails shard_map.
-    let split0: Vec<_> = cluster.engine.records[..100]
-        .iter()
-        .cloned()
-        .map(Ok)
-        .collect();
-    let summary = spec
-        .scatter_records(plan, 0, split0, |_, _| Ok(()))
-        .unwrap();
-    let merged = spec
-        .merge_summaries(plan, &[summary.clone(), summary.clone()])
-        .unwrap();
-    assert_eq!(merged, summary);
-    assert_eq!(
-        spec.shard_map(plan, &[]).unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
-    // Missing scatter split fails shard_map before any unit runs.
-    assert!(plan.scatter_units() > 1);
-    assert_eq!(
-        spec.shard_map(plan, &[summary]).unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
 
     // Extra, missing, or truncated plain rows fail `emit_shard` before writing and do not fail the build.
     let grant = job.claim(map).await.unwrap();
@@ -648,10 +486,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
     // Arbitrary concatenation + empty chunks decode identically in `emit_shard`.
-    let mut single_concat = Vec::new();
-    for chunk in &rows {
-        single_concat.extend_from_slice(chunk);
-    }
+    let single_concat: Vec<u8> = rows.iter().flat_map(|c| c.iter().copied()).collect();
     let out = job
         .emit_shard(
             &grant,
@@ -668,7 +503,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .unwrap();
     assert!(out.upper.is_some());
 
-    // Wrong unit kind fails with InvalidArgument on each emit primitive.
+    // Wrong unit kind and missing `ShardUpper` fail before writing.
     let rec_unit = map
         .units()
         .iter()
@@ -688,13 +523,15 @@ async fn primitives_reject_bad_artifacts_before_writing() {
             .kind(),
         ErrorKind::InvalidArgument
     );
-    assert_eq!(
-        job.emit_tree_top(&grant, map, shard_unit, Vec::new(), options)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
+    for bad_top in [shard_unit, top_unit] {
+        assert_eq!(
+            job.emit_tree_top(&grant, map, bad_top, Vec::new(), options)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
     assert_eq!(
         job.emit_records(
             &grant,
@@ -707,15 +544,6 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .await
         .unwrap_err()
         .kind(),
-        ErrorKind::InvalidArgument
-    );
-
-    // Missing `ShardUpper` fails `emit_tree_top` before writing.
-    assert_eq!(
-        job.emit_tree_top(&grant, map, top_unit, Vec::new(), options)
-            .await
-            .unwrap_err()
-            .kind(),
         ErrorKind::InvalidArgument
     );
 
@@ -733,13 +561,12 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .await
         .unwrap();
 
-    // Truncated plain location bytes fail `emit_records` with `Corruption` before writing.
+    // Truncated, misrouted, or Tree-Key-mutated inputs fail `emit_records`.
     let UnitKind::EmitRecords { bucket: rec_bucket } = prepared.map.units()[rec_unit as usize].kind
     else {
         panic!("expected EmitRecords unit");
     };
     let loc_chunks = prepared.store.locations_for(&prepared.map, rec_unit);
-    let truncated_loc = loc_chunks[0].slice(..loc_chunks[0].len() - 1);
     let good_bucket_recs =
         Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, &prepared.map, rec_bucket);
     assert_eq!(
@@ -747,7 +574,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
             &grant,
             &prepared.map,
             rec_unit,
-            std::iter::once(Ok(truncated_loc)),
+            std::iter::once(Ok(loc_chunks[0].slice(..loc_chunks[0].len() - 1))),
             good_bucket_recs.clone().into_iter().map(Ok),
             options,
         )
@@ -756,8 +583,6 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .kind(),
         ErrorKind::Corruption
     );
-
-    // Misrouted location bytes from another bucket fail `emit_records` before writing.
     if let Some(other_rec_unit) = prepared
         .map
         .units()
@@ -765,13 +590,16 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .find(|u| matches!(u.kind, UnitKind::EmitRecords { .. }) && u.id != rec_unit)
         .map(|u| u.id)
     {
-        let other_locs = prepared.store.locations_for(&prepared.map, other_rec_unit);
         let err = job
             .emit_records(
                 &grant,
                 &prepared.map,
                 rec_unit,
-                other_locs.into_iter().map(Ok),
+                prepared
+                    .store
+                    .locations_for(&prepared.map, other_rec_unit)
+                    .into_iter()
+                    .map(Ok),
                 good_bucket_recs.clone().into_iter().map(Ok),
                 options,
             )
@@ -783,10 +611,6 @@ async fn primitives_reject_bad_artifacts_before_writing() {
             ErrorKind::InvalidArgument | ErrorKind::Corruption
         ));
     }
-
-    // Mutating only a record's Tree Key field between Wave 0 and Wave 1 must fail
-    // fast in `emit_records` with `InvalidArgument` via the per-location record
-    // fingerprint, which covers the Tree Key.
     let mut bad_bucket_recs = good_bucket_recs;
     let orig = bad_bucket_recs[0].clone();
     let mut mutated_fields = orig.fields().to_vec();
@@ -798,11 +622,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
             &grant,
             &prepared.map,
             rec_unit,
-            prepared
-                .store
-                .locations_for(&prepared.map, rec_unit)
-                .into_iter()
-                .map(Ok),
+            loc_chunks.into_iter().map(Ok),
             bad_bucket_recs.into_iter().map(Ok),
             options,
         )
@@ -1240,6 +1060,33 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
     let enc_str_tk =
         |s: &str| TreeKey::encode(&[DataType::String], &[Value::string(s).unwrap()]).unwrap();
 
+    async fn assert_retry_clears_orphans(
+        memory: &MemoryBackend,
+        engine: &Engine<MemoryBackend>,
+        prepared: &Prepared,
+        grant: &WriterGrant,
+        unit: u32,
+        orphans: &[Vec<u8>],
+        preserved: &[Vec<u8>],
+    ) -> UnitReceipt {
+        let mut before = Vec::with_capacity(preserved.len());
+        for k in preserved {
+            before.push(raw_get(memory, k).await.expect("preserved key present"));
+        }
+        for k in orphans {
+            raw_put(memory, k.clone(), Bytes::from_static(b"bad")).await;
+        }
+        let rerun = engine.run_unit(prepared, grant, unit, 0).await.unwrap();
+        assert_eq!(rerun.receipt.attempt(), 2);
+        for k in orphans {
+            assert!(raw_get(memory, k).await.is_none());
+        }
+        for (k, val) in preserved.iter().zip(before) {
+            assert_eq!(raw_get(memory, k).await.unwrap(), val);
+        }
+        rerun.receipt
+    }
+
     // Part 1: MultiShardHeavy + EmitTreeTop + keyed Light (with interior heavy tree) + EmitRecords.
     {
         let records = mixed_heavy_light_records();
@@ -1288,76 +1135,69 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
             .unwrap()
             .id;
 
-        // 1a. MultiShardHeavy retry clears orphans in shard `h0_shard` without touching
-        // sibling shard `h1_shard` or EmitTreeTop's directory/root.
-        let h0_orphan_pk =
-            PartitionKey::new(2 + u64::from(h0_shard) * SHARD_KEY_STRIDE + 9_999).unwrap();
-        let h1_live_pk = PartitionKey::new(2 + u64::from(h1_shard) * SHARD_KEY_STRIDE).unwrap();
-        let h0_orphan_cnt = keys::leaf_counter_key(idx, heavy_tid, h0_orphan_pk);
-        let h0_orphan_hdr = keys::header_key(idx, heavy_tid, h0_orphan_pk);
-        let h1_live_hdr = keys::header_key(idx, heavy_tid, h1_live_pk);
         let heavy_manifest_key = keys::tree_manifest_key(idx, &heavy_tk);
         let heavy_root_hdr = keys::header_key(idx, heavy_tid, root_pk);
-        let h1_before = raw_get(&memory, &h1_live_hdr).await.unwrap();
-        let heavy_tm_before = raw_get(&memory, &heavy_manifest_key).await.unwrap();
-        let heavy_root_before = raw_get(&memory, &heavy_root_hdr).await.unwrap();
-        raw_put(&memory, h0_orphan_cnt.clone(), Bytes::from_static(b"bad")).await;
-        raw_put(&memory, h0_orphan_hdr.clone(), Bytes::from_static(b"bad")).await;
-
-        let rerun = engine
-            .run_unit(&prepared, &grant, h0_unit, 0)
-            .await
-            .unwrap();
-        assert_eq!(rerun.receipt.attempt(), 2);
-        receipts.push(rerun.receipt);
-        assert!(raw_get(&memory, &h0_orphan_cnt).await.is_none());
-        assert!(raw_get(&memory, &h0_orphan_hdr).await.is_none());
-        assert_eq!(raw_get(&memory, &h1_live_hdr).await.unwrap(), h1_before);
-        assert_eq!(
-            raw_get(&memory, &heavy_manifest_key).await.unwrap(),
-            heavy_tm_before
-        );
-        assert_eq!(
-            raw_get(&memory, &heavy_root_hdr).await.unwrap(),
-            heavy_root_before
-        );
-
-        // 1b. EmitTreeTop retry clears upper-slice orphans and root orphans without touching
-        // MultiShardHeavy shard slices.
-        let top_orphan_hdr = keys::header_key(
-            idx,
-            heavy_tid,
-            PartitionKey::new(TREE_TOP_KEY_BASE + 9_999).unwrap(),
-        );
-        let top_orphan_child =
-            keys::child_entry_key(idx, heavy_tid, root_pk, PartitionKey::new(999_999).unwrap());
         let h0_live_hdr = keys::header_key(
             idx,
             heavy_tid,
             PartitionKey::new(2 + u64::from(h0_shard) * SHARD_KEY_STRIDE).unwrap(),
         );
-        let h0_before = raw_get(&memory, &h0_live_hdr).await.unwrap();
-        raw_put(&memory, top_orphan_hdr.clone(), Bytes::from_static(b"bad")).await;
-        raw_put(
-            &memory,
-            top_orphan_child.clone(),
-            Bytes::from_static(b"bad"),
-        )
-        .await;
+        let h1_live_hdr = keys::header_key(
+            idx,
+            heavy_tid,
+            PartitionKey::new(2 + u64::from(h1_shard) * SHARD_KEY_STRIDE).unwrap(),
+        );
 
-        let rerun = engine
-            .run_unit(&prepared, &grant, top_unit, 0)
-            .await
-            .unwrap();
-        assert_eq!(rerun.receipt.attempt(), 2);
-        receipts.push(rerun.receipt);
-        assert!(raw_get(&memory, &top_orphan_hdr).await.is_none());
-        assert!(raw_get(&memory, &top_orphan_child).await.is_none());
-        assert_eq!(raw_get(&memory, &h0_live_hdr).await.unwrap(), h0_before);
+        // 1a. MultiShardHeavy retry.
+        let h0_orphan_pk =
+            PartitionKey::new(2 + u64::from(h0_shard) * SHARD_KEY_STRIDE + 9_999).unwrap();
+        receipts.push(
+            assert_retry_clears_orphans(
+                &memory,
+                &engine,
+                &prepared,
+                &grant,
+                h0_unit,
+                &[
+                    keys::leaf_counter_key(idx, heavy_tid, h0_orphan_pk),
+                    keys::header_key(idx, heavy_tid, h0_orphan_pk),
+                ],
+                &[
+                    h1_live_hdr,
+                    heavy_manifest_key.clone(),
+                    heavy_root_hdr.clone(),
+                ],
+            )
+            .await,
+        );
 
-        // 1c. Keyed Light shard enclosing interior heavy key `"tenant-1000"` clears orphans
-        // on BOTH sides of `"tenant-1000"` and inside its TreeId slice without touching
-        // `"tenant-1000"` or a sibling light shard.
+        // 1b. EmitTreeTop retry.
+        receipts.push(
+            assert_retry_clears_orphans(
+                &memory,
+                &engine,
+                &prepared,
+                &grant,
+                top_unit,
+                &[
+                    keys::header_key(
+                        idx,
+                        heavy_tid,
+                        PartitionKey::new(TREE_TOP_KEY_BASE + 9_999).unwrap(),
+                    ),
+                    keys::child_entry_key(
+                        idx,
+                        heavy_tid,
+                        root_pk,
+                        PartitionKey::new(999_999).unwrap(),
+                    ),
+                ],
+                &[h0_live_hdr],
+            )
+            .await,
+        );
+
+        // 1c. Keyed Light shard enclosing interior heavy key `"tenant-1000"`.
         let decode_tid = |raw: Bytes, tk: &TreeKey| -> TreeId {
             let PersistentValue::TreeManifest(tm) = codec
                 .decode(
@@ -1399,65 +1239,33 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
             .find(|u| matches!(u.kind, UnitKind::EmitShard { shard } if shard == light_shard))
             .unwrap()
             .id;
-        let sibling_light_tk = enc_str_tk("tenant-0000");
-        let sibling_light_key = keys::tree_manifest_key(idx, &sibling_light_tk);
-        let sibling_light_before = raw_get(&memory, &sibling_light_key).await.unwrap();
-        let heavy_rev_key = keys::tree_reverse_key(idx, heavy_tid);
-        let heavy_rev_before = raw_get(&memory, &heavy_rev_key).await.unwrap();
-
-        let light_orphan_left = keys::tree_manifest_key(idx, &enc_str_tk("tenant-0999~orphan"));
-        let light_orphan_right = keys::tree_manifest_key(idx, &enc_str_tk("tenant-1000~orphan"));
         let light_orphan_tid =
             TreeId::new(1 + 65_536 + (u64::from(light_shard) << 32) + 500_000).unwrap();
-        let light_orphan_rev = keys::tree_reverse_key(idx, light_orphan_tid);
-        let light_orphan_cnt =
-            keys::leaf_counter_key(idx, light_orphan_tid, PartitionKey::new(99).unwrap());
-        let light_orphan_hdr =
-            keys::header_key(idx, light_orphan_tid, PartitionKey::new(99).unwrap());
-        for k in [
-            &light_orphan_left,
-            &light_orphan_right,
-            &light_orphan_rev,
-            &light_orphan_cnt,
-            &light_orphan_hdr,
-        ] {
-            raw_put(&memory, k.clone(), Bytes::from_static(b"bad")).await;
-        }
-
-        let rerun = engine
-            .run_unit(&prepared, &grant, light_unit, 0)
-            .await
-            .unwrap();
-        assert_eq!(rerun.receipt.attempt(), 2);
-        receipts.push(rerun.receipt);
-        for k in [
-            &light_orphan_left,
-            &light_orphan_right,
-            &light_orphan_rev,
-            &light_orphan_cnt,
-            &light_orphan_hdr,
-        ] {
-            assert!(raw_get(&memory, k).await.is_none());
-        }
-        assert_eq!(
-            raw_get(&memory, &heavy_manifest_key).await.unwrap(),
-            heavy_tm_before
-        );
-        assert_eq!(
-            raw_get(&memory, &heavy_rev_key).await.unwrap(),
-            heavy_rev_before
-        );
-        assert_eq!(
-            raw_get(&memory, &heavy_root_hdr).await.unwrap(),
-            heavy_root_before
-        );
-        assert_eq!(
-            raw_get(&memory, &sibling_light_key).await.unwrap(),
-            sibling_light_before
+        receipts.push(
+            assert_retry_clears_orphans(
+                &memory,
+                &engine,
+                &prepared,
+                &grant,
+                light_unit,
+                &[
+                    keys::tree_manifest_key(idx, &enc_str_tk("tenant-0999~orphan")),
+                    keys::tree_manifest_key(idx, &enc_str_tk("tenant-1000~orphan")),
+                    keys::tree_reverse_key(idx, light_orphan_tid),
+                    keys::leaf_counter_key(idx, light_orphan_tid, PartitionKey::new(99).unwrap()),
+                    keys::header_key(idx, light_orphan_tid, PartitionKey::new(99).unwrap()),
+                ],
+                &[
+                    heavy_manifest_key,
+                    keys::tree_reverse_key(idx, heavy_tid),
+                    heavy_root_hdr,
+                    keys::tree_manifest_key(idx, &enc_str_tk("tenant-0000")),
+                ],
+            )
+            .await,
         );
 
-        // 1d. EmitRecords retry clears orphan Record and Payload KVs in its bucket slice
-        // without touching a sibling bucket.
+        // 1d. EmitRecords retry.
         let rec_units: Vec<(u32, u32)> = map
             .units()
             .iter()
@@ -1471,39 +1279,31 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
         assert!(bucket_recs.len() >= 2);
         let orphan_rec_id = Bytes::from([bucket_recs[0].id().as_ref(), b"~orphan"].concat());
         assert_eq!(map.id_bucket(&orphan_rec_id), rec_bucket);
-        let orphan_rec_key = keys::record_key(idx, &orphan_rec_id).unwrap();
         let orphan_payload_key = keys::payload_key(idx, bucket_recs[0].id()).unwrap();
         assert!(raw_get(&memory, &orphan_payload_key).await.is_none());
-        raw_put(&memory, orphan_rec_key.clone(), Bytes::from_static(b"bad")).await;
-        raw_put(
-            &memory,
-            orphan_payload_key.clone(),
-            Bytes::from_static(b"stale-payload"),
-        )
-        .await;
-        let sibling_rec_key = if rec_units.len() > 1 {
-            let sib_recs =
-                Engine::<MemoryBackend>::bucket_records(&engine.records, map, rec_units[1].1);
-            Some(keys::record_key(idx, sib_recs[0].id()).unwrap())
-        } else {
-            None
-        };
-        let sibling_rec_before = match &sibling_rec_key {
-            Some(k) => Some(raw_get(&memory, k).await.unwrap()),
-            None => None,
-        };
-
-        let rerun = engine
-            .run_unit(&prepared, &grant, rec_unit, 0)
-            .await
-            .unwrap();
-        assert_eq!(rerun.receipt.attempt(), 2);
-        receipts.push(rerun.receipt);
-        assert!(raw_get(&memory, &orphan_rec_key).await.is_none());
-        assert!(raw_get(&memory, &orphan_payload_key).await.is_none());
-        if let (Some(k), Some(before)) = (&sibling_rec_key, sibling_rec_before) {
-            assert_eq!(raw_get(&memory, k).await.unwrap(), before);
-        }
+        let preserved_sib: Vec<Vec<u8>> = rec_units
+            .get(1)
+            .map(|&(_, b)| {
+                let sib_recs = Engine::<MemoryBackend>::bucket_records(&engine.records, map, b);
+                keys::record_key(idx, sib_recs[0].id()).unwrap()
+            })
+            .into_iter()
+            .collect();
+        receipts.push(
+            assert_retry_clears_orphans(
+                &memory,
+                &engine,
+                &prepared,
+                &grant,
+                rec_unit,
+                &[
+                    keys::record_key(idx, &orphan_rec_id).unwrap(),
+                    orphan_payload_key,
+                ],
+                &preserved_sib,
+            )
+            .await,
+        );
 
         let index = job.publish(receipts).await.unwrap();
         assert_verified(&index, Some(total)).await;
@@ -1539,7 +1339,6 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
                 .iter()
                 .any(|u| matches!(u.kind, UnitKind::EmitTreeTop { .. }))
         );
-        // Heavy tree 0's surviving shard is the first EmitShard unit (shard 0 or 1).
         let heavy_unit = prepared
             .map
             .units()
@@ -1549,22 +1348,21 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
             .id;
         let heavy_tid = TreeId::new(1).unwrap();
         let orphan_pk = PartitionKey::new(99_999).unwrap();
-        let orphan_cnt = keys::leaf_counter_key(idx, heavy_tid, orphan_pk);
-        let orphan_hdr = keys::header_key(idx, heavy_tid, orphan_pk);
-        let sibling_tk = keys::tree_manifest_key(idx, &enc_str_tk("tenant-0000"));
-        let sibling_before = raw_get(&memory, &sibling_tk).await.unwrap();
-        raw_put(&memory, orphan_cnt.clone(), Bytes::from_static(b"bad")).await;
-        raw_put(&memory, orphan_hdr.clone(), Bytes::from_static(b"bad")).await;
-
-        let rerun = engine
-            .run_unit(&prepared, &grant, heavy_unit, 0)
-            .await
-            .unwrap();
-        assert_eq!(rerun.receipt.attempt(), 2);
-        receipts.push(rerun.receipt);
-        assert!(raw_get(&memory, &orphan_cnt).await.is_none());
-        assert!(raw_get(&memory, &orphan_hdr).await.is_none());
-        assert_eq!(raw_get(&memory, &sibling_tk).await.unwrap(), sibling_before);
+        receipts.push(
+            assert_retry_clears_orphans(
+                &memory,
+                &engine,
+                &prepared,
+                &grant,
+                heavy_unit,
+                &[
+                    keys::leaf_counter_key(idx, heavy_tid, orphan_pk),
+                    keys::header_key(idx, heavy_tid, orphan_pk),
+                ],
+                &[keys::tree_manifest_key(idx, &enc_str_tk("tenant-0000"))],
+            )
+            .await,
+        );
 
         let index = job.publish(receipts).await.unwrap();
         assert_verified(&index, Some(total)).await;
@@ -1611,19 +1409,21 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
             .id;
         let initial_tid = TreeId::new(1).unwrap();
         let orphan_pk = PartitionKey::new(99_999).unwrap();
-        let orphan_cnt = keys::leaf_counter_key(idx, initial_tid, orphan_pk);
-        let orphan_hdr = keys::header_key(idx, initial_tid, orphan_pk);
-        raw_put(&memory, orphan_cnt.clone(), Bytes::from_static(b"bad")).await;
-        raw_put(&memory, orphan_hdr.clone(), Bytes::from_static(b"bad")).await;
-
-        let rerun = engine
-            .run_unit(&prepared, &grant, light_unit, 0)
-            .await
-            .unwrap();
-        assert_eq!(rerun.receipt.attempt(), 2);
-        receipts.push(rerun.receipt);
-        assert!(raw_get(&memory, &orphan_cnt).await.is_none());
-        assert!(raw_get(&memory, &orphan_hdr).await.is_none());
+        receipts.push(
+            assert_retry_clears_orphans(
+                &memory,
+                &engine,
+                &prepared,
+                &grant,
+                light_unit,
+                &[
+                    keys::leaf_counter_key(idx, initial_tid, orphan_pk),
+                    keys::header_key(idx, initial_tid, orphan_pk),
+                ],
+                &[],
+            )
+            .await,
+        );
 
         let index = job.publish(receipts).await.unwrap();
         assert_verified(&index, Some(total)).await;
@@ -1945,9 +1745,42 @@ async fn same_map_reclaim_reuses_completed_units_and_map_switch_prevents_aba() {
     let prep_b = engine_b.prepare().await.unwrap();
     assert_ne!(prep_a.map.digest(), prep_b.map.digest());
 
+    // Foreign job Shard Map and mismatched-map unit execution are refused before writing.
+    let twin = cluster.runtimes[0]
+        .start_bulk_build("twin", config(Metric::L2, true))
+        .await
+        .unwrap();
+    let twin_map = Engine {
+        workers: vec![twin.clone()],
+        records: Arc::clone(&cluster.engine.records),
+        build_options: cluster.engine.build_options,
+        options: cluster.engine.options.clone(),
+    }
+    .prepare()
+    .await
+    .unwrap()
+    .map;
+    assert_eq!(
+        cluster.job().claim(&twin_map).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        twin.claim(&prep_a.map).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    twin.abort().await.unwrap();
+
     // Claim `map_a` -> `g1(epoch=1, map_epoch=1)`, run Wave 0 under `g1`.
     let g1 = cluster.job().claim(&prep_a.map).await.unwrap();
     assert_eq!((g1.epoch(), g1.map_epoch()), (1, 1));
+    assert_eq!(
+        engine_b
+            .run_unit(&prep_b, &g1, 0, 0)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
     let mut wave0_a = Vec::new();
     for spec in prep_a.map.units().iter().filter(|u| u.wave == 0) {
         let out = cluster

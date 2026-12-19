@@ -66,14 +66,12 @@ use crate::storage::values::{
 use super::reads::open_validated_read;
 use super::{OperationContext, check_control};
 
-mod limits;
 pub(crate) mod records;
 pub(crate) mod shard;
 pub(crate) mod topology;
 
 pub(crate) use shard::{plan_verify_shards, verify_shard};
 
-use limits::Limits;
 use records::RecordLedger;
 use topology::{LeafEntryItem, PartitionFacts, TopologyLedger};
 
@@ -334,7 +332,10 @@ struct Context<'m> {
     /// Reusable scratch buffers for zero-per-entry-allocation `ChildEntry`
     /// streaming validation.
     child_entry_scratch: ChildEntryScratch,
-    limits: Limits,
+    objects_remaining: u64,
+    issues_remaining: usize,
+    memory_used: u64,
+    memory_limit: u64,
     issues: Vec<VerifyIssue>,
     counts: VerifyObjectCounts,
     topology: VerifyTopology,
@@ -349,7 +350,10 @@ impl<'m> Context<'m> {
             codec: ValueCodec::for_index(manifest),
             tree_key_types: types[..type_count].into(),
             child_entry_scratch: ChildEntryScratch::default(),
-            limits: Limits::new(options),
+            objects_remaining: options.object_limit(),
+            issues_remaining: options.issue_limit(),
+            memory_used: 0,
+            memory_limit: options.memory_limit_bytes(),
             issues: Vec::new(),
             counts: VerifyObjectCounts::default(),
             topology: VerifyTopology::default(),
@@ -374,8 +378,12 @@ impl<'m> Context<'m> {
     /// object limit bounds total work while the report counts only decoded
     /// objects.
     fn charge_object(&mut self) {
-        if self.truncated || !self.limits.charge_object() {
-            self.truncated = true;
+        if self.truncated {
+            return;
+        }
+        match self.objects_remaining.checked_sub(1) {
+            Some(remaining) => self.objects_remaining = remaining,
+            None => self.truncated = true,
         }
     }
 
@@ -383,14 +391,18 @@ impl<'m> Context<'m> {
     /// limit. Estimates follow the Partition Cache idiom: fixed struct sizes
     /// plus exact byte lengths where the type exposes them.
     pub(super) fn charge_memory(&mut self, bytes: u64) {
-        if self.truncated || !self.limits.charge_memory(bytes) {
-            self.truncated = true;
+        if self.truncated {
+            return;
+        }
+        match self.memory_used.checked_add(bytes) {
+            Some(used) if used <= self.memory_limit => self.memory_used = used,
+            _ => self.truncated = true,
         }
     }
 
     /// Releases previously reserved resident buffer bytes.
     pub(super) fn release_memory(&mut self, bytes: u64) {
-        self.limits.release_memory(bytes);
+        self.memory_used = self.memory_used.saturating_sub(bytes);
     }
 
     /// Appends one redacted issue, stopping the audit at the issue limit.
@@ -423,9 +435,16 @@ impl<'m> Context<'m> {
         }
         let bytes =
             size_of::<VerifyIssue>() as u64 + record_id.as_ref().map_or(0, |id| id.len() as u64);
-        if !self.limits.charge_memory(bytes) || !self.limits.take_issue_slot() {
-            self.truncated = true;
+        self.charge_memory(bytes);
+        if self.truncated {
             return;
+        }
+        match self.issues_remaining.checked_sub(1) {
+            Some(remaining) => self.issues_remaining = remaining,
+            None => {
+                self.truncated = true;
+                return;
+            }
         }
         self.issues.push(VerifyIssue {
             kind,
@@ -565,29 +584,47 @@ fn decode_point<V>(
     Some(extract(value).ok_or(()))
 }
 
-/// Decodes and counts the index-scoped `KeyAllocator`, reporting missing or
-/// malformed bytes through `cx`.
-fn decode_key_allocator(cx: &mut Context<'_>, bytes: Option<Bytes>) -> Option<u64> {
-    match bytes {
-        Some(bytes) => {
-            let decoded =
-                ValueCodec::bootstrap().decode(&LogicalKey::KeyAllocator(cx.index()), bytes);
-            match decoded {
-                Ok(PersistentValue::KeyAllocator(allocator)) => {
-                    cx.count(&PersistentValue::KeyAllocator(allocator));
-                    Some(allocator.high_water())
-                }
-                Ok(_) | Err(_) => {
-                    cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None);
-                    None
-                }
+/// Decodes and counts one bootstrap-encoded allocator (`KeyAllocator` or
+/// `IndexIdAllocator`), reporting missing or malformed bytes through `cx`.
+fn decode_allocator(
+    cx: &mut Context<'_>,
+    key: &LogicalKey,
+    bytes: Option<Bytes>,
+    extract_hw: impl FnOnce(&PersistentValue) -> Option<u64>,
+) -> Option<u64> {
+    let Some(bytes) = bytes else {
+        cx.issue(VerifyIssueKind::Reachability, None, None, None);
+        return None;
+    };
+    match ValueCodec::bootstrap().decode(key, bytes) {
+        Ok(value) => {
+            if let Some(hw) = extract_hw(&value) {
+                cx.count(&value);
+                Some(hw)
+            } else {
+                cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None);
+                None
             }
         }
-        None => {
-            cx.issue(VerifyIssueKind::Reachability, None, None, None);
+        Err(_) => {
+            cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None);
             None
         }
     }
+}
+
+/// Decodes and counts the index-scoped `KeyAllocator`, reporting missing or
+/// malformed bytes through `cx`.
+fn decode_key_allocator(cx: &mut Context<'_>, bytes: Option<Bytes>) -> Option<u64> {
+    decode_allocator(
+        cx,
+        &LogicalKey::KeyAllocator(cx.index()),
+        bytes,
+        |v| match v {
+            PersistentValue::KeyAllocator(a) => Some(a.high_water()),
+            _ => None,
+        },
+    )
 }
 
 /// Decodes an optional `TreeManifest` value for `tree_key`, charging and
@@ -628,20 +665,12 @@ async fn check_index_id_allocator<B: Backend>(
     let ns_bytes = reader
         .get(Bytes::from(keys::index_id_allocator_key()))
         .await?;
-    match ns_bytes {
-        Some(bytes) => {
-            let decoded = ValueCodec::bootstrap().decode(&LogicalKey::IndexIdAllocator, bytes);
-            match decoded {
-                Ok(PersistentValue::IndexIdAllocator(allocator)) => {
-                    cx.count(&PersistentValue::IndexIdAllocator(allocator));
-                    if cx.index().get() > allocator.high_water() {
-                        cx.issue(VerifyIssueKind::CountMismatch, None, None, None);
-                    }
-                }
-                Ok(_) | Err(_) => cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None),
-            }
-        }
-        None => cx.issue(VerifyIssueKind::Reachability, None, None, None),
+    if let Some(hw) = decode_allocator(cx, &LogicalKey::IndexIdAllocator, ns_bytes, |v| match v {
+        PersistentValue::IndexIdAllocator(a) => Some(a.high_water()),
+        _ => None,
+    }) && cx.index().get() > hw
+    {
+        cx.issue(VerifyIssueKind::CountMismatch, None, None, None);
     }
     Ok(())
 }
@@ -759,7 +788,7 @@ async fn scan_index<B: Backend>(
         reader,
         &mut ledgers,
         Some(&counter_range),
-        Some(ReverseCursor::Audit(&reverse_range)),
+        Some((&reverse_range, true)),
         &segments,
     )
     .await?;
@@ -822,41 +851,12 @@ async fn scan_tree<B: Backend>(
     Ok(())
 }
 
-/// Mode for merging the `TreeReverse` (`0x04`) auxiliary cursor ahead of
-/// `Partition` (`0x05`) bodies.
-enum ReverseCursor<'a> {
-    /// Audit every `TreeReverse` entry through `Ledgers::process`, charging
-    /// object counts and checking directory conservation.
-    Audit(&'a KeyRange),
-    /// Read-only `TreeId -> TreeKey` hash lookup for `Partitions` shards
-    /// without charging object counts or duplicating `Metadata` checks.
-    LookupOnly(&'a KeyRange),
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ReverseMode {
-    Audit,
-    LookupOnly,
-}
-
+/// Auxiliary `TreeReverse` (`0x04`) cursor merged ahead of `Partition` (`0x05`)
+/// bodies (`audit == true` charges and audits entries; `false` performs
+/// read-only `TreeId -> TreeKey` hash lookup for `Partitions` shards).
 struct ReverseState {
     cursor: PagedCursor,
-    mode: ReverseMode,
-}
-
-impl ReverseState {
-    fn from_cursor(cursor: ReverseCursor<'_>) -> Self {
-        match cursor {
-            ReverseCursor::Audit(range) => Self {
-                cursor: PagedCursor::new(range),
-                mode: ReverseMode::Audit,
-            },
-            ReverseCursor::LookupOnly(range) => Self {
-                cursor: PagedCursor::new(range),
-                mode: ReverseMode::LookupOnly,
-            },
-        }
-    }
+    audit: bool,
 }
 
 /// Pages through `segments` in key order, optionally merging `LeafCounter`
@@ -869,11 +869,14 @@ async fn scan_segments<B: Backend>(
     reader: &mut SnapshotReader<'_, '_, B>,
     ledgers: &mut Ledgers<'_>,
     counter_range: Option<&KeyRange>,
-    reverse_cursor: Option<ReverseCursor<'_>>,
+    reverse_range: Option<(&KeyRange, bool)>,
     segments: &[KeyRange],
 ) -> Result<()> {
     let mut counters = counter_range.map(PagedCursor::new);
-    let mut reverses = reverse_cursor.map(ReverseState::from_cursor);
+    let mut reverses = reverse_range.map(|(range, audit)| ReverseState {
+        cursor: PagedCursor::new(range),
+        audit,
+    });
     for segment in segments {
         let mut scan = RangePageScan::new(segment);
         while let Some((page, page_bytes)) = scan.next_page(cx, context, reader).await? {
@@ -918,10 +921,7 @@ async fn scan_segments<B: Backend>(
         None,
     )
     .await?;
-    if reverses
-        .as_ref()
-        .is_some_and(|state| state.mode == ReverseMode::Audit)
-    {
+    if reverses.as_ref().is_some_and(|state| state.audit) {
         advance_reverses(cx, context, reader, ledgers, reverses.as_mut(), None).await?;
     }
     if let Some(counters) = counters.as_mut() {
@@ -1070,26 +1070,15 @@ async fn audit_partition<B: Backend>(
                 }
             };
             cx.count(&value);
-            match (&key, value) {
-                (LogicalKey::Header { .. }, PersistentValue::PartitionHeader(header)) => {
-                    match header.transition() {
-                        PartitionTransition::Ready => {}
-                        PartitionTransition::DrainingSplit { left, right } => {
-                            *max_observed_id = (*max_observed_id).max(left.get()).max(right.get());
-                        }
-                        PartitionTransition::ReceivingSplit { source } => {
-                            *max_observed_id = (*max_observed_id).max(source.get());
-                        }
-                    }
-                    facts.absorb_header(header);
+            match absorb_partition_value(&mut facts, cx, tk_hash, &key, value, false) {
+                Ok(Some(PartitionTransition::DrainingSplit { left, right })) => {
+                    *max_observed_id = (*max_observed_id).max(left.get()).max(right.get());
                 }
-                (LogicalKey::LeafCenter { .. }, PersistentValue::LeafCenter(center)) => {
-                    facts.absorb_leaf_center(center.into_center());
+                Ok(Some(PartitionTransition::ReceivingSplit { source })) => {
+                    *max_observed_id = (*max_observed_id).max(source.get());
                 }
-                (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(delta)) => {
-                    facts.absorb_child_delta(cx, tk_hash, *epoch, delta.added_format());
-                }
-                _ => {
+                Ok(_) => {}
+                Err(()) => {
                     let (_, record_id) = key_context(&key);
                     cx.issue(
                         VerifyIssueKind::InvalidEncoding,
@@ -1498,50 +1487,26 @@ impl Ledgers<'_> {
             (
                 LogicalKey::Header {
                     tree_id, partition, ..
-                },
-                PersistentValue::PartitionHeader(header),
-            ) => {
-                if let Some(topology) = self.topology.as_deref_mut() {
-                    topology.absorb_header(cx, *tree_id, *partition, header);
                 }
-            }
-            (
-                LogicalKey::LeafCounter {
+                | LogicalKey::LeafCounter {
+                    tree_id, partition, ..
+                }
+                | LogicalKey::LeafCenter {
+                    tree_id, partition, ..
+                }
+                | LogicalKey::ChildDelta {
                     tree_id, partition, ..
                 },
-                PersistentValue::LeafCounter(counter),
+                value,
             ) => {
                 if let Some(topology) = self.topology.as_deref_mut() {
-                    topology.absorb_leaf_counter(cx, *tree_id, *partition, counter);
-                }
-            }
-            (
-                LogicalKey::LeafCenter {
-                    tree_id, partition, ..
-                },
-                PersistentValue::LeafCenter(center),
-            ) => {
-                if let Some(topology) = self.topology.as_deref_mut() {
-                    topology.absorb_leaf_center(cx, *tree_id, *partition, center.into_center());
-                }
-            }
-            (
-                LogicalKey::ChildDelta {
-                    tree_id,
-                    partition,
-                    epoch,
-                    ..
-                },
-                PersistentValue::ChildDelta(delta),
-            ) => {
-                if let Some(topology) = self.topology.as_deref_mut() {
-                    topology.absorb_child_delta(
-                        cx,
-                        *tree_id,
-                        *partition,
-                        *epoch,
-                        delta.added_format(),
-                    );
+                    let mut bad = false;
+                    topology.with_partition(cx, *tree_id, *partition, |facts, cx, hash| {
+                        bad = absorb_partition_value(facts, cx, hash, &key, value, true).is_err();
+                    });
+                    if bad {
+                        self.report_invalid(cx, &key);
+                    }
                 }
             }
             (LogicalKey::KeyAllocator(_), PersistentValue::KeyAllocator(allocator)) => {
@@ -1766,27 +1731,56 @@ async fn advance_reverses<B: Backend>(
         })
         .await?
     {
-        match reverses.mode {
-            ReverseMode::LookupOnly => {
-                if let Ok(key @ LogicalKey::TreeReverse { tree_id, .. }) =
-                    keys::decode_key(cx.tree_key_types(), item.key())
-                    && let Ok(PersistentValue::TreeReverse(reverse)) =
-                        cx.codec.decode(&key, item.value().clone())
-                    && let Some(topology) = ledgers.topology.as_deref_mut()
-                {
-                    topology.set_lookup_reverse(tree_id, reverse.tree_key());
-                }
+        if reverses.audit {
+            cx.charge_object();
+            if cx.truncated() {
+                return Ok(());
             }
-            ReverseMode::Audit => {
-                cx.charge_object();
-                if cx.truncated() {
-                    return Ok(());
-                }
-                ledgers.process(cx, item);
-            }
+            ledgers.process(cx, item);
+        } else if let Ok(key @ LogicalKey::TreeReverse { tree_id, .. }) =
+            keys::decode_key(cx.tree_key_types(), item.key())
+            && let Ok(PersistentValue::TreeReverse(reverse)) =
+                cx.codec.decode(&key, item.value().clone())
+            && let Some(topology) = ledgers.topology.as_deref_mut()
+        {
+            topology.set_lookup_reverse(tree_id, reverse.tree_key());
         }
     }
     Ok(())
+}
+
+/// Dispatches one decoded partition-scoped value (`Header`, `LeafCenter`,
+/// `ChildDelta`, and optionally `LeafCounter`) into `facts`.
+fn absorb_partition_value(
+    facts: &mut PartitionFacts,
+    cx: &mut Context<'_>,
+    tk_hash: [u8; 32],
+    key: &LogicalKey,
+    value: PersistentValue,
+    allow_counter: bool,
+) -> std::result::Result<Option<PartitionTransition>, ()> {
+    match (key, value) {
+        (LogicalKey::Header { .. }, PersistentValue::PartitionHeader(header)) => {
+            let transition = header.transition();
+            facts.absorb_header(header);
+            Ok(Some(transition))
+        }
+        (LogicalKey::LeafCounter { .. }, PersistentValue::LeafCounter(counter))
+            if allow_counter =>
+        {
+            facts.absorb_leaf_counter(counter);
+            Ok(None)
+        }
+        (LogicalKey::LeafCenter { .. }, PersistentValue::LeafCenter(center)) => {
+            facts.absorb_leaf_center(center.into_center());
+            Ok(None)
+        }
+        (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(delta)) => {
+            facts.absorb_child_delta(cx, tk_hash, *epoch, delta.added_format());
+            Ok(None)
+        }
+        _ => Err(()),
+    }
 }
 
 /// Extracts the safe partition and Record ID context of a decoded key.

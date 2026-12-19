@@ -422,7 +422,7 @@ async fn non_root_internal_split_moves_child_entries() {
         let reservation = tree_manifest::reserve_keys(&mut txn, 16)
             .await
             .expect("reserve fixture keys");
-        assert_eq!(reservation.last_partition(), pk(18));
+        assert_eq!(reservation.last_raw(), 18);
 
         let mut puts = vec![
             k.ready_header(pk(1), 3, 2),
@@ -2217,56 +2217,9 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
-    use ktann::storage::backend::{AdmissionBudget, HardLimits};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
-
-    /// Backend wrapper that pauses right before the first `begin_write` so a
-    /// concurrent foreground insert deterministically bumps `Header.cache_epoch`
-    /// between `split::advance`'s read snapshot and its write transaction.
-    #[derive(Clone)]
-    struct InterceptFirstWrite {
-        inner: MemoryBackend,
-        armed: Arc<AtomicBool>,
-        entered: Arc<Notify>,
-        proceed: Arc<Notify>,
-    }
-
-    impl Backend for InterceptFirstWrite {
-        type ReadTxn<'a> = crate::support::MemoryReadTxn;
-        type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
-        type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
-        type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-        fn hard_limits(&self) -> HardLimits {
-            self.inner.hard_limits()
-        }
-
-        fn admission_budget(&self) -> AdmissionBudget {
-            self.inner.admission_budget()
-        }
-
-        async fn sync_commits(&self) -> ktann::api::Result<()> {
-            self.inner.sync_commits().await
-        }
-
-        fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-            self.inner.begin_bulk_run()
-        }
-
-        async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
-            self.inner.begin_read().await
-        }
-
-        async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                self.entered.notify_one();
-                self.proceed.notified().await;
-            }
-            self.inner.begin_write().await
-        }
-    }
 
     let raw_backend = backend();
     let (runtime, index, manifest, key) = open_index(&raw_backend, config(2, 4)).await;
@@ -2282,12 +2235,20 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
 
     let entered = Arc::new(Notify::new());
     let proceed = Arc::new(Notify::new());
-    let intercept = InterceptFirstWrite {
-        inner: raw_backend.clone(),
-        armed: Arc::new(AtomicBool::new(true)),
-        entered: Arc::clone(&entered),
-        proceed: Arc::clone(&proceed),
-    };
+    let armed = Arc::new(AtomicBool::new(true));
+    let (e_c, p_c) = (Arc::clone(&entered), Arc::clone(&proceed));
+    let intercept = crate::support::hook_backend::HookBackend::new(raw_backend.clone())
+        .on_before_write(move || {
+            let (armed, entered, proceed) =
+                (Arc::clone(&armed), Arc::clone(&e_c), Arc::clone(&p_c));
+            async move {
+                if armed.swap(false, Ordering::SeqCst) {
+                    entered.notify_one();
+                    proceed.notified().await;
+                }
+                Ok(())
+            }
+        });
 
     raw_backend.reset_operation_counts();
     let split_manifest = manifest.clone();
@@ -2408,131 +2369,57 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
     use std::time::Duration;
 
     use crate::support::TestConfig;
+    use crate::support::hook_backend::{HookBackend, ReadHookEvent};
     use ktann::api::RuntimeConfig;
-    use ktann::storage::backend::{
-        AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
-    };
-    use ktann::storage::keys::{KeyRange, record_key};
+    use ktann::storage::backend::{AdmissionBudget, HardLimits};
+    use ktann::storage::keys::record_key;
     use tokio::sync::Notify;
 
-    /// Wraps `MemoryBackend` to (a) pause the first split write txn after
-    /// training completes so the test can race a foreground insert or upsert,
-    /// and (b) count `LogicalKey::Record` point reads during `DrainingSplit`.
-    #[derive(Clone)]
-    struct CountingInterceptBackend {
-        inner: MemoryBackend,
-        armed: Arc<AtomicBool>,
+    fn make_counting_intercept(
+        raw: MemoryBackend,
         entered: Arc<Notify>,
         proceed: Arc<Notify>,
         count_reads: Arc<AtomicBool>,
-        record_key_prefix: Vec<u8>,
-        record_key_suffix: u8,
+        record_prefix: Vec<u8>,
+        record_suffix: u8,
         record_reads: Arc<AtomicUsize>,
-    }
-
-    struct CountingReadTxn {
-        inner: crate::support::MemoryReadTxn,
-        count_reads: Arc<AtomicBool>,
-        record_key_prefix: Vec<u8>,
-        record_key_suffix: u8,
-        record_reads: Arc<AtomicUsize>,
-    }
-
-    impl CountingReadTxn {
-        fn is_record_key(&self, key: &[u8]) -> bool {
-            key.len() > self.record_key_prefix.len()
-                && key.starts_with(self.record_key_prefix.as_slice())
-                && key.last() == Some(&self.record_key_suffix)
-        }
-    }
-
-    impl ReadOps for CountingReadTxn {
-        async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
-            if self.count_reads.load(Ordering::SeqCst) && self.is_record_key(&key) {
-                self.record_reads.fetch_add(1, Ordering::SeqCst);
-            }
-            self.inner.get(key).await
-        }
-
-        async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
-            if self.count_reads.load(Ordering::SeqCst) {
-                let hits = keys.iter().filter(|k| self.is_record_key(k)).count();
-                self.record_reads.fetch_add(hits, Ordering::SeqCst);
-            }
-            self.inner.batch_get(keys).await
-        }
-
-        async fn scan(
-            &mut self,
-            range: &KeyRange,
-            limits: ScanLimits,
-        ) -> ktann::api::Result<ScanPage> {
-            self.inner.scan(range, limits).await
-        }
-
-        async fn batch_scan(
-            &mut self,
-            ranges: &[KeyRange],
-            limits: ScanLimits,
-        ) -> ktann::api::Result<Vec<ScanPage>> {
-            self.inner.batch_scan(ranges, limits).await
-        }
-
-        async fn batch_get_and_scan(
-            &mut self,
-            keys: Vec<Bytes>,
-            ranges: &[KeyRange],
-            limits: ScanLimits,
-        ) -> ktann::api::Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-            if self.count_reads.load(Ordering::SeqCst) {
-                let hits = keys.iter().filter(|k| self.is_record_key(k)).count();
-                self.record_reads.fetch_add(hits, Ordering::SeqCst);
-            }
-            self.inner.batch_get_and_scan(keys, ranges, limits).await
-        }
-    }
-
-    impl ReadTxn for CountingReadTxn {}
-
-    impl Backend for CountingInterceptBackend {
-        type ReadTxn<'a> = CountingReadTxn;
-        type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
-        type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
-        type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-        fn hard_limits(&self) -> HardLimits {
-            self.inner.hard_limits()
-        }
-
-        fn admission_budget(&self) -> AdmissionBudget {
-            self.inner.admission_budget()
-        }
-
-        async fn sync_commits(&self) -> ktann::api::Result<()> {
-            self.inner.sync_commits().await
-        }
-
-        fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-            self.inner.begin_bulk_run()
-        }
-
-        async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
-            Ok(CountingReadTxn {
-                inner: self.inner.begin_read().await?,
-                count_reads: Arc::clone(&self.count_reads),
-                record_key_prefix: self.record_key_prefix.clone(),
-                record_key_suffix: self.record_key_suffix,
-                record_reads: Arc::clone(&self.record_reads),
+    ) -> HookBackend {
+        let armed = Arc::new(AtomicBool::new(true));
+        HookBackend::new(raw)
+            .on_before_write(move || {
+                let (armed, entered, proceed) = (
+                    Arc::clone(&armed),
+                    Arc::clone(&entered),
+                    Arc::clone(&proceed),
+                );
+                async move {
+                    if armed.swap(false, Ordering::SeqCst) {
+                        entered.notify_one();
+                        proceed.notified().await;
+                    }
+                    Ok(())
+                }
             })
-        }
-
-        async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                self.entered.notify_one();
-                self.proceed.notified().await;
-            }
-            self.inner.begin_write().await
-        }
+            .on_read_op(move |event| {
+                if count_reads.load(Ordering::SeqCst) {
+                    let is_rec = |k: &[u8]| {
+                        k.len() > record_prefix.len()
+                            && k.starts_with(record_prefix.as_slice())
+                            && k.last() == Some(&record_suffix)
+                    };
+                    let hits = match event {
+                        ReadHookEvent::Get(k) => usize::from(is_rec(k)),
+                        ReadHookEvent::BatchGet(ks) | ReadHookEvent::BatchGetAndScan(ks, _) => {
+                            ks.iter().filter(|k| is_rec(k)).count()
+                        }
+                        _ => 0,
+                    };
+                    if hits > 0 {
+                        record_reads.fetch_add(hits, Ordering::SeqCst);
+                    }
+                }
+                Box::pin(std::future::ready(Ok(())))
+            })
     }
 
     async fn wait_source_retired(
@@ -2587,16 +2474,15 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
         let proceed = Arc::new(Notify::new());
         let count_reads = Arc::new(AtomicBool::new(false));
         let record_reads = Arc::new(AtomicUsize::new(0));
-        let wrapped = CountingInterceptBackend {
-            inner: raw.clone(),
-            armed: Arc::new(AtomicBool::new(true)),
-            entered: Arc::clone(&entered),
-            proceed: Arc::clone(&proceed),
-            count_reads: Arc::clone(&count_reads),
-            record_key_prefix: record_prefix,
-            record_key_suffix: record_suffix,
-            record_reads: Arc::clone(&record_reads),
-        };
+        let wrapped = make_counting_intercept(
+            raw.clone(),
+            Arc::clone(&entered),
+            Arc::clone(&proceed),
+            Arc::clone(&count_reads),
+            record_prefix,
+            record_suffix,
+            Arc::clone(&record_reads),
+        );
         let worker_cfg = RuntimeConfig::default()
             .with_maintenance(1, 16)
             .expect("worker")
@@ -2635,16 +2521,15 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
         let proceed = Arc::new(Notify::new());
         let count_reads = Arc::new(AtomicBool::new(false));
         let record_reads = Arc::new(AtomicUsize::new(0));
-        let wrapped = CountingInterceptBackend {
-            inner: raw.clone(),
-            armed: Arc::new(AtomicBool::new(true)),
-            entered: Arc::clone(&entered),
-            proceed: Arc::clone(&proceed),
-            count_reads: Arc::clone(&count_reads),
-            record_key_prefix: record_prefix,
-            record_key_suffix: record_suffix,
-            record_reads: Arc::clone(&record_reads),
-        };
+        let wrapped = make_counting_intercept(
+            raw.clone(),
+            Arc::clone(&entered),
+            Arc::clone(&proceed),
+            Arc::clone(&count_reads),
+            record_prefix,
+            record_suffix,
+            Arc::clone(&record_reads),
+        );
         let worker_cfg = RuntimeConfig::default()
             .with_maintenance(1, 16)
             .expect("worker")
@@ -2703,16 +2588,15 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
         let proceed = Arc::new(Notify::new());
         let count_reads = Arc::new(AtomicBool::new(false));
         let record_reads = Arc::new(AtomicUsize::new(0));
-        let wrapped = CountingInterceptBackend {
-            inner: raw.clone(),
-            armed: Arc::new(AtomicBool::new(true)),
-            entered: Arc::clone(&entered),
-            proceed: Arc::clone(&proceed),
-            count_reads: Arc::clone(&count_reads),
-            record_key_prefix: record_prefix,
-            record_key_suffix: record_suffix,
-            record_reads: Arc::clone(&record_reads),
-        };
+        let wrapped = make_counting_intercept(
+            raw.clone(),
+            Arc::clone(&entered),
+            Arc::clone(&proceed),
+            Arc::clone(&count_reads),
+            record_prefix,
+            record_suffix,
+            Arc::clone(&record_reads),
+        );
         let worker_cfg = RuntimeConfig::default()
             .with_maintenance(1, 16)
             .expect("worker")
@@ -2789,59 +2673,11 @@ async fn a_split_moving_a_record_aborts_its_staged_foreground_write() {
 /// whose retry observes the bumped epoch and exposes instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
-    use ktann::storage::backend::{AdmissionBudget, HardLimits};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     use crate::support::CommitOutcome;
-
-    /// Pauses right after opening the `pause_at`-th write transaction, so its
-    /// snapshot predates whatever the test commits while it waits.
-    #[derive(Clone)]
-    struct PauseAfterBegin {
-        inner: MemoryBackend,
-        begun: Arc<AtomicUsize>,
-        pause_at: usize,
-        entered: Arc<Notify>,
-        proceed: Arc<Notify>,
-    }
-
-    impl Backend for PauseAfterBegin {
-        type ReadTxn<'a> = crate::support::MemoryReadTxn;
-        type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
-        type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
-        type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-        fn hard_limits(&self) -> HardLimits {
-            self.inner.hard_limits()
-        }
-
-        fn admission_budget(&self) -> AdmissionBudget {
-            self.inner.admission_budget()
-        }
-
-        async fn sync_commits(&self) -> ktann::api::Result<()> {
-            self.inner.sync_commits().await
-        }
-
-        fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-            self.inner.begin_bulk_run()
-        }
-
-        async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
-            self.inner.begin_read().await
-        }
-
-        async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-            let txn = self.inner.begin_write().await?;
-            if self.begun.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_at {
-                self.entered.notify_one();
-                self.proceed.notified().await;
-            }
-            Ok(txn)
-        }
-    }
 
     let raw_backend = backend();
     let (runtime, index, manifest, key) = open_index(&raw_backend, config(1, 4)).await;
@@ -2849,14 +2685,21 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
     let tree_id = tree_id_of(&raw_backend, &manifest, &key).await;
     let entered = Arc::new(Notify::new());
     let proceed = Arc::new(Notify::new());
+    let begun = Arc::new(AtomicUsize::new(0));
+    let (e_c, p_c) = (Arc::clone(&entered), Arc::clone(&proceed));
     // Write transaction 1 reserves the split keys; 2 is the atomic split.
-    let paused = PauseAfterBegin {
-        inner: raw_backend.clone(),
-        begun: Arc::new(AtomicUsize::new(0)),
-        pause_at: 2,
-        entered: Arc::clone(&entered),
-        proceed: Arc::clone(&proceed),
-    };
+    let paused = crate::support::hook_backend::HookBackend::new(raw_backend.clone())
+        .on_after_write(move || {
+            let (begun, entered, proceed) =
+                (Arc::clone(&begun), Arc::clone(&e_c), Arc::clone(&p_c));
+            async move {
+                if begun.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                    entered.notify_one();
+                    proceed.notified().await;
+                }
+                Ok(())
+            }
+        });
     let history_before = raw_backend.history().len();
     let split_manifest = manifest.clone();
     let split_task = tokio::spawn(async move {

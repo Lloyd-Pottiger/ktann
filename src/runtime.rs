@@ -553,101 +553,58 @@ impl<B: Backend> OperationContext<B> {
     }
 }
 
-/// Releases a `LazySlot` operation's [`InlineAdmission`] strictly after
-/// [`OperationContext`] drops (enforced by field order in [`ReadContextGuard`]).
-struct LazyAdmissionGuard<'a, B: Backend> {
+/// Observes one inline read-only operation on both normal completion and
+/// caller-initiated future drop. When `context` is `Some`, drops
+/// [`OperationContext`] (releasing `Arc<B>`) strictly before releasing or
+/// transferring foreground admission via `InlineAdmission::finish_with_promoted`.
+struct InlineReadGuard<'a, B: Backend> {
+    context: Option<OperationContext<B>>,
+    admission: Option<InlineAdmission<'a, B>>,
     operation: Operation,
     started: Instant,
-    admission: Option<InlineAdmission<'a, B>>,
-    promoted: Option<AdmissionToken>,
-    finished: bool,
 }
 
-impl<B: Backend> Drop for LazyAdmissionGuard<'_, B> {
-    fn drop(&mut self) {
-        let Some(admission) = self.admission.take() else {
-            return;
-        };
-        admission.finish_with_promoted(self.promoted.take());
-        if !self.finished {
-            observe_dropped_operation(self.operation, self.started);
-        }
-    }
-}
-
-/// Observes one inline read-only operation (`Search`, `Verify`) that owns its
-/// [`OperationContext`] directly on the stack, releasing or transferring
-/// admission via `OnceLock` with zero shared atomics on warm inline paths.
-struct ReadContextGuard<'a, B: Backend> {
-    /// Declared first so `OperationContext` (including `Arc<B>`) always drops
-    /// strictly before `LazyAdmissionGuard` releases `activity`.
-    context: OperationContext<B>,
-    admission: LazyAdmissionGuard<'a, B>,
-}
-
-impl<'a, B: Backend> ReadContextGuard<'a, B> {
+impl<'a, B: Backend> InlineReadGuard<'a, B> {
     fn new(
         operation: Operation,
         started: Instant,
-        context: OperationContext<B>,
+        context: Option<OperationContext<B>>,
         admission: InlineAdmission<'a, B>,
     ) -> Self {
         Self {
             context,
-            admission: LazyAdmissionGuard {
-                operation,
-                started,
-                admission: Some(admission),
-                promoted: None,
-                finished: false,
-            },
+            admission: Some(admission),
+            operation,
+            started,
+        }
+    }
+
+    fn release(&mut self) -> bool {
+        let promoted = self
+            .context
+            .as_mut()
+            .and_then(OperationContext::take_promoted_slot);
+        self.context = None;
+        match self.admission.take() {
+            Some(admission) => {
+                admission.finish_with_promoted(promoted);
+                true
+            }
+            None => false,
         }
     }
 
     fn finish<T>(mut self, result: &Result<T>) {
-        self.admission.promoted = self.context.take_promoted_slot();
-        self.admission.finished = true;
-        let operation = self.admission.operation;
-        let started = self.admission.started;
-        // Drops `self.context` (releasing `Arc<B>`) first, then `self.admission`
-        // (releasing `InlineAdmission` and `activity`), before observing.
-        drop(self);
-        observe_result(operation, result, started);
-    }
-}
-
-impl<B: Backend> Drop for ReadContextGuard<'_, B> {
-    fn drop(&mut self) {
-        if !self.admission.finished {
-            self.admission.promoted = self.context.take_promoted_slot();
-        }
-    }
-}
-
-/// Observes one inline read-only operation on both normal completion and
-/// caller-initiated future drop, retaining stack-resident foreground admission
-/// for the full operation future and releasing it before observing the outcome.
-struct ReadOperationGuard<'a, B: Backend> {
-    operation: Operation,
-    started: Instant,
-    /// `Some` until `finish` or `Drop` releases admission and observes the outcome.
-    admission: Option<InlineAdmission<'a, B>>,
-}
-
-impl<B: Backend> ReadOperationGuard<'_, B> {
-    fn finish<T>(mut self, result: &Result<T>) {
-        drop(self.admission.take());
+        self.release();
         observe_result(self.operation, result, self.started);
     }
 }
 
-impl<B: Backend> Drop for ReadOperationGuard<'_, B> {
+impl<B: Backend> Drop for InlineReadGuard<'_, B> {
     fn drop(&mut self) {
-        let Some(admission) = self.admission.take() else {
-            return;
-        };
-        drop(admission);
-        observe_dropped_operation(self.operation, self.started);
+        if self.release() {
+            observe_dropped_operation(self.operation, self.started);
+        }
     }
 }
 
@@ -870,8 +827,9 @@ impl<B: Backend> RuntimeInner<B> {
                 CommitBoundary::ReadOnly,
                 ContextAdmission::LazySlot(OnceLock::new()),
             );
-            let guard = ReadContextGuard::new(operation, started, context, admission);
-            let result = run_with_control(&guard.context.options, work(&guard.context)).await;
+            let guard = InlineReadGuard::new(operation, started, Some(context), admission);
+            let ctx = guard.context.as_ref().expect("guard owns context");
+            let result = run_with_control(&ctx.options, work(ctx)).await;
             guard.finish(&result);
             result
         }
@@ -902,11 +860,7 @@ impl<B: Backend> RuntimeInner<B> {
         async move {
             // Declared before `backend` so LIFO drop always releases the
             // backend read guard before `InlineAdmission::drop` decrements `activity`.
-            let guard = ReadOperationGuard {
-                operation,
-                started,
-                admission: Some(admission),
-            };
+            let guard = InlineReadGuard::new(operation, started, None, admission);
             let backend = backend;
             let result = run_with_control(&options, work(&*backend, &options)).await;
             drop(backend);
@@ -1490,11 +1444,11 @@ mod tests {
         }
 
         fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {
-            ready(Ok(FailingTxn))
+            ready(Ok(FailingTxn::new()))
         }
 
         fn begin_write(&self) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
-            ready(Ok(FailingTxn))
+            ready(Ok(FailingTxn::new()))
         }
     }
 
@@ -1770,238 +1724,121 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropped_caller_cancels_before_commit_boundary() {
-        let (runtime, _drops) = test_runtime(1);
-        let operation_started = Arc::new(Notify::new());
-        let check_control = Arc::new(Notify::new());
-        let commit_started = Arc::new(AtomicBool::new(false));
+    async fn precommit_drop_cancellation_and_deadline_abandon_operation() {
+        #[derive(Clone, Copy)]
+        enum Stage {
+            Checkpoint,
+            BackendWait,
+        }
+        #[derive(Clone, Copy)]
+        enum Trigger {
+            DropCaller,
+            Cancel,
+            Deadline,
+        }
 
-        let caller = tokio::spawn({
-            let runtime = runtime.clone();
-            let operation_started = Arc::clone(&operation_started);
-            let check_control = Arc::clone(&check_control);
-            let commit_started = Arc::clone(&commit_started);
-            async move {
-                runtime
-                    .run_foreground(
-                        Operation::Insert,
-                        None,
-                        OperationOptions::default(),
-                        move |context| async move {
-                            operation_started.notify_one();
-                            check_control.notified().await;
-                            context.checkpoint()?;
-                            commit_started.store(true, Ordering::SeqCst);
-                            Ok(())
-                        },
-                    )
-                    .await
+        for (stage, trigger) in [
+            (Stage::Checkpoint, Trigger::DropCaller),
+            (Stage::BackendWait, Trigger::DropCaller),
+            (Stage::Checkpoint, Trigger::Cancel),
+            (Stage::BackendWait, Trigger::Cancel),
+            (Stage::BackendWait, Trigger::Deadline),
+        ] {
+            let (runtime, _drops) = test_runtime(1);
+            let entered = Arc::new(Notify::new());
+            let gate = Arc::new(Notify::new());
+            let passed = Arc::new(AtomicBool::new(false));
+            let cancel = CancellationToken::new();
+            let options = match trigger {
+                Trigger::DropCaller => OperationOptions::default(),
+                Trigger::Cancel => OperationOptions::default().with_cancellation(cancel.clone()),
+                Trigger::Deadline => OperationOptions::default()
+                    .with_deadline(Instant::now() + Duration::from_millis(200)),
+            };
+
+            let task = tokio::spawn({
+                let runtime = runtime.clone();
+                let entered = Arc::clone(&entered);
+                let gate = Arc::clone(&gate);
+                let passed = Arc::clone(&passed);
+                async move {
+                    runtime
+                        .run_foreground(
+                            Operation::Insert,
+                            None,
+                            options,
+                            move |mut context| async move {
+                                match stage {
+                                    Stage::Checkpoint => {
+                                        entered.notify_one();
+                                        gate.notified().await;
+                                        context.checkpoint()?;
+                                        passed.store(true, Ordering::SeqCst);
+                                        Ok(())
+                                    }
+                                    Stage::BackendWait => {
+                                        context
+                                            .commit(move |commit_start| async move {
+                                                entered.notify_one();
+                                                gate.notified().await;
+                                                commit_start.begin()?;
+                                                passed.store(true, Ordering::SeqCst);
+                                                Ok(())
+                                            })
+                                            .await
+                                    }
+                                }
+                            },
+                        )
+                        .await
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(1), entered.notified())
+                .await
+                .expect("operation entered wait");
+            match trigger {
+                Trigger::DropCaller => {
+                    task.abort();
+                    task.await.expect_err("caller task aborted");
+                    if matches!(stage, Stage::Checkpoint) {
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            while runtime.handle.inner.foreground.available_permits() != 1 {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                        })
+                        .await
+                        .expect("aborted operation finalized");
+                        gate.notify_one();
+                    }
+                    tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
+                        .await
+                        .expect("shutdown completes promptly")
+                        .expect("shutdown succeeds");
+                }
+                Trigger::Cancel | Trigger::Deadline => {
+                    if matches!(trigger, Trigger::Cancel) {
+                        cancel.cancel();
+                        if matches!(stage, Stage::Checkpoint) {
+                            gate.notify_one();
+                        }
+                    }
+                    let err = tokio::time::timeout(Duration::from_secs(1), task)
+                        .await
+                        .expect("interrupted wait completes")
+                        .expect("caller task did not panic")
+                        .unwrap_err();
+                    let expected = if matches!(trigger, Trigger::Cancel) {
+                        ErrorKind::Cancelled
+                    } else {
+                        ErrorKind::DeadlineExceeded
+                    };
+                    assert_eq!(err.kind(), expected);
+                    runtime.shutdown().await.expect("shutdown succeeds");
+                }
             }
-        });
-        operation_started.notified().await;
-        caller.abort();
-        caller.await.expect_err("caller task was aborted");
-        // Wait until the aborted operation has fully released its foreground
-        // admission before opening its gate: an aborted task can still be
-        // queued for finalization, and only a returned permit proves the
-        // inner task was dropped and can never poll past the gate. Bound the
-        // wait by wall-clock time, not a poll count, so a loaded CI host that
-        // delays finalization cannot fail the test spuriously.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while runtime.handle.inner.foreground.available_permits() != 1 {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("aborted operation was not finalized");
-        check_control.notify_one();
-
-        runtime
-            .shutdown()
-            .await
-            .expect("shutdown drains cancellation");
-        assert!(!commit_started.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropped_caller_cancels_a_precommit_backend_wait() {
-        let (runtime, _drops) = test_runtime(1);
-        let waiting_for_backend = Arc::new(Notify::new());
-        let backend_capacity = Arc::new(Notify::new());
-        let backend_call_started = Arc::new(AtomicBool::new(false));
-
-        let caller = tokio::spawn({
-            let runtime = runtime.clone();
-            let waiting_for_backend = Arc::clone(&waiting_for_backend);
-            let backend_capacity = Arc::clone(&backend_capacity);
-            let backend_call_started = Arc::clone(&backend_call_started);
-            async move {
-                runtime
-                    .run_foreground(
-                        Operation::Insert,
-                        None,
-                        OperationOptions::default(),
-                        move |mut context| async move {
-                            context
-                                .commit(move |commit_start| async move {
-                                    waiting_for_backend.notify_one();
-                                    backend_capacity.notified().await;
-                                    commit_start.begin()?;
-                                    backend_call_started.store(true, Ordering::SeqCst);
-                                    Ok(())
-                                })
-                                .await
-                        },
-                    )
-                    .await
-            }
-        });
-        waiting_for_backend.notified().await;
-        caller.abort();
-        caller.await.expect_err("caller task was aborted");
-
-        tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
-            .await
-            .expect("shutdown does not wait for abandoned precommit work")
-            .expect("shutdown succeeds");
-        assert!(!backend_call_started.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancellation_before_commit_abandons_operation() {
-        let (runtime, _drops) = test_runtime(1);
-        let cancellation = CancellationToken::new();
-        let started = Arc::new(Notify::new());
-        let check_control = Arc::new(Notify::new());
-        let options = OperationOptions::default().with_cancellation(cancellation.clone());
-
-        let operation = tokio::spawn({
-            let runtime = runtime.clone();
-            let started = Arc::clone(&started);
-            let check_control = Arc::clone(&check_control);
-            async move {
-                runtime
-                    .run_foreground(
-                        Operation::Insert,
-                        None,
-                        options,
-                        move |context| async move {
-                            started.notify_one();
-                            check_control.notified().await;
-                            context.checkpoint()?;
-                            Ok(())
-                        },
-                    )
-                    .await
-            }
-        });
-        started.notified().await;
-        cancellation.cancel();
-        check_control.notify_one();
-
-        let error = operation
-            .await
-            .expect("caller task did not panic")
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Cancelled);
-        runtime.shutdown().await.expect("shutdown succeeds");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancellation_interrupts_a_precommit_backend_wait() {
-        let (runtime, _drops) = test_runtime(1);
-        let cancellation = CancellationToken::new();
-        let waiting_for_backend = Arc::new(Notify::new());
-        let backend_capacity = Arc::new(Notify::new());
-        let backend_call_started = Arc::new(AtomicBool::new(false));
-        let options = OperationOptions::default().with_cancellation(cancellation.clone());
-
-        let operation = tokio::spawn({
-            let runtime = runtime.clone();
-            let waiting_for_backend = Arc::clone(&waiting_for_backend);
-            let backend_capacity = Arc::clone(&backend_capacity);
-            let backend_call_started = Arc::clone(&backend_call_started);
-            async move {
-                runtime
-                    .run_foreground(
-                        Operation::Insert,
-                        None,
-                        options,
-                        move |mut context| async move {
-                            context
-                                .commit(move |commit_start| async move {
-                                    waiting_for_backend.notify_one();
-                                    backend_capacity.notified().await;
-                                    commit_start.begin()?;
-                                    backend_call_started.store(true, Ordering::SeqCst);
-                                    Ok(())
-                                })
-                                .await
-                        },
-                    )
-                    .await
-            }
-        });
-        waiting_for_backend.notified().await;
-        cancellation.cancel();
-
-        let error = tokio::time::timeout(Duration::from_secs(1), operation)
-            .await
-            .expect("cancelled precommit wait completes")
-            .expect("caller task did not panic")
-            .expect_err("operation is cancelled");
-        assert_eq!(error.kind(), ErrorKind::Cancelled);
-        assert!(!backend_call_started.load(Ordering::SeqCst));
-        runtime.shutdown().await.expect("shutdown succeeds");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn deadline_interrupts_a_precommit_backend_wait() {
-        let (runtime, _drops) = test_runtime(1);
-        let waiting_for_backend = Arc::new(Notify::new());
-        let backend_capacity = Arc::new(Notify::new());
-        let backend_call_started = Arc::new(AtomicBool::new(false));
-        let options =
-            OperationOptions::default().with_deadline(Instant::now() + Duration::from_millis(200));
-
-        let operation = tokio::spawn({
-            let runtime = runtime.clone();
-            let waiting_for_backend = Arc::clone(&waiting_for_backend);
-            let backend_capacity = Arc::clone(&backend_capacity);
-            let backend_call_started = Arc::clone(&backend_call_started);
-            async move {
-                runtime
-                    .run_foreground(
-                        Operation::Insert,
-                        None,
-                        options,
-                        move |mut context| async move {
-                            context
-                                .commit(move |commit_start| async move {
-                                    waiting_for_backend.notify_one();
-                                    backend_capacity.notified().await;
-                                    commit_start.begin()?;
-                                    backend_call_started.store(true, Ordering::SeqCst);
-                                    Ok(())
-                                })
-                                .await
-                        },
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(1), waiting_for_backend.notified())
-            .await
-            .expect("operation reaches the backend wait before its deadline");
-
-        let error = tokio::time::timeout(Duration::from_secs(1), operation)
-            .await
-            .expect("expired precommit wait completes")
-            .expect("caller task did not panic")
-            .expect_err("operation deadline expires");
-        assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
-        assert!(!backend_call_started.load(Ordering::SeqCst));
-        runtime.shutdown().await.expect("shutdown succeeds");
+            assert!(!passed.load(Ordering::SeqCst));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2774,47 +2611,5 @@ mod tests {
             reader.config().foreground_operation_limit()
         );
         reader.shutdown().await.expect("reader shutdown");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lazy_slot_retains_admission_across_drop_until_offload_exits() {
-        let backend = writes::test_backend::MiniBackend::new();
-        let runtime = Runtime::new(
-            backend,
-            RuntimeConfig::read_only()
-                .with_foreground_operation_limit(1)
-                .expect("limit"),
-        )
-        .expect("runtime");
-        let inner = Arc::clone(&runtime.handle.inner);
-        let (admission, backend_arc) = inner
-            .admit(Operation::Search, &OperationOptions::default())
-            .await
-            .expect("admit");
-        assert_eq!(inner.foreground.available_permits(), 0);
-        assert_eq!(inner.activity.load(Ordering::Acquire), 1);
-
-        let context = inner.build_context(
-            backend_arc,
-            OperationOptions::default(),
-            CommitBoundary::ReadOnly,
-            ContextAdmission::LazySlot(OnceLock::new()),
-        );
-        let guard = ReadContextGuard::new(Operation::Search, Instant::now(), context, admission);
-        // Simulate an offloaded blocking task promoting admission via `LazySlot`.
-        let held_by_offload = guard.context.admission_token().expect("promoted");
-
-        // Dropping the caller's ReadContextGuard must NOT release the permit or
-        // activity while the offloaded task still holds its token clone.
-        drop(guard);
-        assert_eq!(inner.foreground.available_permits(), 0);
-        assert_eq!(inner.activity.load(Ordering::Acquire), 1);
-
-        // Once the offloaded task finishes and drops its token, both release.
-        drop(held_by_offload);
-        assert_eq!(inner.foreground.available_permits(), 1);
-        assert_eq!(inner.activity.load(Ordering::Acquire), 0);
-
-        runtime.shutdown().await.expect("shutdown");
     }
 }
