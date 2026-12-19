@@ -718,9 +718,7 @@ impl<B: Backend> BulkBuildJob<B> {
             control,
             move |mut ctx| async move {
                 let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::claim_epoch(&mut bulk, &manifest, &shard_map)
-                    .await
-                    .map(WriterGrant::from)
+                crate::runtime::bulk_worker::claim_epoch(&mut bulk, &manifest, &shard_map).await
             },
         )
         .await
@@ -951,7 +949,7 @@ mod tests {
             partition_digest: MultisetDigest::ZERO,
             child_digest: MultisetDigest::ZERO,
         }
-        .into_receipt(grant, 0, 1);
+        .into_receipt(grant, 0, crate::storage::values::UnitAttempt::FIRST);
         let out = ShardOutput {
             receipt,
             locations: vec![(0, Bytes::from_static(secret_id))],

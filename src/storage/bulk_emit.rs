@@ -5,7 +5,7 @@
 //! transaction-budget KV chunking, and Bulk Build [`MultisetDigest`] calculation so
 //! `src/bulk/` never imports raw logical keys or serving header/counter/digest layouts.
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId};
 use crate::search::rabitq::{CentroidFormat, CodeRef, LeafCenter, ValidatedRaBitQ};
@@ -19,8 +19,9 @@ use crate::storage::logical_keys::{
 use crate::storage::operations::{MAX_TXN_AFFECTED_BYTES, mutation_affected_bytes};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafHeader, OPAQUE_PAYLOAD_HEADER_LEN,
-    PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
-    StoredHeader, TreeManifest, TreeReverse, ValueCodec, child_entries_digest, source,
+    PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue,
+    RECORD_LOCATION_ENCODED_LEN, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
+    child_entries_digest, source,
 };
 
 fn corrupt() -> Error {
@@ -39,13 +40,6 @@ fn encode_kv(
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
     Ok((Bytes::from(k), Bytes::from(v)))
-}
-
-fn check_raw_kv(limits: HardLimits, key: Vec<u8>, val: Bytes) -> Result<(Bytes, Bytes)> {
-    if key.len() > limits.max_key_bytes || val.len() > limits.max_value_bytes {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    Ok((Bytes::from(key), val))
 }
 
 /// Baseline affected-data byte allowance reserved for a fenced Bulk Build transaction's
@@ -77,6 +71,21 @@ enum BufferStorage<'b, B: Backend> {
     },
     /// Streaming directly into a backend-staged bulk-run writer (e.g. SST).
     Bulk(B::BulkRunWriter<'b>),
+}
+
+fn push_bulk_kv<R>(
+    writer: &mut impl BulkRunWriter<Run = R>,
+    prev_flushed_key: &mut Option<Bytes>,
+    key: Bytes,
+    val: Bytes,
+    flush: &mut impl FnMut(EmittedBatch<R>) -> Result<()>,
+) -> Result<()> {
+    let rolled = writer.push(&key, &val)?;
+    *prev_flushed_key = Some(key);
+    if let Some(run) = rolled {
+        flush(EmittedBatch::BulkRun(run))?;
+    }
+    Ok(())
 }
 
 /// Transaction-sized strictly-sorted single-family KV stream shared by Bulk Build
@@ -140,6 +149,12 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
         if prev.is_some_and(|p| p >= key) {
             return Err(corrupt());
         }
+        if matches!(self.storage, BufferStorage::Bulk(_)) {
+            // Once promoted to a `BulkRunWriter`, transaction chunk sizing and
+            // affected-data accounting no longer apply; `HardLimits` are
+            // enforced directly by the emitter and writer.
+            return Ok((0, 0));
+        }
         let item_bytes = key
             .len()
             .checked_add(val.len())
@@ -172,52 +187,42 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
         item_affected: usize,
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
-        match &mut self.storage {
-            BufferStorage::Inline {
-                kvs,
-                bytes,
-                affected,
-                bulk_backend,
-            } => {
-                let overflow = !kvs.is_empty()
-                    && (kvs.len() >= self.budget.max_mutations
-                        || bytes
-                            .checked_add(item_bytes)
-                            .is_none_or(|n| n > self.budget.max_mutation_bytes)
-                        || affected
-                            .checked_add(item_affected)
-                            .is_none_or(|n| n > MAX_TXN_AFFECTED_BYTES));
-                if overflow {
-                    if let Some(backend) = *bulk_backend {
-                        match backend.begin_bulk_run()? {
-                            Some(writer) => {
-                                let prior = std::mem::take(kvs);
-                                *bytes = 0;
-                                *affected = self.base_affected;
-                                self.storage = BufferStorage::Bulk(writer);
-                                let BufferStorage::Bulk(writer) = &mut self.storage else {
-                                    return Err(corrupt());
-                                };
-                                for (k, v) in prior {
-                                    let rolled = writer.push(&k, &v)?;
-                                    self.prev_flushed_key = Some(k);
-                                    if let Some(run) = rolled {
-                                        flush(EmittedBatch::BulkRun(run))?;
-                                    }
-                                }
-                                let rolled = writer.push(&key, &val)?;
-                                self.prev_flushed_key = Some(key);
-                                self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
-                                if let Some(run) = rolled {
-                                    flush(EmittedBatch::BulkRun(run))?;
-                                }
-                                return Ok(());
-                            }
-                            None => {
-                                *bulk_backend = None;
-                            }
+        if let BufferStorage::Inline {
+            kvs,
+            bytes,
+            affected,
+            bulk_backend,
+        } = &mut self.storage
+        {
+            let overflow = !kvs.is_empty()
+                && (kvs.len() >= self.budget.max_mutations
+                    || bytes
+                        .checked_add(item_bytes)
+                        .is_none_or(|n| n > self.budget.max_mutation_bytes)
+                    || affected
+                        .checked_add(item_affected)
+                        .is_none_or(|n| n > MAX_TXN_AFFECTED_BYTES));
+            if overflow {
+                let promoted = match *bulk_backend {
+                    Some(backend) => match backend.begin_bulk_run()? {
+                        Some(writer) => Some(writer),
+                        None => {
+                            *bulk_backend = None;
+                            None
                         }
-                    }
+                    },
+                    None => None,
+                };
+                if let Some(mut writer) = promoted {
+                    let prior = std::mem::take(kvs);
+                    let mut prev_key = self.prev_flushed_key.take();
+                    let drain = prior.into_iter().try_for_each(|(k, v)| {
+                        push_bulk_kv(&mut writer, &mut prev_key, k, v, flush)
+                    });
+                    self.prev_flushed_key = prev_key;
+                    self.storage = BufferStorage::Bulk(writer);
+                    drain?;
+                } else {
                     let next_cap = kvs.len();
                     let last_key = kvs.last().map(|(k, _)| k.clone());
                     let chunk = std::mem::take(kvs);
@@ -227,6 +232,15 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
                     flush(EmittedBatch::Chunk(chunk))?;
                     kvs.reserve_exact(next_cap);
                 }
+            }
+        }
+        match &mut self.storage {
+            BufferStorage::Inline {
+                kvs,
+                bytes,
+                affected,
+                ..
+            } => {
                 *bytes += item_bytes;
                 *affected += item_affected;
                 self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
@@ -234,12 +248,8 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
                 Ok(())
             }
             BufferStorage::Bulk(writer) => {
-                let rolled = writer.push(&key, &val)?;
-                self.prev_flushed_key = Some(key);
+                push_bulk_kv(writer, &mut self.prev_flushed_key, key, val, flush)?;
                 self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
-                if let Some(run) = rolled {
-                    flush(EmittedBatch::BulkRun(run))?;
-                }
                 Ok(())
             }
         }
@@ -297,9 +307,6 @@ fn flush_tails_coalesced<'b, B: Backend>(
     for tail in tails {
         match tail.storage {
             BufferStorage::Bulk(writer) => {
-                if let Some(prev) = acc.take() {
-                    flush(EmittedBatch::Chunk(prev.kvs))?;
-                }
                 if let Some(run) = writer.finish()? {
                     flush(EmittedBatch::BulkRun(run))?;
                 }
@@ -417,28 +424,17 @@ pub(crate) fn validate_record_limits(
     record: &Record,
     tree_key: &TreeKey,
 ) -> Result<usize> {
-    let index_id = manifest.logical_index_id();
     let id = record.id();
-    let check_limit = |val_len: usize, key_fn: fn(_, &Bytes) -> Result<Vec<u8>>| -> Result<()> {
-        let worst_key_len = 16 + id.len() * 2;
-        if val_len > hard_limits.max_value_bytes
-            || (worst_key_len > hard_limits.max_key_bytes
-                && key_fn(index_id, id)?.len() > hard_limits.max_key_bytes)
-        {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        Ok(())
-    };
     let rec_val_len = source::encoded_vector_record_len(manifest.config(), record)?;
-    check_limit(rec_val_len, keys::record_key)?;
-    let payload_val_len = if let Some(payload) = record.payload() {
-        let len = payload.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN);
-        check_limit(len, keys::payload_key)?;
-        len
-    } else {
-        0
-    };
-    if keys::tree_manifest_key_len(tree_key) > hard_limits.max_key_bytes
+    let payload_val_len = record.payload().map_or(0, |payload| {
+        payload.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN)
+    });
+    // `Record`, `Location`, and `OpaquePayload` keys share one exact encoded length.
+    if keys::location_key_len(id) > hard_limits.max_key_bytes
+        || rec_val_len > hard_limits.max_value_bytes
+        || RECORD_LOCATION_ENCODED_LEN > hard_limits.max_value_bytes
+        || payload_val_len > hard_limits.max_value_bytes
+        || keys::tree_manifest_key_len(tree_key) > hard_limits.max_key_bytes
         || TreeManifest::ENCODED_LEN > hard_limits.max_value_bytes
         || keys::TREE_REVERSE_KEY_LEN > hard_limits.max_key_bytes
         || TreeReverse::encoded_len(tree_key) > hard_limits.max_value_bytes
@@ -603,7 +599,6 @@ impl std::fmt::Debug for RecordEmitSummary {
 #[must_use]
 pub(crate) struct RecordBatchEmitter<'a, 'b, B: Backend> {
     manifest: &'a IndexManifest,
-    codec: ValueCodec<'a>,
     hard_limits: HardLimits,
     chunk: ChunkBuffer<'b, B>,
     first_id: Option<Bytes>,
@@ -622,7 +617,6 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
     ) -> Result<Self> {
         Ok(Self {
             manifest,
-            codec: ValueCodec::for_index(manifest),
             hard_limits,
             chunk: ChunkBuffer::for_family(budget, KIND_RECORD_GROUP, bulk_backend)?,
             first_id: None,
@@ -642,42 +636,73 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
         parts: source::ServingParts,
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
+        // Subkind tags for RecordGroup keys (`0x00` = Record, `0x01` = Location, `0x02` = Payload)
+        // and the fixed 17-byte RecordLocation value tag (`0x06`), per `docs/design/storage.md`.
+        const SUB_LOCATION: u8 = 0x01;
+        const SUB_PAYLOAD: u8 = 0x02;
+        const TAG_RECORD_LOCATION: u8 = 0x06;
+
         if self.last_id.as_ref().is_some_and(|prev| prev >= &id) {
             return Err(corrupt());
         }
         let index_id = self.manifest.logical_index_id();
-        let rec_kv = check_raw_kv(
-            self.hard_limits,
-            keys::record_key(index_id, &id)?,
-            parts.record,
-        )?;
-        let loc_kv = encode_kv(
-            self.codec,
-            self.hard_limits,
-            LogicalKey::Location {
-                index: index_id,
-                id: id.clone(),
-            },
-            PersistentValue::RecordLocation(RecordLocation::new(tree_id, leaf)),
-        )?;
-        let pay_kv = match parts.payload {
-            Some(pay_bytes) => Some(check_raw_kv(
-                self.hard_limits,
-                keys::payload_key(index_id, &id)?,
-                pay_bytes,
-            )?),
-            None => None,
+        // Escape `Record ID` once via `record_key`, then share the prefix for
+        // `Location` (`0x01`) and optional `OpaquePayload` (`0x02`) in one slab.
+        let rec_key_vec = keys::record_key(index_id, &id)?;
+        let key_len = rec_key_vec.len();
+        if key_len > self.hard_limits.max_key_bytes
+            || parts.record.len() > self.hard_limits.max_value_bytes
+            || RECORD_LOCATION_ENCODED_LEN > self.hard_limits.max_value_bytes
+            || parts
+                .payload
+                .as_ref()
+                .is_some_and(|pay| pay.len() > self.hard_limits.max_value_bytes)
+        {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
+        let prefix_len = key_len - 1;
+        let has_payload = parts.payload.is_some();
+        let mut slab = BytesMut::with_capacity(
+            key_len * (1 + usize::from(has_payload)) + RECORD_LOCATION_ENCODED_LEN,
+        );
+        slab.extend_from_slice(&rec_key_vec[..prefix_len]);
+        slab.put_u8(SUB_LOCATION);
+        let loc_key = slab.split().freeze();
+        let pay_key = if has_payload {
+            slab.extend_from_slice(&rec_key_vec[..prefix_len]);
+            slab.put_u8(SUB_PAYLOAD);
+            Some(slab.split().freeze())
+        } else {
+            None
         };
+        slab.put_u8(TAG_RECORD_LOCATION);
+        slab.extend_from_slice(&tree_id.get().to_be_bytes());
+        slab.extend_from_slice(&leaf.get().to_be_bytes());
+        let loc_val = slab.freeze();
+        let rec_key = Bytes::from(rec_key_vec);
+
+        debug_assert_eq!(
+            loc_key.as_ref(),
+            keys::location_key(index_id, &id)?.as_slice()
+        );
+        debug_assert_eq!(
+            pay_key.as_deref(),
+            has_payload
+                .then(|| keys::payload_key(index_id, &id))
+                .transpose()?
+                .as_deref()
+        );
+
         self.location_digest += membership_digest(tree_id, leaf, &id, &parts.leaf_fields);
         self.records = self.records.checked_add(1).ok_or_else(corrupt)?;
         if self.first_id.is_none() {
             self.first_id = Some(id.clone());
         }
         self.last_id = Some(id);
-        self.chunk.push(rec_kv.0, rec_kv.1, flush)?;
-        self.chunk.push(loc_kv.0, loc_kv.1, flush)?;
-        if let Some((k, v)) = pay_kv {
-            self.chunk.push(k, v, flush)?;
+        self.chunk.push(rec_key, parts.record, flush)?;
+        self.chunk.push(loc_key, loc_val, flush)?;
+        if let (Some(pay_key), Some(pay_val)) = (pay_key, parts.payload) {
+            self.chunk.push(pay_key, pay_val, flush)?;
         }
         Ok(())
     }

@@ -140,7 +140,7 @@ struct PendingCommit<P> {
     revision: u64,
     protected: BTreeSet<Bytes>,
     protected_ranges: Vec<KeyRange>,
-    written: BTreeSet<Bytes>,
+    written: Vec<Bytes>,
     /// Cleared ranges and sorted put runs, both conflicting with protected keys inside.
     ranges: Vec<KeyRange>,
     charged_bytes: usize,
@@ -361,7 +361,7 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
         mut writer: WriterSnapshot<'_, P>,
         protected: BTreeSet<Bytes>,
         protected_ranges: Vec<KeyRange>,
-        written: BTreeSet<Bytes>,
+        written: Vec<Bytes>,
         ranges: Vec<KeyRange>,
         charged_bytes: usize,
         payload: P,
@@ -501,7 +501,7 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
         let mut group_ranges = first.ranges;
 
         let written: Vec<Bytes> = if first_solo || state.pending.is_empty() {
-            first.written.into_iter().collect()
+            first.written
         } else {
             let mut group_written: HashSet<Bytes> = first.written.into_iter().collect();
             while let Some(front) = state.pending.front() {
@@ -660,6 +660,10 @@ mod tests {
         keys.iter().map(|key| Bytes::from_static(key)).collect()
     }
 
+    fn key_vec(keys: &[&'static [u8]]) -> Vec<Bytes> {
+        keys.iter().map(|key| Bytes::from_static(key)).collect()
+    }
+
     fn range(start: &[u8], end: &[u8]) -> KeyRange {
         KeyRange::new(start.to_vec(), end.to_vec())
     }
@@ -681,7 +685,7 @@ mod tests {
     async fn commit(
         writer: WriterSnapshot<'_, ()>,
         protected: &BTreeSet<Bytes>,
-        written: BTreeSet<Bytes>,
+        written: Vec<Bytes>,
         cleared: Vec<KeyRange>,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
@@ -711,16 +715,26 @@ mod tests {
         let fourth_range = begin(&tracker);
         let outside_range = begin(&tracker);
 
-        commit(first, &BTreeSet::new(), keys(&[b"a", b"b"]), vec![], || {
-            Ok(())
-        })
+        commit(
+            first,
+            &BTreeSet::new(),
+            key_vec(&[b"a", b"b"]),
+            vec![],
+            || Ok(()),
+        )
         .await
         .unwrap();
         // Blind writes to the same key never conflict.
-        commit(second, &BTreeSet::new(), keys(&[b"a"]), vec![], || Ok(()))
-            .await
-            .unwrap();
-        let error = commit(third, &keys(&[b"b"]), keys(&[b"c"]), vec![], || Ok(()))
+        commit(
+            second,
+            &BTreeSet::new(),
+            key_vec(&[b"a"]),
+            vec![],
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let error = commit(third, &keys(&[b"b"]), key_vec(&[b"c"]), vec![], || Ok(()))
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
@@ -731,7 +745,7 @@ mod tests {
         commit(
             clearer,
             &BTreeSet::new(),
-            BTreeSet::new(),
+            Vec::new(),
             vec![range(b"p/", b"p0")],
             || {
                 clear_published = true;
@@ -742,13 +756,9 @@ mod tests {
         .unwrap();
         assert!(clear_published);
 
-        let err = commit(
-            fourth_range,
-            &keys(&[b"p/mid"]),
-            BTreeSet::new(),
-            vec![],
-            || Ok(()),
-        )
+        let err = commit(fourth_range, &keys(&[b"p/mid"]), Vec::new(), vec![], || {
+            Ok(())
+        })
         .await
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::RetryableAbort);
@@ -757,7 +767,7 @@ mod tests {
         commit(
             outside_range,
             &keys(&[b"p0", b"q"]),
-            keys(&[b"d"]),
+            key_vec(&[b"d"]),
             vec![],
             || Ok(()),
         )
@@ -775,7 +785,7 @@ mod tests {
         let also_unknown = begin(&tracker);
         let reader = begin(&tracker);
 
-        let error = commit(failed, &BTreeSet::new(), keys(&[b"a"]), vec![], || {
+        let error = commit(failed, &BTreeSet::new(), key_vec(&[b"a"]), vec![], || {
             Err(Error::new(ErrorKind::Backend))
         })
         .await
@@ -783,7 +793,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Backend);
 
         for (writer, key) in [(unknown, b"b" as &'static [u8]), (also_unknown, b"c")] {
-            let error = commit(writer, &BTreeSet::new(), keys(&[key]), vec![], || {
+            let error = commit(writer, &BTreeSet::new(), key_vec(&[key]), vec![], || {
                 Err(Error::new(ErrorKind::CommitOutcomeUnknown))
             })
             .await
@@ -792,7 +802,7 @@ mod tests {
         }
         drop(begin(&tracker));
 
-        let error = commit(reader, &keys(&[b"c"]), BTreeSet::new(), vec![], || Ok(()))
+        let error = commit(reader, &keys(&[b"c"]), Vec::new(), vec![], || Ok(()))
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
@@ -801,7 +811,7 @@ mod tests {
         commit(
             later,
             &keys(&[b"a", b"b", b"c"]),
-            BTreeSet::new(),
+            Vec::new(),
             vec![],
             || Ok(()),
         )
@@ -828,7 +838,7 @@ mod tests {
                         writer,
                         BTreeSet::new(),
                         Vec::new(),
-                        keys(&[b"k0"]),
+                        key_vec(&[b"k0"]),
                         vec![],
                         64,
                         0,
@@ -959,7 +969,7 @@ mod tests {
                         writer,
                         keys(spec.protected),
                         protected_ranges,
-                        keys(spec.written),
+                        key_vec(spec.written),
                         cleared,
                         64,
                         spec.id,
@@ -1045,7 +1055,7 @@ mod tests {
                         writer,
                         BTreeSet::new(),
                         Vec::new(),
-                        keys(&[b"dropped"]),
+                        key_vec(&[b"dropped"]),
                         vec![],
                         64,
                         1,
@@ -1073,7 +1083,7 @@ mod tests {
                         writer,
                         BTreeSet::new(),
                         Vec::new(),
-                        keys(&[b"survived"]),
+                        key_vec(&[b"survived"]),
                         vec![],
                         64,
                         2,
@@ -1144,7 +1154,7 @@ mod tests {
                         writer,
                         BTreeSet::new(),
                         Vec::new(),
-                        keys(&[b"k0"]),
+                        key_vec(&[b"k0"]),
                         vec![],
                         64,
                         TestPayload::Group(0),
@@ -1179,7 +1189,7 @@ mod tests {
                         writer,
                         BTreeSet::new(),
                         Vec::new(),
-                        [Bytes::copy_from_slice(key)].into_iter().collect(),
+                        vec![Bytes::copy_from_slice(key)],
                         vec![],
                         64,
                         payload,

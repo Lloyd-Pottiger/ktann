@@ -3,7 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 
-use crate::api::{Error, Result};
+use crate::api::{Error, ErrorKind, Result};
 
 use super::corrupt;
 use super::wire::{Decoder, Encoder};
@@ -110,15 +110,26 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
 /// Starts absent (`None`), advances monotonically from `1` whenever an attempt begins
 /// writing for that unit within a `map_epoch`, fences older concurrent attempts of the
 /// same unit, and is cleared atomically on map change or index publication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct UnitAttempt(NonZeroU64);
 
 impl UnitAttempt {
+    /// First monotonic attempt of a Build Unit (`1`).
+    pub const FIRST: Self = Self(NonZeroU64::MIN);
+
     /// Creates a validated nonzero attempt counter (`>= 1`).
     pub fn new(attempt: u64) -> Result<Self> {
         NonZeroU64::new(attempt)
             .map(Self)
             .ok_or_else(Error::invalid_argument)
+    }
+
+    /// Returns the next monotonic attempt counter, or `IdExhausted` on overflow.
+    pub fn next(self) -> Result<Self> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or_else(|| Error::new(ErrorKind::IdExhausted))
     }
 
     /// Returns the monotonic attempt counter (`>= 1`).

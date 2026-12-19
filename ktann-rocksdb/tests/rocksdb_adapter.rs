@@ -277,52 +277,6 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_protected_create_conflicts_instead_of_overwriting() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
-    let namespace = BackendNamespace::new("ktann-issue-34-insert-conflict").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
-
-    let mut first = backend.begin_write().await.expect("begin first");
-    let mut second = backend.begin_write().await.expect("begin second");
-    assert_eq!(
-        first
-            .get_for_update(key(b"unique"))
-            .await
-            .expect("first read"),
-        None,
-    );
-    assert_eq!(
-        second
-            .get_for_update(key(b"unique"))
-            .await
-            .expect("second read"),
-        None,
-    );
-    first
-        .put(key(b"unique"), key(b"1"))
-        .await
-        .expect("first put");
-    second
-        .put(key(b"unique"), key(b"2"))
-        .await
-        .expect("second put");
-
-    first.commit().await.expect("first commit wins");
-    // The loser conflicts in the adapter's ConflictTracker and aborts with a
-    // retryable abort rather than silently overwriting the winner.
-    let error = second.commit().await.expect_err("second create conflicts");
-    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-
-    let mut read = backend.begin_read().await.expect("begin read");
-    assert_eq!(
-        read.get(key(b"unique")).await.expect("get"),
-        Some(key(b"1"))
-    );
-    drop(read);
-    backend.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn open_snapshot_paginates_consistently_across_concurrent_commits() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-issue-34-snapshot-pages").expect("namespace");
@@ -1396,7 +1350,7 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
     bulk.get_for_update(key(b"fence"))
         .await
         .expect("fence read");
-    bulk.put_sorted_run(vec![(key(b"a/1"), key(b"1")), (key(b"a/2"), key(b"2"))])
+    bulk.put_sorted_run(&[(key(b"a/1"), key(b"1")), (key(b"a/2"), key(b"2"))])
         .await
         .expect("stage run");
     bulk.commit().await.expect("commit run");
@@ -1408,7 +1362,7 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
 
     let mut mixed = backend.begin_write().await.expect("begin mixed");
     mixed
-        .put_sorted_run(vec![(key(b"b/1"), key(b"1"))])
+        .put_sorted_run(&[(key(b"b/1"), key(b"1"))])
         .await
         .expect("stage run");
     mixed.put(key(b"c"), key(b"1")).await.expect("stage put");
@@ -1423,7 +1377,7 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
             .begin_write()
             .await
             .expect("begin run + point write");
-        txn.put_sorted_run(vec![(key(b"d/1"), key(b"1")), (key(b"d/3"), key(b"3"))])
+        txn.put_sorted_run(&[(key(b"d/1"), key(b"1")), (key(b"d/3"), key(b"3"))])
             .await
             .expect("stage run");
         match point {

@@ -15,8 +15,9 @@ use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
     OperationOptions, Result,
 };
+use crate::bulk::WriterGrant;
 use crate::observe::labels::Operation;
-use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
+use crate::storage::backend::{AdmissionBudget, Backend, ReadTxn, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{BuildState, IndexLifecycle, IndexManifest, PersistentValue};
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
@@ -31,35 +32,6 @@ pub(crate) mod bulk_primitives;
 pub(crate) mod bulk_units;
 
 pub(super) const MAX_WRITER_LANES: usize = 64;
-
-/// One claimed build epoch, its Shard Map generation, and bound Shard Map digest;
-/// every serving write re-checks all three.
-#[derive(Clone, Copy)]
-pub(crate) struct WriteFence {
-    pub epoch: u64,
-    pub map_epoch: u64,
-    pub shard_map: [u8; 32],
-}
-
-impl From<crate::bulk::WriterGrant> for WriteFence {
-    fn from(grant: crate::bulk::WriterGrant) -> Self {
-        Self {
-            epoch: grant.epoch,
-            map_epoch: grant.map_epoch,
-            shard_map: grant.shard_map,
-        }
-    }
-}
-
-impl From<WriteFence> for crate::bulk::WriterGrant {
-    fn from(fence: WriteFence) -> Self {
-        Self {
-            epoch: fence.epoch,
-            map_epoch: fence.map_epoch,
-            shard_map: fence.shard_map,
-        }
-    }
-}
 
 /// Bulk-build execution context borrowing a foreground [`OperationContext`],
 /// owning bulk-only prepared-commit classification, compute, and retry policy.
@@ -178,20 +150,6 @@ impl<T> CommitStep<T> {
     }
 }
 
-pub(crate) async fn commit_raw_prepared<W: WriteTxn, T>(
-    prepared: Result<(Option<WriteLogicalTxn<'_, W>>, T)>,
-) -> CommitStep<T> {
-    match prepared {
-        Ok((None, out)) => CommitStep::Done(out),
-        Ok((Some(txn), out)) => match txn.commit().await {
-            Ok(()) => CommitStep::Done(out),
-            Err(e) => CommitStep::CommitFailed(e),
-        },
-        Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
-        Err(e) => CommitStep::Fatal(e),
-    }
-}
-
 /// Executes a context-managed index-bound write transaction with bounded retries.
 pub(crate) async fn retry_ctx_write<'b, B, T, F, Fut>(
     bulk: &mut BulkContext<'_, B>,
@@ -227,44 +185,6 @@ where
             bulk.commit_prepared(prepared).await
         };
         if let Some(done) = step.resolve(op, retry, &mut attempts, unknown).await? {
-            return Ok(done);
-        }
-    }
-}
-
-/// Executes a non-context write transaction step with bounded retries, retrying
-/// unknown commit outcomes (for idempotent writes under a fixed attempt).
-pub(crate) async fn retry_raw_write<T, F, Fut>(
-    control: &OperationOptions,
-    op: Operation,
-    retry: RetryPolicy,
-    step: F,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = CommitStep<T>>,
-{
-    retry_raw_write_with(control, op, retry, UnknownCommit::Retry, step).await
-}
-
-/// Executes a non-context write transaction step with bounded retries and explicit
-/// [`UnknownCommit`] handling.
-pub(crate) async fn retry_raw_write_with<T, F, Fut>(
-    control: &OperationOptions,
-    op: Operation,
-    retry: RetryPolicy,
-    unknown: UnknownCommit,
-    mut step: F,
-) -> Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = CommitStep<T>>,
-{
-    let mut attempts = 0;
-    loop {
-        super::check_control(control)?;
-        let outcome = step().await;
-        if let Some(done) = outcome.resolve(op, retry, &mut attempts, unknown).await? {
             return Ok(done);
         }
     }
@@ -422,7 +342,7 @@ where
 
         let result = match result {
             Ok(active) => Ok(active),
-            Err(error) => match super::bulk_publish::already_active_retry(&bulk, &index).await {
+            Err(error) => match already_active_retry(&bulk, &index).await {
                 Ok(Some(active)) => Ok(active),
                 _ => Err(error),
             },
@@ -444,6 +364,41 @@ where
     }
 }
 
+/// Recognizes publication for the handle's immutable identity across transient read aborts.
+async fn already_active_retry<B: Backend>(
+    bulk: &BulkContext<'_, B>,
+    expected: &IndexManifest,
+) -> Result<Option<IndexManifest>> {
+    let backend = bulk.backend();
+    retry_read(bulk.options(), bulk.retry(), || {
+        let backend = Arc::clone(&backend);
+        async move {
+            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+            read_active(&mut txn, expected).await
+        }
+    })
+    .await
+}
+
+async fn read_active<T: ReadTxn>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    expected: &IndexManifest,
+) -> Result<Option<IndexManifest>> {
+    match txn
+        .get(LogicalKey::Manifest(expected.logical_index_id()))
+        .await?
+    {
+        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+            match m.lifecycle() {
+                IndexLifecycle::Active => Ok(Some(*m)),
+                IndexLifecycle::Building => Ok(None),
+            }
+        }
+        None => Err(Error::new(ErrorKind::IndexNotFound)),
+        _ => Err(corrupt()),
+    }
+}
+
 /// Claims a fresh monotonic epoch bound to `shard_map`, fencing out every earlier writer.
 ///
 /// Re-claiming the same `ShardMap` preserves `map_epoch`, existing serving data, and
@@ -458,7 +413,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     shard_map: &crate::bulk::ShardMap,
-) -> Result<WriteFence> {
+) -> Result<WriterGrant> {
     let (map_c, index_c) = (shard_map.clone(), index.clone());
     bulk.blocking(move || map_c.bind(&index_c).map(|_| ()))
         .await?;
@@ -505,7 +460,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 txn.clear_range(serving_ref).await?;
                 txn.clear_range(attempts_ref).await?;
             }
-            let fence = WriteFence {
+            let grant = WriterGrant {
                 epoch: next_epoch,
                 map_epoch,
                 shard_map: digest,
@@ -522,7 +477,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 PersistentValue::BuildState(Box::new(state)),
             )
             .await?;
-            Ok((Some(txn), fence))
+            Ok((Some(txn), grant))
         },
     )
     .await
@@ -545,12 +500,12 @@ pub(crate) fn effective_budget(
 ///
 /// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
 /// is a valid `BuildState`, and its epoch, `map_epoch`, and bound Shard Map still match
-/// `fence`.
-fn check_in_flight_fence<'a>(
+/// `grant`.
+pub(crate) fn check_in_flight_fence<'a>(
     manifest_val: Option<&PersistentValue>,
     state_val: Option<&'a PersistentValue>,
     expected: &IndexManifest,
-    fence: WriteFence,
+    grant: WriterGrant,
 ) -> Result<&'a BuildState> {
     check_manifest_building_in_flight(manifest_val, expected)?;
     let state = match state_val {
@@ -558,25 +513,25 @@ fn check_in_flight_fence<'a>(
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
         _ => return Err(corrupt()),
     };
-    if state.epoch != fence.epoch
-        || state.map_epoch != fence.map_epoch
-        || state.shard_map != fence.shard_map
+    if state.epoch != grant.epoch
+        || state.map_epoch != grant.map_epoch
+        || state.shard_map != grant.shard_map
     {
         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)
 }
 
-/// Conflict-protects `(Manifest, BuildState)` in `txn` and checks `fence`, returning the current `BuildState`.
+/// Conflict-protects `(Manifest, BuildState)` in `txn` and checks `grant`, returning the current `BuildState`.
 pub(crate) async fn check_txn_fence<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
-    fence: WriteFence,
+    grant: WriterGrant,
 ) -> Result<BuildState> {
     let id = expected.logical_index_id();
     let m = txn.get_for_update(LogicalKey::Manifest(id)).await?;
     let s = txn.get_for_update(LogicalKey::BuildState(id)).await?;
-    Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, fence)?.clone())
+    Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, grant)?.clone())
 }
 
 pub(crate) fn corrupt() -> Error {

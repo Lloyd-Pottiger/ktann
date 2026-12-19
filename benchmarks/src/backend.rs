@@ -346,7 +346,7 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
 
     fn put_sorted_run(
         &mut self,
-        kvs: Vec<(Bytes, Bytes)>,
+        kvs: &[(Bytes, Bytes)],
     ) -> impl Future<Output = Result<()>> + Send {
         add(&self.counters.mutation_operations, kvs.len());
         let bytes = kvs.iter().fold(0_usize, |sum, (key, value)| {

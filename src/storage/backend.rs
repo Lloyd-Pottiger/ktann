@@ -627,6 +627,12 @@ impl PreparedMutation {
         &self.op
     }
 
+    /// Consumes this prepared mutation into its physical key and operation.
+    #[must_use]
+    pub fn into_parts(self) -> (Bytes, MutationOp) {
+        (self.key, self.op)
+    }
+
     /// Physical key and value bytes charged to the transaction.
     pub fn charged_bytes(&self) -> Result<usize> {
         let value_bytes = match &self.op {
@@ -901,15 +907,18 @@ pub trait WriteTxn: ReadOps {
     /// time a later [`Backend::sync_commits`] returns.
     fn put_sorted_run(
         &mut self,
-        kvs: Vec<(Bytes, Bytes)>,
+        kvs: &[(Bytes, Bytes)],
     ) -> impl Future<Output = Result<()>> + Send {
         async move {
             if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
                 return Err(Error::new(ErrorKind::InvalidArgument));
             }
             self.batch_mutate(
-                kvs.into_iter()
-                    .map(|(key, value)| Mutation::Put { key, value })
+                kvs.iter()
+                    .map(|(key, value)| Mutation::Put {
+                        key: key.clone(),
+                        value: value.clone(),
+                    })
                     .collect(),
             )
             .await

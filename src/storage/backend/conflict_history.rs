@@ -34,6 +34,9 @@ const MAX_HISTORY_BYTES: usize = 8 << 20;
 pub struct ConflictHistory {
     /// The revision of the latest recorded commit.
     revision: u64,
+    /// The latest recorded revision whose commit carried at least one range
+    /// (cleared range or sorted put run).
+    latest_range_revision: u64,
     /// Live writers by snapshot revision.
     writers: BTreeMap<u64, usize>,
     /// The latest retained revision that wrote each key.
@@ -82,6 +85,7 @@ impl ConflictHistory {
     pub fn with_max_commits(max_commits: usize) -> Self {
         Self {
             revision: 0,
+            latest_range_revision: 0,
             writers: BTreeMap::new(),
             modified: HashMap::new(),
             commits: VecDeque::new(),
@@ -149,6 +153,9 @@ impl ConflictHistory {
         }) {
             return true;
         }
+        if protected_ranges.is_empty() && self.latest_range_revision <= revision {
+            return false;
+        }
         // Commits are in revision order; only those after the snapshot matter.
         let after = self
             .commits
@@ -171,6 +178,9 @@ impl ConflictHistory {
             return;
         }
         self.revision += 1;
+        if !ranges.is_empty() {
+            self.latest_range_revision = self.revision;
+        }
         for key in &keys {
             self.modified.insert(key.clone(), self.revision);
         }

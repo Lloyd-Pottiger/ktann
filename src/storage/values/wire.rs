@@ -276,10 +276,9 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         Ok(values.into_boxed_slice())
     }
 
-    /// Validates `count` canonical little-endian `f32` values (rejecting `NaN`,
-    /// `±Inf`, and `-0.0`) and appends them directly into `out` without
-    /// pre-zeroing; leaves `out` unchanged on error.
-    pub(crate) fn canonical_f32s_extend(&mut self, count: usize, out: &mut Vec<f32>) -> Result<()> {
+    /// Reads and validates `count` canonical little-endian `f32` chunks
+    /// (rejecting `NaN`, `±Inf`, and `-0.0`).
+    fn take_canonical_f32_chunks(&mut self, count: usize) -> Result<&[[u8; 4]]> {
         let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let mut invalid = 0_u32;
@@ -291,22 +290,21 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         if invalid != 0 {
             return Err(corrupt());
         }
+        Ok(chunks)
+    }
+
+    /// Validates `count` canonical little-endian `f32` values (rejecting `NaN`,
+    /// `±Inf`, and `-0.0`) and appends them directly into `out` without
+    /// pre-zeroing; leaves `out` unchanged on error.
+    pub(crate) fn canonical_f32s_extend(&mut self, count: usize, out: &mut Vec<f32>) -> Result<()> {
+        let chunks = self.take_canonical_f32_chunks(count)?;
         out.extend(chunks.iter().copied().map(f32::from_le_bytes));
         Ok(())
     }
 
     /// Validates a contiguous little-endian vector's canonical finite bits in place without allocating.
     pub(crate) fn validate_canonical_f32s(&mut self, count: usize) -> Result<()> {
-        let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
-        let chunks = self.take(byte_count)?.as_chunks::<4>().0;
-        let invalid = chunks.iter().fold(false, |inv, bytes| {
-            let bits = u32::from_le_bytes(*bytes);
-            let value = f32::from_bits(bits);
-            inv | !value.is_finite() | (bits == 0x8000_0000)
-        });
-        if invalid {
-            return Err(corrupt());
-        }
+        let _ = self.take_canonical_f32_chunks(count)?;
         Ok(())
     }
 
@@ -322,11 +320,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     /// Borrows a `u32`-length-prefixed slice without slicing `Bytes` or bumping
     /// its atomic reference count.
     pub(super) fn sized_slice(&mut self, maximum: usize) -> Result<&[u8]> {
-        let length = usize::try_from(self.u32()?).map_err(|_| corrupt())?;
-        if length > maximum {
-            return Err(corrupt());
-        }
-        self.take(length)
+        self.sized_slice_range(0, maximum)
     }
 
     /// Borrows a `u32`-length-prefixed byte slice in `[minimum, maximum]` without allocating.

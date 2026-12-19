@@ -170,8 +170,8 @@ impl BackendHarness for FoundationDbHarness {
     }
 }
 
-/// Proves that multi-entry ranges within 1 MiB fit in one scan page while
-/// unbounded scan requests still cap at the adapter's 1 MiB ceiling.
+/// Proves that multi-entry ranges within 4 MiB fit in one scan page while
+/// unbounded scan requests still cap at the adapter's 4 MiB ceiling.
 async fn check_scan_page_cap(backend: &FoundationDbBackend) {
     let mut seed = backend.begin_write().await.expect("begin scan cap seed");
     let value = Bytes::from(vec![5_u8; 90_000]);
@@ -291,10 +291,7 @@ async fn check_sorted_run_conflict_range(
 
     let mut writer = backend.begin_write().await.expect("begin run writer");
     writer
-        .put_sorted_run(vec![
-            (key(b"run/a"), key(b"va")),
-            (key(b"run/c"), key(b"vc")),
-        ])
+        .put_sorted_run(&[(key(b"run/a"), key(b"va")), (key(b"run/c"), key(b"vc"))])
         .await
         .expect("stage sorted run");
     writer
@@ -337,7 +334,7 @@ async fn check_sorted_run_conflict_range(
         begin_conflict_probe(backend, key(b"run-single/k\x00"), b"run-out/single-ext").await;
     let mut single_writer = backend.begin_write().await.expect("begin single-key run");
     single_writer
-        .put_sorted_run(vec![(key(b"run-single/k"), key(b"v"))])
+        .put_sorted_run(&[(key(b"run-single/k"), key(b"v"))])
         .await
         .expect("stage single-key run");
     single_writer.commit().await.expect("commit single-key run");
@@ -374,7 +371,7 @@ async fn check_sorted_run_conflict_range(
 
     let mut max_writer = backend.begin_write().await.expect("begin max-key run");
     max_writer
-        .put_sorted_run(vec![(first_max, key(b"1")), (last_max, key(b"2"))])
+        .put_sorted_run(&[(first_max, key(b"1")), (last_max, key(b"2"))])
         .await
         .expect("stage max-key run");
     max_writer.commit().await.expect("commit max-key run");
@@ -406,7 +403,7 @@ async fn check_sorted_run_conflict_range(
     let mut reject_txn = backend.begin_write().await.expect("begin reject txn");
     assert_eq!(
         reject_txn
-            .put_sorted_run(vec![
+            .put_sorted_run(&[
                 (key(b"run-reject/a"), key(b"ok")),
                 (Bytes::from(vec![b'z'; max_len + 1]), key(b"ok")),
             ])
@@ -417,7 +414,7 @@ async fn check_sorted_run_conflict_range(
     );
     assert_eq!(
         reject_txn
-            .put_sorted_run(vec![
+            .put_sorted_run(&[
                 (key(b"run-reject/a"), key(b"ok")),
                 (key(b"run-reject/b"), Bytes::from(vec![0_u8; max_val + 1])),
             ])
@@ -431,7 +428,7 @@ async fn check_sorted_run_conflict_range(
         .collect();
     assert_eq!(
         reject_txn
-            .put_sorted_run(too_many)
+            .put_sorted_run(&too_many)
             .await
             .expect_err("mutation count over admission budget")
             .kind(),
@@ -449,7 +446,7 @@ async fn check_sorted_run_conflict_range(
         .collect();
     assert_eq!(
         reject_txn
-            .put_sorted_run(too_large)
+            .put_sorted_run(&too_large)
             .await
             .expect_err("mutation bytes over admission budget")
             .kind(),
@@ -522,7 +519,7 @@ async fn check_sorted_run_conflict_range(
 
     let mut single_range = limited.begin_write().await.expect("begin sorted run");
     single_range
-        .put_sorted_run(kvs)
+        .put_sorted_run(&kvs)
         .await
         .expect("stage sorted run");
     single_range

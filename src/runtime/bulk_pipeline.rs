@@ -15,11 +15,11 @@ use std::time::Instant;
 
 use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
-    IndexConfig, OperationOptions, PartitionKey, Record, Result, Value,
+    IndexConfig, OperationOptions, Record, Result, Value,
 };
 use crate::bulk::plan::{FootprintMode, ID_BUCKET_ENTRY_OVERHEAD, SampleFootprint};
 use crate::bulk::sharded::{
-    BucketLocations, CompactMeta, ShardLocation, ShardRows, ingest_records, verify_bucket_locations,
+    BucketLocations, CompactMeta, ShardLocation, ingest_records, verify_bucket_locations,
 };
 use crate::bulk::spill::{
     BucketRecords, MAX_LOCAL_PARTITIONS, RecordShuffleBatch, ScratchDir, ShuffleStore,
@@ -27,15 +27,15 @@ use crate::bulk::spill::{
 };
 use crate::bulk::stage::{BuildPlan, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{ShardPlan, UnitReceipt, lock_mutex};
-use crate::search::numeric::{TrainedCentroid, VectorKernel};
+use crate::search::numeric::VectorKernel;
 use crate::search::rabitq;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
 use crate::storage::keys::TreeKey;
-use crate::storage::values::IndexManifest;
+use crate::storage::values::{IndexManifest, UnitAttempt};
 
 use super::bulk_units::{
-    ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitContext, UnitSink,
-    UnitSource, emit_prepared_unit, emit_records_verified, prepare_unit_body,
+    ChunkCommitPipeline, ChunkCommitSender, PreparedUnit, SortedRecordSource, StageEnv,
+    UnitContext, emit_records_verified,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
 use crate::bulk::receipt::UnitTally;
@@ -346,55 +346,6 @@ impl ConcurrencyLimits {
 }
 
 // ============================================================================
-// Local Unit Adapter over `ShuffleStore`
-// ============================================================================
-
-struct LocalUnits<'a> {
-    store: &'a ShuffleStore,
-    manifest: &'a IndexManifest,
-    vec_batch: Option<&'a VecShuffleBatch>,
-    check: &'a (dyn Fn() -> Result<()> + Sync),
-}
-
-impl UnitSource for LocalUnits<'_> {
-    fn take_shard_rows(&self, shard: u32) -> Result<ShardRows> {
-        self.vec_batch
-            .ok_or_else(corrupt)?
-            .take_rows(self.store, shard, self.manifest, self.check)
-    }
-
-    fn take_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-        self.store
-            .take_shard_upper(tree, shard, self.manifest.config().dimension())
-    }
-}
-
-impl UnitSink for LocalUnits<'_> {
-    fn put_shard_locations(&self, _shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()> {
-        self.store.put_shard_locations(by_bucket, self.check)
-    }
-
-    fn put_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-        entries: Vec<(PartitionKey, TrainedCentroid)>,
-    ) -> Result<()> {
-        self.store.put_shard_upper(
-            tree,
-            shard,
-            self.manifest.config().dimension(),
-            entries,
-            self.check,
-        )
-    }
-}
-
-// ============================================================================
 // Pipeline Orchestration (`PipelineContext` & `EmitContext`)
 // ============================================================================
 
@@ -701,7 +652,7 @@ impl<B: Backend> EmitContext<B> {
         let eff_conc = shard_conc.min(shard_units).max(1);
         let intra_shard_parallelism = (self.ctx.limits.parallelism / eff_conc).max(1);
         let mut all_tallies = Vec::with_capacity(shard_units);
-        let body: Result<Vec<(u32, u64, UnitTally)>> = async {
+        let body: Result<Vec<(u32, UnitAttempt, UnitTally)>> = async {
             loop {
                 let (cursor_c, ctx_c) = (Arc::clone(&cursor), Arc::clone(&self.ctx));
                 let batch = self
@@ -745,7 +696,7 @@ impl<B: Backend> EmitContext<B> {
             .await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence.into(), unit, attempt))
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
             .collect())
     }
 
@@ -770,7 +721,7 @@ impl<B: Backend> EmitContext<B> {
         let outputs = pipeline.finish(outputs).await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence.into(), unit, attempt))
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
             .collect())
     }
 
@@ -821,7 +772,7 @@ impl<B: Backend> EmitContext<B> {
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let eff_conc = records_conc.min(record_units).max(1);
         let mut all_tallies = Vec::with_capacity(record_units);
-        let body: Result<Vec<(u32, u64, UnitTally)>> = async {
+        let body: Result<Vec<(u32, UnitAttempt, UnitTally)>> = async {
             loop {
                 let cursor_c = Arc::clone(&cursor);
                 let batch = self
@@ -854,7 +805,7 @@ impl<B: Backend> EmitContext<B> {
         let outputs = pipeline.finish(body).await?;
         Ok(outputs
             .into_iter()
-            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence.into(), unit, attempt))
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
             .collect())
     }
 
@@ -866,7 +817,7 @@ impl<B: Backend> EmitContext<B> {
         unit_parallelism: usize,
         sender: &ChunkCommitSender<B>,
         vec_batch: Option<Arc<VecShuffleBatch>>,
-    ) -> Result<Vec<(u32, u64, UnitTally)>> {
+    ) -> Result<Vec<(u32, UnitAttempt, UnitTally)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -900,13 +851,35 @@ impl<B: Backend> EmitContext<B> {
                             hard_limits: emit_c.ctx.hard_limits,
                             parallelism: unit_parallelism,
                         };
-                        let local = LocalUnits {
-                            store: &emit_c.ctx.store,
-                            manifest: &emit_c.ctx.manifest,
-                            vec_batch: vec_batch_c.as_deref(),
-                            check: &check,
-                        };
-                        prepare_unit_body(&unit_ctx, spec.kind, &local, &check)
+                        match spec.kind {
+                            UnitKind::EmitShard { shard } => {
+                                let rows = vec_batch_c.as_deref().ok_or_else(corrupt)?.take_rows(
+                                    &emit_c.ctx.store,
+                                    shard,
+                                    &emit_c.ctx.manifest,
+                                    &check,
+                                )?;
+                                Ok(PreparedUnit::Shard(
+                                    unit_ctx.prepare_shard(shard, rows, &check)?,
+                                ))
+                            }
+                            UnitKind::EmitTreeTop { tree } => {
+                                let entry = emit_c.map.heavy_tree(tree)?;
+                                let dim = emit_c.ctx.manifest.config().dimension();
+                                let mut uppers = Vec::with_capacity(entry.active_shards.len());
+                                for &s in &entry.active_shards {
+                                    check()?;
+                                    uppers.push((
+                                        s,
+                                        emit_c.ctx.store.take_shard_upper(tree, s, dim)?,
+                                    ));
+                                }
+                                Ok(PreparedUnit::TreeTop(
+                                    unit_ctx.prepare_tree_top(tree, uppers, &check)?,
+                                ))
+                            }
+                            UnitKind::EmitRecords { .. } => Err(Error::invalid_argument()),
+                        }
                     })
                     .await?;
                 sender.ensure_open()?;
@@ -927,13 +900,30 @@ impl<B: Backend> EmitContext<B> {
                             hard_limits: emit_c.ctx.hard_limits,
                             parallelism: unit_parallelism,
                         };
-                        let local = LocalUnits {
-                            store: &emit_c.ctx.store,
-                            manifest: &emit_c.ctx.manifest,
-                            vec_batch: vec_batch.as_deref(),
-                            check: &check,
-                        };
-                        emit_prepared_unit(&unit_ctx, prepared, &local, &unit_sender, &check)
+                        match prepared {
+                            PreparedUnit::Shard(prepared_shard) => {
+                                let shard = prepared_shard.shard;
+                                let out =
+                                    unit_ctx.emit_shard(prepared_shard, &unit_sender, &check)?;
+                                if let Some((tree, entries)) = out.upper {
+                                    emit_c.ctx.store.put_shard_upper(
+                                        tree,
+                                        shard,
+                                        emit_c.ctx.manifest.config().dimension(),
+                                        entries,
+                                        &check,
+                                    )?;
+                                }
+                                emit_c
+                                    .ctx
+                                    .store
+                                    .put_shard_locations(out.locations, &check)?;
+                                Ok(out.tally)
+                            }
+                            PreparedUnit::TreeTop(prepared_top) => {
+                                unit_ctx.emit_tree_top(&prepared_top, &unit_sender, &check)
+                            }
+                        }
                     })
                     .await?;
                 Ok((unit, attempt, tally))
@@ -949,7 +939,7 @@ impl<B: Backend> EmitContext<B> {
         concurrency: usize,
         sender: &ChunkCommitSender<B>,
         batch: Arc<RecordShuffleBatch>,
-    ) -> Result<Vec<(u32, u64, UnitTally)>> {
+    ) -> Result<Vec<(u32, UnitAttempt, UnitTally)>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }

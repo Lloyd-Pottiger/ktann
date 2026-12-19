@@ -369,7 +369,7 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     /// of one per key, keeping native commit requests and resolver conflict
     /// work O(1) per run while preserving read-your-writes and admission
     /// accounting.
-    async fn put_sorted_run(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+    async fn put_sorted_run(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
         let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
             return Ok(());
         };
@@ -382,7 +382,7 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
         let max_logical_key = self.prefix.max_logical_key_bytes();
         let mut size = self.size.with_charge(kvs.len(), 0, budget)?;
         let mut max_key_len = 0_usize;
-        for (key, value) in &kvs {
+        for (key, value) in kvs {
             if key.len() > max_logical_key || value.len() > FDB_MAX_VALUE_BYTES {
                 return Err(Error::new(ErrorKind::LimitExceeded));
             }
@@ -409,7 +409,7 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
             .add_conflict_range(&phys_key, &last_phys_end, ConflictRangeType::Write)
             .map_err(map_operation_error)?;
 
-        for (key, value) in &kvs {
+        for (key, value) in kvs {
             phys_key.truncate(prefix.len());
             phys_key.extend_from_slice(key);
             self.transaction

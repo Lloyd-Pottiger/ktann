@@ -377,15 +377,15 @@ async fn case_sorted_put_run<H: BackendHarness>(harness: &H, ctx: &str) {
             (case_key(ctx, "a"), value(b"2")),
         ],
     ] {
-        let error = txn.put_sorted_run(unordered).await.unwrap_err();
+        let error = txn.put_sorted_run(&unordered).await.unwrap_err();
         assert_eq!(
             error.kind(),
             ErrorKind::InvalidArgument,
             "case `{ctx}`: unordered run"
         );
     }
-    txn.put_sorted_run(Vec::new()).await.expect("empty run");
-    txn.put_sorted_run(vec![
+    txn.put_sorted_run(&[]).await.expect("empty run");
+    txn.put_sorted_run(&[
         (case_key(ctx, "a"), value(b"1")),
         (case_key(ctx, "b"), value(b"2")),
         (case_key(ctx, "c"), value(b"3")),
@@ -1172,7 +1172,7 @@ async fn case_protect_range<H: BackendHarness>(harness: &H, ctx: &str) {
         guarded.protect_range(&range).expect("protect_range");
         let mut writer = backend.begin_write().await.expect("begin writer");
         writer
-            .put_sorted_run(vec![
+            .put_sorted_run(&[
                 (case_key(ctx, "r/a"), value(b"1")),
                 (case_key(ctx, "r/c"), value(b"2")),
             ])
