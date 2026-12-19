@@ -35,12 +35,48 @@ const DEFAULT_BACKGROUND_HINT_SWEEP: Duration = Duration::from_secs(30);
 const DEFAULT_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_INTERNAL_RECOVERY_PROBE_CAP: Duration = Duration::from_secs(30);
 
+/// Persistent element precision for stored `VectorRecord` vectors.
+///
+/// Caller inputs, point-read projections (`StoredRecord`), and search queries
+/// remain `f32`. `F16` stores canonical IEEE 754 binary16 elements (round to
+/// nearest even, `-0.0` folded to `+0.0`, subnormals preserved) and widens them
+/// losslessly to `f32`/`f64` for routing, RaBitQ encoding, exact reranking,
+/// training, verification, and point reads. Components whose rounding overflows
+/// binary16 (`|x| >= 65_520.0`) fail closed as
+/// [`ErrorKind::InvalidArgument`](super::ErrorKind::InvalidArgument).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum VectorPrecision {
+    /// Canonical 32-bit IEEE 754 floating-point elements (`4` bytes/dim).
+    #[default]
+    F32,
+    /// Canonical 16-bit IEEE 754 binary16 elements (`2` bytes/dim).
+    F16,
+}
+
+impl VectorPrecision {
+    /// Returns the encoded byte width of one vector element.
+    #[must_use]
+    pub const fn element_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+
+    /// Returns the encoded byte length of a vector of `dimension` elements.
+    pub(crate) const fn encoded_vector_bytes(self, dimension: usize) -> Option<usize> {
+        dimension.checked_mul(self.element_bytes())
+    }
+}
+
 /// Immutable configuration persisted in an Index Manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct IndexConfig {
     dimension: usize,
     metric: Metric,
+    vector_precision: VectorPrecision,
     fields: Box<[FieldSchema]>,
     tree_key_fields: Box<[FieldId]>,
     min_leaf_partition_entries: u32,
@@ -55,6 +91,7 @@ impl IndexConfig {
         let config = Self {
             dimension,
             metric,
+            vector_precision: VectorPrecision::default(),
             fields: Box::new([]),
             tree_key_fields: Box::new([]),
             min_leaf_partition_entries: DEFAULT_MIN_LEAF_PARTITION_ENTRIES,
@@ -64,6 +101,14 @@ impl IndexConfig {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Sets the persistent element precision for stored `VectorRecord` vectors
+    /// (default [`VectorPrecision::F32`]).
+    #[must_use]
+    pub const fn with_vector_precision(mut self, precision: VectorPrecision) -> Self {
+        self.vector_precision = precision;
+        self
     }
 
     /// Sets the ordered Vector Record schema.
@@ -215,6 +260,12 @@ impl IndexConfig {
     #[must_use]
     pub const fn metric(&self) -> Metric {
         self.metric
+    }
+
+    /// Returns the persistent element precision for stored `VectorRecord` vectors.
+    #[must_use]
+    pub const fn vector_precision(&self) -> VectorPrecision {
+        self.vector_precision
     }
 
     /// Returns the ordered Vector Record schema.

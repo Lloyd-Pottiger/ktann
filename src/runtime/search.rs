@@ -301,9 +301,11 @@ async fn search_attempt<B: Backend>(
     let approx_duration = approximate_started.elapsed();
 
     let reranking_started = Instant::now();
-    let exact_query = prepared
-        .kernel
-        .exact_query_from_validated(&prepared.vector, prepared.exact_query_norm);
+    let exact_query = prepared.kernel.exact_query_from_validated(
+        &prepared.vector,
+        prepared.exact_query_norm,
+        handle_manifest.config().vector_precision(),
+    );
     let rerank = exact_rerank_validated(
         &mut txn,
         cache,

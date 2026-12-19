@@ -15,8 +15,8 @@ use bytes::Bytes;
 use ktann::api::{
     BulkBuildOptions, BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema,
     Index, IndexConfig, Metric, Mutation, OperationOptions, PartitionKey, Predicate, Record,
-    RuntimeConfig, SearchRequest, TreeId, Value, VerifyIssueKind, VerifyMode, VerifyOptions,
-    VerifyReport, VerifyShardRange, VerifyShardSummary, merge_verify_shards,
+    RuntimeConfig, SearchRequest, TreeId, Value, VectorPrecision, VerifyIssueKind, VerifyMode,
+    VerifyOptions, VerifyReport, VerifyShardRange, VerifyShardSummary, merge_verify_shards,
 };
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
@@ -3414,4 +3414,188 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
         .expect_err("search must fail closed on wrong-format level-2 ChildEntry");
     assert_eq!(err.kind(), ErrorKind::Corruption);
     cold_runtime.shutdown().await.expect("shutdown cold");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f16_vector_record_end_to_end_online_bulk_search_and_verify() {
+    let dim = 16;
+    let backend = MemoryBackend::new();
+    let runtime = Runtime::new(backend.clone(), RuntimeConfig::default()).unwrap();
+    let f16_config = IndexConfig::new(dim, Metric::Cosine)
+        .unwrap()
+        .with_vector_precision(VectorPrecision::F16)
+        .with_leaf_partition_entries(2, 4)
+        .unwrap();
+
+    // 1. Online Cosine F16 index: rounding, subnormals, fail-closed overflow & underflow.
+    let online = runtime
+        .create_index("f16_online", f16_config.clone())
+        .await
+        .expect("create f16 online");
+    // Exact binary16-representable base plus components that test RNE rounding,
+    // subnormals, and `-0.0` / negative underflow folding.
+    let mut vec0 = vec![0.125_f32; dim];
+    vec0[0] = 1.000_4; // rounds to exact 1.0 in f16 (distinct from raw f32)
+    vec0[1] = -0.0;
+    vec0[2] = -1.0e-9; // underflows to -0.0 -> canonical +0.0
+    vec0[3] = 2.0_f32.powi(-20); // subnormal preserved
+    let vec1: Vec<f32> = (0..dim).map(|i| (i as f32 + 1.0) * 0.0625).collect();
+    let vec2: Vec<f32> = (0..dim)
+        .map(|i| if i % 2 == 0 { 0.25 } else { -0.125 })
+        .collect();
+    online
+        .insert(Record::new(Bytes::from_static(b"r0"), vec0.clone(), vec![]).unwrap())
+        .await
+        .expect("insert r0");
+    online
+        .insert(Record::new(Bytes::from_static(b"r1"), vec1.clone(), vec![]).unwrap())
+        .await
+        .expect("insert r1");
+    online
+        .insert(Record::new(Bytes::from_static(b"r2"), vec2.clone(), vec![]).unwrap())
+        .await
+        .expect("insert r2");
+
+    // Overflow (`|x| >= 65_520.0`) and Cosine underflow-to-zero fail closed as InvalidArgument.
+    let mut overflow = vec![0.25_f32; dim];
+    overflow[0] = 65_520.0;
+    assert_eq!(
+        online
+            .insert(Record::new(Bytes::from_static(b"ovf"), overflow, vec![]).unwrap())
+            .await
+            .expect_err("f16 overflow must fail closed")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        online
+            .insert(Record::new(Bytes::from_static(b"udf"), vec![1.0e-8_f32; dim], vec![]).unwrap())
+            .await
+            .expect_err("f16 Cosine underflow-to-zero must fail closed")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Raw stored VectorRecord uses exactly 1 tag byte + dim * 2 vector bytes.
+    let mut txn = backend.begin_read().await.unwrap();
+    let raw_rec = txn
+        .get(
+            keys::record_key(online.logical_index_id(), &Bytes::from_static(b"r0"))
+                .unwrap()
+                .into(),
+        )
+        .await
+        .unwrap()
+        .expect("raw r0");
+    assert_eq!(raw_rec.len(), 1 + dim * 2);
+    drop(txn);
+
+    // StoredRecord returns the widened canonical f16 vector (not raw f32).
+    let stored0 = online
+        .get(Bytes::from_static(b"r0"), ktann::api::GetOptions::default())
+        .await
+        .expect("get r0")
+        .expect("r0 exists");
+    assert_eq!(stored0.vector()[1].to_bits(), 0_u32);
+    assert_eq!(stored0.vector()[2].to_bits(), 0_u32);
+    assert_eq!(stored0.vector()[3], 2.0_f32.powi(-20));
+    assert_ne!(stored0.vector()[0], vec0[0]);
+
+    // Cold and warm search match identically against widened stored vectors.
+    let query: Vec<f32> = (0..dim).map(|i| (i as f32 + 0.5) * 0.1).collect();
+    let cold_hits = online
+        .search(SearchRequest::new(query.clone(), 3).unwrap())
+        .await
+        .expect("cold f16 search");
+    let warm_hits = online
+        .search(SearchRequest::new(query.clone(), 3).unwrap())
+        .await
+        .expect("warm f16 search");
+    let hit_summary = |outcome: &ktann::api::SearchOutcome| -> Vec<(Bytes, u64)> {
+        outcome
+            .hits
+            .iter()
+            .map(|hit| (hit.id().clone(), hit.distance().to_bits()))
+            .collect()
+    };
+    assert_eq!(cold_hits.hits.len(), 3);
+    assert_eq!(hit_summary(&warm_hits), hit_summary(&cold_hits));
+    // Exact Cosine distance to r0 matches the widened vector returned by `get`.
+    let r0_hit = cold_hits
+        .hits
+        .iter()
+        .find(|hit| hit.id().as_ref() == b"r0")
+        .expect("r0 hit");
+    let dot: f64 = query
+        .iter()
+        .zip(stored0.vector())
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    let q_norm = query
+        .iter()
+        .map(|&a| f64::from(a) * f64::from(a))
+        .sum::<f64>()
+        .sqrt();
+    let r_norm = stored0
+        .vector()
+        .iter()
+        .map(|&b| f64::from(b) * f64::from(b))
+        .sum::<f64>()
+        .sqrt();
+    let want_dist = 1.0 - dot / (q_norm * r_norm);
+    assert!((r0_hit.distance() - want_dist).abs() < 1e-12);
+
+    // Full verify and partition verify (100% RaBitQ check) both pass with zero issues.
+    let report = online
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify f16 online");
+    assert!(report.complete, "{report:?}");
+    assert!(report.issues.is_empty(), "{report:?}");
+    let root_report = online
+        .verify_partition(&[], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify f16 partition");
+    assert!(root_report.complete, "{root_report:?}");
+    assert!(root_report.issues.is_empty(), "{root_report:?}");
+
+    // 2. Bulk Build F16 index: fingerprint parity, exact storage size, search & verify pass.
+    let bulk_records: Arc<[Record]> = (0_u32..16)
+        .map(|i| {
+            let mut v: Vec<f32> = (0..dim)
+                .map(|d| ((i * dim as u32 + d as u32) as f32) * 0.01 + 0.05)
+                .collect();
+            v[0] = 1.000_4 + (i as f32) * 0.001;
+            Record::new(Bytes::from(format!("b{i:02}")), v, vec![]).unwrap()
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let job = runtime
+        .start_bulk_build("f16_bulk", f16_config)
+        .await
+        .expect("start f16 bulk");
+    let stream_records = Arc::clone(&bulk_records);
+    let bulk_index = job
+        .complete(
+            move || {
+                let recs = Arc::clone(&stream_records);
+                Box::new((0..recs.len()).map(move |i| Ok(recs[i].clone())))
+            },
+            BulkBuildOptions::new().with_sample_items(8).unwrap(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .expect("complete f16 bulk");
+    let bulk_verify = bulk_index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify f16 bulk");
+    assert!(bulk_verify.complete, "{bulk_verify:?}");
+    assert!(bulk_verify.issues.is_empty(), "{bulk_verify:?}");
+    let bulk_hits = bulk_index
+        .search(SearchRequest::new(query, 5).unwrap())
+        .await
+        .expect("search f16 bulk");
+    assert_eq!(bulk_hits.hits.len(), 5);
+    let _ = runtime.shutdown().await;
 }

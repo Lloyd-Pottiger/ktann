@@ -12,8 +12,13 @@ defined by [Filtering](filtering.md). Public defaults and caps live in
 
 ## 1. Vector and distance semantics
 
-Stored and query vectors contain finite `f32` components and have the Manifest
-dimension. Routing preprocessing validates the vector, normalizes cosine in
+Query vectors contain finite `f32` components and stored `VectorRecord`
+vectors use the Manifest's `VectorPrecision` (`F32` default or canonical
+IEEE 754 binary16 `F16`, widened losslessly to `f32`/`f64`). For `F16`, online
+writes (`PreparedRecord`) and Bulk Build planning/scatter quantize-then-widen
+each record before routing, Cosine zero-norm checks, RaBitQ encoding, and
+`record_fingerprint`, so persisted bytes, Leaf Entries, and verification agree
+identically. Routing preprocessing validates the vector, normalizes cosine in
 `f64` and converts it to finite `f32`, leaves L2/inner-product unnormalized,
 then applies the persisted ChaCha8 dyadic FWHT rotation
 ([Storage](storage.md#62-deterministic-persistent-algorithms)).
@@ -71,16 +76,16 @@ and merging while preserving unbiased `-dot` estimators for query routing.
 Cosine split centroids are normalized after their arithmetic mean is trained; a
 zero centroid remains zero. Distance ties resolve to the smaller Partition Key.
 
-Exact reranking uses a separate `ExactQuery` kernel over the unrotated original
+Exact reranking uses a separate `ExactQuery` kernel over the unrotated stored
 vector, accumulates strictly in fixed eight-chain `f64` (fusing canonical
-little-endian `f32` validation directly over raw `VectorRecord` bytes or
-scoring `CachedRecord` entries reusing validated `Arc<[f32]>` vectors and
-precomputed exact Cosine `f64` norms), and defines the rankings below. On
-`x86_64`, single-accumulator paths compile safe Rust under AVX2 and
-dual-accumulator paths (paired cached scoring and cold Cosine `(dot, norm_sq)`)
-use explicit 4-wide non-FMA AVX2 `f64` intrinsics when the CPU supports AVX2;
-with no FMA contraction and the fixed reduction order, rankings are
-bit-identical to the portable path:
+little-endian `f32` or binary16 validation directly over raw `VectorRecord`
+bytes or scoring `CachedRecord` entries reusing validated native `Arc<[u8]>`
+vector bytes and precomputed exact Cosine `f64` norms), and defines the
+rankings below. On `x86_64`, single-accumulator paths compile safe Rust under
+AVX2 and dual-accumulator paths (and `F16` widening when F16C is supported) use
+explicit 4-wide non-FMA AVX2 `f64` intrinsics (`_mm256_cvtph_ps` +
+`_mm256_cvtps_pd` for `F16`); with no FMA contraction and the fixed reduction
+order, rankings are bit-identical to the portable path:
 
 - **L2**: squared distance `sum((q_i - x_i)^2)`, with `SearchHit::distance`
   returning its Euclidean square root;

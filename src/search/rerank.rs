@@ -13,6 +13,7 @@
 //! square roots run only on the final `<= k` winners.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 
@@ -26,7 +27,7 @@ use super::cache::{
     CachedRecord, CachedRecordInstall, PartitionCache, RecordIdKey, record_entry_bytes,
 };
 use super::candidates::SelectedCandidates;
-use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
+use super::numeric::{ExactQuery, compare_finite};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
 const TARGET_RECORD_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -123,6 +124,8 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let dimension = manifest.config().dimension();
+        let vector_bytes =
+            dimension.saturating_mul(manifest.config().vector_precision().element_bytes());
         let batch_size = record_load_batch(dimension);
         let record_work = 64 + dimension.saturating_mul(2);
         let cache_enabled = cache.capacity_bytes() > 0;
@@ -202,11 +205,11 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         && kth.can_pair_next(candidates.optimistic(cand_idx + 1))
                     {
                         if let Some(Some(ahead0)) = cached.get(slot + RERANK_PREFETCH_DISTANCE) {
-                            exact_query.prefetch_head(ahead0.vector());
+                            exact_query.prefetch_head(ahead0.bytes());
                         }
                         if let Some(Some(ahead1)) = cached.get(slot + RERANK_PREFETCH_DISTANCE + 1)
                         {
-                            exact_query.prefetch_head(ahead1.vector());
+                            exact_query.prefetch_head(ahead1.bytes());
                         }
                         let (r0, r1) = exact_query.distance_pair_cached(first, second)?;
                         push_scored(&mut scored, &mut kth, cand_idx as u32, r0);
@@ -216,7 +219,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         continue;
                     }
                     if let Some(Some(ahead)) = cached.get(slot + RERANK_PREFETCH_DISTANCE) {
-                        exact_query.prefetch_head(ahead.vector());
+                        exact_query.prefetch_head(ahead.bytes());
                     }
                     let ranking = exact_query.distance_cached(first)?;
                     push_scored(&mut scored, &mut kth, cand_idx as u32, ranking);
@@ -258,14 +261,14 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 let raw = raw_by_slot[slot]
                     .take()
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                // Gate record caching before decoding an `Arc<[f32]>` so 1-hit
+                // Gate record caching before allocating an `Arc<[u8]>` so 1-hit
                 // misses under full/constrained caches take the zero-allocation
                 // `distance_le_bytes` path and skip all shard write locks.
                 let id_bytes = candidates.record_id(cand_idx);
                 let ready_to_cache = if cache_enabled {
                     let ready = candidates.leaf_ref(cand_idx);
                     let tree_id = trees[ready.tree as usize];
-                    let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
+                    let entry_bytes = record_entry_bytes(id_bytes.len(), vector_bytes);
                     let key = (index, tree_id, ready.partition, id_bytes);
                     cache
                         .should_admit_record(key, entry_bytes, pending_install_bytes)
@@ -274,15 +277,14 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     None
                 };
                 // Validate frame, trailing filter fields, exact exhaustion, and
-                // canonical LE f32 vector bits before publishing validated
+                // canonical LE vector bits before publishing validated
                 // `CachedRecord` entries (ADR 0019).
                 let (ranking, cached_rec) =
                     VectorRecord::decode_with(manifest, &raw, |vec_bytes| {
                         if ready_to_cache.is_some() {
-                            let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
                             let (ranking, norm) =
-                                exact_query.distance_validated_with_norm(&vector)?;
-                            Ok((ranking, Some(CachedRecord::new(vector, norm))))
+                                exact_query.distance_le_bytes_with_norm(vec_bytes)?;
+                            Ok((ranking, Some(CachedRecord::new(Arc::from(vec_bytes), norm))))
                         } else {
                             let ranking = exact_query.distance_le_bytes(vec_bytes)?;
                             Ok((ranking, None))

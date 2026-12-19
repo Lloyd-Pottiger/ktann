@@ -21,7 +21,7 @@ pub use bulk::{
     BulkWorkerOptions, SampledSource, ShardOutput,
 };
 pub(crate) use config::MAX_DIMENSION;
-pub use config::{IndexConfig, RuntimeConfig};
+pub use config::{IndexConfig, RuntimeConfig, VectorPrecision};
 pub use error::{Error, ErrorKind, Result};
 pub use identifiers::{FieldId, IndexName, LogicalIndexId, PartitionKey, TreeId};
 pub use index::Index;

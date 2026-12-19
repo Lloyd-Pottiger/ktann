@@ -77,7 +77,11 @@ impl VectorRecord {
     /// Decodes a canonical framed `VectorRecord` for `manifest`.
     pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
         let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes.as_ref())?;
-        let vector = decode_vector(&mut decoder, manifest.config().dimension())?;
+        let vector = decode_vector(
+            &mut decoder,
+            manifest.config().vector_precision(),
+            manifest.config().dimension(),
+        )?;
         let fields = decode_fields(&mut decoder, manifest.config().fields())?;
         decoder.finish()?;
         Ok(Self::new(vector, fields))
@@ -85,7 +89,7 @@ impl VectorRecord {
 
     /// Validates a canonical `VectorRecord` frame, vector byte length, trailing
     /// filter fields, and exact byte exhaustion over a borrowed slice, then
-    /// invokes `f` on the raw little-endian `f32` vector byte slice.
+    /// invokes `f` on the raw little-endian vector byte slice.
     pub(crate) fn decode_with<R>(
         manifest: &IndexManifest,
         bytes: impl AsRef<[u8]>,
@@ -95,8 +99,8 @@ impl VectorRecord {
         let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes)?;
         let byte_count = manifest
             .config()
-            .dimension()
-            .checked_mul(4)
+            .vector_precision()
+            .encoded_vector_bytes(manifest.config().dimension())
             .ok_or_else(Error::corruption)?;
         let vec_start = decoder.position();
         let _ = decoder.take(byte_count)?;
@@ -286,7 +290,12 @@ fn encode_vector_record_parts(
     vector: &[f32],
     fields: &[Value],
 ) -> Result<()> {
-    encode_vector(encoder, manifest.config().dimension(), vector)?;
+    encode_vector(
+        encoder,
+        manifest.config().vector_precision(),
+        manifest.config().dimension(),
+        vector,
+    )?;
     encode_fields(encoder, manifest.config().fields(), fields)
 }
 
@@ -306,7 +315,10 @@ pub(super) fn validate_and_project_vector_record(
     leaf_fields_out: &mut Encoder,
     tree_key_out: &mut Vec<u8>,
 ) -> Result<std::result::Result<[u8; 32], ()>> {
-    decoder.validate_canonical_f32s(manifest.config().dimension())?;
+    decoder.validate_canonical_vector(
+        manifest.config().vector_precision(),
+        manifest.config().dimension(),
+    )?;
     leaf_fields_out.clear();
     tree_key_out.clear();
 

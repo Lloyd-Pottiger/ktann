@@ -234,9 +234,9 @@ noncanonical encodings return `Corruption`.
 | --- | --- | --- |
 | `0x00` | `IndexIdAllocator` | `u64 BE` high-water mark |
 | `0x01` | `IndexNameEntry` | `u64 BE` `logical_index_id` |
-| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`name`, `data_type`, `nullable`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), 32B rotation seed |
+| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, `u8` `vector_precision` (`0=F32`, `1=F16`), fields (`name`, `data_type`, `nullable`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), 32B rotation seed |
 | `0x03` | `TreeManifest` | `u64 BE` immutable `tree_id` (`>= 1`), `u64 BE` authoritative `root` `PartitionKey` (17B total; zero-Tree-Key uses `TreeId(1)`, keyed trees allocate online `TreeId >= 2` from `KeyAllocator` or deterministic Bulk Build `TreeId >= 1`; initial tree root is `PartitionKey(1)`, advancing to a freshly allocated level `L + 1` root on every root split) |
-| `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
+| `0x04` | `VectorRecord` | `[f32 LE; dim]` or `[f16 LE; dim]` (per `IndexManifest` `vector_precision`; canonical finite IEEE 754, `-0.0` rejected on decode), `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `u64 BE` `TreeId`, `u64 BE` leaf `PartitionKey` (17B fixed total) |
 | `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`; unassigned tags fail closed); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |

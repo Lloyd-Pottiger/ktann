@@ -123,7 +123,7 @@ fn record_install(
     partition: u64,
     id: &[u8],
     epoch: u64,
-    vector: &Arc<[f32]>,
+    vector: &Arc<[u8]>,
 ) -> CachedRecordInstall {
     CachedRecordInstall {
         index: index(),
@@ -983,8 +983,14 @@ async fn lockstep_corruption_in_continuation_page_fails_closed_and_caches_nothin
 #[test]
 fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
     let tree = tree_id();
-    let vec_v1: Arc<[f32]> = Arc::from([1.0_f32, 2.0, 3.0, 4.0]);
-    let vec_v2: Arc<[f32]> = Arc::from([9.0_f32, 8.0, 7.0, 6.0]);
+    let vec_v1: Arc<[u8]> = [1.0_f32, 2.0, 3.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let vec_v2: Arc<[u8]> = [9.0_f32, 8.0, 7.0, 6.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let entry_bytes = record_entry_bytes(2, vec_v1.len());
 
     // Zero capacity disables record caching completely without storing anything.
@@ -1008,7 +1014,7 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
         cache.install_record_batch(vec![record_install(tree, 1, b"r1", 5, &vec_v1)]);
         let hit = cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 5)]);
         assert_eq!(
-            hit[0].as_ref().map(CachedRecord::vector),
+            hit[0].as_ref().map(CachedRecord::bytes),
             Some(vec_v1.as_ref())
         );
 
@@ -1021,7 +1027,7 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
         cache.install_record_batch(vec![record_install(tree, 1, b"r1", 5, &vec_v1)]);
         let kept = cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 6)]);
         assert_eq!(
-            kept[0].as_ref().map(CachedRecord::vector),
+            kept[0].as_ref().map(CachedRecord::bytes),
             Some(vec_v2.as_ref())
         );
     });
@@ -1052,9 +1058,9 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
 fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
     let tree_a = tid(10);
     let tree_b = tid(11);
-    let vec_a: Arc<[f32]> = Arc::from([1.0_f32]);
-    let vec_b: Arc<[f32]> = Arc::from([2.0_f32]);
-    let vec_c: Arc<[f32]> = Arc::from([3.0_f32]);
+    let vec_a: Arc<[u8]> = Arc::from(1.0_f32.to_le_bytes());
+    let vec_b: Arc<[u8]> = Arc::from(2.0_f32.to_le_bytes());
+    let vec_c: Arc<[u8]> = Arc::from(3.0_f32.to_le_bytes());
 
     let cache = PartitionCache::new(1 << 20);
     // Install a LeafBody at the same (index, tree_a, pk(1), epoch=3).
@@ -1074,15 +1080,15 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
         ],
     );
     assert_eq!(
-        hits[0].as_ref().map(CachedRecord::vector),
+        hits[0].as_ref().map(CachedRecord::bytes),
         Some(vec_a.as_ref())
     );
     assert_eq!(
-        hits[1].as_ref().map(CachedRecord::vector),
+        hits[1].as_ref().map(CachedRecord::bytes),
         Some(vec_b.as_ref())
     );
     assert_eq!(
-        hits[2].as_ref().map(CachedRecord::vector),
+        hits[2].as_ref().map(CachedRecord::bytes),
         Some(vec_c.as_ref())
     );
     assert!(cache.lookup_leaf_batch(1, |_| (index(), tree_a, pk(1), 3))[0].is_some());
@@ -1150,7 +1156,10 @@ fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
 #[test]
 fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     let tree = tree_id();
-    let vec_data: Arc<[f32]> = Arc::from(vec![1.0_f32; 64]);
+    let vec_data: Arc<[u8]> = vec![1.0_f32; 64]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let rec_bytes = record_entry_bytes(8, vec_data.len());
     let leaf = test_leaf_body(&[b"a", b"b", b"c", b"d"]);
     let leaf_bytes = leaf_entry_bytes(&leaf);
@@ -1189,7 +1198,7 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     cache.install_record_batch(vec![record_install(tree, 1, &hot_id, 1, &vec_data)]);
     let hit = cache.lookup_record_batch(index(), &[(tree, pk(1), &hot_id, 1)]);
     assert_eq!(
-        hit[0].as_ref().map(CachedRecord::vector),
+        hit[0].as_ref().map(CachedRecord::bytes),
         Some(vec_data.as_ref())
     );
     cache.assert_invariants();
@@ -1215,7 +1224,7 @@ fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
 fn peek_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
-    let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
+    let vec_data: Arc<[u8]> = [1.0_f32; 8].iter().flat_map(|v| v.to_le_bytes()).collect();
     cache.install_leaf(index(), tree, pk(1), 5, test_leaf_body(&[b"a"]));
     cache.install_internal(index(), tree, pk(2), 5, 2, test_internal_body(&[10]));
     cache.install_record_batch(vec![record_install(tree, 3, b"r1", 5, &vec_data)]);
@@ -1355,7 +1364,7 @@ fn resolve_leaf_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_me
 #[test]
 fn tier_eviction_preserves_strict_priority_internal_leaf_record() {
     let tree = tree_id();
-    let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 64]);
+    let vec_data: Arc<[u8]> = [1.0_f32; 64].iter().flat_map(|v| v.to_le_bytes()).collect();
     let rec_bytes = record_entry_bytes(4, vec_data.len());
     let leaf = test_leaf_body(&[b"a", b"b", b"c", b"d"]);
     let leaf_bytes = leaf_entry_bytes(&leaf);
@@ -3108,15 +3117,23 @@ fn record_id_key_inline_heap_accounting_and_lookup_into_reuse() {
 
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
-    let vec_a: Arc<[f32]> = Arc::from([1.5_f32, -2.5, 3.0, 4.0]);
+    let vec_a: Arc<[u8]> = [1.5_f32, -2.5, 3.0, 4.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
     let norm_a = 5.431_390_245_600_108_f64;
 
     // Inline sizes (0..=16) charge zero heap ID bytes; >16 charges exact heap length.
-    let inline_0 = record_entry_bytes(0, 4);
-    let inline_8 = record_entry_bytes(8, 4);
-    let inline_16 = record_entry_bytes(INLINE_RECORD_ID_MAX, 4);
-    let heap_17 = record_entry_bytes(INLINE_RECORD_ID_MAX + 1, 4);
-    let heap_64 = record_entry_bytes(64, 4);
+    let inline_0 = record_entry_bytes(0, vec_a.len());
+    let inline_8 = record_entry_bytes(8, vec_a.len());
+    let inline_16 = record_entry_bytes(INLINE_RECORD_ID_MAX, vec_a.len());
+    let heap_17 = record_entry_bytes(INLINE_RECORD_ID_MAX + 1, vec_a.len());
+    let heap_64 = record_entry_bytes(64, vec_a.len());
+    // Binary16 payload charges exactly half the vector bytes of `f32`.
+    assert_eq!(
+        record_entry_bytes(8, 768 * 4) - record_entry_bytes(8, 768 * 2),
+        768 * 2
+    );
     assert_eq!(inline_0, inline_8);
     assert_eq!(inline_8, inline_16);
     assert_eq!(heap_17 - inline_16, (INLINE_RECORD_ID_MAX + 1) as u64);
@@ -3148,7 +3165,10 @@ fn record_id_key_inline_heap_accounting_and_lookup_into_reuse() {
         }]);
     }
 
-    let expected_bytes: u64 = ids.iter().map(|id| record_entry_bytes(id.len(), 4)).sum();
+    let expected_bytes: u64 = ids
+        .iter()
+        .map(|id| record_entry_bytes(id.len(), vec_a.len()))
+        .sum();
     assert_eq!(cache.total_bytes(), expected_bytes);
     cache.assert_invariants();
 
@@ -3171,7 +3191,7 @@ fn record_id_key_inline_heap_accounting_and_lookup_into_reuse() {
     assert_eq!(out.len(), ids.len() + 1);
     for (idx, hit) in out[..ids.len()].iter().enumerate() {
         let rec = hit.as_ref().expect("expected cached hit");
-        assert_eq!(rec.vector(), vec_a.as_ref());
+        assert_eq!(rec.bytes(), vec_a.as_ref());
         assert_eq!(rec.norm().to_bits(), (norm_a + idx as f64).to_bits());
     }
     assert!(out[ids.len()].is_none());

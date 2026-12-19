@@ -14,7 +14,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::numeric::decode_canonical_le_f32s_into;
+use crate::search::numeric::decode_canonical_le_vector_into;
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys;
@@ -349,7 +349,11 @@ pub(super) async fn for_each_leaf_routing_vector<'a, T: ReadOps>(
     for (slot, maybe_raw) in raw_records.into_iter().enumerate() {
         let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         VectorRecord::decode_with(manifest, &raw, |raw_vec| {
-            decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
+            decode_canonical_le_vector_into(
+                manifest.config().vector_precision(),
+                raw_vec,
+                &mut raw_scratch,
+            )?;
             kernel
                 .preprocess_into(&raw_scratch, &mut routing_scratch)
                 .map_err(|_| Error::new(ErrorKind::Corruption))

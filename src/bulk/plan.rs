@@ -1156,7 +1156,8 @@ pub(super) fn collect_sample_reservoir(
         let id_owned = id.clone();
         let slot = if evict_for_insert {
             let evicted = heap.pop().expect("non-empty heap").2;
-            kernel.preprocess_into(
+            kernel.preprocess_for_precision_into(
+                config.vector_precision(),
                 record.vector(),
                 &mut vec_slab[evicted * dim..(evicted + 1) * dim],
             )?;
@@ -1169,7 +1170,11 @@ pub(super) fn collect_sample_reservoir(
             let slot = tree_keys.len();
             let vec_start = vec_slab.len();
             vec_slab.resize(vec_start + dim, 0.0);
-            kernel.preprocess_into(record.vector(), &mut vec_slab[vec_start..vec_start + dim])?;
+            kernel.preprocess_for_precision_into(
+                config.vector_precision(),
+                record.vector(),
+                &mut vec_slab[vec_start..vec_start + dim],
+            )?;
             tree_keys.push(Some(tree_key));
             if collect_local {
                 row_footprints.push(fp);

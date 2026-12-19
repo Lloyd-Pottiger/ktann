@@ -53,6 +53,7 @@ use bytes::Bytes;
 
 use crate::api::{
     Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result, TreeId,
+    VectorPrecision,
 };
 use crate::observe::labels::{MutationStage, Operation};
 use crate::observe::metrics;
@@ -63,6 +64,7 @@ use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{self, TreeKey};
+use crate::storage::values::wire::f16_bits_to_f32_finite;
 use crate::storage::values::{
     IndexManifest, LeafCenterValue, LeafEntry, OpaquePayload, RecordLocation, TreeManifest,
     VectorRecord, source,
@@ -735,9 +737,23 @@ impl PreparedRecord {
     fn new(manifest: &IndexManifest, kernel: &VectorKernel, record: &Record) -> Result<Self> {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
         let leaf_fields = manifest.project_leaf_fields(record.fields())?;
-        let routing = kernel.preprocess(record.vector())?;
         let encoded_record =
             VectorRecord::encode_parts(manifest, record.vector(), record.fields())?;
+        // Quantize-then-widen before preprocessing so routing, RaBitQ coding,
+        // Cosine zero-norm checks, and `verify_partition` all observe the exact
+        // persisted vector value.
+        let routing = match manifest.config().vector_precision() {
+            VectorPrecision::F32 => kernel.preprocess(record.vector())?,
+            VectorPrecision::F16 => {
+                let dim = manifest.config().dimension();
+                let mut widened = Vec::with_capacity(dim);
+                for &bytes in encoded_record[1..1 + dim * 2].as_chunks::<2>().0 {
+                    widened.push(f16_bits_to_f32_finite(u16::from_le_bytes(bytes)));
+                }
+                kernel.preprocess_in_place(&mut widened)?;
+                widened.into_boxed_slice()
+            }
+        };
         let encoded_payload = record
             .payload()
             .map(|p| OpaquePayload::encode_bytes(p))
