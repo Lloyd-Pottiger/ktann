@@ -706,17 +706,34 @@ impl<B: Backend> BulkBuildJob<B> {
     /// `InvalidArgument` if `shard_map` belongs to another Logical Index; `Corruption` for
     /// malformed `shard_map` keys; `CommitOutcomeUnknown` is returned, not retried
     /// (claiming again fences the uncertain claim).
-    pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant> {
+    async fn run_bulk_op<T, F, Fut>(&self, op: Operation, work: F) -> Result<T>
+    where
+        F: FnOnce(
+                crate::runtime::OperationContext<B>,
+                IndexManifest,
+                crate::runtime::RetryPolicy,
+            ) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, retry, shard_map) = (
-            self.manifest.clone(),
-            self.retry_policy(),
-            shard_map.clone(),
-        );
-        self.run_op(
+        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
+        self.run_op(op, control, move |ctx| work(ctx, manifest, retry))
+            .await
+    }
+
+    /// Claims a new writer epoch for `shard_map`, superseding any older writer epoch.
+    ///
+    /// Reclaiming the same `shard_map` preserves completed unit attempts; switching to a
+    /// different `shard_map` clears the building index's prior unit state before returning
+    /// the new [`WriterGrant`].
+    pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant> {
+        let shard_map = shard_map.clone();
+        self.run_bulk_op(
             Operation::RunBulkBuild,
-            control,
-            move |mut ctx| async move {
+            move |mut ctx, manifest, retry| async move {
                 let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
                 crate::runtime::bulk::claim_epoch(&mut bulk, &manifest, &shard_map).await
             },
@@ -746,13 +763,10 @@ impl<B: Backend> BulkBuildJob<B> {
     where
         I: IntoIterator<Item = Result<Bytes>> + Send + 'static,
     {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
         let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
-        self.run_op(
+        self.run_bulk_op(
             Operation::RunBulkBuild,
-            control,
-            move |mut ctx| async move {
+            move |mut ctx, manifest, retry| async move {
                 let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
                 crate::runtime::bulk::primitives::emit_shard(
                     &mut bulk, &manifest, grant, shard_map, unit, rows, &options,
@@ -777,13 +791,10 @@ impl<B: Backend> BulkBuildJob<B> {
         uppers: Vec<ShardUpper>,
         options: &BulkWorkerOptions,
     ) -> Result<UnitReceipt> {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
         let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
-        self.run_op(
+        self.run_bulk_op(
             Operation::RunBulkBuild,
-            control,
-            move |mut ctx| async move {
+            move |mut ctx, manifest, retry| async move {
                 let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
                 crate::runtime::bulk::primitives::emit_tree_top(
                     &mut bulk, &manifest, grant, shard_map, unit, uppers, &options,
@@ -831,13 +842,10 @@ impl<B: Backend> BulkBuildJob<B> {
         L: IntoIterator<Item = Result<Bytes>> + Send + 'static,
         R: IntoIterator<Item = Result<Record>> + Send + 'static,
     {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
         let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
-        self.run_op(
+        self.run_bulk_op(
             Operation::RunBulkBuild,
-            control,
-            move |mut ctx| async move {
+            move |mut ctx, manifest, retry| async move {
                 let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
                 crate::runtime::bulk::primitives::emit_records(
                     &mut bulk, &manifest, grant, shard_map, unit, locations, records, &options,
@@ -863,13 +871,10 @@ impl<B: Backend> BulkBuildJob<B> {
     /// or Tree Key bounds, invalid identifier bounds, or a count or conservation digest
     /// mismatch. Neither is persisted; the build stays `Building`.
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<super::Index<B>> {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
         let active = self
-            .run_op(
+            .run_bulk_op(
                 Operation::PublishBulkBuild,
-                control,
-                move |mut ctx| async move {
+                move |mut ctx, manifest, retry| async move {
                     let mut bulk = crate::runtime::bulk::BulkContext::new(&mut ctx, retry);
                     crate::runtime::bulk::publish::publish_receipts(&mut bulk, &manifest, receipts)
                         .await

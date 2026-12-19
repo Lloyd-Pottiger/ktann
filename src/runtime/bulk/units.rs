@@ -120,13 +120,12 @@ impl<B: Backend> StageEnv<B> {
         self.admission.run(&self.control, work).await
     }
 
-    /// Opens an index-bound write transaction that conflict-protects the writer fence
-    /// `(Manifest, BuildState)` plus `UnitAttempt(unit) == attempt`.
-    async fn begin_fenced_txn(
+    /// Opens an index-bound write transaction, warms and protects `(Manifest, BuildState,
+    /// UnitAttempt(unit))`, verifies `self.fence`, and returns `(txn, current_attempt)`.
+    async fn open_unit_txn(
         &self,
         unit: u32,
-        attempt: UnitAttempt,
-    ) -> Result<WriteLogicalTxn<'_, B::WriteTxn<'_>>> {
+    ) -> Result<(WriteLogicalTxn<'_, B::WriteTxn<'_>>, Option<UnitAttempt>)> {
         let id = self.manifest.logical_index_id();
         let attempt_key = LogicalKey::UnitAttempt { index: id, unit };
         let raw = self.backend.begin_write().await?;
@@ -144,6 +143,17 @@ impl<B: Backend> StageEnv<B> {
         .await?;
         check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
         let current = expect_unit_attempt(txn.get_for_update(attempt_key).await?)?;
+        Ok((txn, current))
+    }
+
+    /// Opens an index-bound write transaction that conflict-protects the writer fence
+    /// `(Manifest, BuildState)` plus `UnitAttempt(unit) == attempt`.
+    async fn begin_fenced_txn(
+        &self,
+        unit: u32,
+        attempt: UnitAttempt,
+    ) -> Result<WriteLogicalTxn<'_, B::WriteTxn<'_>>> {
+        let (txn, current) = self.open_unit_txn(unit).await?;
         if current != Some(attempt) {
             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
         }
@@ -270,22 +280,7 @@ impl<B: Backend> StageEnv<B> {
         // fit `self.budget` when `attempt > 1`.
         let (attempt, cleared) = self
             .retry_write(UnknownCommit::Retry, || async {
-                let raw = self.backend.begin_write().await?;
-                let mut txn = WriteLogicalTxn::for_index(
-                    raw,
-                    &self.manifest,
-                    self.backend.hard_limits(),
-                    self.budget,
-                );
-                txn.warm_for_update(vec![
-                    LogicalKey::Manifest(id),
-                    LogicalKey::BuildState(id),
-                    attempt_key_ref.clone(),
-                ])
-                .await?;
-                check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
-                let current =
-                    expect_unit_attempt(txn.get_for_update(attempt_key_ref.clone()).await?)?;
+                let (mut txn, current) = self.open_unit_txn(unit).await?;
                 let next = match current {
                     None => UnitAttempt::FIRST,
                     Some(cur) => cur.next()?,
@@ -364,6 +359,22 @@ async fn apply_clear_op<T: WriteTxn>(
     }
 }
 
+/// Clear ops covering every serving key of one complete tree (`LeafCounter`, `TreeManifest`,
+/// `TreeReverse`, `Partition`).
+fn single_tree_clear_ops(
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    tree_key: TreeKey,
+) -> Result<Vec<UnitClearOp>> {
+    let index = manifest.logical_index_id();
+    Ok(vec![
+        UnitClearOp::ClearRange(LogicalRange::tree_leaf_counters(manifest, tree_id)?),
+        UnitClearOp::Delete(LogicalKey::TreeManifest { index, tree_key }),
+        UnitClearOp::Delete(LogicalKey::TreeReverse { index, tree_id }),
+        UnitClearOp::ClearRange(LogicalRange::tree_partitions(manifest, tree_id)?),
+    ])
+}
+
 /// Computes the exact, pairwise-disjoint serving clear operations covering every key
 /// `kind` may write without touching any sibling unit or interior heavy tree.
 fn unit_clear_ops(
@@ -401,40 +412,12 @@ fn unit_clear_ops(
                 let tk = heavy_trees
                     .get(tree as usize)
                     .ok_or_else(Error::corruption)?;
-                Ok(vec![
-                    UnitClearOp::ClearRange(LogicalRange::tree_leaf_counters(manifest, tid)?),
-                    UnitClearOp::Delete(LogicalKey::TreeManifest {
-                        index,
-                        tree_key: tk.clone(),
-                    }),
-                    UnitClearOp::Delete(LogicalKey::TreeReverse {
-                        index,
-                        tree_id: tid,
-                    }),
-                    UnitClearOp::ClearRange(LogicalRange::tree_partitions(manifest, tid)?),
-                ])
+                single_tree_clear_ops(manifest, tid, tk.clone())
             }
             ShardRole::Light => {
                 if manifest.is_zero_tree_key() {
                     let empty = TreeKey::encode(&[], &[]).map_err(|_| Error::corruption())?;
-                    return Ok(vec![
-                        UnitClearOp::ClearRange(LogicalRange::tree_leaf_counters(
-                            manifest,
-                            TreeId::INITIAL,
-                        )?),
-                        UnitClearOp::Delete(LogicalKey::TreeManifest {
-                            index,
-                            tree_key: empty,
-                        }),
-                        UnitClearOp::Delete(LogicalKey::TreeReverse {
-                            index,
-                            tree_id: TreeId::INITIAL,
-                        }),
-                        UnitClearOp::ClearRange(LogicalRange::tree_partitions(
-                            manifest,
-                            TreeId::INITIAL,
-                        )?),
-                    ]);
+                    return single_tree_clear_ops(manifest, TreeId::INITIAL, empty);
                 }
                 let start_tid = light_tree_id(shard, 0)?.get();
                 let end_tid = start_tid
@@ -746,17 +729,6 @@ pub(crate) struct PreparedShard {
 pub(crate) struct PreparedTreeTop {
     tree: u32,
     internal_nodes: Vec<InternalNodePlan>,
-}
-
-/// In-memory output of preparing either an `EmitShard` or `EmitTreeTop` Build Unit.
-///
-/// Running preparation (Tree Key ownership validation, clustering, refinement, and
-/// upper-level planning) ahead of `StageEnv::begin_unit_attempt` keeps corrupt inputs
-/// from bumping `UnitAttempt` and prevents late speculative copies from superseding a
-/// nearly-finished peer during compute.
-pub(crate) enum PreparedUnit {
-    Shard(PreparedShard),
-    TreeTop(PreparedTreeTop),
 }
 
 /// Decoded `(PartitionKey, TrainedCentroid)` upper entries emitted by one heavy shard.
@@ -1535,8 +1507,7 @@ mod tests {
         use crate::bulk::plan::{HeavyTreePlan, LightPool, PackedI8Centers};
         use crate::bulk::stage::{BuildPlan, ShardMapData};
         use crate::storage::backend::{
-            CommitStart, Mutation, NoBulkRun, ReadOps, ReadTxn, ScanLimits, ScanPage,
-            TransactionSize,
+            CommitStart, Mutation, NoBulkRun, ReadOps, ScanLimits, ScanPage, TransactionSize,
         };
         use crate::storage::keys::{self, KeyRange};
         use crate::storage::values::{BuildState, IndexLifecycle, ValueCodec};
@@ -1550,28 +1521,6 @@ mod tests {
             state: Mutex<PhysicalBudgetState>,
             budget: AdmissionBudget,
         }
-
-        struct PhysicalBudgetRead;
-
-        impl ReadOps for PhysicalBudgetRead {
-            async fn get(&mut self, _: Bytes) -> Result<Option<Bytes>> {
-                unreachable!()
-            }
-
-            async fn batch_get(&mut self, _: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                unreachable!()
-            }
-
-            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
-                unreachable!()
-            }
-
-            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
-                unreachable!()
-            }
-        }
-
-        impl ReadTxn for PhysicalBudgetRead {}
 
         struct PhysicalBudgetWrite<'a> {
             backend: &'a PhysicalBudgetBackend,
@@ -1664,7 +1613,7 @@ mod tests {
         }
 
         impl Backend for PhysicalBudgetBackend {
-            type ReadTxn<'backend> = PhysicalBudgetRead;
+            type ReadTxn<'backend> = crate::storage::test_support::FailingTxn;
             type WriteTxn<'backend> = PhysicalBudgetWrite<'backend>;
             type BulkRun = NoBulkRun;
             type BulkRunWriter<'backend> = NoBulkRun;
@@ -1689,7 +1638,7 @@ mod tests {
             }
 
             async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
-                Ok(PhysicalBudgetRead)
+                Ok(crate::storage::test_support::FailingTxn::new())
             }
 
             async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {

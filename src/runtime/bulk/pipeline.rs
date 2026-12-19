@@ -22,8 +22,7 @@ use crate::bulk::sharded::{
     BucketLocations, CompactMeta, ShardLocation, ingest_records, verify_bucket_locations,
 };
 use crate::bulk::spill::{
-    BucketRecords, MAX_LOCAL_PARTITIONS, RecordShuffleBatch, ScratchDir, ShuffleStore,
-    SpillFallback, VecShuffleBatch,
+    BucketRecords, MAX_LOCAL_PARTITIONS, ScratchDir, ShuffleStore, SpillFallback,
 };
 use crate::bulk::stage::{BuildPlan, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{ShardPlan, UnitReceipt};
@@ -35,7 +34,7 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, UnitAttempt};
 
 use super::units::{
-    ChunkCommitPipeline, ChunkCommitSender, PreparedUnit, SortedRecordSource, StageEnv,
+    ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitChunkSender,
     UnitContext, emit_records_verified,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, effective_budget};
@@ -618,6 +617,112 @@ impl<B: Backend> PipelineContext<B> {
 }
 
 impl<B: Backend> EmitContext<B> {
+    fn unit_context(&self, parallelism: usize) -> UnitContext<'_> {
+        UnitContext {
+            manifest: &self.ctx.manifest,
+            kernel: &self.ctx.kernel,
+            map: &self.map,
+            heavy_trees: &self.heavy_trees,
+            hard_limits: self.ctx.hard_limits,
+            parallelism,
+        }
+    }
+
+    /// Runs one commit-pipelined wave and turns its `(unit, attempt, tally)` outputs into receipts.
+    async fn run_wave_pipeline<F, Fut>(env: &StageEnv<B>, body: F) -> Result<Vec<UnitReceipt>>
+    where
+        F: FnOnce(ChunkCommitSender<B>) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<(u32, UnitAttempt, UnitTally)>>>,
+    {
+        let (pipeline, sender) = ChunkCommitPipeline::new(env);
+        let res = body(sender).await;
+        let outputs = pipeline.finish(res).await?;
+        Ok(outputs
+            .into_iter()
+            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
+            .collect())
+    }
+
+    /// Drives a concurrent batch of Build Units through `prepare -> begin_unit_attempt -> emit`.
+    async fn run_unit_wave_batch<Item, Prep, PrepareFn, EmitFn>(
+        self: &Arc<Self>,
+        env: &StageEnv<B>,
+        items: Vec<(u32, Item)>,
+        concurrency: usize,
+        sender: &ChunkCommitSender<B>,
+        prepare: PrepareFn,
+        emit_fn: EmitFn,
+    ) -> Result<Vec<(u32, UnitAttempt, UnitTally)>>
+    where
+        Item: Clone + Send + Sync + 'static,
+        Prep: Send + 'static,
+        PrepareFn: Fn(&Self, Item, &(dyn Fn() -> Result<()> + Sync)) -> Result<Prep>
+            + Send
+            + Sync
+            + 'static,
+        EmitFn: Fn(
+                &Self,
+                Prep,
+                &UnitChunkSender<B>,
+                &(dyn Fn() -> Result<()> + Sync),
+            ) -> Result<UnitTally>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = Arc::new(items);
+        let prepare = Arc::new(prepare);
+        let emit_fn = Arc::new(emit_fn);
+        let emit = Arc::clone(self);
+        let env = env.clone();
+        let sender = sender.clone();
+        drive_local_stage(
+            &self.ctx.control,
+            items.len() as u32,
+            concurrency,
+            move |i| {
+                let emit = Arc::clone(&emit);
+                let env = env.clone();
+                let sender = sender.clone();
+                let prepare = Arc::clone(&prepare);
+                let emit_fn = Arc::clone(&emit_fn);
+                let (unit, item) = items[i as usize].clone();
+                async move {
+                    let emit_c = Arc::clone(&emit);
+                    let sender_check = sender.clone();
+                    let prepared = emit
+                        .ctx
+                        .spawn_cpu(move |ctrl| {
+                            let check = || {
+                                crate::runtime::check_control(ctrl)?;
+                                sender_check.ensure_open()
+                            };
+                            prepare(&emit_c, item, &check)
+                        })
+                        .await?;
+                    sender.ensure_open()?;
+                    let attempt = env
+                        .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
+                        .await?;
+                    let unit_sender = sender.for_unit(unit, attempt);
+                    let emit_c = Arc::clone(&emit);
+                    let tally = emit
+                        .ctx
+                        .spawn_cpu(move |ctrl| {
+                            let check = || crate::runtime::check_control(ctrl);
+                            emit_fn(&emit_c, prepared, &unit_sender, &check)
+                        })
+                        .await?;
+                    Ok((unit, attempt, tally))
+                }
+            },
+        )
+        .await
+    }
+
     /// Wave 0: builds and emits every non-empty destination Coarse Shard over uniform
     /// resident or spill `vec` batches while keeping one commit pipeline hot across batches.
     async fn run_emit_shards(
@@ -643,11 +748,10 @@ impl<B: Backend> EmitContext<B> {
                 })
                 .await?,
         ));
-        let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let eff_conc = shard_conc.min(shard_units).max(1);
         let intra_shard_parallelism = (self.ctx.limits.parallelism / eff_conc).max(1);
-        let mut all_tallies = Vec::with_capacity(shard_units);
-        let body: Result<Vec<(u32, UnitAttempt, UnitTally)>> = async {
+        let receipts = Self::run_wave_pipeline(env, |sender| async move {
+            let mut all_tallies = Vec::with_capacity(shard_units);
             loop {
                 let (cursor_c, ctx_c) = (Arc::clone(&cursor), Arc::clone(&self.ctx));
                 let batch = self
@@ -660,64 +764,104 @@ impl<B: Backend> EmitContext<B> {
                 let Some(batch) = batch else {
                     break;
                 };
-                let batch_units: Vec<u32> = batch
+                let batch_units: Vec<(u32, u32)> = batch
                     .range()
-                    .filter_map(|s| self.map.unit_for_shard(s))
+                    .filter_map(|s| Some((self.map.unit_for_shard(s)?, s)))
                     .collect();
                 if batch_units.is_empty() {
                     continue;
                 }
                 let batch = Arc::new(batch);
                 let tallies = self
-                    .run_unit_batch(
+                    .run_unit_wave_batch(
                         env,
                         batch_units,
                         eff_conc,
-                        intra_shard_parallelism,
                         &sender,
-                        Some(batch),
+                        move |this, shard, check| {
+                            let rows = batch.take_rows(
+                                &this.ctx.store,
+                                shard,
+                                &this.ctx.manifest,
+                                check,
+                            )?;
+                            this.unit_context(intra_shard_parallelism)
+                                .prepare_shard(shard, rows, check)
+                        },
+                        move |this, prepared, unit_sender, check| {
+                            let shard = prepared.shard;
+                            let out = this.unit_context(intra_shard_parallelism).emit_shard(
+                                prepared,
+                                unit_sender,
+                                check,
+                            )?;
+                            if let Some((tree, entries)) = out.upper {
+                                this.ctx.store.put_shard_upper(
+                                    tree,
+                                    shard,
+                                    this.ctx.manifest.config().dimension(),
+                                    entries,
+                                    check,
+                                )?;
+                            }
+                            this.ctx.store.put_shard_locations(out.locations, check)?;
+                            Ok(out.tally)
+                        },
                     )
                     .await?;
                 all_tallies.extend(tallies);
             }
             Ok(all_tallies)
-        }
-        .await;
-        drop(sender);
-        let outputs = pipeline.finish(body).await?;
+        })
+        .await?;
         let ctx_c = Arc::clone(&self.ctx);
         self.ctx
             .spawn_cpu(move |_| ctx_c.store.finish_emit_shards())
             .await?;
-        Ok(outputs
-            .into_iter()
-            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
-            .collect())
+        Ok(receipts)
     }
 
     /// Wave 1a: emits `TreeManifest`, `ROOT`, and upper internal levels for every
     /// multi-shard heavy tree through one shared commit pipeline.
     async fn run_tree_tops(self: &Arc<Self>, env: &StageEnv<B>) -> Result<Vec<UnitReceipt>> {
-        let ids: Vec<u32> = self
+        let items: Vec<(u32, u32)> = self
             .map
             .units()
             .iter()
-            .filter(|u| matches!(u.kind, UnitKind::EmitTreeTop { .. }))
-            .map(|u| u.id)
+            .filter_map(|u| match u.kind {
+                UnitKind::EmitTreeTop { tree } => Some((u.id, tree)),
+                _ => None,
+            })
             .collect();
-        if ids.is_empty() {
+        if items.is_empty() {
             return Ok(Vec::new());
         }
-        let (pipeline, sender) = ChunkCommitPipeline::new(env);
-        let outputs = self
-            .run_unit_batch(env, ids, 1, self.ctx.limits.parallelism, &sender, None)
-            .await;
-        drop(sender);
-        let outputs = pipeline.finish(outputs).await?;
-        Ok(outputs
-            .into_iter()
-            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
-            .collect())
+        let parallelism = self.ctx.limits.parallelism;
+        Self::run_wave_pipeline(env, |sender| async move {
+            self.run_unit_wave_batch(
+                env,
+                items,
+                1,
+                &sender,
+                move |this, tree, check| {
+                    let entry = this.map.heavy_tree(tree)?;
+                    let dim = this.ctx.manifest.config().dimension();
+                    let mut uppers = Vec::with_capacity(entry.active_shards.len());
+                    for &s in &entry.active_shards {
+                        check()?;
+                        uppers.push((s, this.ctx.store.take_shard_upper(tree, s, dim)?));
+                    }
+                    this.unit_context(parallelism)
+                        .prepare_tree_top(tree, uppers, check)
+                },
+                move |this, prepared, unit_sender, check| {
+                    this.unit_context(parallelism)
+                        .emit_tree_top(&prepared, unit_sender, check)
+                },
+            )
+            .await
+        })
+        .await
     }
 
     /// Wave 1b: scatters `source.records()` into `store.rec` (after `vec` is freed) and runs
@@ -764,10 +908,9 @@ impl<B: Backend> EmitContext<B> {
                 })
                 .await?,
         ));
-        let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let eff_conc = records_conc.min(record_units).max(1);
-        let mut all_tallies = Vec::with_capacity(record_units);
-        let body: Result<Vec<(u32, UnitAttempt, UnitTally)>> = async {
+        Self::run_wave_pipeline(env, |sender| async move {
+            let mut all_tallies = Vec::with_capacity(record_units);
             loop {
                 let cursor_c = Arc::clone(&cursor);
                 let batch = self
@@ -785,211 +928,31 @@ impl<B: Backend> EmitContext<B> {
                 // that bucket's lockstep join rejects as `InvalidArgument`.
                 let batch_units: Vec<(u32, u32)> = batch
                     .range()
-                    .filter_map(|b| Some((b, self.map.records_unit(b)?)))
+                    .filter_map(|b| Some((self.map.records_unit(b)?, b)))
                     .collect();
-                let batch = Arc::new(batch);
+                let batch_prep = Arc::new(batch);
+                let batch_emit = Arc::clone(&batch_prep);
                 let tallies = self
-                    .run_record_batch(env, batch_units, eff_conc, &sender, batch)
-                    .await?;
-                all_tallies.extend(tallies);
-            }
-            Ok(all_tallies)
-        }
-        .await;
-        drop(sender);
-        let outputs = pipeline.finish(body).await?;
-        Ok(outputs
-            .into_iter()
-            .map(|(unit, attempt, tally)| tally.into_receipt(env.fence, unit, attempt))
-            .collect())
-    }
-
-    async fn run_unit_batch(
-        self: &Arc<Self>,
-        env: &StageEnv<B>,
-        ids: Vec<u32>,
-        concurrency: usize,
-        unit_parallelism: usize,
-        sender: &ChunkCommitSender<B>,
-        vec_batch: Option<Arc<VecShuffleBatch>>,
-    ) -> Result<Vec<(u32, UnitAttempt, UnitTally)>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = Arc::new(ids);
-        let emit = Arc::clone(self);
-        let env = env.clone();
-        let sender = sender.clone();
-        drive_local_stage(&self.ctx.control, ids.len() as u32, concurrency, move |i| {
-            let emit = Arc::clone(&emit);
-            let env = env.clone();
-            let sender = sender.clone();
-            let vec_batch = vec_batch.clone();
-            let unit = ids[i as usize];
-            async move {
-                let emit_c = Arc::clone(&emit);
-                let sender_check = sender.clone();
-                let vec_batch_c = vec_batch.clone();
-                let prepared = emit
-                    .ctx
-                    .spawn_cpu(move |ctrl| {
-                        let check = || {
-                            crate::runtime::check_control(ctrl)?;
-                            sender_check.ensure_open()
-                        };
-                        let spec = emit_c.map.unit(unit)?;
-                        let unit_ctx = UnitContext {
-                            manifest: &emit_c.ctx.manifest,
-                            kernel: &emit_c.ctx.kernel,
-                            map: &emit_c.map,
-                            heavy_trees: &emit_c.heavy_trees,
-                            hard_limits: emit_c.ctx.hard_limits,
-                            parallelism: unit_parallelism,
-                        };
-                        match spec.kind {
-                            UnitKind::EmitShard { shard } => {
-                                let rows = vec_batch_c
-                                    .as_deref()
-                                    .ok_or_else(Error::corruption)?
-                                    .take_rows(
-                                        &emit_c.ctx.store,
-                                        shard,
-                                        &emit_c.ctx.manifest,
-                                        &check,
-                                    )?;
-                                Ok(PreparedUnit::Shard(
-                                    unit_ctx.prepare_shard(shard, rows, &check)?,
-                                ))
-                            }
-                            UnitKind::EmitTreeTop { tree } => {
-                                let entry = emit_c.map.heavy_tree(tree)?;
-                                let dim = emit_c.ctx.manifest.config().dimension();
-                                let mut uppers = Vec::with_capacity(entry.active_shards.len());
-                                for &s in &entry.active_shards {
-                                    check()?;
-                                    uppers.push((
-                                        s,
-                                        emit_c.ctx.store.take_shard_upper(tree, s, dim)?,
-                                    ));
-                                }
-                                Ok(PreparedUnit::TreeTop(
-                                    unit_ctx.prepare_tree_top(tree, uppers, &check)?,
-                                ))
-                            }
-                            UnitKind::EmitRecords { .. } => Err(Error::invalid_argument()),
-                        }
-                    })
-                    .await?;
-                sender.ensure_open()?;
-                let attempt = env
-                    .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
-                    .await?;
-                let unit_sender = sender.for_unit(unit, attempt);
-                let emit_c = Arc::clone(&emit);
-                let tally = emit
-                    .ctx
-                    .spawn_cpu(move |ctrl| {
-                        let check = || crate::runtime::check_control(ctrl);
-                        let unit_ctx = UnitContext {
-                            manifest: &emit_c.ctx.manifest,
-                            kernel: &emit_c.ctx.kernel,
-                            map: &emit_c.map,
-                            heavy_trees: &emit_c.heavy_trees,
-                            hard_limits: emit_c.ctx.hard_limits,
-                            parallelism: unit_parallelism,
-                        };
-                        match prepared {
-                            PreparedUnit::Shard(prepared_shard) => {
-                                let shard = prepared_shard.shard;
-                                let out =
-                                    unit_ctx.emit_shard(prepared_shard, &unit_sender, &check)?;
-                                if let Some((tree, entries)) = out.upper {
-                                    emit_c.ctx.store.put_shard_upper(
-                                        tree,
-                                        shard,
-                                        emit_c.ctx.manifest.config().dimension(),
-                                        entries,
-                                        &check,
-                                    )?;
-                                }
-                                emit_c
-                                    .ctx
-                                    .store
-                                    .put_shard_locations(out.locations, &check)?;
-                                Ok(out.tally)
-                            }
-                            PreparedUnit::TreeTop(prepared_top) => {
-                                unit_ctx.emit_tree_top(&prepared_top, &unit_sender, &check)
-                            }
-                        }
-                    })
-                    .await?;
-                Ok((unit, attempt, tally))
-            }
-        })
-        .await
-    }
-
-    async fn run_record_batch(
-        self: &Arc<Self>,
-        env: &StageEnv<B>,
-        items: Vec<(u32, u32)>,
-        concurrency: usize,
-        sender: &ChunkCommitSender<B>,
-        batch: Arc<RecordShuffleBatch>,
-    ) -> Result<Vec<(u32, UnitAttempt, UnitTally)>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let items = Arc::new(items);
-        let emit = Arc::clone(self);
-        let env = env.clone();
-        let sender = sender.clone();
-        drive_local_stage(
-            &self.ctx.control,
-            items.len() as u32,
-            concurrency,
-            move |i| {
-                let emit = Arc::clone(&emit);
-                let env = env.clone();
-                let sender = sender.clone();
-                let batch = Arc::clone(&batch);
-                let (bucket, unit) = items[i as usize];
-                async move {
-                    let emit_c = Arc::clone(&emit);
-                    let batch_c = Arc::clone(&batch);
-                    let sender_check = sender.clone();
-                    let locs = emit
-                        .ctx
-                        .spawn_cpu(move |ctrl| {
-                            let check = || {
-                                crate::runtime::check_control(ctrl)?;
-                                sender_check.ensure_open()
-                            };
+                    .run_unit_wave_batch(
+                        env,
+                        batch_units,
+                        eff_conc,
+                        &sender,
+                        move |this, bucket, check| {
                             let mut locs = BucketLocations::default();
-                            batch_c.take_locations(
-                                &emit_c.ctx.store,
+                            batch_prep.take_locations(
+                                &this.ctx.store,
                                 bucket,
-                                &emit_c.ctx.manifest,
+                                &this.ctx.manifest,
                                 &mut locs,
-                                &check,
+                                check,
                             )?;
-                            verify_bucket_locations(bucket, &emit_c.map, &mut locs)?;
-                            Ok(locs)
-                        })
-                        .await?;
-                    sender.ensure_open()?;
-                    let attempt = env
-                        .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
-                        .await?;
-                    let unit_sender = sender.for_unit(unit, attempt);
-                    let emit_c = Arc::clone(&emit);
-                    let tally = emit
-                        .ctx
-                        .spawn_cpu(move |ctrl| {
-                            let check = || crate::runtime::check_control(ctrl);
+                            verify_bucket_locations(bucket, &this.map, &mut locs)?;
+                            Ok((bucket, locs))
+                        },
+                        move |this, (bucket, locs), unit_sender, check| {
                             let source =
-                                match batch.take_records(&emit_c.ctx.store, bucket, &check)? {
+                                match batch_emit.take_records(&this.ctx.store, bucket, check)? {
                                     BucketRecords::InMemory(recs) => SortedRecordSource::Records(
                                         Box::new(recs.into_iter().map(Ok)),
                                     ),
@@ -998,19 +961,20 @@ impl<B: Backend> EmitContext<B> {
                                     }
                                 };
                             emit_records_verified(
-                                &emit_c.ctx.manifest,
-                                emit_c.ctx.hard_limits,
+                                &this.ctx.manifest,
+                                this.ctx.hard_limits,
                                 locs,
                                 source,
-                                &unit_sender,
-                                &check,
+                                unit_sender,
+                                check,
                             )
-                        })
-                        .await?;
-                    Ok((unit, attempt, tally))
-                }
-            },
-        )
+                        },
+                    )
+                    .await?;
+                all_tallies.extend(tallies);
+            }
+            Ok(all_tallies)
+        })
         .await
     }
 }

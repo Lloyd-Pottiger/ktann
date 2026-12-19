@@ -5,7 +5,7 @@ use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
     RuntimeConfig, Value,
 };
-use ktann::storage::backend::{AdmissionBudget, Backend, WriteTxn};
+use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys;
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, PersistentValue, ValueCodec, VectorRecord,
@@ -753,63 +753,13 @@ async fn bulk_controls_cancel_before_lifecycle_changes() {
     runtime.shutdown().await.unwrap();
 }
 
-/// Pauses one drop before its next snapshot, without delaying other runtimes.
-#[derive(Clone)]
-struct DropGate {
-    memory: MemoryBackend,
-    writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    pause_write: usize,
-    pause_read: bool,
-    reached: std::sync::Arc<tokio::sync::Notify>,
-    release: std::sync::Arc<tokio::sync::Notify>,
-}
-
-impl Backend for DropGate {
-    type ReadTxn<'a> = crate::support::MemoryReadTxn;
-    type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
-    type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
-    type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-    fn hard_limits(&self) -> ktann::storage::backend::HardLimits {
-        self.memory.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.memory.admission_budget()
-    }
-
-    async fn sync_commits(&self) -> ktann::api::Result<()> {
-        self.memory.sync_commits().await
-    }
-
-    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-        self.memory.begin_bulk_run()
-    }
-
-    async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
-        if self.pause_read {
-            self.reached.notify_one();
-            self.release.notified().await;
-        }
-        self.memory.begin_read().await
-    }
-
-    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-        if self
-            .writes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1
-            == self.pause_write
-        {
-            self.reached.notify_one();
-            self.release.notified().await;
-        }
-        self.memory.begin_write().await
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_flight_drop_preserves_same_name_replacement() {
+    use crate::support::hook_backend::HookBackend;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
     // Exercise retry after an abort, and unknown deletion with both another
     // loop attempt and exhausted-budget recovery.
     for scenario in 0..3 {
@@ -822,16 +772,40 @@ async fn in_flight_drop_preserves_same_name_replacement() {
                 _ => CommitFault::UnknownApplied,
             }])
             .expect("fault plan");
-        let gate = DropGate {
-            memory: shared.clone(),
-            writes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            pause_write: if scenario == 2 { usize::MAX } else { 2 },
-            pause_read: scenario == 2,
-            reached: std::sync::Arc::new(tokio::sync::Notify::new()),
-            release: std::sync::Arc::new(tokio::sync::Notify::new()),
-        };
+        let writes = Arc::new(AtomicUsize::new(0));
+        let pause_write = if scenario == 2 { usize::MAX } else { 2 };
+        let pause_read = scenario == 2;
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (r1, rel1) = (Arc::clone(&reached), Arc::clone(&release));
+        let (r2, rel2, w2) = (
+            Arc::clone(&reached),
+            Arc::clone(&release),
+            Arc::clone(&writes),
+        );
+        let gate = HookBackend::new(shared.clone())
+            .on_before_read(move || {
+                let (r, rel) = (Arc::clone(&r1), Arc::clone(&rel1));
+                async move {
+                    if pause_read {
+                        r.notify_one();
+                        rel.notified().await;
+                    }
+                    Ok(())
+                }
+            })
+            .on_before_write(move || {
+                let (r, rel, w) = (Arc::clone(&r2), Arc::clone(&rel2), Arc::clone(&w2));
+                async move {
+                    if w.fetch_add(1, Ordering::SeqCst) + 1 == pause_write {
+                        r.notify_one();
+                        rel.notified().await;
+                    }
+                    Ok(())
+                }
+            });
         let runtime = ktann::runtime::Runtime::new(
-            gate.clone(),
+            gate,
             RuntimeConfig::default()
                 .with_attempts(2, if scenario == 2 { 1 } else { 4 })
                 .expect("attempts"),
@@ -842,7 +816,7 @@ async fn in_flight_drop_preserves_same_name_replacement() {
             runtime.shutdown().await.expect("shutdown");
             result
         });
-        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
             .await
             .expect("drop paused");
         if scenario >= 1 {
@@ -865,7 +839,7 @@ async fn in_flight_drop_preserves_same_name_replacement() {
         )
         .expect("record");
         replacement.insert(record.clone()).await.expect("insert");
-        gate.release.notify_one();
+        release.notify_one();
         drop.await.expect("join").expect("original drop complete");
         let opened = other
             .open_index("docs")

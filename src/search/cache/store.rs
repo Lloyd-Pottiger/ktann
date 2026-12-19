@@ -746,9 +746,13 @@ impl PartitionCache {
         let leaf_center_capacity_bytes = if capacity_bytes == 0 {
             0
         } else {
-            (capacity_bytes / LEAF_CENTER_CAPACITY_DIVISOR)
-                .clamp(LEAF_CENTER_MIN_BYTES, LEAF_CENTER_MAX_BYTES)
-                .min(capacity_bytes)
+            tier_capacity(
+                capacity_bytes,
+                LEAF_CENTER_CAPACITY_DIVISOR,
+                LEAF_CENTER_MIN_BYTES,
+                LEAF_CENTER_MAX_BYTES,
+            )
+            .min(capacity_bytes)
         };
         Self {
             capacity_bytes,
@@ -1593,20 +1597,6 @@ impl PartitionCache {
     #[cfg(test)]
     pub(super) fn total_bytes(&self) -> u64 {
         self.current_total_bytes()
-    }
-
-    #[cfg(test)]
-    pub(super) fn write_lock_acquisitions(&self) -> usize {
-        self.internal.write_lock_count()
-            + self.leaves.write_lock_count()
-            + self.records.write_lock_count()
-    }
-
-    #[cfg(test)]
-    pub(super) fn reset_write_lock_acquisitions(&self) {
-        self.internal.reset_write_lock_count();
-        self.leaves.reset_write_lock_count();
-        self.records.reset_write_lock_count();
     }
 
     #[cfg(test)]

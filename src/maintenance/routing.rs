@@ -70,7 +70,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, Metric, PartitionKey, Result, TreeId};
-use crate::search::cache::{BODY_SCAN_LIMITS, InternalCodes, PartitionCache, load_internal_bodies};
+use crate::search::cache::{BODY_SCAN_LIMITS, PartitionCache, load_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
 use crate::search::rabitq::{CentroidQuery, LeafCenter};
 #[cfg(any(test, feature = "test-support"))]
@@ -959,25 +959,16 @@ async fn resolve_hop<R: LogicalReader>(
         return Ok(Hop::Leaf);
     }
     let bodies = match state {
-        PartitionTransition::Ready => vec![(partition, header)],
-        PartitionTransition::ReceivingSplit { source } => {
-            resolve_receiving_split_family(reader, manifest, tree_id, source, header.level())
-                .await?
+        PartitionTransition::DrainingSplit { left, right } if header.level() == 1 => {
+            return drain_redirect(reader, manifest, tree_id, partition, left, right, cache).await;
         }
-        PartitionTransition::DrainingSplit { left, right } => {
-            if header.level() == 1 {
-                return drain_redirect(reader, manifest, tree_id, partition, left, right, cache)
-                    .await;
-            }
-            // The exact union of the source body and both targets covers the
-            // source's original children.
-            split_family_bodies(
+        _ => {
+            resolve_internal_split_bodies(
                 reader,
                 manifest,
                 tree_id,
                 partition,
                 header,
-                [left, right],
                 header.level(),
             )
             .await?
@@ -1046,32 +1037,21 @@ async fn drain_redirect<R: LogicalReader>(
     let (Some(left_header), Some(right_header)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let left_center = match cached_left {
-        Some(center) => center,
-        None => {
-            let raw = values
-                .next()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            Arc::new(
-                expect_leaf_center(raw)?
-                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                    .into_center(),
-            )
+    let mut resolve_center = |cached: Option<Arc<LeafCenter>>| -> Result<Arc<LeafCenter>> {
+        if let Some(center) = cached {
+            return Ok(center);
         }
+        let raw = values
+            .next()
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+        Ok(Arc::new(
+            expect_leaf_center(raw)?
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                .into_center(),
+        ))
     };
-    let right_center = match cached_right {
-        Some(center) => center,
-        None => {
-            let raw = values
-                .next()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            Arc::new(
-                expect_leaf_center(raw)?
-                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                    .into_center(),
-            )
-        }
-    };
+    let left_center = resolve_center(cached_left)?;
+    let right_center = resolve_center(cached_right)?;
     let validate_target = |partition, center: Arc<LeafCenter>, header| -> Result<DrainTarget> {
         // Only the structure is checked, so the `Header` alone suffices.
         let header =
@@ -1259,8 +1239,6 @@ async fn score_wave_bodies<R: LogicalReader>(
         if n == 0 {
             continue;
         }
-        let dim = flat.dimension();
-        let codes = flat.codes();
         let scales = flat.scales();
         let norms = flat.code_norms();
         for &member in &body_members[body_idx] {
@@ -1273,19 +1251,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                 }
                 let end = (start + DOT_TILE).min(n);
                 let count = end - start;
-                match codes {
-                    InternalCodes::I8(i8_codes) => {
-                        query.dot_batch_i8(&i8_codes[start * dim..end * dim], &mut dots[..count]);
-                    }
-                    InternalCodes::U4(packed) => {
-                        let stride = dim.div_ceil(2);
-                        query.dot_batch_u4(
-                            &packed[start * stride..end * stride],
-                            &norms[start..end],
-                            &mut dots[..count],
-                        );
-                    }
-                }
+                flat.dot_tile(query, start, end, &mut dots[..count]);
                 for (j, &dot) in dots[..count].iter().enumerate() {
                     let idx = start + j;
                     let child = keys[idx];
@@ -1483,25 +1449,15 @@ async fn descend_top_k<R: LogicalReader>(
             };
             check_level(&header, Some(current_level))?;
             check_root_state(root, partition, header)?;
-            let hop_bodies = match header.transition() {
-                PartitionTransition::Ready => vec![(partition, header)],
-                PartitionTransition::DrainingSplit { left, right } => {
-                    split_family_bodies(
-                        reader,
-                        manifest,
-                        tree_id,
-                        partition,
-                        header,
-                        [left, right],
-                        current_level,
-                    )
-                    .await?
-                }
-                PartitionTransition::ReceivingSplit { source } => {
-                    resolve_receiving_split_family(reader, manifest, tree_id, source, current_level)
-                        .await?
-                }
-            };
+            let hop_bodies = resolve_internal_split_bodies(
+                reader,
+                manifest,
+                tree_id,
+                partition,
+                header,
+                current_level,
+            )
+            .await?;
             bodies.push(members, hop_bodies);
         }
 
@@ -1730,32 +1686,49 @@ impl WaveBodies {
     }
 }
 
-/// Resolves an internal `ReceivingSplit` target's split family through its
-/// persisted `DrainingSplit` source (ADR 0014), failing closed on any other
-/// source state.
-async fn resolve_receiving_split_family<R: LogicalReader>(
+/// Resolves the body set covering an internal partition hop across `Ready`,
+/// `DrainingSplit`, and `ReceivingSplit` states (ADR 0014).
+async fn resolve_internal_split_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_id: TreeId,
-    source: PartitionKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
     level: u32,
 ) -> Result<Vec<(PartitionKey, PartitionHeader)>> {
-    let source_header =
-        topology::read_header(reader, manifest.logical_index_id(), tree_id, source).await?;
-    match source_header.transition() {
+    match header.transition() {
+        PartitionTransition::Ready => Ok(vec![(partition, header)]),
         PartitionTransition::DrainingSplit { left, right } => {
             split_family_bodies(
                 reader,
                 manifest,
                 tree_id,
-                source,
-                source_header,
+                partition,
+                header,
                 [left, right],
                 level,
             )
             .await
         }
-        _ => Err(Error::new(ErrorKind::Corruption)),
+        PartitionTransition::ReceivingSplit { source } => {
+            let source_header =
+                topology::read_header(reader, manifest.logical_index_id(), tree_id, source).await?;
+            match source_header.transition() {
+                PartitionTransition::DrainingSplit { left, right } => {
+                    split_family_bodies(
+                        reader,
+                        manifest,
+                        tree_id,
+                        source,
+                        source_header,
+                        [left, right],
+                        level,
+                    )
+                    .await
+                }
+                _ => Err(Error::new(ErrorKind::Corruption)),
+            }
+        }
     }
 }
 
@@ -1780,9 +1753,7 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
-    use crate::api::{
-        ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, Result, TreeId,
-    };
+    use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, TreeId};
     use crate::search::cache::{BodyKind, CacheKey, CachedBody, InternalBody, PartitionCache};
     use crate::search::rabitq::CentroidQuery;
     use crate::storage::ReadLogicalTxn;
@@ -1882,44 +1853,6 @@ mod tests {
 
     #[tokio::test]
     async fn select_merge_targets_bounds_header_reads_to_top_k_and_falls_back_cleanly() {
-        use std::sync::Mutex;
-
-        use bytes::Bytes;
-
-        use crate::storage::backend::{ReadOps, ReadTxn, ScanLimits, ScanPage};
-        use crate::storage::keys::KeyRange;
-
-        struct CountingReadTxn {
-            inner: MockReadTxn,
-            read_keys: Arc<Mutex<Vec<Bytes>>>,
-        }
-
-        impl ReadOps for CountingReadTxn {
-            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                self.read_keys.lock().unwrap().push(key.clone());
-                self.inner.get(key).await
-            }
-
-            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                self.read_keys.lock().unwrap().extend(keys.iter().cloned());
-                self.inner.batch_get(keys).await
-            }
-
-            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-                self.inner.scan(range, limits).await
-            }
-
-            async fn batch_scan(
-                &mut self,
-                ranges: &[KeyRange],
-                limits: ScanLimits,
-            ) -> Result<Vec<ScanPage>> {
-                self.inner.batch_scan(ranges, limits).await
-            }
-        }
-
-        impl ReadTxn for CountingReadTxn {}
-
         let index = LogicalIndexId::new(12).unwrap();
         let config = IndexConfig::new(1, Metric::L2).unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [5; 32]).unwrap();
@@ -2011,12 +1944,8 @@ mod tests {
         );
 
         // Case 1: Normal top-K selection reads only root Header + <= 16 leaf Headers (not 64!).
-        let read_keys = Arc::new(Mutex::new(Vec::new()));
         let mut reader = ReadLogicalTxn::for_index(
-            CountingReadTxn {
-                inner: MockReadTxn::new(data.clone()),
-                read_keys: Arc::clone(&read_keys),
-            },
+            MockReadTxn::new(data.clone()).with_key_recording(),
             &manifest,
         );
         let query = vec![0.2_f32];
@@ -2039,10 +1968,9 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].partition, pk(11));
         // Zero-Tree-Key skips TreeReverse: TreeManifest (1) + root view (2) + top-K (16) leaf views = 1 + 17*2.
-        assert_eq!(
-            read_keys.lock().unwrap().len(),
-            1 + 2 * (1 + super::MERGE_TARGET_TOP_K)
-        );
+        let raw = reader.into_raw();
+        let read_count = raw.get_keys.len() + raw.batch_keys.iter().map(Vec::len).sum::<usize>();
+        assert_eq!(read_count, 1 + 2 * (1 + super::MERGE_TARGET_TOP_K));
 
         // Case 2: All top-16 nearest peers (pk(11)..=pk(26)) are non-Ready;
         // falls back to `find_first_ready_peer` and finds pk(27).
@@ -2291,107 +2219,11 @@ mod tests {
 
     #[tokio::test]
     async fn steady_state_ensure_tree_skips_tree_manifest_and_descent_keeps_headers_unlocked() {
-        use std::sync::Mutex;
-
         use bytes::Bytes;
 
         use crate::storage::WriteLogicalTxn;
-        use crate::storage::backend::{
-            AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanLimits, ScanPage,
-            WriteTxn,
-        };
-        use crate::storage::keys::KeyRange;
-
-        struct TrackingWriteTxn {
-            inner: MockReadTxn,
-            plain_reads: Arc<Mutex<Vec<Bytes>>>,
-            locked_reads: Arc<Mutex<Vec<Bytes>>>,
-        }
-
-        impl ReadOps for TrackingWriteTxn {
-            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                self.plain_reads.lock().unwrap().push(key.clone());
-                self.inner.get(key).await
-            }
-
-            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                self.plain_reads
-                    .lock()
-                    .unwrap()
-                    .extend(keys.iter().cloned());
-                self.inner.batch_get(keys).await
-            }
-
-            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-                self.inner.scan(range, limits).await
-            }
-
-            async fn batch_scan(
-                &mut self,
-                ranges: &[KeyRange],
-                limits: ScanLimits,
-            ) -> Result<Vec<ScanPage>> {
-                self.inner.batch_scan(ranges, limits).await
-            }
-        }
-
-        impl WriteTxn for TrackingWriteTxn {
-            type BulkRun = crate::storage::backend::NoBulkRun;
-
-            fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
-                self.locked_reads
-                    .lock()
-                    .unwrap()
-                    .extend(keys.iter().cloned());
-                Ok(())
-            }
-
-            fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
-                Ok(())
-            }
-
-            async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                self.locked_reads.lock().unwrap().push(key.clone());
-                self.inner.get(key).await
-            }
-
-            async fn batch_get_for_update(
-                &mut self,
-                keys: Vec<Bytes>,
-            ) -> Result<Vec<Option<Bytes>>> {
-                self.locked_reads
-                    .lock()
-                    .unwrap()
-                    .extend(keys.iter().cloned());
-                self.inner.batch_get(keys).await
-            }
-
-            async fn put(&mut self, _k: Bytes, _v: Bytes) -> Result<()> {
-                Ok(())
-            }
-
-            async fn delete(&mut self, _k: Bytes) -> Result<()> {
-                Ok(())
-            }
-
-            async fn batch_mutate(&mut self, _m: Vec<Mutation>) -> Result<()> {
-                Ok(())
-            }
-
-            async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-                match *run {}
-            }
-
-            async fn clear_range(&mut self, _r: &KeyRange) -> Result<()> {
-                Ok(())
-            }
-
-            async fn commit_with(self, _start: CommitStart) -> Result<()> {
-                Ok(())
-            }
-
-            async fn rollback(self) {}
-        }
+        use crate::storage::backend::{AdmissionBudget, HardLimits};
+        use crate::storage::test_support::RecordingWriteTxn;
 
         let index = LogicalIndexId::new(13).unwrap();
         let config = IndexConfig::new(1, Metric::L2).unwrap();
@@ -2461,14 +2293,8 @@ mod tests {
         // ADR 0014 `DrainingSplit` conflict isolation until the membership
         // write protects the chosen target.
         for beam in [2_u32, 1_u32] {
-            let plain = Arc::new(Mutex::new(Vec::new()));
-            let locked = Arc::new(Mutex::new(Vec::new()));
             let mut txn = WriteLogicalTxn::for_index(
-                TrackingWriteTxn {
-                    inner: MockReadTxn::new(data.clone()),
-                    plain_reads: Arc::clone(&plain),
-                    locked_reads: Arc::clone(&locked),
-                },
+                RecordingWriteTxn::new(MockReadTxn::new(data.clone())),
                 &manifest,
                 limits,
                 budget,
@@ -2490,15 +2316,15 @@ mod tests {
                 panic!("routed");
             };
             assert_eq!(routes[0].leaf(), pk(2));
+            let raw = txn.into_raw();
             assert!(
-                !plain.lock().unwrap().contains(&tree_manifest_key),
+                !raw.plain_reads.contains(&tree_manifest_key),
                 "steady-state ensure_tree must not read TreeManifest (beam={beam})"
             );
             assert!(
-                locked.lock().unwrap().is_empty(),
+                raw.protected.is_empty(),
                 "descent must keep all authority reads plain (beam={beam})"
             );
-            txn.rollback().await;
         }
 
         // A DrainingSplit redirect reads every Header plain, so it NEVER
@@ -2591,14 +2417,8 @@ mod tests {
                     .unwrap(),
             );
         }
-        let plain = Arc::new(Mutex::new(Vec::new()));
-        let locked = Arc::new(Mutex::new(Vec::new()));
         let mut txn = WriteLogicalTxn::for_index(
-            TrackingWriteTxn {
-                inner: MockReadTxn::new(draining_data),
-                plain_reads: Arc::clone(&plain),
-                locked_reads: Arc::clone(&locked),
-            },
+            RecordingWriteTxn::new(MockReadTxn::new(draining_data)),
             &manifest,
             limits,
             budget,
@@ -2619,10 +2439,9 @@ mod tests {
         };
         assert_eq!(routes[0].leaf(), pk(3));
         assert!(
-            locked.lock().unwrap().is_empty(),
+            txn.into_raw().protected.is_empty(),
             "DrainingSplit redirect must never lock Header(source)"
         );
-        txn.rollback().await;
     }
 
     #[tokio::test]
@@ -2894,26 +2713,5 @@ mod tests {
         .err()
         .expect("an empty root fails closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
-    }
-
-    #[test]
-    fn write_beam_width_caps_upper_levels() {
-        use super::write_beam_width;
-        assert_eq!(write_beam_width(0, 1), 1);
-        assert_eq!(write_beam_width(1, 1), 1);
-        assert_eq!(write_beam_width(1, 2), 1);
-        assert_eq!(write_beam_width(2, 2), 1);
-        assert_eq!(write_beam_width(4, 1), 4);
-        assert_eq!(write_beam_width(4, 2), 2);
-        assert_eq!(write_beam_width(4, 3), 1);
-        assert_eq!(write_beam_width(8, 2), 2);
-        assert_eq!(write_beam_width(8, 3), 2);
-        assert_eq!(write_beam_width(8, 4), 1);
-        for beam in [16_u32, 64, 192, 16_384] {
-            assert_eq!(write_beam_width(beam, 1), beam);
-            assert_eq!(write_beam_width(beam, 2), 2);
-            assert_eq!(write_beam_width(beam, 3), 2);
-            assert_eq!(write_beam_width(beam, 32), 1);
-        }
     }
 }

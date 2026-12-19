@@ -213,6 +213,24 @@ impl Encoder {
         Ok(())
     }
 
+    /// Encodes an optional value prefixed with a canonical `0`/`1` presence byte.
+    pub(crate) fn opt<T>(
+        &mut self,
+        value: Option<&T>,
+        encode: impl FnOnce(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        match value {
+            None => {
+                self.u8(0);
+                Ok(())
+            }
+            Some(v) => {
+                self.u8(1);
+                encode(self, v)
+            }
+        }
+    }
+
     pub(super) fn sized_bytes(&mut self, value: &[u8], maximum: usize) -> Result<()> {
         if value.len() > maximum {
             return Err(Error::invalid_argument());
@@ -317,6 +335,18 @@ impl<B: AsRef<[u8]>> Decoder<B> {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(Error::corruption()),
+        }
+    }
+
+    /// Decodes an optional value prefixed with a canonical `0`/`1` presence byte.
+    pub(crate) fn opt<T>(
+        &mut self,
+        decode: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.bool()? {
+            Ok(Some(decode(self)?))
+        } else {
+            Ok(None)
         }
     }
 

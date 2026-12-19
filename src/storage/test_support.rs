@@ -427,20 +427,27 @@ impl Backend for FailingBackend {
     async fn shutdown(&self) {}
 
     fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {
-        ready(Ok(FailingTxn))
+        ready(Ok(FailingTxn::new()))
     }
 
     fn begin_write(&self) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
-        ready(Ok(FailingTxn))
+        ready(Ok(FailingTxn::new()))
     }
 }
 
-/// A transaction that rejects every storage operation. Runtime lifecycle and
-/// worker tests use it when only admission, cancellation, or retirement matters.
-/// Commit still claims the normal commit boundary before returning its error.
-pub(crate) struct FailingTxn;
+/// Generic failing transaction for test backends that never run reads/writes.
+pub(crate) struct FailingTxn<R = super::backend::NoBulkRun>(std::marker::PhantomData<R>);
 
-impl ReadOps for FailingTxn {
+impl<R> FailingTxn<R> {
+    pub(crate) const fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl<R> ReadOps for FailingTxn<R>
+where
+    R: Send + Sync,
+{
     async fn get(&mut self, _key: Bytes) -> Result<Option<Bytes>> {
         Err(Error::new(ErrorKind::Backend))
     }
@@ -462,10 +469,13 @@ impl ReadOps for FailingTxn {
     }
 }
 
-impl ReadTxn for FailingTxn {}
+impl<R> ReadTxn for FailingTxn<R> where R: Send + Sync {}
 
-impl WriteTxn for FailingTxn {
-    type BulkRun = super::backend::NoBulkRun;
+impl<R> WriteTxn for FailingTxn<R>
+where
+    R: super::backend::BulkRun + 'static,
+{
+    type BulkRun = R;
 
     fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
         Err(Error::new(ErrorKind::Backend))
@@ -487,8 +497,8 @@ impl WriteTxn for FailingTxn {
         Err(Error::new(ErrorKind::Backend))
     }
 
-    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-        match *run {}
+    async fn ingest_bulk_run(&mut self, _run: &Self::BulkRun) -> Result<()> {
+        Err(Error::new(ErrorKind::Backend))
     }
 
     async fn clear_range(&mut self, _range: &KeyRange) -> Result<()> {

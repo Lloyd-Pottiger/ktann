@@ -179,16 +179,7 @@ impl<'a> TreeKeyEnumeration<'a> {
         if matches!(filter, CompiledFilter::Unsatisfiable) {
             return Ok(Self::empty());
         }
-        let (tree_types_buf, field_count) = manifest.tree_key_types();
-        let ordinals = manifest.tree_key_ordinals();
-        let mut acc = EnumeratedTrees::new(
-            manifest,
-            filter,
-            &tree_types_buf[..field_count],
-            &ordinals,
-            true,
-            1,
-        );
+        let mut acc = EnumeratedTrees::new(manifest, filter, true, 1);
         acc.try_accept(tree, tree_id, root)?;
         Ok(acc.finish())
     }
@@ -436,13 +427,9 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
         return Ok((txn, enumeration));
     }
 
-    let (tree_types_buf, field_count) = manifest.tree_key_types();
-    let ordinals = manifest.tree_key_ordinals();
     let mut acc = EnumeratedTrees::new(
         manifest,
         filter,
-        &tree_types_buf[..field_count],
-        &ordinals,
         matches!(plan, TreeKeyPlan::ExactKeys(_)),
         budget,
     );
@@ -555,13 +542,9 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
         return Ok(TreeKeyEnumeration::empty());
     }
 
-    let (tree_types_buf, field_count) = manifest.tree_key_types();
-    let ordinals = manifest.tree_key_ordinals();
     let mut acc = EnumeratedTrees::new(
         manifest,
         filter,
-        &tree_types_buf[..field_count],
-        &ordinals,
         matches!(plan, TreeKeyPlan::ExactKeys(_)),
         budget,
     );
@@ -813,8 +796,9 @@ struct EnumeratedTrees<'s, 'f> {
     manifest: &'s IndexManifest,
     filter: &'f CompiledFilter,
     mode: EnumFilterMode,
-    tree_types: &'s [DataType],
-    ordinals: &'s [Option<NonZeroU8>; MAX_FIELDS],
+    tree_types_buf: [DataType; MAX_FIELDS],
+    field_count: usize,
+    ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     trees: Vec<TreeId>,
     roots: Vec<PartitionKey>,
     per_tree: Vec<Option<CompiledPredicate>>,
@@ -829,11 +813,11 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
     fn new(
         manifest: &'s IndexManifest,
         filter: &'f CompiledFilter,
-        tree_types: &'s [DataType],
-        ordinals: &'s [Option<NonZeroU8>; MAX_FIELDS],
         exact_keys: bool,
         budget: u32,
     ) -> Self {
+        let (tree_types_buf, field_count) = manifest.tree_key_types();
+        let ordinals = manifest.tree_key_ordinals();
         let mode = if !filter.references_tree_key() {
             EnumFilterMode::AcceptDirectly
         } else if filter.has_mixed_tree_leaf() {
@@ -849,7 +833,8 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
             manifest,
             filter,
             mode,
-            tree_types,
+            tree_types_buf,
+            field_count,
             ordinals,
             trees: Vec::new(),
             roots: Vec::new(),
@@ -858,6 +843,10 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
             remaining: budget,
             exhausted: false,
         }
+    }
+
+    fn tree_types(&self) -> &[DataType] {
+        &self.tree_types_buf[..self.field_count]
     }
 
     /// Finalizes the accepted trees and their residual leaf predicates.
@@ -894,16 +883,17 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
             EnumFilterMode::FilterTreeOnly => {
                 if self
                     .filter
-                    .matches_tree_key(tree_key, self.tree_types, self.ordinals)?
+                    .matches_tree_key(tree_key, self.tree_types(), &self.ordinals)?
                 {
                     self.push_accepted(tree_id, root);
                 }
             }
             EnumFilterMode::SpecializeMixed => {
-                match self
-                    .filter
-                    .specialize_for_tree(tree_key, self.tree_types, self.ordinals)?
-                {
+                match self.filter.specialize_for_tree(
+                    tree_key,
+                    self.tree_types(),
+                    &self.ordinals,
+                )? {
                     CompiledFilter::Unsatisfiable => {}
                     CompiledFilter::MatchAll => {
                         self.push_accepted(tree_id, root);
@@ -941,7 +931,7 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
                 return Ok(false);
             }
             let (tree_key, tree_id, root) =
-                decode_raw_tree_manifest(self.manifest, self.tree_types, raw_key, raw_value)?;
+                decode_raw_tree_manifest(self.manifest, self.tree_types(), raw_key, raw_value)?;
             self.remaining -= 1;
             self.accept(&tree_key, tree_id, root)?;
         }
@@ -1109,40 +1099,31 @@ fn extract_dnf(
                     Dnf::Full => return Dnf::Full,
                     Dnf::Branches(branches) if branches.is_empty() => {}
                     Dnf::Branches(branches) => {
-                        if let Some(hull) = &mut widened {
-                            for branch in &branches {
-                                hull.widen_with(branch);
-                            }
-                            if hull.is_unconstrained() {
-                                return Dnf::Full;
-                            }
-                        } else if combined.len().saturating_add(branches.len()) > limit {
-                            let hull = if combined.is_empty() {
+                        if widened.is_none()
+                            && combined.len().saturating_add(branches.len()) <= limit
+                        {
+                            combined.extend(branches);
+                            continue;
+                        }
+                        let hull = widened.get_or_insert_with(|| {
+                            let base = if combined.is_empty() {
                                 Conjunction::hull(&branches)
                             } else {
-                                let mut base = Conjunction::hull(&combined);
-                                for branch in &branches {
-                                    base.widen_with(branch);
-                                }
-                                base
+                                Conjunction::hull(&combined)
                             };
                             combined.clear();
-                            if hull.is_unconstrained() {
-                                return Dnf::Full;
-                            }
-                            // Collapse once to a tight single bounding box.
-                            widened = Some(hull);
-                        } else {
-                            combined.extend(branches);
+                            base
+                        });
+                        for branch in &branches {
+                            hull.widen_with(branch);
+                        }
+                        if hull.is_unconstrained() {
+                            return Dnf::Full;
                         }
                     }
                 }
             }
-            if let Some(hull) = widened {
-                Dnf::from_single(hull)
-            } else {
-                Dnf::Branches(combined)
-            }
+            widened.map_or(Dnf::Branches(combined), Dnf::from_single)
         }
         CompiledExpression::Compare {
             field, op, value, ..
@@ -2588,56 +2569,6 @@ mod tests {
         }
     }
 
-    fn format_predicate(predicate: &Predicate) -> String {
-        match predicate {
-            Predicate::And(children) => format!(
-                "And[{}]",
-                children
-                    .iter()
-                    .map(format_predicate)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Predicate::Or(children) => format!(
-                "Or[{}]",
-                children
-                    .iter()
-                    .map(format_predicate)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Predicate::Not(child) => format!("Not({})", format_predicate(child)),
-            Predicate::Compare { field, op, value } => {
-                format!(
-                    "Compare(field {}, {op:?}, {})",
-                    field.0,
-                    format_value(value)
-                )
-            }
-            Predicate::In { field, values } => format!(
-                "In(field {}, [{}])",
-                field.0,
-                values
-                    .iter()
-                    .map(format_value)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Predicate::IsNull(field) => format!("IsNull({})", field.0),
-            Predicate::IsNotNull(field) => format!("IsNotNull({})", field.0),
-        }
-    }
-
-    fn format_value(value: &Value) -> String {
-        match value {
-            Value::Null => "NULL".to_owned(),
-            Value::Bool(value) => format!("bool({value})"),
-            Value::I64(value) => format!("i64({value})"),
-            Value::F64(value) => format!("f64({value})"),
-            Value::String(value) => format!("str({value:?})"),
-        }
-    }
-
     #[test]
     fn small_domain_plans_match_oracle_exactly() {
         let manifest = property_manifest();
@@ -2736,11 +2667,8 @@ mod tests {
                 let expected = oracle(predicate, key);
                 let accepted = plan_accepts(&manifest, &plan, &filter, tree_key);
                 assert_eq!(
-                    accepted,
-                    expected,
-                    "plan mismatch for {} on key {:?}",
-                    format_predicate(predicate),
-                    key
+                    accepted, expected,
+                    "plan mismatch for {predicate:?} on key {key:?}"
                 );
             }
         }

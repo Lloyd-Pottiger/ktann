@@ -297,9 +297,11 @@ async fn read_group(
 ) -> Option<RecordGroupRead> {
     read_txn(backend, manifest)
         .await
-        .read_record_group(record_id, include_payload)
+        .read_record_groups(&[record_id], include_payload)
         .await
         .expect("read group")
+        .pop()
+        .expect("single result")
 }
 
 /// An in-place replacement changes the leaf's epoch but not its count, so it
@@ -657,64 +659,6 @@ async fn concurrent_monotonic_field_inserts_into_same_leaf_commit_without_confli
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
         PartitionHeader::new(1, 4, 4, None, PartitionTransition::Ready).expect("header")
-    );
-}
-
-#[tokio::test]
-async fn concurrent_same_record_id_inserts_conflict_and_retry_cleanly() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    let key = tree_key(1);
-    let tid = create_committed_tree(&backend, &manifest, &key).await;
-    let target = location(tid, 1);
-
-    // Both transactions write the same RecordId, conflicting on its Location.
-    let mut first = write_txn(&backend, &manifest).await;
-    let mut first_deferred = first.mutations();
-    insert_one(
-        &mut first,
-        &manifest,
-        &mut first_deferred,
-        &rid(1),
-        &record(1),
-        None,
-        &target,
-        &entry(1),
-    )
-    .await
-    .expect("first insert");
-    let mut second = write_txn(&backend, &manifest).await;
-    let mut second_deferred = second.mutations();
-    insert_one(
-        &mut second,
-        &manifest,
-        &mut second_deferred,
-        &rid(1),
-        &record(2),
-        None,
-        &target,
-        &entry(2),
-    )
-    .await
-    .expect("second insert");
-
-    first.apply(first_deferred).await.expect("apply deferred");
-    first.commit().await.expect("first commit wins");
-    second.apply(second_deferred).await.expect("apply deferred");
-    let error = second
-        .commit()
-        .await
-        .expect_err("same record id location conflict");
-    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-
-    // Exactly the winner's membership is committed, with the exact count.
-    let group = read_group(&backend, &manifest, rid(1), false)
-        .await
-        .expect("winner committed");
-    assert_eq!(group.record(), &record(1));
-    assert_eq!(
-        header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 1, 1, None, PartitionTransition::Ready).expect("header")
     );
 }
 

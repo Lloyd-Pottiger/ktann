@@ -305,14 +305,6 @@ pub(super) fn encode_leaf_entry(
     encode_leaf_entry_raw(encoder, manifest, &entry.fields, rabitq)
 }
 
-pub(super) fn encode_fields_only(
-    encoder: &mut Encoder,
-    manifest: &IndexManifest,
-    fields: &[Value],
-) -> Result<()> {
-    encode_fields(encoder, manifest.leaf_field_schemas(), fields)
-}
-
 fn encode_leaf_entry_raw(
     encoder: &mut Encoder,
     manifest: &IndexManifest,

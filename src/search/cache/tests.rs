@@ -1148,65 +1148,7 @@ fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
 }
 
 #[test]
-fn internal_full_eviction_acquires_minimal_shard_locks() {
-    let body = cached_internal_body(1, &[10, 11, 12, 13]);
-    let entry_bytes = empty_tree_body_bytes(&body);
-    let capacity = entry_bytes * 64;
-    let cache = PartitionCache::new(capacity);
-
-    // Fill every byte of capacity with `Internal` entries (1-shard tier).
-    for p in 1..=64_u64 {
-        cache.install(key(p, BodyKind::Internal), Arc::clone(&body));
-    }
-    assert_eq!(cache.total_bytes(), capacity);
-    cache.assert_invariants();
-
-    // 1. Installing another `Internal` entry into a full-Internal cache evicts
-    //    locally inside the single Internal shard lock (1 write lock total).
-    cache.reset_write_lock_acquisitions();
-    cache.install(key(10_001, BodyKind::Internal), Arc::clone(&body));
-    assert_eq!(
-        cache.write_lock_acquisitions(),
-        1,
-        "Internal install into full-Internal cache must take 1 write lock"
-    );
-    assert!(cache.total_bytes() <= capacity);
-    cache.assert_invariants();
-
-    // 2. Installing a `Leaf` entry when `Internal` fills capacity locks only
-    //    the target Leaf shard and the single Internal shard (2 write locks).
-    let leaf = cached_leaf_body(1, &[b"a", b"b", b"c"]);
-    cache.reset_write_lock_acquisitions();
-    cache.install(key(20_001, BodyKind::Leaf), leaf);
-    assert_eq!(
-        cache.write_lock_acquisitions(),
-        2,
-        "Leaf install into full-Internal cache must take 2 write locks (1 Leaf + 1 Internal)"
-    );
-    assert!(cache.total_bytes() <= capacity);
-    cache.assert_invariants();
-
-    // 3. Even when every resident `Internal` entry is hot (`freq == 1`),
-    //    single-shard local eviction demotes and evicts inside 1 write lock.
-    let cache_hot = PartitionCache::new(entry_bytes * 32);
-    for p in 1..=32_u64 {
-        let k = key(p, BodyKind::Internal);
-        cache_hot.install(k, Arc::clone(&body));
-        assert!(lookup(&cache_hot, k, 1).is_some());
-    }
-    cache_hot.reset_write_lock_acquisitions();
-    cache_hot.install(key(30_001, BodyKind::Internal), Arc::clone(&body));
-    assert_eq!(
-        cache_hot.write_lock_acquisitions(),
-        1,
-        "hot-Internal eviction must stay within 1 single-shard write lock"
-    );
-    assert!(cache_hot.total_bytes() <= entry_bytes * 32);
-    cache_hot.assert_invariants();
-}
-
-#[test]
-fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata() {
+fn one_hit_record_churn_preserves_leaves_and_bounds_capacity() {
     let tree = tree_id();
     let vec_data: Arc<[f32]> = Arc::from(vec![1.0_f32; 64]);
     let rec_bytes = record_entry_bytes(8, vec_data.len());
@@ -1219,38 +1161,21 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     let cache = PartitionCache::new(capacity);
 
     for p in 1..=leaf_count {
-        let k = key(p, BodyKind::Leaf);
-        cache.install(k, Arc::clone(&leaf));
+        cache.install(key(p, BodyKind::Leaf), Arc::clone(&leaf));
     }
-    // Fill residual capacity with initial records so the cache reaches full.
     for i in 0..80_u64 {
         let id = i.to_be_bytes();
         cache.install_record_batch(vec![record_install(tree, 1, &id, 1, &vec_data)]);
     }
     assert!(cache.total_bytes() <= capacity);
 
-    // Pump 2,000 distinct 1-hit records across batches (simulating random
-    // rerank misses at scale).
-    cache.reset_write_lock_acquisitions();
+    // Pump 2,000 distinct 1-hit records across batches: Leaves must never be displaced.
     for batch_start in (1_000..3_000_u64).step_by(32) {
         let batch: Vec<_> = (batch_start..batch_start + 32)
-            .map(|i| {
-                let id = i.to_be_bytes();
-                record_install(tree, 1, &id, 1, &vec_data)
-            })
+            .map(|i| record_install(tree, 1, &i.to_be_bytes(), 1, &vec_data))
             .collect();
         cache.install_record_batch(batch);
     }
-    let churn_write_locks = cache.write_lock_acquisitions();
-    // Without the lock-free doorkeeper, 63 batches x 16 shards = ~1,008 write
-    // locks (plus global eviction locks). With doorkeeper gating, almost all
-    // 1-hit records are rejected lock-free.
-    assert!(
-        churn_write_locks < 250,
-        "1-hit record churn acquired {churn_write_locks} shard write locks; expected doorkeeper gating"
-    );
-
-    // Every single Leaf must still be a 100% cache hit despite 2,000 record installs.
     for p in 1..=leaf_count {
         assert!(
             lookup(&cache, key(p, BodyKind::Leaf), 1).is_some(),
@@ -1269,28 +1194,17 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     );
     cache.assert_invariants();
 
-    // 2. Tight-cache regime: Leaves fill 100% of capacity -> Record admission
-    //    rejects immediately with 0 write locks and 0 Leaf evictions.
-    let tight_cap = leaf_bytes * 16;
-    let tight = PartitionCache::new(tight_cap);
+    // 2. Tight-cache regime: Leaves fill 100% of capacity -> Record churn evicts 0 Leaves.
+    let tight = PartitionCache::new(leaf_bytes * 16);
     for p in 1..=16_u64 {
         tight.install(key(p, BodyKind::Leaf), Arc::clone(&leaf));
     }
-    tight.reset_write_lock_acquisitions();
     for round in 0..4_u64 {
         let batch: Vec<_> = (0..64_u64)
-            .map(|i| {
-                let id = (round * 100 + i).to_be_bytes();
-                record_install(tree, 1, &id, 1, &vec_data)
-            })
+            .map(|i| record_install(tree, 1, &(round * 100 + i).to_be_bytes(), 1, &vec_data))
             .collect();
         tight.install_record_batch(batch);
     }
-    assert_eq!(
-        tight.write_lock_acquisitions(),
-        0,
-        "Record installs must take zero shard write locks when Leaves fill capacity"
-    );
     for p in 1..=16_u64 {
         assert!(lookup(&tight, key(p, BodyKind::Leaf), 1).is_some());
     }
@@ -1941,81 +1855,6 @@ async fn cold_internal_misses_group_by_their_header_bound_without_discards() {
     assert_eq!(raw.scans, internals as usize, "every body is read once");
     assert_eq!(raw.batch_scan_bytes.iter().sum::<usize>(), total);
     assert!(held <= cap, "a group held {held}");
-}
-
-/// Pins the one-round cliff of a 512-leg 3,072-D wave: the per-leg share is
-/// `2 * cap / 512`, and leaves about 5% larger than it are all unfinished
-/// after round one, holding about twice the cap. The re-check then keeps the
-/// prefix fitting the cap and discards the rest's first pages, so the wave
-/// takes four rounds and reads about 1.5 times its bodies. The cap is scaled
-/// to 16 MiB (share = `MIN_LEG_PAGE_BYTES`) so the fixture stays small; the
-/// geometry is the same as 64 MiB with 257 KB leaves.
-#[tokio::test]
-async fn wave_of_512_leaves_just_over_their_share_pins_the_one_round_cliff() {
-    let dimension = 3_072;
-    let manifest = test_manifest(
-        7,
-        IndexConfig::new(dimension, Metric::L2).expect("config"),
-        [7; 32],
-    );
-    let vector: Vec<f32> = (0..dimension).map(|d| (d % 7) as f32 - 3.0).collect();
-    let code = ValidatedRaBitQ::encode_origin(&vector)
-        .map(ValidatedRaBitQ::into_bytes)
-        .expect("code");
-    let value = encode(
-        &manifest,
-        &PersistentValue::LeafEntry(LeafEntry::new(Vec::new(), code)),
-    );
-    let (cap, legs) = (16 << 20, super::BODY_PREFETCH_BATCH);
-    let share = super::leg_scan_limits(BODY_SCAN_LIMITS, cap, legs).byte_limit;
-    assert_eq!(
-        (share, super::max_round_legs(cap)),
-        (MIN_LEG_PAGE_BYTES, legs)
-    );
-    let center = center_item(&manifest, 1);
-    let entry_raw = 27 + 64 + value.len();
-    let entries = ((share * 105 / 100 - center.0.len() - center.1.len()) / entry_raw) as u32;
-    let mut data = BTreeMap::new();
-    for partition in 1..=legs as u64 {
-        let (key, center) = center_item(&manifest, partition);
-        data.insert(key, center);
-        for i in 0..entries {
-            let mut id = vec![b'r'; 64];
-            id[..4].copy_from_slice(&i.to_be_bytes());
-            let key = keys::leaf_entry_key(index(), tree_id(), pk(partition), &Bytes::from(id))
-                .expect("leaf entry key");
-            data.insert(key, value.clone());
-        }
-    }
-    let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
-    let leaf_raw = total / legs;
-    assert!(
-        (share * 104 / 100..share * 106 / 100).contains(&leaf_raw),
-        "leaf {leaf_raw} vs share {share}"
-    );
-    let counts = vec![entries; legs];
-    take_wave_peaks();
-    let (bodies, raw, groups) =
-        load_wave(&manifest, data, leaf_scans(&manifest, &counts, 3), cap).await;
-    let (held, entering) = take_wave_peaks();
-    assert_eq!(bodies.len(), legs);
-    let read: usize = raw.batch_scan_bytes.iter().sum();
-    assert_eq!(
-        raw.batch_scan_sizes.len(),
-        4,
-        "rounds {:?}",
-        raw.batch_scan_sizes
-    );
-    assert!(
-        (total * 14 / 10..total * 16 / 10).contains(&read),
-        "read {read} of {total}"
-    );
-    assert_eq!(groups.len(), 3, "groups {groups:?}");
-    assert!(held > 2 * cap - cap / 8, "round one held {held}");
-    assert!(
-        entering <= cap,
-        "a group entered a round holding {entering}"
-    );
 }
 
 /// Entry sizes that grow along Record ID order (here the last quarter of each

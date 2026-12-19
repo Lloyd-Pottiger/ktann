@@ -419,7 +419,7 @@ mod tests {
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
         let txn = WriteLogicalTxn::for_index(
-            FailingTxn,
+            FailingTxn::<crate::storage::backend::NoBulkRun>::new(),
             &manifest,
             HardLimits {
                 max_key_bytes: 1_024,

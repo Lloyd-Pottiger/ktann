@@ -389,7 +389,7 @@ impl<'a> ValueCodec<'a> {
     pub(crate) fn encode_opaque_payload_bytes(self, payload: &[u8]) -> Result<Bytes> {
         self.require_manifest()?;
         let mut encoder = Encoder::new(ValueKind::OpaquePayload);
-        record::encode_opaque_payload_bytes(&mut encoder, payload)?;
+        encoder.sized_bytes(payload, MAX_PAYLOAD_BYTES)?;
         Ok(Bytes::from(encoder.finish()?))
     }
 
@@ -398,7 +398,7 @@ impl<'a> ValueCodec<'a> {
     pub(crate) fn encode_leaf_fields(self, leaf_fields: &[Value]) -> Result<Vec<u8>> {
         let manifest = self.require_manifest()?;
         let mut encoder = Encoder::raw();
-        entry::encode_fields_only(&mut encoder, manifest, leaf_fields)?;
+        data::encode_fields(&mut encoder, manifest.leaf_field_schemas(), leaf_fields)?;
         encoder.finish()
     }
 
@@ -726,7 +726,7 @@ impl<'a> ValueCodec<'a> {
         }
         validate_key_scope(key, manifest)?;
         let mut decoder = Decoder::framed(ValueKind::OpaquePayload, bytes)?;
-        record::validate_opaque_payload(&mut decoder)?;
+        let _ = decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
         decoder.finish()
     }
 

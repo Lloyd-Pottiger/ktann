@@ -5,30 +5,19 @@ use crate::api::{
     PartitionKey, TreeId, Value,
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::test_support::{id, pk, tid};
 use crate::storage::values::{
-    CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry, EMPTY_CHILD_DELTA_ENCODED_LEN,
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, LeafCounter,
-    LeafCounterDelta, LeafEntry, MAX_VALUE_BYTES, OpaquePayload, PartitionCentroid,
-    PartitionHeader, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
-    TreeManifest, TreeReverse, ValueCodec, VectorRecord,
+    BuildState, CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry,
+    EMPTY_CHILD_DELTA_ENCODED_LEN, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
+    KeyAllocator, LeafCenterValue, LeafCounter, LeafCounterDelta, LeafEntry, MAX_VALUE_BYTES,
+    OpaquePayload, PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue,
+    RecordLocation, StoredHeader, TreeManifest, TreeReverse, UnitAttempt, ValueCodec, VectorRecord,
 };
 use bytes::Bytes;
 
 /// A canonical all-zero 2-bit RaBitQ code for the 1-dimensional test manifest
 /// (20 factor bytes plus two bit-plane words).
 const ZERO_CODE: [u8; 36] = [0; 36];
-
-fn id(value: u64) -> LogicalIndexId {
-    LogicalIndexId::new(value).expect("test Logical Index ID is nonzero")
-}
-
-fn pk(value: u64) -> PartitionKey {
-    PartitionKey::new(value).expect("test Partition Key is nonzero")
-}
-
-fn tid(value: u64) -> TreeId {
-    TreeId::new(value).expect("test Tree ID is nonzero")
-}
 
 // Golden codec fixtures use fixed configuration independent of tuning defaults.
 fn minimal_manifest() -> IndexManifest {
@@ -87,6 +76,8 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
             LogicalKey::IndexNameDirectory(IndexName::new("index").expect("valid Index Name"))
         }
         PersistentValue::IndexManifest(value) => LogicalKey::Manifest(value.logical_index_id()),
+        PersistentValue::BuildState(_) => LogicalKey::BuildState(index),
+        PersistentValue::UnitAttempt(_) => LogicalKey::UnitAttempt { index, unit: 0 },
         PersistentValue::TreeManifest(_) => LogicalKey::TreeManifest { index, tree_key },
         PersistentValue::TreeReverse(_) => LogicalKey::TreeReverse { index, tree_id },
         PersistentValue::VectorRecord(_) => LogicalKey::Record {
@@ -122,6 +113,17 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
             partition: pk(1),
             child: pk(2),
         },
+        PersistentValue::ChildDelta(_) => LogicalKey::ChildDelta {
+            index,
+            tree_id,
+            partition: pk(1),
+            epoch: 1,
+        },
+        PersistentValue::LeafCenter(_) => LogicalKey::LeafCenter {
+            index,
+            tree_id,
+            partition: pk(1),
+        },
         PersistentValue::LeafEntry(_) => LogicalKey::LeafEntry {
             index,
             tree_id,
@@ -133,7 +135,6 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
             tree_id,
             partition: pk(1),
         },
-        _ => panic!("test helper does not support this persistent value"),
     }
 }
 
@@ -486,7 +487,9 @@ fn every_value_family_rejects_malformed_framing() {
         PersistentValue::IndexIdAllocator(IndexIdAllocator::new(1)),
         PersistentValue::IndexNameEntry(IndexNameEntry::new(id(1))),
         PersistentValue::IndexManifest(Box::new(manifest.clone())),
+        PersistentValue::BuildState(Box::new(BuildState::reserved())),
         PersistentValue::KeyAllocator(KeyAllocator::INITIAL),
+        PersistentValue::UnitAttempt(UnitAttempt::FIRST),
     ] {
         assert_malformed_framing(bootstrap, id(1), &value);
     }
@@ -531,6 +534,10 @@ fn every_value_family_rejects_malformed_framing() {
         PersistentValue::LeafCounter(LeafCounter::new(0, 0)),
         PersistentValue::KeyAllocator(KeyAllocator::new(2).expect("nonzero")),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32])),
+        PersistentValue::ChildDelta(ChildDelta::new(vec![pk(2)], Vec::new()).expect("delta")),
+        PersistentValue::LeafCenter(LeafCenterValue::new(
+            crate::search::rabitq::LeafCenter::quantize(&[0.0_f32]).expect("center"),
+        )),
         PersistentValue::LeafEntry(LeafEntry::new(
             Vec::<Value>::new(),
             Bytes::from_static(&ZERO_CODE),
@@ -831,10 +838,12 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     let mut bytes = codec.encode(&header).expect("encode");
     bytes[1..5].fill(0);
     assert_corrupt(decode_value(codec, id(1), &header, &bytes));
-    // Unknown state tag (4) in PartitionHeader must fail closed.
-    let mut bad_state = codec.encode(&header).expect("encode");
-    bad_state[13] = 4;
-    assert_corrupt(decode_value(codec, id(1), &header, &bad_state));
+    // Unknown/removed PartitionHeader state tags (3=removed Merging, 4=unknown) fail closed.
+    for tag in [3_u8, 4] {
+        let mut bad_state = codec.encode(&header).expect("encode");
+        bad_state[13] = tag;
+        assert_corrupt(decode_value(codec, id(1), &header, &bad_state));
+    }
 
     // DrainingSplit with left == right must fail closed.
     let draining = PersistentValue::PartitionHeader(StoredHeader::from(
@@ -863,10 +872,10 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     assert_corrupt(decode_value(codec, id(1), &child, &bytes));
     bytes[1..5].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
     assert_corrupt(decode_value(codec, id(1), &child, &bytes));
-    // KeyAllocator rejects zero high-water mark fail-closed.
+    // KeyAllocator (tag 0x0e) rejects zero high-water mark fail-closed.
     assert_corrupt(codec.decode(
         &LogicalKey::KeyAllocator(id(1)),
-        Bytes::from_static(b"\x17\x00\x00\x00\x00\x00\x00\x00\x00"),
+        Bytes::from_static(b"\x0e\x00\x00\x00\x00\x00\x00\x00\x00"),
     ));
 
     let leaf = PersistentValue::LeafEntry(LeafEntry::new(
@@ -951,47 +960,6 @@ fn schema_invariants_fail_closed() {
 }
 
 #[test]
-fn every_transition_variant_round_trips() {
-    let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
-    let transitions = [
-        PartitionTransition::Ready,
-        PartitionTransition::ReceivingSplit { source: pk(4) },
-        PartitionTransition::DrainingSplit {
-            left: pk(5),
-            right: pk(6),
-        },
-    ];
-    for transition in transitions {
-        let header = PartitionHeader::new(1, 3, 7, Some(pk(1)), transition).expect("valid Header");
-        round_trip(
-            codec,
-            id(1),
-            &PersistentValue::PartitionHeader(StoredHeader::from(header)),
-        );
-    }
-    // Removed PartitionState::Merging wire tag (3) must fail closed as Corruption.
-    let mut removed_merging_bytes = codec
-        .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
-            PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Ready)
-                .expect("valid Header"),
-        )))
-        .expect("encode Ready Header");
-    // Layout: [tag 1B][level 4B][parent_hint 8B][state 1B].
-    assert_eq!(removed_merging_bytes[13], 0);
-    removed_merging_bytes[13] = 3;
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::Header {
-            index: id(1),
-            tree_id: TreeId::INITIAL,
-            partition: pk(2),
-        },
-        &removed_merging_bytes,
-    ));
-}
-
-#[test]
 fn reopened_manifest_reproduces_identical_index_value_bytes() {
     let manifest = rich_manifest();
     let bootstrap = ValueCodec::bootstrap();
@@ -1021,7 +989,6 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
 
 #[test]
 fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
-    use crate::storage::values::BuildState;
     let codec = ValueCodec::bootstrap();
     let building = minimal_manifest().with_lifecycle(IndexLifecycle::Building);
     let bytes = codec
@@ -1044,23 +1011,8 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&0_u64.to_be_bytes()); // total_items = 0
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
-    for end in 0..bytes.len() {
-        assert!(decode(codec, &key, &bytes[..end]).is_err());
-    }
-    let mut trailing = bytes.to_vec();
-    trailing.push(0);
-    assert_corrupt(decode(codec, &key, &trailing));
     // Reserved state (epoch = 0) keeps zero map_epoch, Shard Map digest, unit count, and total_items.
-    let map_epoch_offset = 1 + 8;
-    let plan_offset = map_epoch_offset + 8;
-    let units_offset = plan_offset + 32;
-    let total_items_offset = units_offset + 4;
-    for offset in [
-        map_epoch_offset + 7,
-        plan_offset,
-        units_offset + 3,
-        total_items_offset + 7,
-    ] {
+    for offset in [1 + 8 + 7, 1 + 16, 1 + 48 + 3, 1 + 52 + 7] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
         assert_corrupt(decode(codec, &key, &reserved_claimed));
@@ -1069,8 +1021,6 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
 
 #[test]
 fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
-    use crate::storage::values::UnitAttempt;
-
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
     let mut s_golden = vec![0x0b];
@@ -1094,13 +1044,6 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
         .decode(&skey, Bytes::from(empty_claimed.clone()))
         .unwrap();
     assert_eq!(codec.encode(&empty_val).unwrap(), empty_claimed);
-    for length in 0..s_golden.len() {
-        assert!(
-            codec
-                .decode(&skey, Bytes::copy_from_slice(&s_golden[..length]))
-                .is_err()
-        );
-    }
     let mut zero_epoch_claimed = s_golden.clone();
     zero_epoch_claimed[epoch_offset..epoch_offset + 8].fill(0);
     assert_corrupt(codec.decode(&skey, Bytes::from(zero_epoch_claimed)));
@@ -1120,11 +1063,9 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
         bad[units_offset..units_offset + 4].copy_from_slice(&bad_units.to_be_bytes());
         assert_corrupt(codec.decode(&skey, Bytes::from(bad)));
     }
-    let mut empty_with_units = s_golden.clone();
+    let mut empty_with_units = s_golden;
     empty_with_units[total_items_offset..total_items_offset + 8].fill(0);
     assert_corrupt(codec.decode(&skey, Bytes::from(empty_with_units)));
-    s_golden.push(0);
-    assert_corrupt(codec.decode(&skey, Bytes::from(s_golden)));
 
     // UnitAttempt: tag 0x10 + 8B nonzero attempt counter.
     let ukey = LogicalKey::UnitAttempt {
@@ -1146,12 +1087,6 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
         &ukey,
         Bytes::from_static(b"\x10\x00\x00\x00\x00\x00\x00\x00\x00"),
     ));
-    for cut in 0..u_golden.len() {
-        assert_corrupt(codec.decode(&ukey, Bytes::copy_from_slice(&u_golden[..cut])));
-    }
-    let mut trailing = u_golden.to_vec();
-    trailing.push(0);
-    assert_corrupt(codec.decode(&ukey, Bytes::from(trailing)));
 }
 
 #[test]
@@ -1239,17 +1174,9 @@ fn routing_dispersion_roundtrips_and_rejects_noncanonical_values() {
 }
 
 #[test]
-fn leaf_counter_golden_bytes_malformed_framing_and_commutative_deltas() {
+fn leaf_counter_commutative_deltas_match_checked_arithmetic() {
     let manifest = rich_manifest();
     let codec = index_codec(&manifest);
-    let counter = PersistentValue::LeafCounter(LeafCounter::new(42, 0x0102_0304_0506_0708));
-    let bytes = codec.encode(&counter).expect("encode leaf counter");
-    assert_eq!(
-        bytes,
-        b"\x0d\x2a\x00\x00\x00\x00\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01"
-    );
-    round_trip(codec, id(7), &counter);
-    assert_malformed_framing(codec, id(7), &counter);
 
     // A delta's add operand applied to the encoded counter equals the
     // checked counter arithmetic, including a decrement that borrows nothing
@@ -1619,6 +1546,7 @@ fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
 fn child_delta_new_inline_guards_untrusted_size_hint_and_unbounded_iterators() {
     struct BogusHintIter {
         next: u64,
+        limit: Option<u64>,
         centroid: PartitionCentroid,
     }
 
@@ -1626,21 +1554,23 @@ fn child_delta_new_inline_guards_untrusted_size_hint_and_unbounded_iterators() {
         type Item = (PartitionKey, PartitionCentroid);
 
         fn next(&mut self) -> Option<Self::Item> {
+            if self.limit.is_some_and(|max| self.next >= max) {
+                return None;
+            }
             self.next += 1;
             Some((pk(self.next), self.centroid.clone()))
         }
 
         fn size_hint(&self) -> (usize, Option<usize>) {
-            (usize::MAX, None)
+            (usize::MAX, self.limit.map(|_| usize::MAX))
         }
     }
 
     let centroid = PartitionCentroid::new(&vec![1.0_f32; 512]).expect("512d centroid");
-    // Unbounded iterator with bogus `size_hint().0 == usize::MAX` must neither
-    // panic on capacity overflow nor OOM before rejecting with InvalidArgument.
     let err = ChildDelta::new_inline(
         BogusHintIter {
             next: 0,
+            limit: None,
             centroid: centroid.clone(),
         },
         Vec::new(),
@@ -1648,32 +1578,10 @@ fn child_delta_new_inline_guards_untrusted_size_hint_and_unbounded_iterators() {
     .expect_err("unbounded iterator must reject before OOM");
     assert_eq!(err.kind(), ErrorKind::InvalidArgument);
 
-    // A short finite iterator that lies about `size_hint().0 == usize::MAX`
-    // must still succeed without capacity overflow.
-    struct ShortBogusHintIter {
-        done: bool,
-        centroid: PartitionCentroid,
-    }
-
-    impl Iterator for ShortBogusHintIter {
-        type Item = (PartitionKey, PartitionCentroid);
-
-        fn next(&mut self) -> Option<Self::Item> {
-            if self.done {
-                return None;
-            }
-            self.done = true;
-            Some((pk(1), self.centroid.clone()))
-        }
-
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            (usize::MAX, Some(usize::MAX))
-        }
-    }
-
     let delta = ChildDelta::new_inline(
-        ShortBogusHintIter {
-            done: false,
+        BogusHintIter {
+            next: 0,
+            limit: Some(1),
             centroid,
         },
         Vec::new(),

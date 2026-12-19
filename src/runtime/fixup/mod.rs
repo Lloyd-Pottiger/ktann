@@ -832,7 +832,7 @@ mod tests {
 
         async fn begin_write(&self) -> crate::api::Result<FailingTxn> {
             self.pass().await;
-            Ok(FailingTxn)
+            Ok(FailingTxn::new())
         }
     }
 

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::cache::{CachedBody, InternalCodes};
+use crate::search::cache::CachedBody;
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::values::PartitionHeader;
@@ -325,9 +325,7 @@ impl Frontier {
         if let Some(mut writer) = bucket.writer(cap) {
             const DOT_TILE: usize = 64;
             let mut dots = [0_i32; DOT_TILE];
-            let dim = flat.dimension();
             let keys = flat.keys();
-            let codes = flat.codes();
             let scales = flat.scales();
             let norms = flat.code_norms();
             let has_disp = flat.has_dispersions();
@@ -340,19 +338,7 @@ impl Frontier {
                 }
                 let end = (start + DOT_TILE).min(n);
                 let count = end - start;
-                match codes {
-                    InternalCodes::I8(i8_codes) => {
-                        query.dot_batch_i8(&i8_codes[start * dim..end * dim], &mut dots[..count]);
-                    }
-                    InternalCodes::U4(packed) => {
-                        let stride = dim.div_ceil(2);
-                        query.dot_batch_u4(
-                            &packed[start * stride..end * stride],
-                            &norms[start..end],
-                            &mut dots[..count],
-                        );
-                    }
-                }
+                flat.dot_tile(query, start, end, &mut dots[..count]);
                 for (j, &dot) in dots[..count].iter().enumerate() {
                     let idx = start + j;
                     let distance =

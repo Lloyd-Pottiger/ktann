@@ -449,127 +449,49 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
 
 #[tokio::test]
 async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
-    let (manifest, tree, tree_id, _) = fixture();
+    let (manifest, _, tree_id, mut rows) = fixture();
     let index = manifest.logical_index_id();
-    let codec = ValueCodec::for_index(&manifest);
-    let mut rows = vec![
-        (
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: tree.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
-        ),
-        (
-            LogicalKey::TreeReverse { index, tree_id },
-            PersistentValue::TreeReverse(TreeReverse::new(tree)),
-        ),
-        (
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition: pk(1),
-            },
-            PersistentValue::PartitionHeader(StoredHeader::from(
-                PartitionHeader::new(3, 2, 1, None, PartitionTransition::Ready).unwrap(),
-            )),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: pk(1),
-                child: pk(2),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: pk(1),
-                child: pk(3),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![10.0, 0.0])),
-        ),
-        (
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition: pk(2),
-            },
-            PersistentValue::PartitionHeader(StoredHeader::from(
-                PartitionHeader::new(2, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            )),
-        ),
-        (
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition: pk(3),
-            },
-            PersistentValue::PartitionHeader(StoredHeader::from(
-                PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            )),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: pk(2),
-                child: pk(4),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: pk(2),
-                child: pk(6),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![1.0, 2.0])),
-        ),
-        (
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: pk(3),
-                child: pk(5),
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![9.0, 4.0])),
-        ),
-    ];
-    for (leaf, header) in [
-        (
-            pk(4),
-            PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
-        ),
-        (
-            pk(6),
-            PartitionHeader::new(1, 10, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
-        ),
-        (
-            pk(5),
-            PartitionHeader::new(1, 3, 1, Some(pk(3)), PartitionTransition::Ready).unwrap(),
-        ),
-    ] {
-        rows.extend(header_entries(index, tree_id, leaf, header));
+    rows.retain(|(k, _)| {
+        *k != LogicalKey::Header {
+            index,
+            tree_id,
+            partition: pk(2),
+        }
+    });
+    rows.push((
+        LogicalKey::Header {
+            index,
+            tree_id,
+            partition: pk(2),
+        },
+        PersistentValue::PartitionHeader(StoredHeader::from(
+            PartitionHeader::new(2, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+        )),
+    ));
+    rows.push((
+        LogicalKey::ChildEntry {
+            index,
+            tree_id,
+            partition: pk(2),
+            child: pk(6),
+        },
+        PersistentValue::ChildEntry(ChildEntry::new(vec![1.0, 2.0])),
+    ));
+    for (leaf, parent, count) in [(pk(4), pk(2), 1), (pk(6), pk(2), 10), (pk(5), pk(3), 3)] {
+        rows.extend(header_entries(
+            index,
+            tree_id,
+            leaf,
+            PartitionHeader::new(1, count, 1, Some(parent), PartitionTransition::Ready).unwrap(),
+        ));
     }
 
-    let make_read = |entries: &[(LogicalKey, PersistentValue)]| {
-        let items: Vec<(Vec<u8>, Vec<u8>)> = entries
-            .iter()
-            .map(|(k, v)| (keys::encode_key(k).unwrap(), codec.encode(v).unwrap()))
-            .collect();
-        ReadLogicalTxn::for_index(MockReadTxn::new(items), &manifest)
-    };
     let parent3_prefix = keys::child_entry_range(index, tree_id, pk(3))
         .start()
         .to_vec();
 
     // Short-circuits on pk(6) under pk(2) without scanning pk(3).
-    let mut read = make_read(&rows);
+    let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
     let peer =
         super::find_first_ready_peer(&mut read, &manifest, tree_id, 1, pk(4), TargetUse::Merge)
             .await
@@ -594,97 +516,35 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
         partition: pk(1),
     };
 
-    let assert_root_corrupt =
-        |transition: PartitionTransition, extra_headers: Vec<(PartitionKey, PartitionHeader)>| {
-            let mut rows = base_rows.clone();
-            rows.retain(|(k, _)| *k != root_header_key);
-            rows.push((
-                root_header_key.clone(),
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new(3, 2, 7, None, transition).unwrap(),
-                )),
-            ));
-            for (part, hdr) in extra_headers {
-                rows.extend(header_entries(index, tree_id, part, hdr));
-            }
-            let manifest = manifest.clone();
-            async move {
-                let codec = ValueCodec::for_index(&manifest);
-                // Encode raw bytes directly so intentionally corrupt root states
-                // bypass write-time `encode_for_key` validation and reach read decode.
-                let mock = MockReadTxn::new(rows.iter().map(|(key, value)| {
-                    (keys::encode_key(key).unwrap(), codec.encode(value).unwrap())
-                }));
-                let mut read = ReadLogicalTxn::for_index(mock, &manifest);
-                assert_eq!(
-                    level_bodies(&mut read, &manifest, tree_id, 2)
-                        .await
-                        .unwrap_err()
-                        .kind(),
-                    crate::api::ErrorKind::Corruption,
-                );
-            }
-        };
-
-    // 1. Illegal root state (`ReceivingSplit`) -> Corruption.
-    assert_root_corrupt(
+    // Illegal root states (`ReceivingSplit`, `DrainingSplit`) fail closed as Corruption.
+    for transition in [
         PartitionTransition::ReceivingSplit { source: pk(2) },
-        vec![],
-    )
-    .await;
-
-    // 2. DrainingSplit root with missing target Header -> Corruption.
-    assert_root_corrupt(
         PartitionTransition::DrainingSplit {
             left: pk(10),
             right: pk(11),
         },
-        vec![(
-            pk(10),
-            PartitionHeader::new(
-                3,
-                0,
-                1,
-                Some(pk(1)),
-                PartitionTransition::ReceivingSplit { source: pk(1) },
-            )
-            .unwrap(),
-        )],
-    )
-    .await;
-
-    // 3. DrainingSplit root with wrong-level target Header -> Corruption.
-    assert_root_corrupt(
-        PartitionTransition::DrainingSplit {
-            left: pk(10),
-            right: pk(11),
-        },
-        vec![
-            (
-                pk(10),
-                PartitionHeader::new(
-                    3,
-                    0,
-                    1,
-                    Some(pk(1)),
-                    PartitionTransition::ReceivingSplit { source: pk(1) },
-                )
-                .unwrap(),
-            ),
-            (
-                pk(11),
-                PartitionHeader::new(
-                    2,
-                    0,
-                    1,
-                    Some(pk(1)),
-                    PartitionTransition::ReceivingSplit { source: pk(1) },
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .await;
+    ] {
+        let mut rows = base_rows.clone();
+        rows.retain(|(k, _)| *k != root_header_key);
+        rows.push((
+            root_header_key.clone(),
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                PartitionHeader::new(3, 2, 7, None, transition).unwrap(),
+            )),
+        ));
+        let mock =
+            MockReadTxn::new(rows.iter().map(|(key, value)| {
+                (keys::encode_key(key).unwrap(), codec.encode(value).unwrap())
+            }));
+        let mut read = ReadLogicalTxn::for_index(mock, &manifest);
+        assert_eq!(
+            level_bodies(&mut read, &manifest, tree_id, 2)
+                .await
+                .unwrap_err()
+                .kind(),
+            crate::api::ErrorKind::Corruption,
+        );
+    }
 
     // 4. Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
     let child_key = LogicalKey::ChildEntry {

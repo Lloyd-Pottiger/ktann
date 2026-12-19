@@ -1122,40 +1122,36 @@ fn split_donor_centroid(
     Ok(true)
 }
 
-fn run_lloyd_passes_flat(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Lloyd pass loop binds kernel, vectors, centers, iteration cap, revival policy/scopes, cancellation, and assignment callback"
+)]
+fn run_lloyd_loop(
     kernel: &VectorKernel,
     flat_vecs: &[f32],
-    vecs_max_abs: f32,
     flat_centers: &mut [f32],
-    params: LloydParams,
+    max_iters: usize,
+    revival_policy: RevivalPolicy,
+    revival_scopes: &[std::ops::Range<usize>],
     check: &(dyn Fn() -> Result<()> + Sync),
+    mut assign: impl FnMut(&[f32], &mut [usize]) -> Result<()>,
 ) -> Result<()> {
     let dim = kernel.dimension();
     let n = flat_vecs.len() / dim;
     let k = flat_centers.len() / dim;
-    if n == 0 || k == 0 || params.max_iters == 0 {
+    if n == 0 || k == 0 || max_iters == 0 {
         return Ok(());
     }
     let mut labels = vec![0_usize; n];
     let mut previous = vec![usize::MAX; n];
     let mut csr = LloydCsrWorkspace::new(n, k, dim);
-    let global_scope = 0..k;
-    for iter in 0..params.max_iters {
+    for iter in 0..max_iters {
         check()?;
-        let use_f32 = safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
-        assign_nearest_parallel(
-            kernel,
-            flat_vecs,
-            flat_centers,
-            use_f32,
-            params.parallelism,
-            &mut labels,
-            check,
-        )?;
-        let revival = (iter + 1 < params.max_iters).then_some(Revival {
+        assign(flat_centers, &mut labels)?;
+        let revival = (iter + 1 < max_iters).then_some(Revival {
             iter,
-            policy: params.revival,
-            scopes: std::slice::from_ref(&global_scope),
+            policy: revival_policy,
+            scopes: revival_scopes,
         });
         if !csr.update_centroids(
             kernel,
@@ -1169,6 +1165,38 @@ fn run_lloyd_passes_flat(
         }
     }
     Ok(())
+}
+
+fn run_lloyd_passes_flat(
+    kernel: &VectorKernel,
+    flat_vecs: &[f32],
+    vecs_max_abs: f32,
+    flat_centers: &mut [f32],
+    params: LloydParams,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<()> {
+    let global_scope = 0..(flat_centers.len() / kernel.dimension());
+    run_lloyd_loop(
+        kernel,
+        flat_vecs,
+        flat_centers,
+        params.max_iters,
+        params.revival,
+        std::slice::from_ref(&global_scope),
+        check,
+        |centers, labels| {
+            let use_f32 = safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(centers));
+            assign_nearest_parallel(
+                kernel,
+                flat_vecs,
+                centers,
+                use_f32,
+                params.parallelism,
+                labels,
+                check,
+            )
+        },
+    )
 }
 
 #[expect(
@@ -1187,58 +1215,41 @@ fn run_super_lloyd_passes_flat(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     const PROBE_BUCKETS: usize = 4;
-    let dim = kernel.dimension();
-    let n = flat_vecs.len() / dim;
-    let k = flat_centers.len() / dim;
     let b_count = bucket_center_ranges.len();
-    if n == 0 || k == 0 || b_count == 0 || max_iters == 0 {
+    if b_count == 0 {
         return Ok(());
     }
+    let dim = kernel.dimension();
     let use_f32_super =
         safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(bucket_super_centers));
-    let mut labels = vec![0_usize; n];
-    let mut previous = vec![usize::MAX; n];
-    let mut csr = LloydCsrWorkspace::new(n, k, dim);
-
-    for iter in 0..max_iters {
-        check()?;
-        let use_f32 =
-            use_f32_super && safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
-        let centers_ref: &[f32] = flat_centers;
-        let assign_slice = |row_base: usize, dst_slice: &mut [usize]| -> Result<()> {
-            dispatch_clustering_metric!(kernel, use_f32, |dist| {
-                assign_super_lloyd_slice_with::<PROBE_BUCKETS, _>(
-                    dim,
-                    flat_vecs,
-                    row_base,
-                    bucket_super_centers,
-                    centers_ref,
-                    bucket_center_ranges,
-                    dst_slice,
-                    check,
-                    dist,
-                )
+    run_lloyd_loop(
+        kernel,
+        flat_vecs,
+        flat_centers,
+        max_iters,
+        RevivalPolicy::Starved,
+        bucket_center_ranges,
+        check,
+        |centers, labels| {
+            let use_f32 =
+                use_f32_super && safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(centers));
+            assign_rows_parallel(labels, b_count, dim, parallelism, |row_base, dst_slice| {
+                dispatch_clustering_metric!(kernel, use_f32, |dist| {
+                    assign_super_lloyd_slice_with::<PROBE_BUCKETS, _>(
+                        dim,
+                        flat_vecs,
+                        row_base,
+                        bucket_super_centers,
+                        centers,
+                        bucket_center_ranges,
+                        dst_slice,
+                        check,
+                        dist,
+                    )
+                })
             })
-        };
-
-        assign_rows_parallel(&mut labels, b_count, dim, parallelism, assign_slice)?;
-        let revival = (iter + 1 < max_iters).then_some(Revival {
-            iter,
-            policy: RevivalPolicy::Starved,
-            scopes: bucket_center_ranges,
-        });
-        if !csr.update_centroids(
-            kernel,
-            flat_vecs,
-            &labels,
-            &mut previous,
-            flat_centers,
-            revival,
-        )? {
-            break;
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 #[expect(

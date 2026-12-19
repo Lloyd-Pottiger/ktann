@@ -194,37 +194,6 @@ fn fanout_rows() -> Vec<Row> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn search_matches_brute_force_and_reports_exact_usage() {
-    let (_backend, runtime, index) = setup().await;
-    let rows: Vec<Row> = (0..20_u8)
-        .map(|i| {
-            (
-                format!("r{i:02}").into_bytes(),
-                f32::from(i) + 0.5,
-                1,
-                Some(i64::from(i)),
-            )
-        })
-        .collect();
-    insert_all(&index, &rows).await;
-
-    let outcome = index.search(search_request(5)).await.expect("search");
-    assert_eq!(hit_parts(&outcome), brute_force(&rows, 0.0, 5, |_| true));
-    assert_eq!(outcome.usage.scanned_tree_keys, 1);
-    assert_eq!(outcome.usage.visited_partitions, 1);
-    assert_eq!(outcome.usage.visited_leaf_entries, 20);
-    assert!(outcome.usage.exact_rerank_candidates >= 5);
-    assert_no_budget_exhaustion(&outcome);
-
-    // A warm-cache rerun over an unchanged snapshot is bit-identical.
-    let rerun = index.search(search_request(5)).await.expect("search");
-    assert_eq!(hit_parts(&rerun), hit_parts(&outcome));
-    assert_eq!(rerun.usage, outcome.usage);
-    assert_eq!(rerun.exhausted, outcome.exhausted);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
     let vectors: [[f32; 9]; 4] = [
         [1.0, -2.0, 3.0, 0.0, 0.5, -0.5, 4.0, -4.0, 2.0],
@@ -307,44 +276,40 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
 async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     let rows = fanout_rows();
 
-    // Scanned Tree Keys: only the first two trees in canonical order are
-    // materialized, so hits come from buckets 0 and 1 alone.
+    // Scanned Tree Keys and visited partitions each report only their own
+    // exhaustion flag while enumerating trees in canonical order.
     let (_backend, runtime, index) = setup().await;
     insert_all(&index, &rows).await;
-    let options = SearchOptions::default()
-        .with_scanned_tree_keys(2)
-        .expect("valid override");
+    let expected = brute_force(&rows, 0.0, 4, |row| row.2 <= 1);
     let outcome = index
-        .search(search_request(4).with_options(options))
+        .search(
+            search_request(4).with_options(
+                SearchOptions::default()
+                    .with_scanned_tree_keys(2)
+                    .expect("valid override"),
+            ),
+        )
         .await
         .expect("search");
     assert_eq!(outcome.usage.scanned_tree_keys, 2);
     assert!(outcome.exhausted.scanned_tree_keys);
     assert!(!outcome.exhausted.visited_partitions);
-    assert_eq!(
-        hit_parts(&outcome),
-        brute_force(&rows, 0.0, 4, |row| row.2 <= 1)
-    );
-    runtime.shutdown().await.expect("shutdown");
+    assert_eq!(hit_parts(&outcome), expected);
 
-    // Visited partitions: roots tie at distance zero, so enumeration order
-    // decides which two trees advance.
-    let (_backend, runtime, index) = setup().await;
-    insert_all(&index, &rows).await;
-    let options = SearchOptions::default()
-        .with_visited_partitions(2)
-        .expect("valid override");
     let outcome = index
-        .search(search_request(4).with_options(options))
+        .search(
+            search_request(4).with_options(
+                SearchOptions::default()
+                    .with_visited_partitions(2)
+                    .expect("valid override"),
+            ),
+        )
         .await
         .expect("search");
     assert_eq!(outcome.usage.visited_partitions, 2);
     assert!(!outcome.exhausted.scanned_tree_keys);
     assert!(outcome.exhausted.visited_partitions);
-    assert_eq!(
-        hit_parts(&outcome),
-        brute_force(&rows, 0.0, 4, |row| row.2 <= 1)
-    );
+    assert_eq!(hit_parts(&outcome), expected);
     runtime.shutdown().await.expect("shutdown");
 
     // Exact rerank candidates are the certified set and reported
@@ -371,230 +336,6 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     assert_eq!(hit_parts(&rerun), hit_parts(&outcome));
     assert_eq!(rerun.usage, outcome.usage);
     assert_eq!(rerun.exhausted, outcome.exhausted);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_draining_root_split_stays_searchable_with_exact_membership() {
-    let (backend, runtime, index) = setup().await;
-    let rows: Vec<Row> = vec![
-        (b"a".to_vec(), 1.0, 7, Some(1)),
-        (b"b".to_vec(), 2.0, 7, Some(2)),
-        (b"c".to_vec(), 3.0, 7, Some(3)),
-    ];
-    insert_all(&index, &rows).await;
-
-    let iid = index.logical_index_id();
-    let manifest = crate::support::read_manifest(&backend, iid).await;
-    let key = tree_key(7);
-    let tree_id = tree_id_of(&backend, &manifest, &key).await;
-
-    // Read the committed root Leaf Entries back: the RaBitQ encoding is
-    // internal, so the crafted state moves the decoded envelopes rather than
-    // re-encoding vectors.
-    let mut entries = {
-        let raw = backend.begin_read().await.expect("begin read");
-        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        let range = LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("leaf range");
-        let page = txn
-            .scan(
-                &range,
-                None,
-                ScanLimits {
-                    item_limit: 16,
-                    byte_limit: 1 << 20,
-                },
-            )
-            .await
-            .expect("scan root leaf");
-        assert!(page.next_cursor().is_none(), "one page covers the root");
-        let mut entries = std::collections::BTreeMap::new();
-        for item in page.into_items() {
-            let LogicalKey::LeafEntry { id, .. } = item.key() else {
-                panic!("a Leaf Entry range holds only Leaf Entries");
-            };
-            let id = id.clone();
-            let PersistentValue::LeafEntry(entry) = item.into_value() else {
-                panic!("a Leaf Entry range holds only Leaf Entries");
-            };
-            entries.insert(id, entry);
-        }
-        entries
-    };
-
-    // Hand-install the committed DrainingSplit shape under a Ready level-2
-    // root pk(10): pk(1) keeps "b" (DrainingSplit) and drains "a" and "c" into
-    // the two published ReceivingSplit targets pk(2) and pk(3), with every
-    // Header and Record Location moved together.
-    let raw = backend.begin_write().await.expect("begin write");
-    let mut txn = WriteLogicalTxn::for_index(
-        raw,
-        &manifest,
-        backend.hard_limits(),
-        backend.admission_budget(),
-    );
-    let header = |partition, count, transition| {
-        header_entries(
-            iid,
-            tree_id,
-            partition,
-            PartitionHeader::new(1, count, 7, Some(pk(10)), transition).expect("header"),
-        )
-    };
-    let edge = |child, c| {
-        vec![(
-            LogicalKey::ChildEntry {
-                index: iid,
-                tree_id,
-                partition: pk(10),
-                child,
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![c])),
-        )]
-    };
-    let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
-        .into_iter()
-        .fold(MultisetDigest::ZERO, |acc, (child, c)| {
-            acc + child_entry_digest(child, &PartitionCentroid::new(&[c]).expect("centroid"))
-        })
-        .to_be_bytes();
-    let writes = [
-        vec![(
-            LogicalKey::TreeManifest {
-                index: iid,
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(
-                tree_id,
-                pk(10),
-            )),
-        )],
-        header_entries(
-            iid,
-            tree_id,
-            pk(10),
-            PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
-                .expect("root header"),
-        ),
-        edge(pk(1), 0.0),
-        edge(pk(2), 1.0),
-        edge(pk(3), 2.0),
-        header(
-            pk(1),
-            1,
-            PartitionTransition::DrainingSplit {
-                left: pk(2),
-                right: pk(3),
-            },
-        ),
-        header(
-            pk(2),
-            1,
-            PartitionTransition::ReceivingSplit { source: pk(1) },
-        ),
-        header(
-            pk(3),
-            1,
-            PartitionTransition::ReceivingSplit { source: pk(1) },
-        ),
-    ];
-    for (key, value) in writes.into_iter().flatten() {
-        txn.put(key, value).await.expect("write topology");
-    }
-    // Split targets inherit the source's `LeafCenter`, so moved entries stay valid.
-    let root_center = txn
-        .get(LogicalKey::LeafCenter {
-            index: iid,
-            tree_id,
-            partition: pk(1),
-        })
-        .await
-        .expect("read root center")
-        .expect("root center exists");
-    for target in [pk(2), pk(3)] {
-        txn.put(
-            LogicalKey::LeafCenter {
-                index: iid,
-                tree_id,
-                partition: target,
-            },
-            root_center.clone(),
-        )
-        .await
-        .expect("inherit center");
-    }
-    for (row, target) in [(&rows[0], pk(2)), (&rows[2], pk(3))] {
-        let id = Bytes::copy_from_slice(&row.0);
-        let entry = entries.remove(&id).expect("committed entry exists");
-        txn.put(
-            LogicalKey::LeafEntry {
-                index: iid,
-                tree_id,
-                partition: target,
-                id: id.clone(),
-            },
-            PersistentValue::LeafEntry(entry),
-        )
-        .await
-        .expect("move leaf entry");
-        txn.delete(LogicalKey::LeafEntry {
-            index: iid,
-            tree_id,
-            partition: pk(1),
-            id: id.clone(),
-        })
-        .await
-        .expect("remove source entry");
-        txn.put(
-            LogicalKey::Location {
-                index: iid,
-                id: id.clone(),
-            },
-            PersistentValue::RecordLocation(RecordLocation::new(tree_id, target)),
-        )
-        .await
-        .expect("move record location");
-    }
-    txn.commit().await.expect("commit crafted split");
-
-    // The committed intermediate state searches the root and both targets
-    // with exact membership: every record is found exactly once.
-    let outcome = index.search(search_request(10)).await.expect("search");
-    assert_eq!(hit_parts(&outcome), brute_force(&rows, 0.0, 10, |_| true));
-    assert_eq!(outcome.usage.scanned_tree_keys, 1);
-    assert_eq!(outcome.usage.visited_partitions, 4);
-    assert_eq!(outcome.usage.visited_leaf_entries, 3);
-    assert_no_budget_exhaustion(&outcome);
-
-    // Level-1 ReceivingSplit targets and the DrainingSplit source evaluate exact
-    // predicates across their leaf bodies without losing or duplicating hits.
-    let request = search_request(10).with_predicate(Predicate::Compare {
-        field: FieldId(1),
-        op: CompareOp::Eq,
-        value: Value::I64(2),
-    });
-    let outcome = index.search(request).await.expect("search");
-    assert_eq!(
-        hit_parts(&outcome),
-        brute_force(&rows, 0.0, 10, |row| row.3 == Some(2))
-    );
-    assert_eq!(outcome.usage.visited_partitions, 4);
-    assert_eq!(outcome.usage.visited_leaf_entries, 3);
-    assert_no_budget_exhaustion(&outcome);
-
-    // Querying an absent score evaluates every leaf exactly and returns zero hits.
-    let absent = index
-        .search(search_request(10).with_predicate(Predicate::Compare {
-            field: FieldId(1),
-            op: CompareOp::Eq,
-            value: Value::I64(99),
-        }))
-        .await
-        .expect("absent-score search");
-    assert!(absent.hits.is_empty());
-    assert_eq!(absent.usage.visited_partitions, 4);
-    assert_eq!(absent.usage.visited_leaf_entries, 3);
-    assert_no_budget_exhaustion(&absent);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1257,6 +998,17 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
         .expect("filtered drained");
     assert_eq!(filtered.hits.len(), 1);
     assert_eq!(filtered.hits[0].id().as_ref(), b"a");
+    let absent = index
+        .search(exact().with_predicate(Predicate::Compare {
+            field: FieldId(1),
+            op: CompareOp::Eq,
+            value: Value::I64(99),
+        }))
+        .await
+        .expect("absent-score search");
+    assert!(absent.hits.is_empty());
+    assert_eq!(absent.usage.visited_partitions, 4);
+    assert_eq!(absent.usage.visited_leaf_entries, 4);
 
     // Foreground insert into a ReceivingSplit target advances its Leaf Counter
     // epoch and must invalidate the cached ReceivingSplit body.

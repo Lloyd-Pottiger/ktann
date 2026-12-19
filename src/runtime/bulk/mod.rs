@@ -114,43 +114,6 @@ pub(crate) enum UnknownCommit {
     Propagate,
 }
 
-/// Outcome of one prepare-and-commit write attempt before retry policy resolution.
-enum CommitStep<T> {
-    Done(T),
-    PrepareAbort,
-    CommitFailed(Error),
-    Fatal(Error),
-}
-
-impl<T> CommitStep<T> {
-    async fn resolve(
-        self,
-        op: Operation,
-        retry: RetryPolicy,
-        attempts: &mut u32,
-        unknown: UnknownCommit,
-    ) -> Result<Option<T>> {
-        match self {
-            Self::Done(v) => Ok(Some(v)),
-            Self::PrepareAbort => {
-                retry.wait_or_exhaust(op, attempts).await?;
-                Ok(None)
-            }
-            Self::CommitFailed(e)
-                if matches!(unknown, UnknownCommit::Propagate)
-                    && e.kind() == ErrorKind::CommitOutcomeUnknown =>
-            {
-                Err(e)
-            }
-            Self::CommitFailed(e) => {
-                retry.after_commit_error(op, attempts, e).await?;
-                Ok(None)
-            }
-            Self::Fatal(e) => Err(e),
-        }
-    }
-}
-
 /// Executes one prepare-and-commit write loop with bounded retries and explicit
 /// [`UnknownCommit`] handling.
 pub(super) async fn retry_write_loop<'b, B, T, F, Fut>(
@@ -167,20 +130,23 @@ where
 {
     let mut attempts = 0;
     loop {
-        let step = {
-            commit.checkpoint()?;
-            match prepare().await {
-                Ok((None, out)) => CommitStep::Done(out),
-                Ok((Some(txn), out)) => match commit.commit(txn).await {
-                    Ok(()) => CommitStep::Done(out),
-                    Err(e) => CommitStep::CommitFailed(e),
-                },
-                Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
-                Err(e) => CommitStep::Fatal(e),
+        commit.checkpoint()?;
+        match prepare().await {
+            Ok((None, out)) => return Ok(out),
+            Ok((Some(txn), out)) => match commit.commit(txn).await {
+                Ok(()) => return Ok(out),
+                Err(e)
+                    if matches!(unknown, UnknownCommit::Propagate)
+                        && e.kind() == ErrorKind::CommitOutcomeUnknown =>
+                {
+                    return Err(e);
+                }
+                Err(e) => retry.after_commit_error(op, &mut attempts, e).await?,
+            },
+            Err(e) if e.kind() == ErrorKind::RetryableAbort => {
+                retry.wait_or_exhaust(op, &mut attempts).await?;
             }
-        };
-        if let Some(done) = step.resolve(op, retry, &mut attempts, unknown).await? {
-            return Ok(done);
+            Err(e) => return Err(e),
         }
     }
 }
@@ -240,33 +206,12 @@ pub(crate) async fn manifest<T: WriteTxn>(
     }
 }
 
-fn check_building_in_flight(lifecycle: IndexLifecycle) -> Result<()> {
+/// Classifies a `Manifest` lifecycle for an in-flight worker (`Active` supersedes this attempt).
+fn require_building_lifecycle(lifecycle: IndexLifecycle) -> Result<()> {
     match lifecycle {
         IndexLifecycle::Building => Ok(()),
         IndexLifecycle::Active => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
     }
-}
-
-/// Classifies a read-only `Manifest` lookup for an in-flight worker.
-fn check_manifest_building_in_flight(
-    value: Option<&PersistentValue>,
-    expected: &IndexManifest,
-) -> Result<()> {
-    match value {
-        None => Err(Error::new(ErrorKind::IndexNotFound)),
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
-            check_building_in_flight(m.lifecycle())
-        }
-        _ => Err(Error::corruption()),
-    }
-}
-
-/// In-flight lifecycle check (`Active` means a peer already published and supersedes this attempt).
-async fn building_in_flight<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    expected: &IndexManifest,
-) -> Result<()> {
-    check_building_in_flight(manifest(txn, expected).await?.lifecycle())
 }
 
 /// One snapshot of a Bulk Build's `(Index Manifest, BuildState)`.
@@ -483,7 +428,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
         |mut txn| async move {
             txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
                 .await?;
-            building_in_flight(&mut txn, index).await?;
+            require_building_lifecycle(manifest(&mut txn, index).await?.lifecycle())?;
             let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) => *s,
                 _ => return Err(Error::corruption()),
@@ -552,7 +497,13 @@ pub(crate) fn check_in_flight_fence<'a>(
     expected: &IndexManifest,
     grant: WriterGrant,
 ) -> Result<&'a BuildState> {
-    check_manifest_building_in_flight(manifest_val, expected)?;
+    match manifest_val {
+        None => return Err(Error::new(ErrorKind::IndexNotFound)),
+        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+            require_building_lifecycle(m.lifecycle())?;
+        }
+        _ => return Err(Error::corruption()),
+    }
     let state = match state_val {
         Some(PersistentValue::BuildState(s)) => s,
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),

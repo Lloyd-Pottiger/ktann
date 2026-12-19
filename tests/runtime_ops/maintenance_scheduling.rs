@@ -34,6 +34,7 @@ use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::PartitionState;
 
 use crate::support::builders::raw_put;
+use crate::support::hook_backend::{HookBackend, ReadHookEvent};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
 
@@ -661,86 +662,29 @@ impl ScanGate {
     }
 }
 
-/// A [`MemoryBackend`] whose read scans pass through [`ScanGate`]s.
-#[derive(Clone)]
-struct ScanGated {
-    inner: MemoryBackend,
-    gates: Arc<Vec<ScanGate>>,
-}
-
-struct ScanGatedReadTxn {
-    inner: crate::support::MemoryReadTxn,
-    gates: Arc<Vec<ScanGate>>,
-}
-
-impl ReadOps for ScanGatedReadTxn {
-    async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
-        self.inner.get(key).await
-    }
-
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
-        self.inner.batch_get(keys).await
-    }
-
-    async fn scan(
-        &mut self,
-        range: &KeyRange,
-        limits: ScanLimits,
-    ) -> ktann::api::Result<ktann::storage::backend::ScanPage> {
-        for gate in self.gates.iter() {
-            gate.pass(range).await;
-        }
-        self.inner.scan(range, limits).await
-    }
-
-    async fn batch_scan(
-        &mut self,
-        ranges: &[KeyRange],
-        limits: ScanLimits,
-    ) -> ktann::api::Result<Vec<ktann::storage::backend::ScanPage>> {
-        for range in ranges {
-            for gate in self.gates.iter() {
-                gate.pass(range).await;
+/// Builds a [`HookBackend`] whose read scans pass through `gates`.
+fn scan_gated(inner: MemoryBackend, gates: Arc<Vec<ScanGate>>) -> HookBackend {
+    HookBackend::new(inner).on_read_op(move |event| {
+        let gates = Arc::clone(&gates);
+        Box::pin(async move {
+            match event {
+                ReadHookEvent::Scan(range) => {
+                    for gate in gates.iter() {
+                        gate.pass(range).await;
+                    }
+                }
+                ReadHookEvent::BatchScan(ranges) => {
+                    for range in ranges {
+                        for gate in gates.iter() {
+                            gate.pass(range).await;
+                        }
+                    }
+                }
+                _ => {}
             }
-        }
-        self.inner.batch_scan(ranges, limits).await
-    }
-}
-
-impl ktann::storage::backend::ReadTxn for ScanGatedReadTxn {}
-
-impl Backend for ScanGated {
-    type ReadTxn<'a> = ScanGatedReadTxn;
-    type WriteTxn<'a> = <MemoryBackend as Backend>::WriteTxn<'a>;
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-    fn hard_limits(&self) -> HardLimits {
-        self.inner.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.inner.admission_budget()
-    }
-
-    async fn sync_commits(&self) -> ktann::api::Result<()> {
-        self.inner.sync_commits().await
-    }
-
-    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-        self.inner.begin_bulk_run()
-    }
-
-    async fn begin_read(&self) -> ktann::api::Result<ScanGatedReadTxn> {
-        Ok(ScanGatedReadTxn {
-            inner: self.inner.begin_read().await?,
-            gates: Arc::clone(&self.gates),
+            Ok(())
         })
-    }
-
-    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-        self.inner.begin_write().await
-    }
+    })
 }
 
 /// Record IDs stored in leaf `partition` of `bucket`.
@@ -886,7 +830,7 @@ async fn open_gated(
     stalled: &StalledMerge,
     name: &str,
     gated: [(PartitionKey, bool); 2],
-) -> (Runtime<ScanGated>, Index<ScanGated>, Arc<Vec<ScanGate>>) {
+) -> (Runtime<HookBackend>, Index<HookBackend>, Arc<Vec<ScanGate>>) {
     let gates = Arc::new(
         gated
             .map(|(pk, armed)| {
@@ -901,14 +845,8 @@ async fn open_gated(
         .with_background_hint_sweep(None)
         .expect("valid runtime config")
         .with_recovery_probe_interval(Duration::ZERO);
-    let runtime = Runtime::new(
-        ScanGated {
-            inner: backend.clone(),
-            gates: Arc::clone(&gates),
-        },
-        config,
-    )
-    .expect("runtime");
+    let runtime =
+        Runtime::new(scan_gated(backend.clone(), Arc::clone(&gates)), config).expect("runtime");
     let index = runtime.open_index(name).await.expect("open index");
     let deadline = Instant::now() + Duration::from_secs(5);
     while fixup_stat(&runtime, "stalled") == 0 {
@@ -999,10 +937,7 @@ async fn hot_underfull_leaf_backs_off_without_spinning_and_converges_after_churn
     let mut prefix = keys::leaf_center_key(index_id, stalled.tid, a);
     prefix.pop();
     let gates = Arc::new(vec![ScanGate::new(prefix, true)]);
-    let gated = ScanGated {
-        inner: backend.clone(),
-        gates: Arc::clone(&gates),
-    };
+    let gated = scan_gated(backend.clone(), Arc::clone(&gates));
     let config = runtime_config(1, 16, 8)
         .with_background_hint_sweep(None)
         .expect("valid runtime config")
@@ -1178,10 +1113,7 @@ async fn stalled_ready_merges_beside_draining_split_go_quiet() {
             })
             .collect::<Vec<_>>(),
     );
-    let gated = ScanGated {
-        inner: backend.clone(),
-        gates: Arc::clone(&gates),
-    };
+    let gated = scan_gated(backend.clone(), Arc::clone(&gates));
     let config = runtime_config(2, 16, 8)
         .with_background_hint_sweep(None)
         .expect("valid runtime config")

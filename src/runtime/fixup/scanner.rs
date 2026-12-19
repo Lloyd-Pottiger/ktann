@@ -496,11 +496,9 @@ impl ScannerControl {
         if self.closed {
             return false;
         }
-        self.ensure_tracked(Arc::clone(manifest), false);
         let target = now + HINT_CONFIRMATION_DELAY;
-        self.tracked_indexes
-            .get_mut(&manifest.logical_index_id())
-            .is_some_and(|entry| entry.schedule_at(target))
+        self.ensure_tracked_mut(Arc::clone(manifest), false)
+            .schedule_at(target)
             && self.needs_wake_for(target)
     }
 
@@ -535,23 +533,20 @@ impl ScannerControl {
             self.merge_cooldown.remove(&offer.key);
         }
         if out.execution == FixupExecution::Stalled {
-            self.ensure_tracked(Arc::clone(&offer.manifest), false);
-            let completed_during_turn = self
-                .tracked_indexes
-                .get(&index)
-                .and_then(|entry| entry.last_topology_completed)
-                .is_some_and(|at| at >= out.started_at);
-            if completed_during_turn {
+            let cap = self.capacity;
+            let entry = self.ensure_tracked_mut(Arc::clone(&offer.manifest), false);
+            if entry
+                .last_topology_completed
+                .is_some_and(|at| at >= out.started_at)
+            {
                 // A topology completion landed after this turn opened its
                 // snapshot; re-check the stalled source once via local
                 // confirmation without scanning the full ring.
                 eff.wake_scanner |= self.request_confirm_hints(&offer.manifest, &[part], now);
-            } else if let Some(entry) = self.tracked_indexes.get_mut(&index) {
-                if entry.stalled_merges.len() < self.capacity {
-                    entry.stalled_merges.insert(part);
-                } else if !entry.stalled_merges.contains(&part) {
-                    entry.stalled_overflow = true;
-                }
+            } else if entry.stalled_merges.len() < cap {
+                entry.stalled_merges.insert(part);
+            } else if !entry.stalled_merges.contains(&part) {
+                entry.stalled_overflow = true;
             }
         } else if let Some(entry) = self.tracked_indexes.get_mut(&index) {
             entry.stalled_merges.remove(&part);
@@ -565,23 +560,18 @@ impl ScannerControl {
             eff.wake_scanner |= self.request_confirm_hints(&offer.manifest, &hints, now);
         }
         if out.topology_completed {
-            self.ensure_tracked(Arc::clone(&offer.manifest), false);
-            let (woken_stalled, overflow) =
-                if let Some(entry) = self.tracked_indexes.get_mut(&index) {
-                    entry.last_topology_completed = Some(now);
-                    let mut woken = Vec::new();
-                    entry.stalled_merges.retain(|&(tree_id, partition)| {
-                        if tree_id == offer.key.tree_id {
-                            woken.push((tree_id, partition));
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    (woken, entry.stalled_overflow)
+            let entry = self.ensure_tracked_mut(Arc::clone(&offer.manifest), false);
+            entry.last_topology_completed = Some(now);
+            let mut woken_stalled = Vec::new();
+            entry.stalled_merges.retain(|&(tree_id, partition)| {
+                if tree_id == offer.key.tree_id {
+                    woken_stalled.push((tree_id, partition));
+                    false
                 } else {
-                    (Vec::new(), false)
-                };
+                    true
+                }
+            });
+            let overflow = entry.stalled_overflow;
             if !woken_stalled.is_empty() {
                 eff.wake_scanner |=
                     self.request_confirm_hints(&offer.manifest, &woken_stalled, now);
@@ -607,14 +597,14 @@ impl ScannerControl {
             if self.retry_owned.len() < self.capacity {
                 self.retry_owned.insert(offer.key);
             }
-            if !self.tracked_indexes.contains_key(&index) {
-                self.ensure_tracked(Arc::clone(&offer.manifest), false);
-            }
-            if let Some(entry) = self.tracked_indexes.get_mut(&index) {
-                let (target, sat) = entry.schedule_transient_error(index, kind, config, now);
-                eff.wake_scanner |= target.is_some_and(|at| self.needs_wake_for(at));
-                eff.saturated = sat;
-            }
+            let entry = if self.tracked_indexes.contains_key(&index) {
+                self.tracked_indexes.get_mut(&index).expect("tracked")
+            } else {
+                self.ensure_tracked_mut(Arc::clone(&offer.manifest), false)
+            };
+            let (target, sat) = entry.schedule_transient_error(index, kind, config, now);
+            eff.wake_scanner |= target.is_some_and(|at| self.needs_wake_for(at));
+            eff.saturated = sat;
         }
         eff
     }
@@ -727,16 +717,25 @@ impl ScannerControl {
     }
 
     fn ensure_tracked(&mut self, manifest: Arc<IndexManifest>, scan_now: bool) {
+        let _ = self.ensure_tracked_mut(manifest, scan_now);
+    }
+
+    fn ensure_tracked_mut(
+        &mut self,
+        manifest: Arc<IndexManifest>,
+        scan_now: bool,
+    ) -> &mut TrackedIndex {
         let index = manifest.logical_index_id();
         self.touch_seq = self.touch_seq.saturating_add(1);
         let seq = self.touch_seq;
-        if let Some(entry) = self.tracked_indexes.get_mut(&index) {
+        if self.tracked_indexes.contains_key(&index) {
+            let entry = self.tracked_indexes.get_mut(&index).expect("checked");
             entry.manifest = manifest;
             if scan_now {
                 entry.request_immediate();
             }
             entry.last_touched = seq;
-            return;
+            return entry;
         }
         if self.tracked_indexes.len() >= MAX_TRACKED_INDEXES {
             let victim = self
@@ -755,7 +754,8 @@ impl ScannerControl {
             }
         }
         self.tracked_indexes
-            .insert(index, TrackedIndex::new(manifest, scan_now, seq));
+            .entry(index)
+            .or_insert_with(|| TrackedIndex::new(manifest, scan_now, seq))
     }
 
     fn promote_due_sweep(&mut self, now: Instant) {

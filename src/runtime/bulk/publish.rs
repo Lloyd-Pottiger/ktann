@@ -17,8 +17,10 @@ use crate::bulk::receipt::{ReceiptBinding, ReceiptTotals, verify_receipts};
 use crate::observe::labels::Operation;
 use crate::storage::LogicalRange;
 use crate::storage::backend::{Backend, ScanLimits};
-use crate::storage::keys::LogicalKey;
-use crate::storage::values::{IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue};
+use crate::storage::keys::{self, LogicalKey};
+use crate::storage::values::{
+    IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue, ValueCodec,
+};
 
 use super::{BuildView, BulkContext, UnknownCommit, manifest, read_build_view, retry_ctx_write};
 
@@ -100,29 +102,35 @@ pub(crate) async fn publish_receipts<B: Backend>(
             txn.protect_range(attempts_range_ref)?;
             let mut expected_unit = 0_u32;
             let mut cursor = None;
+            let codec = ValueCodec::bootstrap();
             loop {
-                let page = txn
-                    .scan(
-                        attempts_range_ref,
-                        cursor.as_ref(),
+                let Some((items, next_cursor)) = txn
+                    .batch_scan_raw_validated(
+                        &[(attempts_range_ref, cursor.as_ref())],
                         UNIT_ATTEMPT_SCAN_LIMITS,
                     )
-                    .await?;
-                for item in page.items() {
+                    .await?
+                    .pop()
+                else {
+                    return Err(Error::new(ErrorKind::Backend));
+                };
+                for (raw_key, raw_value) in items {
+                    let key = keys::decode_key(&[], &raw_key)?;
+                    let value = codec.decode(&key, raw_value)?;
                     let (
                         LogicalKey::UnitAttempt { unit, .. },
                         PersistentValue::UnitAttempt(actual),
-                    ) = (item.key(), item.value())
+                    ) = (key, value)
                     else {
                         return Err(Error::corruption());
                     };
-                    if *unit >= binding.units || *unit < expected_unit {
+                    if unit >= binding.units || unit < expected_unit {
                         return Err(Error::corruption());
                     }
-                    if *unit > expected_unit {
+                    if unit > expected_unit {
                         return Err(Error::invalid_argument());
                     }
-                    match actual.cmp(&expected_ref[*unit as usize]) {
+                    match actual.cmp(&expected_ref[unit as usize]) {
                         Ordering::Equal => {}
                         Ordering::Greater => {
                             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
@@ -131,7 +139,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
                     }
                     expected_unit = expected_unit.checked_add(1).ok_or_else(Error::corruption)?;
                 }
-                match page.into_next_cursor() {
+                match next_cursor {
                     Some(next) => cursor = Some(next),
                     None => break,
                 }

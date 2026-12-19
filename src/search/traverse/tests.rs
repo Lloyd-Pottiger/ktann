@@ -1543,45 +1543,28 @@ fn assert_wave_bounds(raw: &MockReadTxn, cap: usize, max_item: usize) {
     );
 }
 
-/// Cold waves of field-heavy leaves, many times the wave byte cap in total,
-/// hold and read within the cap's actual-byte bounds. Speculative first pages
-/// share twice the cap, so every leaf is partially read; the group then keeps
-/// the request-order prefix whose projected decoded bytes fit the cap, and the
-/// rest re-read at most once each, sized by their own measured figures.
+/// Cold and stale-resident waves of field-heavy leaves stay within the wave
+/// byte cap without quadratic re-reading, and stale resident leaves skip
+/// speculation (including across filtered sub-batches and mixed forests).
 #[tokio::test]
-async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
-    let leaves = 32_u64;
-    let (f, tree, min_leaf_raw, max_item) = field_heavy_fixture(leaves, 64);
-    let cap = 1 << 20;
+async fn field_heavy_cold_and_stale_waves_respect_wave_byte_cap() {
+    let (leaves, entries, cap) = (32_u64, 64_u32, 1 << 20);
+    let (mut f, tree, min_leaf_raw, max_item) = field_heavy_fixture(leaves, entries);
+    assert!(leaves as usize * min_leaf_raw > 4 * cap);
+
+    // 1. Cold wave: bounded scans, bounded wave peaks.
     take_wave_peaks();
-    let (outcome, raw) = f
+    let (cold, cold_raw) = f
         .one(&tree, 200, leaves as u32)
         .rerank_cap(1)
         .working_bytes(cap)
         .run()
         .await;
-    assert_eq!(outcome.unwrap().visited_partitions(), 1 + leaves as u32);
-    assert!(
-        leaves as usize * min_leaf_raw > 4 * cap,
-        "the fixture must exceed the cap"
-    );
-    assert_wave_bounds(&raw, cap, max_item);
-    // No quadratic re-reading: the root's page plus, per leaf, at most its
-    // discarded speculative page and one complete re-read.
-    assert!(
-        raw.scans <= 1 + 2 * leaves as usize,
-        "{} scans for {leaves} leaves",
-        raw.scans
-    );
-}
+    assert_eq!(cold.unwrap().visited_partitions(), 1 + leaves as u32);
+    assert_wave_bounds(&cold_raw, cap, max_item);
+    assert!(cold_raw.scans <= 1 + 2 * leaves as usize);
 
-/// Field-heavy leaves resident in the cache at an older epoch skip speculation
-/// and miss the exact-epoch lookup; their reload waves measure their actual
-/// decoded bytes and stay within the cap's bounds.
-#[tokio::test]
-async fn stale_resident_field_heavy_leaves_reload_within_the_wave_byte_cap() {
-    let (leaves, entries) = (32_u64, 64_u32);
-    let (mut f, tree, min_leaf_raw, max_item) = field_heavy_fixture(leaves, entries);
+    // 2. Stale resident wave: warm cache, bump epochs, verify zero speculation and bounded reload.
     let cache = PartitionCache::new(64 << 20);
     let (warm, _) = f
         .one(&tree, 200, leaves as u32)
@@ -1593,135 +1576,98 @@ async fn stale_resident_field_heavy_leaves_reload_within_the_wave_byte_cap() {
     for leaf in 2..2 + leaves {
         f.header_only(&tree, leaf, 1, entries, 1, PartitionState::Ready);
     }
-
-    let cap = 1 << 20;
     take_wave_peaks();
-    let (outcome, raw) = f
+    let (stale, stale_raw) = f
         .one(&tree, 200, leaves as u32)
         .rerank_cap(1)
         .cache(&cache)
         .working_bytes(cap)
         .run()
         .await;
-    assert_eq!(outcome.unwrap().visited_partitions(), 1 + leaves as u32);
+    assert_eq!(stale.unwrap().visited_partitions(), 1 + leaves as u32);
     assert!(
-        raw.batch_get_and_scan_sizes
+        stale_raw
+            .batch_get_and_scan_sizes
             .iter()
-            .all(|&(_, spec)| spec == 0),
-        "resident leaves are not speculated"
+            .all(|&(_, s)| s == 0)
     );
-    assert!(
-        leaves as usize * min_leaf_raw > 4 * cap,
-        "the fixture must exceed the cap"
-    );
-    assert_wave_bounds(&raw, cap, max_item);
-}
+    assert_wave_bounds(&stale_raw, cap, max_item);
 
-/// Under a filtered `EffectiveLeaves` search, stale resident field-heavy leaves
-/// in a later sub-batch than stale light ones reload within the cap's bounds:
-/// each wave measures its own legs, whatever earlier sub-batches held.
-#[tokio::test]
-async fn stale_heavy_leaves_in_later_filtered_sub_batches_reload_within_the_cap() {
-    let (light_leaves, heavy_leaves, entries) = (4_u64, 32_u64, 64_u32);
-    let mut f = string_fields_fixture();
-    let (light, _) = f.string_tree(0, light_leaves, entries, 0, 0.0);
-    let (heavy, min_heavy_raw) = f.string_tree(1, heavy_leaves, entries, 1_024, 10.0);
-    let max_item = f
+    // 3. Stale heavy leaves in a later filtered sub-batch still stay within cap.
+    let (light_leaves, heavy_leaves) = (4_u64, 32_u64);
+    let mut mf = string_fields_fixture();
+    let (light, _) = mf.string_tree(0, light_leaves, entries, 0, 0.0);
+    let (heavy, min_heavy_raw) = mf.string_tree(1, heavy_leaves, entries, 1_024, 10.0);
+    let max_m = mf
         .items
         .iter()
         .map(|(k, v)| k.len() + v.len())
         .max()
         .unwrap();
     let trees = [light, heavy];
-    let leaves = (light_leaves + heavy_leaves) as u32;
-    let cache = PartitionCache::new(64 << 20);
-    let (warm, _) = f
-        .query(&trees, 400, leaves)
+    let total_leaves = (light_leaves + heavy_leaves) as u32;
+    let mcache = PartitionCache::new(64 << 20);
+    let (mwarm, _) = mf
+        .query(&trees, 400, total_leaves)
         .rerank_cap(1)
-        .cache(&cache)
+        .cache(&mcache)
         .run()
         .await;
-    assert_eq!(warm.unwrap().visited_partitions(), 2 + leaves);
-    for (tree, count) in [(light, light_leaves), (heavy, heavy_leaves)] {
+    assert_eq!(mwarm.unwrap().visited_partitions(), 2 + total_leaves);
+    for (t, count) in [(light, light_leaves), (heavy, heavy_leaves)] {
         for leaf in 2..2 + count {
-            f.header_only(&tree, leaf, 1, entries, 1, PartitionState::Ready);
+            mf.header_only(&t, leaf, 1, entries, 1, PartitionState::Ready);
         }
     }
-
-    // No entry matches, so the first sub-batch (the light leaves at the
-    // beam's estimated credit) leaves the heavy ones to later sub-batches.
-    let cap = 512 << 10;
-    let pred = f.eq_x(100);
+    let mcap = 512 << 10;
+    let pred = mf.eq_x(100);
     take_wave_peaks();
-    let (outcome, raw) = f
+    let (mout, mraw) = mf
         .query(&trees, 400, light_leaves as u32)
         .pred(&pred)
         .rerank_cap(1)
-        .cache(&cache)
-        .working_bytes(cap)
+        .cache(&mcache)
+        .working_bytes(mcap)
         .run()
         .await;
-    assert_eq!(outcome.unwrap().visited_partitions(), 2 + leaves);
-    assert!(
-        raw.batch_get_and_scan_sizes
-            .iter()
-            .all(|&(_, spec)| spec == 0),
-        "resident leaves are not speculated"
-    );
-    assert!(
-        heavy_leaves as usize * min_heavy_raw > 4 * cap,
-        "the heavy leaves must exceed the cap"
-    );
-    assert_wave_bounds(&raw, cap, max_item);
-}
+    assert_eq!(mout.unwrap().visited_partitions(), 2 + total_leaves);
+    assert!(mraw.batch_get_and_scan_sizes.iter().all(|&(_, s)| s == 0));
+    assert!(heavy_leaves as usize * min_heavy_raw > 4 * mcap);
+    assert_wave_bounds(&mraw, mcap, max_m);
 
-/// In a mixed forest, field-light leaves of one tree resident at the current
-/// epoch interleave in distance order with cold field-heavy leaves of another.
-/// The hits are visited in order between the misses' groups and hold no wave
-/// bytes, and the heavy misses stay within the cap's bounds.
-#[tokio::test]
-async fn resident_light_leaves_interleave_with_cold_heavy_leaves_within_the_cap() {
-    let (light_leaves, heavy_leaves, entries) = (96_u64, 32_u64, 64_u32);
-    let mut f = string_fields_fixture();
-    let (light, _) = f.string_tree(0, light_leaves, entries, 0, 0.5);
-    let (heavy, min_heavy_raw) = f.string_tree(1, heavy_leaves, entries, 1_024, 0.0);
-    let max_item = f
+    // 4. Resident light leaves interleave cleanly with cold heavy leaves.
+    let mut ix = string_fields_fixture();
+    let (ix_light, _) = ix.string_tree(0, 96, entries, 0, 0.5);
+    let (ix_heavy, ix_min_raw) = ix.string_tree(1, heavy_leaves, entries, 1_024, 0.0);
+    let ix_max = ix
         .items
         .iter()
         .map(|(k, v)| k.len() + v.len())
         .max()
         .unwrap();
-    let cache = PartitionCache::new(64 << 20);
-    let warm = f
-        .one(&light, 200, light_leaves as u32)
+    let ixcache = PartitionCache::new(64 << 20);
+    let _ = ix
+        .one(&ix_light, 200, 96)
         .rerank_cap(1)
-        .cache(&cache)
+        .cache(&ixcache)
         .ok()
         .await;
-    assert_eq!(warm.visited_partitions(), 1 + light_leaves as u32);
-
-    let cap = 1 << 20;
-    let trees = [light, heavy];
-    let leaves = (light_leaves + heavy_leaves) as u32;
     take_wave_peaks();
-    let (outcome, raw) = f
-        .query(&trees, 400, leaves)
+    let (ixout, ixraw) = ix
+        .query(&[ix_light, ix_heavy], 400, 96 + heavy_leaves as u32)
         .rerank_cap(1)
-        .cache(&cache)
+        .cache(&ixcache)
         .working_bytes(cap)
         .run()
         .await;
-    assert_eq!(outcome.unwrap().visited_partitions(), 2 + leaves);
-    assert!(
-        heavy_leaves as usize * min_heavy_raw > 4 * cap,
-        "the heavy leaves must exceed the cap"
-    );
-    let spec_legs: usize = raw.batch_get_and_scan_sizes.iter().map(|&(_, n)| n).sum();
     assert_eq!(
-        spec_legs, heavy_leaves as usize,
-        "exactly the cold heavy leaves are speculated; the light ones are resident"
+        ixout.unwrap().visited_partitions(),
+        2 + 96 + heavy_leaves as u32
     );
-    assert_wave_bounds(&raw, cap, max_item);
+    assert!(heavy_leaves as usize * ix_min_raw > 4 * cap);
+    let spec_legs: usize = ixraw.batch_get_and_scan_sizes.iter().map(|&(_, n)| n).sum();
+    assert_eq!(spec_legs, heavy_leaves as usize);
+    assert_wave_bounds(&ixraw, cap, ix_max);
 }
 
 /// A field-heavy root leaf loaded in the roots batch does not throttle the

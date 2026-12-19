@@ -350,49 +350,19 @@ impl fmt::Debug for VerifyShardRange {
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct VerifyShardSummary {
-    logical_index_id: LogicalIndexId,
-    manifest_digest: [u8; 32],
-    range: VerifyShardRange,
-    complete: bool,
-    issues: Vec<VerifyIssue>,
-    objects: VerifyObjectCounts,
-    topology: VerifyTopology,
-    records: RecordConservation,
-    topology_conservation: TopologyConservation,
-    key_allocator_high_water: Option<u64>,
+    pub(crate) logical_index_id: LogicalIndexId,
+    pub(crate) manifest_digest: [u8; 32],
+    pub(crate) range: VerifyShardRange,
+    pub(crate) complete: bool,
+    pub(crate) issues: Vec<VerifyIssue>,
+    pub(crate) objects: VerifyObjectCounts,
+    pub(crate) topology: VerifyTopology,
+    pub(crate) records: RecordConservation,
+    pub(crate) topology_conservation: TopologyConservation,
+    pub(crate) key_allocator_high_water: Option<u64>,
 }
 
 impl VerifyShardSummary {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor packs validated shard outputs without exposing private conservation types"
-    )]
-    pub(crate) fn from_parts(
-        logical_index_id: LogicalIndexId,
-        manifest_digest: [u8; 32],
-        range: VerifyShardRange,
-        complete: bool,
-        issues: Vec<VerifyIssue>,
-        objects: VerifyObjectCounts,
-        topology: VerifyTopology,
-        records: RecordConservation,
-        topology_conservation: TopologyConservation,
-        key_allocator_high_water: Option<u64>,
-    ) -> Self {
-        Self {
-            logical_index_id,
-            manifest_digest,
-            range,
-            complete,
-            issues,
-            objects,
-            topology,
-            records,
-            topology_conservation,
-            key_allocator_high_water,
-        }
-    }
-
     /// Returns the audited Logical Index ID.
     #[must_use]
     pub const fn logical_index_id(&self) -> LogicalIndexId {
@@ -450,26 +420,6 @@ impl VerifyShardSummary {
     /// checksum failure.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         shard::decode_shard_summary(bytes)
-    }
-
-    pub(crate) const fn manifest_digest(&self) -> [u8; 32] {
-        self.manifest_digest
-    }
-
-    pub(crate) const fn records_conservation(&self) -> RecordConservation {
-        self.records
-    }
-
-    pub(crate) const fn topology_conservation(&self) -> TopologyConservation {
-        self.topology_conservation
-    }
-
-    pub(crate) const fn key_allocator_high_water(&self) -> Option<u64> {
-        self.key_allocator_high_water
-    }
-
-    pub(crate) fn into_issues(self) -> Vec<VerifyIssue> {
-        self.issues
     }
 }
 

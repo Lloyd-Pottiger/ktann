@@ -560,17 +560,6 @@ impl CompiledPredicate {
         }
         Ok(true)
     }
-
-    #[cfg(test)]
-    fn conjuncts(&self) -> impl Iterator<Item = &CompiledExpression> {
-        [
-            self.tree_only.as_deref(),
-            self.mixed.as_deref(),
-            self.leaf_only.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-    }
 }
 
 /// The bounded NNF expression AST after single-pass validation, De Morgan
@@ -694,6 +683,11 @@ fn visit_predicate(
     }
 }
 
+enum InTarget {
+    Single(TypedLiteral),
+    Many(TypedSet),
+}
+
 fn compile_in(
     idx: usize,
     schema: &FieldSchema,
@@ -702,8 +696,7 @@ fn compile_in(
     meta: &CompileMeta,
 ) -> Result<NnfNode> {
     let leaf_col = meta.leaf_col(idx);
-
-    let single_or_set: Result<(Option<TypedLiteral>, Option<TypedSet>)> = match schema.data_type() {
+    let target = match schema.data_type() {
         DataType::Bool => {
             let (mut has_false, mut has_true) = (false, false);
             for value in values {
@@ -717,9 +710,9 @@ fn compile_in(
                 if !schema.is_nullable() {
                     return Ok(NnfNode::Const(!negated));
                 }
-                Ok((None, Some(TypedSet::Bool(Box::from([false, true])))))
+                InTarget::Many(TypedSet::Bool(Box::from([false, true])))
             } else {
-                Ok((Some(TypedLiteral::Bool(has_true)), None))
+                InTarget::Single(TypedLiteral::Bool(has_true))
             }
         }
         DataType::I64 => {
@@ -731,10 +724,10 @@ fn compile_in(
                 },
                 Ord::cmp,
             )?;
-            Ok(match sorted.as_slice() {
-                [only] => (Some(TypedLiteral::I64(*only)), None),
-                _ => (None, Some(TypedSet::I64(sorted.into_boxed_slice()))),
-            })
+            match sorted.as_slice() {
+                [only] => InTarget::Single(TypedLiteral::I64(*only)),
+                _ => InTarget::Many(TypedSet::I64(sorted.into_boxed_slice())),
+            }
         }
         DataType::F64 => {
             let sorted = collect_sorted_unique(
@@ -745,10 +738,10 @@ fn compile_in(
                 },
                 f64::total_cmp,
             )?;
-            Ok(match sorted.as_slice() {
-                [only] => (Some(TypedLiteral::F64(*only)), None),
-                _ => (None, Some(TypedSet::F64(sorted.into_boxed_slice()))),
-            })
+            match sorted.as_slice() {
+                [only] => InTarget::Single(TypedLiteral::F64(*only)),
+                _ => InTarget::Many(TypedSet::F64(sorted.into_boxed_slice())),
+            }
         }
         DataType::String => {
             let sorted = collect_sorted_unique(
@@ -759,18 +752,17 @@ fn compile_in(
                 },
                 |l, r| l.as_bytes().cmp(r.as_bytes()),
             )?;
-            Ok(match sorted.as_slice() {
-                [only] => (Some(TypedLiteral::String(Arc::from(*only))), None),
-                _ => {
-                    let boxed: Box<[Arc<str>]> = sorted.into_iter().map(Arc::<str>::from).collect();
-                    (None, Some(TypedSet::String(boxed)))
-                }
-            })
+            match sorted.as_slice() {
+                [only] => InTarget::Single(TypedLiteral::String(Arc::from(*only))),
+                _ => InTarget::Many(TypedSet::String(
+                    sorted.into_iter().map(Arc::<str>::from).collect(),
+                )),
+            }
         }
     };
 
-    match single_or_set? {
-        (Some(literal), None) => Ok(NnfNode::Expr(CompiledExpression::Compare {
+    Ok(NnfNode::Expr(match target {
+        InTarget::Single(value) => CompiledExpression::Compare {
             field: idx,
             leaf_col,
             op: if negated {
@@ -778,16 +770,15 @@ fn compile_in(
             } else {
                 CompareOp::Eq
             },
-            value: literal,
-        })),
-        (None, Some(set)) => Ok(NnfNode::Expr(CompiledExpression::In {
+            value,
+        },
+        InTarget::Many(set) => CompiledExpression::In {
             field: idx,
             leaf_col,
             values: Arc::new(set),
             negated,
-        })),
-        _ => unreachable!("compile_in yields either a singleton literal or a multi-value set"),
-    }
+        },
+    }))
 }
 
 fn collect_sorted_unique<'a, T>(
@@ -1325,10 +1316,7 @@ mod tests {
     use crate::storage::keys::TreeKey;
     use crate::storage::values::{IndexLifecycle, IndexManifest};
 
-    use super::{
-        CompiledExpression, CompiledFilter, CompiledPredicate, TruthValue, TypedScalarRef,
-        apply_op, canonical_f64, corrupt,
-    };
+    use super::{CompiledFilter, CompiledPredicate, TruthValue, canonical_f64};
 
     fn cmp(field: u16, op: CompareOp, value: Value) -> Predicate {
         Predicate::Compare {
@@ -1349,65 +1337,13 @@ mod tests {
         Predicate::Not(Box::new(predicate))
     }
 
-    fn stored_scalar_ref(stored: &Value) -> Result<TypedScalarRef<'_>> {
-        match stored {
-            Value::Bool(v) => Ok(TypedScalarRef::Bool(*v)),
-            Value::I64(v) => Ok(TypedScalarRef::I64(*v)),
-            Value::F64(v) if v.is_finite() => Ok(TypedScalarRef::F64(canonical_f64(*v))),
-            Value::String(v) => Ok(TypedScalarRef::Str(v)),
-            _ => Err(corrupt()),
-        }
-    }
-
-    fn eval_nnf<F>(expr: &CompiledExpression, eval_atom: &F) -> Result<TruthValue>
-    where
-        F: Fn(&CompiledExpression) -> Result<TruthValue>,
-    {
-        match expr {
-            CompiledExpression::And(children) => {
-                let mut result = TruthValue::True;
-                for child in children.iter() {
-                    match eval_nnf(child, eval_atom)? {
-                        TruthValue::False => return Ok(TruthValue::False),
-                        TruthValue::Unknown => result = TruthValue::Unknown,
-                        TruthValue::True => {}
-                    }
-                }
-                Ok(result)
-            }
-            CompiledExpression::Or(children) => {
-                let mut result = TruthValue::False;
-                for child in children.iter() {
-                    match eval_nnf(child, eval_atom)? {
-                        TruthValue::True => return Ok(TruthValue::True),
-                        TruthValue::Unknown => result = TruthValue::Unknown,
-                        TruthValue::False => {}
-                    }
-                }
-                Ok(result)
-            }
-            atom => eval_atom(atom),
+    impl TruthValue {
+        const fn from_bool(value: bool) -> Self {
+            if value { Self::True } else { Self::False }
         }
     }
 
     impl CompiledFilter {
-        /// Evaluates whether exact stored fields satisfy this filter.
-        fn matches(&self, fields: &[Value]) -> Result<bool> {
-            match self {
-                Self::Unsatisfiable => Ok(false),
-                Self::MatchAll => Ok(true),
-                Self::Expr(predicate) => predicate.matches(fields),
-            }
-        }
-
-        fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
-            match self {
-                Self::Unsatisfiable => Ok(TruthValue::False),
-                Self::MatchAll => Ok(TruthValue::True),
-                Self::Expr(predicate) => predicate.evaluate_truth(fields),
-            }
-        }
-
         fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
             match self {
                 Self::Unsatisfiable => Ok(false),
@@ -1417,70 +1353,12 @@ mod tests {
         }
     }
 
-    impl TruthValue {
-        const fn from_bool(value: bool) -> Self {
-            if value { Self::True } else { Self::False }
-        }
-    }
-
     impl CompiledPredicate {
         /// Evaluates one row through the production per-leaf validation and
         /// chunk-mask path.
         fn matches_leaf_row(&self, columns: &LeafColumns, row: usize) -> Result<bool> {
             self.validate_leaf_columns(columns)?;
             Ok(self.eval_chunk_mask(columns, row, 1) != 0)
-        }
-
-        fn matches(&self, fields: &[Value]) -> Result<bool> {
-            Ok(self.evaluate_truth(fields)? == TruthValue::True)
-        }
-
-        fn evaluate_truth(&self, fields: &[Value]) -> Result<TruthValue> {
-            let mut result = TruthValue::True;
-            for expr in self.conjuncts() {
-                match expr.evaluate_values(fields)? {
-                    TruthValue::False => return Ok(TruthValue::False),
-                    TruthValue::Unknown => result = TruthValue::Unknown,
-                    TruthValue::True => {}
-                }
-            }
-            Ok(result)
-        }
-    }
-
-    impl CompiledExpression {
-        fn evaluate_values(&self, fields: &[Value]) -> Result<TruthValue> {
-            eval_nnf(self, &|atom| match atom {
-                Self::Compare {
-                    field, op, value, ..
-                } => {
-                    let stored = &fields[*field];
-                    if matches!(stored, Value::Null) {
-                        return Ok(TruthValue::Unknown);
-                    }
-                    let ord = stored_scalar_ref(stored)?
-                        .cmp_same_domain(value.as_scalar_ref())
-                        .ok_or_else(corrupt)?;
-                    Ok(TruthValue::from_bool(apply_op(ord, *op)))
-                }
-                Self::In {
-                    field,
-                    values,
-                    negated,
-                    ..
-                } => {
-                    let stored = &fields[*field];
-                    if matches!(stored, Value::Null) {
-                        return Ok(TruthValue::Unknown);
-                    }
-                    let present = values.contains_scalar(stored_scalar_ref(stored)?)?;
-                    Ok(TruthValue::from_bool(present ^ *negated))
-                }
-                Self::NullCheck { field, is_null, .. } => Ok(TruthValue::from_bool(
-                    matches!(fields[*field], Value::Null) == *is_null,
-                )),
-                Self::And(_) | Self::Or(_) => Err(corrupt()),
-            })
         }
     }
 
@@ -1542,7 +1420,11 @@ mod tests {
         ];
         for (predicate, value, expected) in cases {
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
-            assert_eq!(compiled.evaluate_truth(&[value]).unwrap(), expected);
+            let cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &[value]);
+            assert_eq!(
+                compiled.matches_leaf_row(&cols, 0).unwrap(),
+                expected == TruthValue::True
+            );
         }
     }
 
@@ -1621,8 +1503,10 @@ mod tests {
         assert!(!filter.has_mixed_tree_leaf());
         let shared = filter.into_shared_leaf_predicate().expect("leaf predicate");
         assert!(!shared.references_tree_key());
-        assert!(shared.matches(&[Value::I64(999), Value::I64(11)]).unwrap());
-        assert!(!shared.matches(&[Value::I64(1), Value::I64(10)]).unwrap());
+        let cols_match = leaf_columns_from_row(manifest.leaf_field_schemas(), &[Value::I64(11)]);
+        let cols_miss = leaf_columns_from_row(manifest.leaf_field_schemas(), &[Value::I64(10)]);
+        assert!(shared.matches_leaf_row(&cols_match, 0).unwrap());
+        assert!(!shared.matches_leaf_row(&cols_miss, 0).unwrap());
     }
 
     #[test]
@@ -1732,21 +1616,14 @@ mod tests {
             .unwrap();
         assert!(matches!(spec_2, CompiledFilter::Expr(_)));
         assert!(!spec_2.references_tree_key());
-        assert!(
-            spec_2
-                .matches(&[Value::I64(2), Value::String("eu".into()), Value::I64(6)])
-                .unwrap()
-        );
-        assert!(
-            !spec_2
-                .matches(&[Value::I64(2), Value::String("eu".into()), Value::I64(5)])
-                .unwrap()
-        );
-        assert!(
-            !spec_2
-                .matches(&[Value::I64(2), Value::String("eu".into()), Value::Null])
-                .unwrap()
-        );
+        for (val, expected) in [
+            (Value::I64(6), true),
+            (Value::I64(5), false),
+            (Value::Null, false),
+        ] {
+            let cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &[val]);
+            assert_eq!(spec_2.matches_leaf_row(&cols, 0).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -1761,13 +1638,6 @@ mod tests {
             &manifest,
         )
         .unwrap();
-        for fields in [vec![Value::Bool(true)], vec![Value::F64(f64::NAN)]] {
-            assert_eq!(
-                compiled.matches(&fields).unwrap_err().kind(),
-                ErrorKind::Corruption
-            );
-        }
-
         let in_compiled = CompiledFilter::compile(
             Predicate::In {
                 field: FieldId(0),
@@ -1776,15 +1646,8 @@ mod tests {
             &manifest,
         )
         .unwrap();
-        assert_eq!(
-            in_compiled
-                .matches(&[Value::Bool(true)])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
 
-        // Columnar `matches_leaf_row` also fails closed on column-count,
+        // Columnar `matches_leaf_row` fails closed on column-count,
         // column-type, and unspecialized Tree Key mismatches.
         let wrong_count = LeafColumnsBuilder::new(&[], 1).finish(1);
         assert_eq!(
@@ -1847,8 +1710,6 @@ mod tests {
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
             let leaf_cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &fields);
 
-            prop_assert_eq!(compiled.evaluate_truth(&fields).unwrap(), expected);
-            prop_assert_eq!(compiled.matches(&fields).unwrap(), expected == TruthValue::True);
             prop_assert_eq!(
                 compiled.matches_leaf_row(&leaf_cols, 0).unwrap(),
                 expected == TruthValue::True
@@ -1889,62 +1750,68 @@ mod tests {
             let leaf_cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &leaf_row);
 
             prop_assert_eq!(
-                specialized.matches(&row).unwrap(),
-                expected == TruthValue::True
-            );
-            prop_assert_eq!(
                 specialized.matches_leaf_row(&leaf_cols, 0).unwrap(),
                 expected == TruthValue::True
             );
-            prop_assert_eq!(specialized.evaluate_truth(&row).unwrap(), expected);
         }
     }
 
     #[test]
-    fn eval_chunk_mask_matches_row_wise_and_oracle_across_chunk_boundaries() {
+    fn eval_chunk_mask_matches_oracle_across_string_lengths_and_chunk_boundaries() {
         let manifest = test_manifest(test_schema());
         let leaf_schemas = manifest.leaf_field_schemas();
-        let all_rows: Vec<Vec<Value>> = (0..130_usize)
+        let long_a = "a".repeat(64);
+        let long_b = format!("{}b", "a".repeat(63));
+        let strings: [&str; 13] = [
+            "",
+            "x",
+            "y",
+            "ab",
+            "abcd",
+            "abce",
+            "label_00",
+            "label_01",
+            "label_00!",
+            "0123456789abcdef",
+            &long_a,
+            &long_b,
+            "é",
+        ];
+        let all_rows: Vec<Vec<Value>> = (0..137_usize)
             .map(|i| {
-                let b = [
-                    Value::Null,
-                    Value::Bool(false),
-                    Value::Bool(false),
-                    Value::Bool(true),
-                    Value::Bool(true),
-                ][i % 5]
-                    .clone();
-                let n = if i % 7 == 0 {
+                let b = if i % 7 == 0 {
                     Value::Null
                 } else {
-                    Value::I64(((i % 7) as i64 - 3) * 10 + (i as i64 % 3))
+                    Value::Bool(i % 2 == 0)
                 };
-                let f = match i % 6 {
+                let n = if i % 9 == 0 {
+                    Value::Null
+                } else {
+                    Value::I64((i as i64) - 50)
+                };
+                let f = match i % 11 {
                     0 => Value::Null,
                     1 => Value::F64(-0.0),
                     2 => Value::F64(0.0),
-                    r => Value::F64((r as f64 - 3.5) * 2.5),
+                    _ => Value::F64(canonical_f64(((i as f64) - 40.0) * 0.25)),
                 };
-                let s = [
-                    Value::Null,
-                    Value::String(String::new()),
-                    Value::String("a".into()),
-                    Value::String("m".into()),
-                    Value::String("é".into()),
-                ][i % 5]
-                    .clone();
+                let s = if i % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::String(strings[i % strings.len()].to_owned())
+                };
                 vec![b, n, f, s]
             })
             .collect();
-        let predicates = [
-            cmp(0, CompareOp::Eq, Value::Bool(true)),
-            cmp(1, CompareOp::GreaterOrEqual, Value::I64(0)),
-            cmp(2, CompareOp::LessOrEqual, Value::F64(0.0)),
-            cmp(3, CompareOp::Gt, Value::String("a".into())),
+
+        let mut predicates: Vec<Predicate> = vec![
             in_list(1, vec![Value::I64(-10), Value::I64(0), Value::I64(21)]),
             not(in_list(
                 3,
-                vec![Value::String(String::new()), Value::String("m".into())],
+                vec![
+                    Value::String(String::new()),
+                    Value::String("label_00".into()),
+                ],
             )),
             in_list(0, vec![Value::Bool(false), Value::Bool(true)]),
             not(in_list(2, vec![Value::F64(-0.0), Value::F64(1.25)])),
@@ -1954,12 +1821,16 @@ mod tests {
                 cmp(1, CompareOp::Gt, Value::I64(-5)),
                 Predicate::Or(vec![
                     cmp(0, CompareOp::Eq, Value::Bool(true)),
-                    not(cmp(3, CompareOp::LessOrEqual, Value::String("a".into()))),
+                    not(cmp(3, CompareOp::LessOrEqual, Value::String("ab".into()))),
                 ]),
             ]),
             Predicate::And(vec![
-                cmp(1, CompareOp::Eq, Value::I64(999)),
-                cmp(3, CompareOp::Eq, Value::String("m".into())),
+                cmp(1, CompareOp::GreaterOrEqual, Value::I64(75)),
+                cmp(3, CompareOp::Eq, Value::String("label_00".into())),
+            ]),
+            Predicate::And(vec![
+                cmp(1, CompareOp::GreaterOrEqual, Value::I64(75)),
+                cmp(3, CompareOp::NotEq, Value::String(String::new())),
             ]),
             Predicate::Or(vec![
                 Predicate::IsNull(FieldId(0)),
@@ -1967,8 +1838,32 @@ mod tests {
                 cmp(2, CompareOp::Lt, Value::F64(1.0)),
             ]),
         ];
+        for op in [
+            CompareOp::Eq,
+            CompareOp::NotEq,
+            CompareOp::Lt,
+            CompareOp::LessOrEqual,
+            CompareOp::Gt,
+            CompareOp::GreaterOrEqual,
+        ] {
+            predicates.push(cmp(0, op, Value::Bool(true)));
+            predicates.push(cmp(1, op, Value::I64(13)));
+            predicates.push(cmp(2, op, Value::F64(0.0)));
+            for target in [
+                "",
+                "x",
+                "ab",
+                "abcd",
+                "label_00",
+                "label_00!",
+                "0123456789abcdef",
+                &long_a,
+            ] {
+                predicates.push(cmp(3, op, Value::String(target.to_owned())));
+            }
+        }
 
-        for total in [0_usize, 1, 63, 64, 65, 130] {
+        for total in [0_usize, 1, 63, 64, 65, 137] {
             let rows = &all_rows[..total];
             let columns = leaf_columns_from_rows(leaf_schemas, rows);
             for predicate in &predicates {
@@ -1986,14 +1881,16 @@ mod tests {
                     let len = (total - start).min(64);
                     let mask = pred.eval_chunk_mask(&columns, start, len);
                     assert!(len == 64 || mask >> len == 0);
+                    let mut want = 0_u64;
                     for i in 0..len {
-                        let bit = (mask >> i) & 1 != 0;
-                        assert_eq!(
-                            bit,
-                            oracle_evaluate(predicate, &rows[start + i]) == TruthValue::True
-                        );
-                        assert_eq!(bit, pred.matches_leaf_row(&columns, start + i).unwrap());
+                        if oracle_evaluate(predicate, &rows[start + i]) == TruthValue::True {
+                            want |= 1_u64 << i;
+                        }
                     }
+                    assert_eq!(
+                        mask, want,
+                        "mismatch at total={total} start={start} len={len} pred={predicate:?}"
+                    );
                 }
             }
         }
@@ -2326,175 +2223,6 @@ mod tests {
             TruthValue::False => TruthValue::True,
             TruthValue::True => TruthValue::False,
             TruthValue::Unknown => TruthValue::Unknown,
-        }
-    }
-
-    #[test]
-    fn columnar_fast_paths_match_sql_3vl_oracle_across_string_lengths_and_chunk_boundaries() {
-        // Exercise dense & sparse chunks, NULLs, partial (<64) tails, and every
-        // specialized string target length (0, 1, 2, 4, 8, 9, 16, 64 bytes) plus
-        // I64/F64/Bool boundary comparisons.
-        let fields = vec![
-            FieldSchema::new("flag", DataType::Bool).unwrap().nullable(),
-            FieldSchema::new("num", DataType::I64).unwrap().nullable(),
-            FieldSchema::new("score", DataType::F64).unwrap().nullable(),
-            FieldSchema::new("label", DataType::String)
-                .unwrap()
-                .nullable(),
-        ];
-        let config = IndexConfig::new(2, crate::api::Metric::L2)
-            .unwrap()
-            .with_fields(fields)
-            .unwrap();
-        let manifest = crate::storage::test_support::test_manifest(1, config, [5; 32]);
-
-        let long_a = "a".repeat(64);
-        let long_b = format!("{}b", "a".repeat(63));
-        let strings: [&str; 12] = [
-            "",
-            "x",
-            "y",
-            "ab",
-            "abcd",
-            "abce",
-            "label_00",
-            "label_01",
-            "label_00!",
-            "0123456789abcdef",
-            &long_a,
-            &long_b,
-        ];
-
-        // 137 rows = 2 full 64-row chunks + 9-row partial tail (tests 8-chunk + 1-tail).
-        let row_count = 137_usize;
-        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(row_count);
-        let mut builder = LeafColumnsBuilder::new(manifest.leaf_field_schemas(), row_count);
-        for row in 0..row_count {
-            let flag = if row % 7 == 0 {
-                builder.push_null(0, row);
-                Value::Null
-            } else {
-                let v = row % 2 == 0;
-                builder.push_bool(0, v).unwrap();
-                Value::Bool(v)
-            };
-            let num = if row % 9 == 0 {
-                builder.push_null(1, row);
-                Value::Null
-            } else {
-                let v = (row as i64) - 50;
-                builder.push_i64(1, v).unwrap();
-                Value::I64(v)
-            };
-            let score = if row % 11 == 0 {
-                builder.push_null(2, row);
-                Value::Null
-            } else {
-                let v = canonical_f64(((row as f64) - 40.0) * 0.25);
-                builder.push_f64(2, v).unwrap();
-                Value::F64(v)
-            };
-            let label = if row % 5 == 0 {
-                builder.push_null(3, row);
-                Value::Null
-            } else {
-                let s = strings[row % strings.len()];
-                builder.push_str_bytes(3, s.as_bytes()).unwrap();
-                Value::String(s.to_owned())
-            };
-            rows.push(vec![flag, num, score, label]);
-        }
-        let columns = builder.finish(row_count);
-
-        let mut preds: Vec<Predicate> = Vec::new();
-        for op in [
-            CompareOp::Eq,
-            CompareOp::NotEq,
-            CompareOp::Lt,
-            CompareOp::LessOrEqual,
-            CompareOp::Gt,
-            CompareOp::GreaterOrEqual,
-        ] {
-            preds.push(Predicate::Compare {
-                field: FieldId(0),
-                op,
-                value: Value::Bool(true),
-            });
-            preds.push(Predicate::Compare {
-                field: FieldId(1),
-                op,
-                value: Value::I64(13),
-            });
-            preds.push(Predicate::Compare {
-                field: FieldId(2),
-                op,
-                value: Value::F64(0.0),
-            });
-            for target in [
-                "",
-                "x",
-                "ab",
-                "abcd",
-                "label_00",
-                "label_00!",
-                "0123456789abcdef",
-                &long_a,
-            ] {
-                preds.push(Predicate::Compare {
-                    field: FieldId(3),
-                    op,
-                    value: Value::String(target.to_owned()),
-                });
-            }
-        }
-        // Sparse conjunction (< 16 active bits entering string comparison).
-        preds.push(Predicate::And(vec![
-            Predicate::Compare {
-                field: FieldId(1),
-                op: CompareOp::GreaterOrEqual,
-                value: Value::I64(75),
-            },
-            Predicate::Compare {
-                field: FieldId(3),
-                op: CompareOp::Eq,
-                value: Value::String("label_00".to_owned()),
-            },
-        ]));
-        preds.push(Predicate::And(vec![
-            Predicate::Compare {
-                field: FieldId(1),
-                op: CompareOp::GreaterOrEqual,
-                value: Value::I64(75),
-            },
-            Predicate::Compare {
-                field: FieldId(3),
-                op: CompareOp::NotEq,
-                value: Value::String("".to_owned()),
-            },
-        ]));
-
-        for pred in preds {
-            let compiled = match CompiledFilter::compile(pred.clone(), &manifest).unwrap() {
-                CompiledFilter::Expr(expr) => expr,
-                _ => continue,
-            };
-            compiled.validate_leaf_columns(&columns).unwrap();
-            let mut offset = 0;
-            while offset < row_count {
-                let len = (row_count - offset).min(64);
-                let got = compiled.eval_chunk_mask(&columns, offset, len);
-                let mut want = 0_u64;
-                for i in 0..len {
-                    if oracle_evaluate(&pred, &rows[offset + i]) == TruthValue::True {
-                        want |= 1_u64 << i;
-                    }
-                }
-                assert_eq!(
-                    got, want,
-                    "mismatch at offset={offset} len={len} pred={pred:?}"
-                );
-                offset += len;
-            }
         }
     }
 }
