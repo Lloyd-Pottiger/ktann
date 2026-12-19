@@ -381,36 +381,123 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
 #[repr(align(64))]
 struct ShardLock<K, V>(RwLock<ClockShard<K, V>>);
 
-/// Freshly installed `(shard, hash, epoch)` identities protected from eviction
-/// during the current install call; zero heap allocations for single installs.
+/// Maximum shard count supported by [`ProtectedEntries`] inline per-shard ranges.
+const MAX_PROTECTED_SHARDS: usize = 16;
+
+/// Per-shard entry count above which [`ProtectedShard`] uses binary search
+/// instead of a linear scan.
+const PROTECTED_BINARY_SEARCH_THRESHOLD: usize = 16;
+
+/// Borrowed view of freshly installed `(hash, epoch)` entries within one shard.
+#[derive(Clone, Copy)]
+enum ProtectedShard<'a> {
+    Empty,
+    Single(u64, u64),
+    Linear(&'a [(u64, u64)]),
+    Sorted(&'a [(u64, u64)]),
+}
+
+impl ProtectedShard<'_> {
+    #[inline]
+    fn contains(self, hash: u64, epoch: u64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Single(h, e) => h == hash && e == epoch,
+            Self::Linear(entries) => entries.contains(&(hash, epoch)),
+            Self::Sorted(entries) => entries.binary_search(&(hash, epoch)).is_ok(),
+        }
+    }
+}
+
+/// Freshly installed `(hash, epoch)` identities grouped by shard and protected
+/// from eviction during the current install call; zero heap allocations for
+/// single installs, per-shard O(1) slice lookup and O(log k) binary search
+/// when a shard receives more than [`PROTECTED_BINARY_SEARCH_THRESHOLD`] items.
 pub(super) enum ProtectedEntries {
     None,
-    Single(u8, u64, u64),
-    Batch(Vec<(u8, u64, u64)>),
+    Single {
+        shard: u8,
+        hash: u64,
+        epoch: u64,
+    },
+    Batch {
+        entries: Vec<(u64, u64)>,
+        ranges: [(u32, u32); MAX_PROTECTED_SHARDS],
+    },
 }
 
 impl ProtectedEntries {
-    fn record(&mut self, shard: usize, hash: u64, epoch: u64, batch_len: usize) {
-        let item = (shard as u8, hash, epoch);
+    #[inline]
+    fn len(&self) -> usize {
         match self {
-            Self::None => *self = Self::Single(item.0, item.1, item.2),
-            Self::Single(s, h, e) => {
-                let mut entries = Vec::with_capacity(batch_len);
-                entries.push((*s, *h, *e));
-                entries.push(item);
-                *self = Self::Batch(entries);
+            Self::None => 0,
+            Self::Single { .. } => 1,
+            Self::Batch { entries, .. } => entries.len(),
+        }
+    }
+
+    fn record(&mut self, shard: usize, hash: u64, epoch: u64, batch_len: usize) {
+        match self {
+            Self::None => {
+                *self = Self::Single {
+                    shard: shard as u8,
+                    hash,
+                    epoch,
+                };
             }
-            Self::Batch(entries) => entries.push(item),
+            Self::Single {
+                shard: s0,
+                hash: h0,
+                epoch: e0,
+            } => {
+                let mut entries = Vec::with_capacity(batch_len);
+                entries.push((*h0, *e0));
+                entries.push((hash, epoch));
+                let mut ranges = [(0_u32, 0_u32); MAX_PROTECTED_SHARDS];
+                ranges[usize::from(*s0)] = (0, 1);
+                *self = Self::Batch { entries, ranges };
+            }
+            Self::Batch { entries, .. } => entries.push((hash, epoch)),
+        }
+    }
+
+    /// Closes the contiguous entry range just recorded for `shard`, sorting it
+    /// in place when it exceeds [`PROTECTED_BINARY_SEARCH_THRESHOLD`].
+    fn finish_shard(&mut self, shard: usize, start: usize) {
+        if let Self::Batch { entries, ranges } = self {
+            let end = entries.len();
+            if end > start {
+                debug_assert!(end <= u32::MAX as usize);
+                ranges[shard] = (start as u32, end as u32);
+                if end - start > PROTECTED_BINARY_SEARCH_THRESHOLD {
+                    entries[start..end].sort_unstable();
+                }
+            }
         }
     }
 
     #[inline]
-    fn contains(&self, shard_idx: usize, hash: u64, epoch: u64) -> bool {
-        let needle = (shard_idx as u8, hash, epoch);
+    fn for_shard(&self, shard_idx: usize) -> ProtectedShard<'_> {
         match self {
-            Self::None => false,
-            Self::Single(s, h, e) => (*s, *h, *e) == needle,
-            Self::Batch(entries) => entries.contains(&needle),
+            Self::None => ProtectedShard::Empty,
+            Self::Single { shard, hash, epoch } => {
+                if usize::from(*shard) == shard_idx {
+                    ProtectedShard::Single(*hash, *epoch)
+                } else {
+                    ProtectedShard::Empty
+                }
+            }
+            Self::Batch { entries, ranges } => {
+                let (start, end) = ranges[shard_idx];
+                let slice = &entries[start as usize..end as usize];
+                if slice.is_empty() {
+                    ProtectedShard::Empty
+                } else if slice.len() > PROTECTED_BINARY_SEARCH_THRESHOLD {
+                    ProtectedShard::Sorted(slice)
+                } else {
+                    ProtectedShard::Linear(slice)
+                }
+            }
         }
     }
 }
@@ -437,7 +524,7 @@ pub(super) struct ShardedClock<K, V, const N: usize> {
 
 impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
     pub(super) fn new() -> Self {
-        const { assert!(N.is_power_of_two()) };
+        const { assert!(N.is_power_of_two() && N <= MAX_PROTECTED_SHARDS) };
         Self {
             used_bytes: AtomicU64::new(0),
             evict_cursor: AtomicUsize::new(0),
@@ -523,6 +610,7 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             |(items, summary), s, group| {
                 summary.touched_shards += 1;
                 summary.last_shard = s;
+                let shard_start = summary.protected.len();
                 let mut shard = self.write_shard(s);
                 let (mut added_total, mut removed_total) = (0_u64, 0_u64);
                 for (idx, hash) in group {
@@ -546,6 +634,7 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
                         InsertOutcome::SkippedStale => summary.skipped_stale += 1,
                     }
                 }
+                summary.protected.finish_shard(s, shard_start);
                 if added_total == 0 && removed_total == 0 {
                     return;
                 }
@@ -562,9 +651,10 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
                     };
                     if target > 0 {
                         let max_demotions = (!single_shard).then_some(64);
+                        let shard_protected = summary.protected.for_shard(s);
                         let (freed, _) = shard.evict_bytes(
                             target,
-                            &|slot| summary.protected.contains(s, slot.hash, slot.epoch),
+                            &|slot| shard_protected.contains(slot.hash, slot.epoch),
                             max_demotions,
                             evicted,
                         );
@@ -626,9 +716,11 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             let target = ((total - capacity_bytes) / (N as u64)).max(1);
             let single_shard = N == 1 || shard.bytes >= self.used_bytes();
             let max_demotions = (!single_shard).then(|| 256_usize.min(shard.slots.len()));
+            let shard_protected =
+                protected.map_or(ProtectedShard::Empty, |p| p.for_shard(current_shard));
             let (freed, progressed) = shard.evict_bytes(
                 target,
-                &|slot| protected.is_some_and(|p| p.contains(current_shard, slot.hash, slot.epoch)),
+                &|slot| shard_protected.contains(slot.hash, slot.epoch),
                 max_demotions,
                 evicted,
             );
@@ -675,14 +767,6 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         (0..N).map(|s| self.read_shard(s).slots.len()).sum()
-    }
-
-    #[cfg(test)]
-    pub(super) fn slot_stats(&self) -> (usize, usize) {
-        (0..N).fold((0, 0), |(live, cap), s| {
-            let shard = self.read_shard(s);
-            (live + shard.slots.len(), cap + shard.slots.capacity())
-        })
     }
 
     #[cfg(test)]
@@ -807,4 +891,138 @@ fn bump_frequency(frequency: &AtomicU8) {
     let _ = frequency.try_update(Ordering::Relaxed, Ordering::Relaxed, |freq| {
         (freq < MAX_FREQUENCY).then_some(freq + 1)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        PROTECTED_BINARY_SEARCH_THRESHOLD, ProtectedEntries, ProtectedShard, ShardedClock,
+        SlotItem, SlotKey,
+    };
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct TestKey(u64);
+
+    impl SlotKey for TestKey {
+        type Ref<'a> = u64;
+
+        fn as_ref(&self) -> Self::Ref<'_> {
+            self.0
+        }
+
+        fn matches(&self, other: Self::Ref<'_>) -> bool {
+            self.0 == other
+        }
+
+        fn hash_ref(key: Self::Ref<'_>) -> u64 {
+            key.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        }
+    }
+
+    fn item(k: u64, epoch: u64, bytes: u64) -> Option<SlotItem<TestKey, u64>> {
+        Some(SlotItem {
+            key: TestKey(k),
+            epoch,
+            bytes,
+            value: k,
+        })
+    }
+
+    #[test]
+    fn peek_batch_bumps_clock_frequency_so_hot_entry_survives_eviction() {
+        let clock: ShardedClock<TestKey, u64, 1> = ShardedClock::new();
+        let mut evicted = Vec::new();
+        let total = || clock.used_bytes();
+
+        clock.install_slots(
+            &mut [item(1, 1, 100), item(2, 1, 100)],
+            200,
+            &total,
+            &|| true,
+            |_, _| false,
+            &mut evicted,
+        );
+        assert_eq!(clock.peek_batch(1, |_| 1), vec![Some(1)]);
+
+        // Installing a third 100-byte entry must evict untouched key `2`, keeping peek-warmed `1`.
+        clock.install_slots(
+            &mut [item(3, 1, 100)],
+            200,
+            &total,
+            &|| true,
+            |_, _| false,
+            &mut evicted,
+        );
+        assert_eq!(evicted, vec![2]);
+        assert_eq!(
+            clock.peek_batch(3, |i| (i + 1) as u64),
+            vec![Some(1), None, Some(3)]
+        );
+        clock.assert_invariants();
+    }
+
+    #[test]
+    fn slot_tables_shrink_and_stay_bounded_after_mass_eviction() {
+        let clock: ShardedClock<TestKey, u64, 1> = ShardedClock::new();
+        let mut evicted = Vec::new();
+        let total = || clock.used_bytes();
+
+        let mut batch: Vec<_> = (0..1_024_u64).map(|k| item(k, 1, 10)).collect();
+        clock.install_slots(
+            &mut batch,
+            10_240,
+            &total,
+            &|| true,
+            |_, _| false,
+            &mut evicted,
+        );
+        assert_eq!(clock.len(), 1_024);
+
+        // Trim down to 16 entries and verify slot table capacity shrinks tightly.
+        clock.trim_excess(160, &total, None, None, &mut evicted);
+        let shard = clock.read_shard(0);
+        assert_eq!(shard.slots.len(), 16);
+        assert!(
+            shard.slots.capacity() <= shard.slots.len() * 4 + 256,
+            "slot capacity {} did not shrink relative to {} live slots",
+            shard.slots.capacity(),
+            shard.slots.len()
+        );
+        drop(shard);
+        clock.assert_invariants();
+    }
+
+    #[test]
+    fn protected_entries_isolates_shards_and_switches_to_binary_search_above_threshold() {
+        let mut p = ProtectedEntries::None;
+        let count_s3 = PROTECTED_BINARY_SEARCH_THRESHOLD + 8;
+
+        // Shard 1 gets 2 entries (linear), shard 3 gets >16 entries (sorted binary search).
+        let s1_start = p.len();
+        p.record(1, 100, 1, count_s3 + 2);
+        p.record(1, 200, 2, count_s3 + 2);
+        p.finish_shard(1, s1_start);
+
+        let s3_start = p.len();
+        for i in (0..count_s3 as u64).rev() {
+            p.record(3, i * 17, i, count_s3 + 2);
+        }
+        p.finish_shard(3, s3_start);
+
+        assert!(matches!(p.for_shard(0), ProtectedShard::Empty));
+        assert!(matches!(p.for_shard(1), ProtectedShard::Linear(_)));
+        assert!(matches!(p.for_shard(3), ProtectedShard::Sorted(_)));
+
+        let s1 = p.for_shard(1);
+        assert!(s1.contains(100, 1));
+        assert!(s1.contains(200, 2));
+        assert!(!s1.contains(100, 2));
+
+        let s3 = p.for_shard(3);
+        for i in 0..count_s3 as u64 {
+            assert!(s3.contains(i * 17, i));
+            assert!(!s3.contains(i * 17, i + 1));
+        }
+        assert!(!s3.contains(100, 1));
+    }
 }

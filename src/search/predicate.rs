@@ -1391,9 +1391,8 @@ mod tests {
     }
 
     impl CompiledFilter {
-        /// Evaluates whether exact stored fields satisfy this filter (test helper
-        /// shared with `search::rerank` tests).
-        pub(crate) fn matches(&self, fields: &[Value]) -> Result<bool> {
+        /// Evaluates whether exact stored fields satisfy this filter.
+        fn matches(&self, fields: &[Value]) -> Result<bool> {
             match self {
                 Self::Unsatisfiable => Ok(false),
                 Self::MatchAll => Ok(true),
@@ -1503,13 +1502,6 @@ mod tests {
 
     fn leaf_columns_from_row(leaf_schemas: &[FieldSchema], row: &[Value]) -> LeafColumns {
         leaf_columns_from_rows(leaf_schemas, &[row.to_vec()])
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum OracleTruth {
-        False,
-        True,
-        Unknown,
     }
 
     #[test]
@@ -1855,17 +1847,17 @@ mod tests {
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
             let leaf_cols = leaf_columns_from_row(manifest.leaf_field_schemas(), &fields);
 
-            prop_assert_eq!(compiled.evaluate_truth(&fields).unwrap(), to_compiled_truth(expected));
-            prop_assert_eq!(compiled.matches(&fields).unwrap(), expected == OracleTruth::True);
+            prop_assert_eq!(compiled.evaluate_truth(&fields).unwrap(), expected);
+            prop_assert_eq!(compiled.matches(&fields).unwrap(), expected == TruthValue::True);
             prop_assert_eq!(
                 compiled.matches_leaf_row(&leaf_cols, 0).unwrap(),
-                expected == OracleTruth::True
+                expected == TruthValue::True
             );
             if let CompiledFilter::Expr(pred) = &compiled {
                 pred.validate_leaf_columns(&leaf_cols).unwrap();
                 prop_assert_eq!(
                     pred.eval_chunk_mask(&leaf_cols, 0, 1),
-                    u64::from(expected == OracleTruth::True)
+                    u64::from(expected == TruthValue::True)
                 );
             }
         }
@@ -1898,16 +1890,13 @@ mod tests {
 
             prop_assert_eq!(
                 specialized.matches(&row).unwrap(),
-                expected == OracleTruth::True
+                expected == TruthValue::True
             );
             prop_assert_eq!(
                 specialized.matches_leaf_row(&leaf_cols, 0).unwrap(),
-                expected == OracleTruth::True
+                expected == TruthValue::True
             );
-            prop_assert_eq!(
-                specialized.evaluate_truth(&row).unwrap(),
-                to_compiled_truth(expected)
-            );
+            prop_assert_eq!(specialized.evaluate_truth(&row).unwrap(), expected);
         }
     }
 
@@ -2001,7 +1990,7 @@ mod tests {
                         let bit = (mask >> i) & 1 != 0;
                         assert_eq!(
                             bit,
-                            oracle_evaluate(predicate, &rows[start + i]) == OracleTruth::True
+                            oracle_evaluate(predicate, &rows[start + i]) == TruthValue::True
                         );
                         assert_eq!(bit, pred.matches_leaf_row(&columns, start + i).unwrap());
                     }
@@ -2260,44 +2249,44 @@ mod tests {
         .prop_map(Value::String)
     }
 
-    fn oracle_evaluate(predicate: &Predicate, fields: &[Value]) -> OracleTruth {
+    fn oracle_evaluate(predicate: &Predicate, fields: &[Value]) -> TruthValue {
         match predicate {
-            Predicate::And(children) => children.iter().fold(OracleTruth::True, |left, child| {
+            Predicate::And(children) => children.iter().fold(TruthValue::True, |left, child| {
                 oracle_and(left, oracle_evaluate(child, fields))
             }),
-            Predicate::Or(children) => children.iter().fold(OracleTruth::False, |left, child| {
+            Predicate::Or(children) => children.iter().fold(TruthValue::False, |left, child| {
                 oracle_or(left, oracle_evaluate(child, fields))
             }),
             Predicate::Not(child) => oracle_not(oracle_evaluate(child, fields)),
             Predicate::Compare { field, op, value } => {
                 oracle_compare(&fields[usize::from(field.0)], value, *op)
             }
-            Predicate::In { values, .. } if values.is_empty() => OracleTruth::False,
+            Predicate::In { values, .. } if values.is_empty() => TruthValue::False,
             Predicate::In { field, values } => {
                 let stored = &fields[usize::from(field.0)];
                 if matches!(stored, Value::Null) {
-                    OracleTruth::Unknown
+                    TruthValue::Unknown
                 } else if values
                     .iter()
-                    .any(|value| oracle_compare(stored, value, CompareOp::Eq) == OracleTruth::True)
+                    .any(|value| oracle_compare(stored, value, CompareOp::Eq) == TruthValue::True)
                 {
-                    OracleTruth::True
+                    TruthValue::True
                 } else {
-                    OracleTruth::False
+                    TruthValue::False
                 }
             }
             Predicate::IsNull(field) => {
-                OracleTruth::from_bool(matches!(fields[usize::from(field.0)], Value::Null))
+                TruthValue::from_bool(matches!(fields[usize::from(field.0)], Value::Null))
             }
             Predicate::IsNotNull(field) => {
-                OracleTruth::from_bool(!matches!(fields[usize::from(field.0)], Value::Null))
+                TruthValue::from_bool(!matches!(fields[usize::from(field.0)], Value::Null))
             }
         }
     }
 
-    fn oracle_compare(left: &Value, right: &Value, op: CompareOp) -> OracleTruth {
+    fn oracle_compare(left: &Value, right: &Value, op: CompareOp) -> TruthValue {
         if matches!(left, Value::Null) {
-            return OracleTruth::Unknown;
+            return TruthValue::Unknown;
         }
         let ordering = match (left, right) {
             (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
@@ -2306,7 +2295,7 @@ mod tests {
             (Value::String(left), Value::String(right)) => left.as_bytes().cmp(right.as_bytes()),
             _ => panic!("oracle received values from different domains"),
         };
-        OracleTruth::from_bool(match op {
+        TruthValue::from_bool(match op {
             CompareOp::Eq => ordering == std::cmp::Ordering::Equal,
             CompareOp::NotEq => ordering != std::cmp::Ordering::Equal,
             CompareOp::Lt => ordering == std::cmp::Ordering::Less,
@@ -2316,41 +2305,27 @@ mod tests {
         })
     }
 
-    const fn oracle_and(left: OracleTruth, right: OracleTruth) -> OracleTruth {
+    const fn oracle_and(left: TruthValue, right: TruthValue) -> TruthValue {
         match (left, right) {
-            (OracleTruth::False, _) | (_, OracleTruth::False) => OracleTruth::False,
-            (OracleTruth::True, OracleTruth::True) => OracleTruth::True,
-            _ => OracleTruth::Unknown,
+            (TruthValue::False, _) | (_, TruthValue::False) => TruthValue::False,
+            (TruthValue::True, TruthValue::True) => TruthValue::True,
+            _ => TruthValue::Unknown,
         }
     }
 
-    const fn oracle_or(left: OracleTruth, right: OracleTruth) -> OracleTruth {
+    const fn oracle_or(left: TruthValue, right: TruthValue) -> TruthValue {
         match (left, right) {
-            (OracleTruth::True, _) | (_, OracleTruth::True) => OracleTruth::True,
-            (OracleTruth::False, OracleTruth::False) => OracleTruth::False,
-            _ => OracleTruth::Unknown,
+            (TruthValue::True, _) | (_, TruthValue::True) => TruthValue::True,
+            (TruthValue::False, TruthValue::False) => TruthValue::False,
+            _ => TruthValue::Unknown,
         }
     }
 
-    const fn oracle_not(value: OracleTruth) -> OracleTruth {
+    const fn oracle_not(value: TruthValue) -> TruthValue {
         match value {
-            OracleTruth::False => OracleTruth::True,
-            OracleTruth::True => OracleTruth::False,
-            OracleTruth::Unknown => OracleTruth::Unknown,
-        }
-    }
-
-    const fn to_compiled_truth(value: OracleTruth) -> TruthValue {
-        match value {
-            OracleTruth::False => TruthValue::False,
-            OracleTruth::True => TruthValue::True,
-            OracleTruth::Unknown => TruthValue::Unknown,
-        }
-    }
-
-    impl OracleTruth {
-        const fn from_bool(value: bool) -> Self {
-            if value { Self::True } else { Self::False }
+            TruthValue::False => TruthValue::True,
+            TruthValue::True => TruthValue::False,
+            TruthValue::Unknown => TruthValue::Unknown,
         }
     }
 
@@ -2510,7 +2485,7 @@ mod tests {
                 let got = compiled.eval_chunk_mask(&columns, offset, len);
                 let mut want = 0_u64;
                 for i in 0..len {
-                    if oracle_evaluate(&pred, &rows[offset + i]) == OracleTruth::True {
+                    if oracle_evaluate(&pred, &rows[offset + i]) == TruthValue::True {
                         want |= 1_u64 << i;
                     }
                 }

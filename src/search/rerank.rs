@@ -25,7 +25,7 @@ use super::CoopBudget;
 use super::cache::{
     CachedRecord, CachedRecordInstall, PartitionCache, RecordIdKey, record_entry_bytes,
 };
-use super::candidates::{LeafRef, SelectedCandidates};
+use super::candidates::SelectedCandidates;
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
@@ -264,7 +264,8 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 // `distance_le_bytes` path and skip all shard write locks.
                 let id_bytes = candidates.record_id(cand_idx);
                 let ready_to_cache = if cache_enabled {
-                    let (tree_id, ready) = provenance(candidates.leaf_ref(cand_idx), trees);
+                    let ready = candidates.leaf_ref(cand_idx);
+                    let tree_id = trees[ready.tree as usize];
                     let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
                     let key = (index, tree_id, ready.partition, id_bytes);
                     cache
@@ -458,13 +459,6 @@ fn push_scored(scored: &mut Vec<(u32, f64)>, kth: &mut TopKThreshold, cand_idx: 
 /// Candidates scored ahead of the vector being prefetched.
 const RERANK_PREFETCH_DISTANCE: usize = 2;
 
-/// Resolves a candidate's leaf provenance against `trees`. Traversal assigns
-/// every candidate's tree ordinal from this same `trees` slice.
-#[inline]
-fn provenance(leaf: LeafRef, trees: &[TreeId]) -> (TreeId, LeafRef) {
-    (trees[leaf.tree as usize], leaf)
-}
-
 /// Batch-probes `cache` for every candidate in `batch` directly into caller-reused
 /// `cached` with zero intermediate request allocations.
 fn probe_batch_cache(
@@ -482,9 +476,9 @@ fn probe_batch_cache(
         len,
         |offset| {
             let cand_idx = base + offset;
-            let (tree_id, leaf) = provenance(candidates.leaf_ref(cand_idx), trees);
+            let leaf = candidates.leaf_ref(cand_idx);
             (
-                tree_id,
+                trees[leaf.tree as usize],
                 leaf.partition,
                 candidates.record_id(cand_idx),
                 leaf.epoch,

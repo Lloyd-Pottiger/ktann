@@ -372,8 +372,10 @@ pub(crate) struct CachedRecord {
 }
 
 impl CachedRecord {
-    /// Wraps a validated canonical vector and its exact `f64` norm (`0.0` when
-    /// not precomputed, e.g. for non-Cosine indexes).
+    /// Wraps a validated canonical vector and its exact `f64` norm.
+    ///
+    /// Cosine indexes must supply the validated positive finite norm from
+    /// `ExactQuery::distance_validated_with_norm`; non-Cosine indexes pass `0.0`.
     #[inline]
     pub(crate) fn new(vector: Arc<[f32]>, norm: f64) -> Self {
         Self { vector, norm }
@@ -385,8 +387,8 @@ impl CachedRecord {
         &self.vector
     }
 
-    /// Returns the cached exact eight-chain `f64` Euclidean norm (`> 0.0` for
-    /// Cosine entries admitted by exact reranking; `0.0` otherwise).
+    /// Returns the cached exact eight-chain `f64` Euclidean norm (positive
+    /// finite for Cosine entries; `0.0` for non-Cosine indexes).
     #[inline]
     pub(crate) const fn norm(&self) -> f64 {
         self.norm
@@ -957,12 +959,13 @@ impl PartitionCache {
         let cap = self.capacity_bytes;
         let center_total = || self.leaf_centers.used_bytes();
         let total = || self.current_total_bytes();
-        // Centers are immutable, so a resident center is kept.
+        // Centers are immutable, so a resident center is kept; local eviction
+        // enforces the dedicated `center_cap` ceiling inside the same lock.
         let s = self.leaf_centers.install_slots(
             &mut slots,
             center_cap,
             &center_total,
-            &|| self.records.used_bytes() == 0,
+            &|| true,
             |_, _| true,
             &mut evicted_centers,
         );
@@ -1117,47 +1120,51 @@ impl PartitionCache {
         }
 
         let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
-        let mut leaf_fallback = Vec::new();
-        let mut internal_fallback = Vec::new();
-        for (i, slot) in bodies.iter_mut().enumerate() {
-            let (key, epoch) = req_at(i);
-            if key.kind == BodyKind::Leaf
-                && let Some(body) = slot.as_ref()
-                && body.epoch() == epoch
-                && matches!(body.entries(), BodyEntries::Leaf { .. })
-            {
-                counts[PartitionKind::Leaf.index()][CacheLookupResult::Hit.index()] += 1;
-                continue;
+        if (0..len).all(|i| req_at(i).0.kind == BodyKind::Internal) {
+            self.lookup_internal_indices(0..len, &req_at, bodies, &mut counts);
+        } else {
+            let mut leaf_fallback = Vec::new();
+            let mut internal_fallback = Vec::new();
+            for (i, slot) in bodies.iter_mut().enumerate() {
+                let (key, epoch) = req_at(i);
+                if key.kind == BodyKind::Leaf
+                    && let Some(body) = slot.as_ref()
+                    && body.epoch() == epoch
+                    && matches!(body.entries(), BodyEntries::Leaf { .. })
+                {
+                    counts[PartitionKind::Leaf.index()][CacheLookupResult::Hit.index()] += 1;
+                    continue;
+                }
+                *slot = None;
+                match key.kind {
+                    BodyKind::Leaf => leaf_fallback.push(i),
+                    BodyKind::Internal => internal_fallback.push(i),
+                }
             }
-            *slot = None;
-            match key.kind {
-                BodyKind::Leaf => leaf_fallback.push(i),
-                BodyKind::Internal => internal_fallback.push(i),
-            }
-        }
 
-        if !leaf_fallback.is_empty() {
-            for_each_shard_group::<NUM_SHARDS, _>(
-                leaf_fallback.len(),
-                &mut (&mut *bodies, &mut counts),
-                |_, j| {
-                    let (key, _) = req_at(leaf_fallback[j]);
-                    Some(BodyKey::hash_ref(key.as_body_key()))
-                },
-                |(bodies, counts), s, group| {
-                    let shard = self.leaves.read_shard(s);
-                    for (j, hash) in group {
-                        let idx = leaf_fallback[j];
-                        let (key, epoch) = req_at(idx);
-                        let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
-                        bodies[idx] = val;
-                        counts[PartitionKind::Leaf.index()][result.index()] += 1;
-                    }
-                },
-            );
-        }
-        if !internal_fallback.is_empty() {
-            self.lookup_internal_indices(internal_fallback, &req_at, bodies, &mut counts);
+            if !leaf_fallback.is_empty() {
+                for_each_shard_group::<NUM_SHARDS, _>(
+                    leaf_fallback.len(),
+                    &mut (&mut *bodies, &mut counts),
+                    |_, j| {
+                        let (key, _) = req_at(leaf_fallback[j]);
+                        Some(BodyKey::hash_ref(key.as_body_key()))
+                    },
+                    |(bodies, counts), s, group| {
+                        let shard = self.leaves.read_shard(s);
+                        for (j, hash) in group {
+                            let idx = leaf_fallback[j];
+                            let (key, epoch) = req_at(idx);
+                            let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
+                            bodies[idx] = val;
+                            counts[PartitionKind::Leaf.index()][result.index()] += 1;
+                        }
+                    },
+                );
+            }
+            if !internal_fallback.is_empty() {
+                self.lookup_internal_indices(internal_fallback, &req_at, bodies, &mut counts);
+            }
         }
 
         for kind in PartitionKind::ALL {
@@ -1179,59 +1186,8 @@ impl PartitionCache {
         len: usize,
         req_at: impl Fn(usize) -> (CacheKey, u64),
     ) -> Vec<Option<Arc<CachedBody>>> {
-        if len == 0 {
-            return Vec::new();
-        }
-        let mut out: Vec<Option<Arc<CachedBody>>> = vec![None; len];
-        if self.capacity_bytes == 0 {
-            let mut misses = [0_u64; PartitionKind::ALL.len()];
-            for i in 0..len {
-                misses[req_at(i).0.kind.partition_kind().index()] += 1;
-            }
-            for kind in PartitionKind::ALL {
-                metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
-            }
-            return out;
-        }
-
-        let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
-        if (0..len).all(|i| req_at(i).0.kind == BodyKind::Internal) {
-            self.lookup_internal_indices(0..len, &req_at, &mut out, &mut counts);
-        } else {
-            let mut internal_indices = Vec::new();
-            for_each_shard_group::<NUM_SHARDS, _>(
-                len,
-                &mut (&mut internal_indices, &mut counts),
-                |(internal_indices, _), i| {
-                    let (key, _) = req_at(i);
-                    match key.kind {
-                        BodyKind::Leaf => Some(BodyKey::hash_ref(key.as_body_key())),
-                        BodyKind::Internal => {
-                            internal_indices.push(i);
-                            None
-                        }
-                    }
-                },
-                |(_, counts), s, group| {
-                    let shard = self.leaves.read_shard(s);
-                    for (idx, hash) in group {
-                        let (key, epoch) = req_at(idx);
-                        let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
-                        out[idx] = val;
-                        counts[PartitionKind::Leaf.index()][result.index()] += 1;
-                    }
-                },
-            );
-            if !internal_indices.is_empty() {
-                self.lookup_internal_indices(internal_indices, &req_at, &mut out, &mut counts);
-            }
-        }
-
-        for kind in PartitionKind::ALL {
-            for &result in CacheLookupResult::ALL {
-                metrics::cache_lookup_batch(kind, result, counts[kind.index()][result.index()]);
-            }
-        }
+        let mut out = vec![None; len];
+        self.resolve_batch_with_peeked(&mut out, req_at);
         out
     }
 
@@ -1254,7 +1210,12 @@ impl PartitionCache {
 
     /// Publishes one decoded `Leaf` or `Internal` body without batch-buffer
     /// heap allocation.
+    #[cfg(test)]
     pub(crate) fn install(&self, key: CacheKey, body: Arc<CachedBody>) {
+        self.install_one(key, body);
+    }
+
+    fn install_one(&self, key: CacheKey, body: Arc<CachedBody>) {
         let epoch = body.epoch();
         let bytes = body_entry_bytes(body.bytes());
         // Every entry is nonzero bytes, so this also skips a disabled cache.
@@ -1290,7 +1251,7 @@ impl PartitionCache {
             0 => return,
             1 => {
                 if let Some((key, body)) = items.next() {
-                    self.install(key, body);
+                    self.install_one(key, body);
                 }
                 return;
             }
@@ -1623,15 +1584,6 @@ impl PartitionCache {
     }
 
     #[cfg(test)]
-    pub(super) fn leaf_shard(
-        index: LogicalIndexId,
-        tree_id: TreeId,
-        partition: PartitionKey,
-    ) -> usize {
-        shard_index::<NUM_SHARDS>(BodyKey::hash_ref((index, tree_id, partition)))
-    }
-
-    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.internal.len() + self.leaves.len() + self.records.len()
     }
@@ -1656,16 +1608,14 @@ impl PartitionCache {
     }
 
     #[cfg(test)]
-    pub(super) fn slot_capacity_stats(&self) -> (usize, usize) {
-        let (il, ic) = self.internal.slot_stats();
-        let (ll, lc) = self.leaves.slot_stats();
-        let (rl, rc) = self.records.slot_stats();
-        (il + ll + rl, ic + lc + rc)
+    pub(super) fn leaf_center_len(&self) -> usize {
+        self.leaf_centers.len()
     }
 
     #[cfg(test)]
-    pub(super) fn leaf_center_len(&self) -> usize {
-        self.leaf_centers.len()
+    pub(super) fn internal_flight_followers(&self, key: CacheKey, epoch: u64) -> usize {
+        self.internal_flights
+            .follower_count(FlightKey::new(key, epoch))
     }
 
     #[cfg(test)]

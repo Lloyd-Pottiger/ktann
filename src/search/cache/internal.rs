@@ -65,14 +65,6 @@ impl SoaCodes {
         }
     }
 
-    fn with_capacity(format: CentroidFormat, items: usize, dimension: usize) -> Self {
-        let cap = items.saturating_mul(format.code_bytes(dimension));
-        match format {
-            CentroidFormat::I8 => Self::I8(Vec::with_capacity(cap)),
-            CentroidFormat::U4 => Self::U4(Vec::with_capacity(cap)),
-        }
-    }
-
     const fn format(&self) -> CentroidFormat {
         match self {
             Self::I8(_) => CentroidFormat::I8,
@@ -556,15 +548,15 @@ pub(crate) struct InternalBodyBuilder {
 }
 
 impl InternalBodyBuilder {
-    pub(crate) fn new(dimension: usize, level: u32, initial_items: usize) -> Self {
+    pub(crate) const fn new(dimension: usize, level: u32) -> Self {
         let format = CentroidFormat::for_child_level(dimension, level);
         Self {
             dimension,
             buffers: SoaBuffers {
-                keys: Vec::with_capacity(initial_items),
-                codes: SoaCodes::with_capacity(format, initial_items, dimension),
-                scales: Vec::with_capacity(initial_items),
-                code_norms: Vec::with_capacity(initial_items),
+                keys: Vec::new(),
+                codes: SoaCodes::new(format),
+                scales: Vec::new(),
+                code_norms: Vec::new(),
                 dispersions: Vec::new(),
             },
             digest_sum: MultisetDigest::ZERO,

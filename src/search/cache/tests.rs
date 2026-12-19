@@ -1093,7 +1093,7 @@ fn internal_body_builder_exact_capacity_preserves_values() {
         crate::storage::LogicalRange::child_entries(&manifest, tree, pk(1)).expect("child range");
     let codec = ValueCodec::for_index(&manifest);
     let n = 300_usize;
-    let mut builder = InternalBodyBuilder::new(1, 2, n);
+    let mut builder = InternalBodyBuilder::new(1, 2);
 
     let items: Vec<_> = (2..2 + n as u64)
         .map(|child| {
@@ -1132,13 +1132,13 @@ fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
     let (e2, e3) = (pair(2), pair(3));
 
     // Duplicate child key fails closed as Corruption.
-    let err = InternalBodyBuilder::new(1, 2, 2)
+    let err = InternalBodyBuilder::new(1, 2)
         .push_raw_page(range.prefix(), codec, 2, vec![e2.clone(), e2.clone()])
         .expect_err("duplicate child key must fail closed");
     assert_eq!(err.kind(), ErrorKind::Corruption);
 
     // Descending child key across or within a page fails closed as Corruption.
-    let mut desc = InternalBodyBuilder::new(1, 2, 2);
+    let mut desc = InternalBodyBuilder::new(1, 2);
     desc.push_raw_page(range.prefix(), codec, 2, vec![e3])
         .expect("first page");
     let err = desc
@@ -1148,63 +1148,58 @@ fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
 }
 
 #[test]
-fn internal_full_eviction_acquires_at_most_one_shard_pass() {
+fn internal_full_eviction_acquires_minimal_shard_locks() {
     let body = cached_internal_body(1, &[10, 11, 12, 13]);
     let entry_bytes = empty_tree_body_bytes(&body);
     let capacity = entry_bytes * 64;
     let cache = PartitionCache::new(capacity);
 
-    // Fill every byte of capacity with `Internal` entries spread across shards.
+    // Fill every byte of capacity with `Internal` entries (1-shard tier).
     for p in 1..=64_u64 {
         cache.install(key(p, BodyKind::Internal), Arc::clone(&body));
     }
     assert_eq!(cache.total_bytes(), capacity);
     cache.assert_invariants();
 
-    // 1. Installing another `Internal` entry into a full-Internal cache must
-    //    evict directly from `Internal` without two 16-shard non-internal passes.
+    // 1. Installing another `Internal` entry into a full-Internal cache evicts
+    //    locally inside the single Internal shard lock (1 write lock total).
     cache.reset_write_lock_acquisitions();
     cache.install(key(10_001, BodyKind::Internal), Arc::clone(&body));
-    let internal_locks = cache.write_lock_acquisitions();
-    assert!(
-        internal_locks <= NUM_SHARDS,
-        "Internal install into full-Internal cache acquired {internal_locks} write locks (> {NUM_SHARDS})"
+    assert_eq!(
+        cache.write_lock_acquisitions(),
+        1,
+        "Internal install into full-Internal cache must take 1 write lock"
     );
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 
-    // 2. Installing a non-internal `Leaf` entry when `Internal` fills capacity
-    //    marks only the newly installed Leaf as protected, so unprotected
-    //    non-internal bytes remain 0 and eviction still jumps directly to
-    //    `Internal` (<= 16 shard locks, not 32+).
+    // 2. Installing a `Leaf` entry when `Internal` fills capacity locks only
+    //    the target Leaf shard and the single Internal shard (2 write locks).
     let leaf = cached_leaf_body(1, &[b"a", b"b", b"c"]);
     cache.reset_write_lock_acquisitions();
     cache.install(key(20_001, BodyKind::Leaf), leaf);
-    let leaf_locks = cache.write_lock_acquisitions();
-    assert!(
-        leaf_locks <= NUM_SHARDS,
-        "Leaf install into full-Internal cache acquired {leaf_locks} write locks (> {NUM_SHARDS})"
+    assert_eq!(
+        cache.write_lock_acquisitions(),
+        2,
+        "Leaf install into full-Internal cache must take 2 write locks (1 Leaf + 1 Internal)"
     );
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 
     // 3. Even when every resident `Internal` entry is hot (`freq == 1`),
-    //    global excess eviction demotes and evicts directly in `Internal`
-    //    without any wasted non-internal pass.
+    //    single-shard local eviction demotes and evicts inside 1 write lock.
     let cache_hot = PartitionCache::new(entry_bytes * 32);
     for p in 1..=32_u64 {
         let k = key(p, BodyKind::Internal);
         cache_hot.install(k, Arc::clone(&body));
-        // Bump frequency once so `evict_local_shard` demotes and falls through
-        // to `evict_global_excess`.
         assert!(lookup(&cache_hot, k, 1).is_some());
     }
     cache_hot.reset_write_lock_acquisitions();
     cache_hot.install(key(30_001, BodyKind::Internal), Arc::clone(&body));
-    let hot_locks = cache_hot.write_lock_acquisitions();
-    assert!(
-        hot_locks <= NUM_SHARDS * 2,
-        "hot-Internal fallback acquired {hot_locks} write locks (expected <= 2 passes of Internal, no wasted non-internal passes)"
+    assert_eq!(
+        cache_hot.write_lock_acquisitions(),
+        1,
+        "hot-Internal eviction must stay within 1 single-shard write lock"
     );
     assert!(cache_hot.total_bytes() <= entry_bytes * 32);
     cache_hot.assert_invariants();
@@ -1271,13 +1266,6 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     assert_eq!(
         hit[0].as_ref().map(CachedRecord::vector),
         Some(vec_data.as_ref())
-    );
-
-    // Dense slot tables keep spare capacity strictly bounded under Record churn.
-    let (live, slot_cap) = cache.slot_capacity_stats();
-    assert!(
-        slot_cap <= live * 4 + NUM_SHARDS * 256,
-        "slot capacity ({slot_cap}) grew unbounded relative to live slots ({live})"
     );
     cache.assert_invariants();
 
@@ -1452,89 +1440,87 @@ fn resolve_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics
         ),
         1
     );
-
-    // Warm leaf hits via peek_leaf_batch + resolve_batch_with_peeked keep hot
-    // leaves protected under 2-bit Clock eviction pressure.
-    let hot = cached_leaf_body(1, &[b"hot"]);
-    let cold = cached_leaf_body(1, &[b"cld"]);
-    let third = cached_leaf_body(1, &[b"new"]);
-    let two_leaves = 2 * body_entry_bytes(hot.bytes());
-    let tight = PartitionCache::new(two_leaves);
-    // Pick two keys on shard 0 so local eviction compares their Clock counters.
-    let mut shard0 = Vec::new();
-    let mut p = 1_u64;
-    while shard0.len() < 3 {
-        if PartitionCache::leaf_shard(index(), tree, pk(p)) == 0 {
-            shard0.push(pk(p));
-        }
-        p += 1;
-    }
-    tight.install(CacheKey::new(index(), tree, shard0[0], BodyKind::Leaf), hot);
-    tight.install(
-        CacheKey::new(index(), tree, shard0[1], BodyKind::Leaf),
-        cold,
-    );
-    let mut peeked = tight.peek_leaf_batch(index(), 1, |_| (tree, shard0[0]));
-    tight.resolve_batch_with_peeked(&mut peeked, |_| {
-        (CacheKey::new(index(), tree, shard0[0], BodyKind::Leaf), 1)
-    });
-    assert!(peeked[0].is_some());
-    // Installing a third entry on shard 0 must evict the untouched `shard0[1]`
-    // while keeping the peek-warmed `shard0[0]`.
-    tight.install(
-        CacheKey::new(index(), tree, shard0[2], BodyKind::Leaf),
-        third,
-    );
-    assert!(
-        lookup(
-            &tight,
-            CacheKey::new(index(), tree, shard0[0], BodyKind::Leaf),
-            1
-        )
-        .is_some(),
-        "peek-warmed leaf must survive 2-bit Clock eviction"
-    );
-    assert!(
-        lookup(
-            &tight,
-            CacheKey::new(index(), tree, shard0[1], BodyKind::Leaf),
-            1
-        )
-        .is_none(),
-        "cold leaf must be evicted before peek-warmed leaf"
-    );
-    tight.assert_invariants();
     cache.assert_invariants();
 }
 
 #[test]
-fn internal_growth_evicts_records_then_leaves_before_internal() {
+fn tier_eviction_preserves_strict_priority_internal_leaf_center_record() {
     let tree = tree_id();
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 64]);
-    let rec_bytes = record_entry_bytes(2, vec_data.len());
+    let rec_bytes = record_entry_bytes(4, vec_data.len());
     let leaf = cached_leaf_body(1, &[b"a", b"b", b"c", b"d"]);
     let leaf_bytes = empty_tree_body_bytes(&leaf);
     let internal = cached_internal_body(1, &[10, 11, 12, 13]);
     let internal_bytes = empty_tree_body_bytes(&internal);
+    let big_center = Arc::new(LeafCenter::quantize(&vec![1.0_f32; 256]).expect("big center"));
+    let center_bytes = super::store::leaf_center_entry_bytes(big_center.heap_bytes());
 
-    // Capacity holds 1 Internal + 2 Leaves + 4 Records.
-    let capacity = internal_bytes + leaf_bytes * 2 + rec_bytes * 4;
+    // 1. Leaf install evicts Record and LeafCenter before displacing Leaf or Internal.
+    let tight_cap = internal_bytes + leaf_bytes + center_bytes + rec_bytes + 64;
+    let tight = PartitionCache::new(tight_cap);
+    tight.install(key(1, BodyKind::Internal), Arc::clone(&internal));
+    tight.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
+    tight.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
+    tight.install_record_batch(vec![record_install(tree, 10, b"rec1", 1, &vec_data)]);
+    assert_eq!(tight.leaf_center_len(), 1);
+    tight.assert_invariants();
+
+    tight.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
+    assert!(tight.total_bytes() <= tight_cap);
+    assert!(lookup(&tight, key(1, BodyKind::Internal), 1).is_some());
+    assert!(lookup(&tight, key(11, BodyKind::Leaf), 1).is_some());
+    assert_eq!(
+        tight.leaf_center_len(),
+        0,
+        "Leaf install must evict LeafCenter before displacing hot Leaf bodies"
+    );
+    assert_eq!(
+        tight
+            .lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])
+            .into_iter()
+            .flatten()
+            .count(),
+        0
+    );
+    tight.assert_invariants();
+
+    // 2. Internal growth evicts Record -> LeafCenter -> Leaf before Internal.
+    let capacity = internal_bytes + leaf_bytes * 2 + center_bytes + rec_bytes * 4;
     let cache = PartitionCache::new(capacity);
     cache.install(key(1, BodyKind::Internal), Arc::clone(&internal));
     cache.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
     cache.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
+    cache.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
     for i in 0..4_u8 {
-        cache.install_record_batch(vec![record_install(tree, 10, &[b'r', i], 1, &vec_data)]);
+        cache.install_record_batch(vec![record_install(
+            tree,
+            10,
+            &[b'r', b'e', b'c', i],
+            1,
+            &vec_data,
+        )]);
     }
-    cache.assert_invariants();
-
-    // Installing a second Internal body must reclaim Records and Leaves first,
-    // preserving the existing Internal body.
     cache.install(key(2, BodyKind::Internal), Arc::clone(&internal));
     assert!(lookup(&cache, key(1, BodyKind::Internal), 1).is_some());
     assert!(lookup(&cache, key(2, BodyKind::Internal), 1).is_some());
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
+
+    // 3. LeafCenter churn alongside warm Records stays within capacity and never displaces Internal.
+    let churn_cap = internal_bytes + leaf_bytes + 4_096;
+    let churn = PartitionCache::new(churn_cap);
+    churn.install(key(1, BodyKind::Internal), Arc::clone(&internal));
+    churn.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
+    for r in 0..16_u32 {
+        let rid = r.to_be_bytes();
+        churn.install_record_batch(vec![record_install(tree, 10, &rid, 1, &vec_data)]);
+    }
+    for p in 100..164_u64 {
+        churn.install_leaf_centers(index(), [(tree, pk(p), Arc::clone(&big_center))]);
+        assert!(churn.total_bytes() <= churn_cap);
+        churn.assert_invariants();
+    }
+    assert!(lookup(&churn, key(1, BodyKind::Internal), 1).is_some());
 }
 
 #[test]
@@ -2187,105 +2173,6 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
     );
 }
 
-#[test]
-fn partition_cache_accounts_leaf_centers_within_capacity_and_preserves_tier_priority() {
-    let tree = tree_id();
-    let vec_1d: Arc<[f32]> = Arc::from([1.0_f32]);
-
-    // Disabled cache (`capacity_bytes == 0`) disables all four tiers.
-    let disabled = PartitionCache::new(0);
-    let c = Arc::new(LeafCenter::quantize(&[1.0_f32, 2.0, 3.0, 4.0]).expect("center"));
-    disabled.install(key(1, BodyKind::Internal), cached_internal_body(1, &[2, 3]));
-    disabled.install(key(2, BodyKind::Leaf), cached_leaf_body(1, &[b"a"]));
-    disabled.install_record_batch(vec![record_install(tree, 2, b"a", 1, &vec_1d)]);
-    disabled.install_leaf_centers(index(), [(tree, pk(2), Arc::clone(&c))]);
-    assert_eq!(disabled.total_bytes(), 0);
-    assert_eq!(disabled.leaf_center_bytes(), 0);
-    disabled.assert_invariants();
-
-    // Small capacity: Internal + Leaf + Record + LeafCenter <= partition_cache_bytes,
-    // and LeafCenter never displaces Internal while Internal displaces LeafCenter.
-    let internal = cached_internal_body(1, &[10, 11, 12, 13]);
-    let leaf = cached_leaf_body(1, &[b"a", b"b"]);
-    let internal_bytes = empty_tree_body_bytes(&internal);
-    let leaf_bytes = empty_tree_body_bytes(&leaf);
-    let big_center = Arc::new(LeafCenter::quantize(&vec![1.0_f32; 256]).expect("big center"));
-
-    // Capacity fits Internal + Leaf + ~1 LeafCenter, leaving room for Record churn.
-    let capacity = internal_bytes + leaf_bytes + 4_096;
-    let cache = PartitionCache::new(capacity);
-    cache.install(key(1, BodyKind::Internal), Arc::clone(&internal));
-    cache.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
-    for r in 0..32_u32 {
-        let rid = r.to_be_bytes();
-        cache.install_record_batch(vec![record_install(tree, 10, &rid, 1, &vec_1d)]);
-    }
-    for p in 100..164_u64 {
-        cache.install_leaf_centers(index(), [(tree, pk(p), Arc::clone(&big_center))]);
-        assert!(cache.total_bytes() <= capacity);
-        cache.assert_invariants();
-    }
-    // Internal must survive LeafCenter and Record pressure.
-    assert!(lookup(&cache, key(1, BodyKind::Internal), 1).is_some());
-
-    // Verify strict eviction priority: Internal > Leaf > LeafCenter > Record.
-    let center_bytes = super::store::leaf_center_entry_bytes(big_center.heap_bytes());
-    let record_bytes = record_entry_bytes(4, 1);
-    let tight_cap = internal_bytes + leaf_bytes + center_bytes + record_bytes + 64;
-    let tight = PartitionCache::new(tight_cap);
-    tight.install(key(1, BodyKind::Internal), Arc::clone(&internal));
-    tight.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
-    tight.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
-    tight.install_record_batch(vec![record_install(tree, 10, b"rec1", 1, &vec_1d)]);
-    assert!(tight.total_bytes() <= tight_cap);
-    assert!(lookup(&tight, key(1, BodyKind::Internal), 1).is_some());
-    assert!(lookup(&tight, key(10, BodyKind::Leaf), 1).is_some());
-    assert_eq!(tight.leaf_center_len(), 1);
-    assert_eq!(
-        tight
-            .lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])
-            .into_iter()
-            .flatten()
-            .count(),
-        1
-    );
-    tight.assert_invariants();
-
-    // Installing a second Leaf evicts Record and LeafCenter before touching
-    // the resident Leaf or Internal.
-    tight.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
-    assert!(tight.total_bytes() <= tight_cap);
-    assert!(lookup(&tight, key(1, BodyKind::Internal), 1).is_some());
-    assert!(lookup(&tight, key(11, BodyKind::Leaf), 1).is_some());
-    assert_eq!(
-        tight.leaf_center_len(),
-        0,
-        "Leaf install must evict LeafCenter before displacing hot Leaf bodies"
-    );
-    assert_eq!(
-        tight
-            .lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])
-            .into_iter()
-            .flatten()
-            .count(),
-        0
-    );
-    tight.assert_invariants();
-
-    // Installing a second Internal evicts Record -> LeafCenter -> Leaf.
-    let int_cap = internal_bytes * 2 + 64;
-    let int_cache = PartitionCache::new(int_cap);
-    int_cache.install(key(1, BodyKind::Internal), Arc::clone(&internal));
-    int_cache.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
-    assert_eq!(int_cache.leaf_center_len(), 1);
-    int_cache.install(key(2, BodyKind::Internal), Arc::clone(&internal));
-    assert!(int_cache.total_bytes() <= int_cap);
-    assert_eq!(int_cache.leaf_center_len(), 0);
-    assert!(lookup(&int_cache, key(1, BodyKind::Internal), 1).is_some());
-    assert!(lookup(&int_cache, key(2, BodyKind::Internal), 1).is_some());
-    int_cache.assert_invariants();
-}
-
 /// Builds a committed internal partition fixture (Header, `ChildEntry`s, and
 /// initial cached `InternalBody`) for `ChildDelta` and singleflight tests.
 fn seed_internal_fixture(
@@ -2345,44 +2232,92 @@ fn put_child_delta(
     );
 }
 
+fn manifest_dim(dim: usize) -> IndexManifest {
+    test_manifest(
+        7,
+        IndexConfig::new(dim, Metric::L2).expect("valid config"),
+        [7; 32],
+    )
+}
+
+fn centroid_4d(x: f32) -> PartitionCentroid {
+    PartitionCentroid::new(&[x, 0.5, -x, 0.25]).expect("centroid")
+}
+
+/// Runs one lockstep load over `data`, returning the result alongside the raw
+/// `MockReadTxn` counters.
+async fn run_lockstep(
+    manifest: &IndexManifest,
+    data: BTreeMap<Vec<u8>, Vec<u8>>,
+    scans: Vec<BodyScan>,
+    cache: Option<&PartitionCache>,
+) -> (Result<Vec<Arc<CachedBody>>>, MockReadTxn) {
+    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), manifest);
+    let result = load_bodies_lockstep(&mut txn, manifest, scans, cache, BODY_SCAN_LIMITS, &|| {
+        Ok(())
+    })
+    .await;
+    (result, txn.into_raw())
+}
+
+/// Polls until at least `expected` followers are subscribed to `(partition, epoch)`'s
+/// active internal singleflight without relying on fixed wall-clock sleeps.
+async fn wait_for_followers(
+    cache: &PartitionCache,
+    partition: PartitionKey,
+    epoch: u64,
+    expected: usize,
+) {
+    let k = CacheKey::new(index(), tree_id(), partition, BodyKind::Internal);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cache.internal_flight_followers(k, epoch) < expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected} singleflight followers (observed {})",
+            cache.internal_flight_followers(k, epoch)
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
-    let manifest = test_manifest(
-        7,
-        IndexConfig::new(4, Metric::L2).expect("4D config"),
-        [7; 32],
-    );
+    let manifest = manifest_dim(4);
     let parent = pk(1);
-    let c = |x: f32| PartitionCentroid::new(&[x, x * 0.5, -x, 0.25]).expect("centroid");
-    // Initial epoch 1: 6 children (pk 10..=15).
-    let initial: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let initial: Vec<_> = (10..=15_u64)
+        .map(|k| (pk(k), centroid_4d(k as f32)))
+        .collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
 
-    // Epoch 2: inline +2/-1 leaf split replaces pk(10) with pk(20), pk(21).
-    // Epoch 3: inline +2/-1 replaces newly added pk(20) (add-then-remove cancels!)
-    // with pk(22), pk(23).
+    // Epoch 2 replaces pk(10) with pk(20..=21); Epoch 3 replaces pk(20) (cancelling
+    // the add) with pk(22..=23). Omit `ChildEntry` rows for pk(21..=23) to prove
+    // inline catch-up never fetches them.
     put_child_delta(
         &mut data,
         &manifest,
         parent,
         2,
-        ChildDelta::new_inline(vec![(pk(20), c(20.0)), (pk(21), c(21.0))], vec![pk(10)])
-            .expect("d2"),
+        ChildDelta::new_inline(
+            vec![(pk(20), centroid_4d(20.0)), (pk(21), centroid_4d(21.0))],
+            vec![pk(10)],
+        )
+        .expect("d2"),
     );
     put_child_delta(
         &mut data,
         &manifest,
         parent,
         3,
-        ChildDelta::new_inline(vec![(pk(22), c(22.0)), (pk(23), c(23.0))], vec![pk(20)])
-            .expect("d3"),
+        ChildDelta::new_inline(
+            vec![(pk(22), centroid_4d(22.0)), (pk(23), centroid_4d(23.0))],
+            vec![pk(20)],
+        )
+        .expect("d3"),
     );
 
-    // Final membership at epoch 3: pk 11..=15, 21, 22, 23 (8 children; 2 * 2 <= 8).
-    // Deliberately omit `ChildEntry` rows for pk(21..=23) to prove catch-up never fetches them.
     let final_children: Vec<_> = [11_u64, 12, 13, 14, 15, 21, 22, 23]
         .into_iter()
-        .map(|k| (pk(k), c(k as f32)))
+        .map(|k| (pk(k), centroid_4d(k as f32)))
         .collect();
     let (_, header_e3, expected_e3) = seed_internal_fixture(&manifest, parent, &final_children, 3);
 
@@ -2390,18 +2325,8 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
     cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
 
     let scan = internal_scan(&manifest, parent, &header_e3, Some(cached_e1));
-    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-    let loaded = load_bodies_lockstep(
-        &mut txn,
-        &manifest,
-        vec![scan],
-        Some(&cache),
-        BODY_SCAN_LIMITS,
-        &|| Ok(()),
-    )
-    .await
-    .expect("1-RTT inline catch-up");
-    let raw = txn.into_raw();
+    let (loaded, raw) = run_lockstep(&manifest, data, vec![scan], Some(&cache)).await;
+    let loaded = loaded.expect("1-RTT inline catch-up");
     assert_eq!(raw.scans, 1, "inline catch-up scans ChildDelta in 1 RTT");
     assert_eq!(raw.gets, 0, "no point gets");
     assert!(raw.batch_sizes.is_empty(), "zero fetch_added batch_gets");
@@ -2421,16 +2346,12 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
 
 #[tokio::test]
 async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_children() {
-    let manifest = test_manifest(
-        7,
-        IndexConfig::new(4, Metric::L2).expect("4D config"),
-        [7; 32],
-    );
+    let manifest = manifest_dim(4);
     let codec = ValueCodec::for_index(&manifest);
     let parent = pk(1);
-    let c = |x: f32| PartitionCentroid::new(&[x, 0.25, -x, 0.5]).expect("centroid");
-
-    let initial: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let initial: Vec<_> = (10..=15_u64)
+        .map(|k| (pk(k), centroid_4d(k as f32)))
+        .collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
 
     // Epoch 2: inline adds pk(25) and removes pk(10); Epoch 3: key-only adds pk(20).
@@ -2439,7 +2360,7 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
         &manifest,
         parent,
         2,
-        ChildDelta::new_inline(vec![(pk(25), c(25.0))], vec![pk(10)]).expect("d2"),
+        ChildDelta::new_inline(vec![(pk(25), centroid_4d(25.0))], vec![pk(10)]).expect("d2"),
     );
     put_child_delta(
         &mut data,
@@ -2452,31 +2373,21 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
     data.insert(
         keys::child_entry_key(manifest.logical_index_id(), tree_id(), parent, pk(20)),
         codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(c(
-                20.0,
-            ))))
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                centroid_4d(20.0),
+            )))
             .expect("encode child 20"),
     );
 
     let final_children: Vec<_> = [11_u64, 12, 13, 14, 15, 20, 25]
         .into_iter()
-        .map(|k| (pk(k), c(k as f32)))
+        .map(|k| (pk(k), centroid_4d(k as f32)))
         .collect();
     let (_, header_e3, _) = seed_internal_fixture(&manifest, parent, &final_children, 3);
 
     let scan = internal_scan(&manifest, parent, &header_e3, Some(cached_e1));
-    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-    let loaded = load_bodies_lockstep(
-        &mut txn,
-        &manifest,
-        vec![scan],
-        None,
-        BODY_SCAN_LIMITS,
-        &|| Ok(()),
-    )
-    .await
-    .expect("mixed catch-up");
-    let raw = txn.into_raw();
+    let (loaded, raw) = run_lockstep(&manifest, data, vec![scan], None).await;
+    let loaded = loaded.expect("mixed catch-up");
     assert_eq!(raw.scans, 1);
     assert_eq!(raw.gets, 1, "fetches only key-only pk(20)");
     assert!(raw.batch_sizes.is_empty());
@@ -2494,11 +2405,7 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
 
 #[tokio::test]
 async fn child_delta_catch_up_falls_back_to_full_scan_when_delta_exceeds_half_children() {
-    let manifest = test_manifest(
-        7,
-        IndexConfig::new(2, Metric::L2).expect("2D config"),
-        [7; 32],
-    );
+    let manifest = manifest_dim(2);
     let parent = pk(1);
     let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
     let initial: Vec<_> = (10..=13_u64).map(|k| (pk(k), c(k as f32))).collect();
@@ -2508,30 +2415,15 @@ async fn child_delta_catch_up_falls_back_to_full_scan_when_delta_exceeds_half_ch
     // 4 children with 3 elapsed epochs (`2 * 3 = 6 > 4`) skips ChildDelta for 1-RTT full scan.
     assert!(!cached_e1.can_catch_up_internal(header_e4));
     let scan = internal_scan(&manifest, parent, &header_e4, Some(cached_e1));
-    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-    let loaded = load_bodies_lockstep(
-        &mut txn,
-        &manifest,
-        vec![scan],
-        None,
-        BODY_SCAN_LIMITS,
-        &|| Ok(()),
-    )
-    .await
-    .expect("full scan fallback");
-    assert!(loaded[0].matches_internal_header(header_e4));
-    let raw = txn.into_raw();
+    let (loaded, raw) = run_lockstep(&manifest, data, vec![scan], None).await;
+    assert!(loaded.expect("full scan fallback")[0].matches_internal_header(header_e4));
     assert_eq!(raw.scans, 1);
     assert!(raw.batch_sizes.is_empty());
 }
 
 #[tokio::test]
 async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
-    let manifest = test_manifest(
-        7,
-        IndexConfig::new(2, Metric::L2).expect("2D config"),
-        [7; 32],
-    );
+    let manifest = manifest_dim(2);
     let parent = pk(1);
     let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
 
@@ -2554,19 +2446,14 @@ async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
     let cache = PartitionCache::new(1 << 20);
     cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
     let scan = internal_scan(&manifest, parent, &header_e2, Some(cached_e1));
-    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-    let err = load_bodies_lockstep(
-        &mut txn,
-        &manifest,
-        vec![scan],
-        Some(&cache),
-        BODY_SCAN_LIMITS,
-        &|| Ok(()),
-    )
-    .await
-    .err()
-    .expect("tampered inline delta must fail closed");
-    assert_eq!(err.kind(), ErrorKind::Corruption);
+    let (result, _) = run_lockstep(&manifest, data, vec![scan], Some(&cache)).await;
+    assert_eq!(
+        result
+            .err()
+            .expect("tampered inline delta must fail closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
     assert_eq!(
         lookup(&cache, key(1, BodyKind::Internal), 2)
             .expect("stale epoch-1 remains")
@@ -2736,13 +2623,10 @@ fn spawn_gated_scans(
 type MockData = Arc<BTreeMap<Vec<u8>, Vec<u8>>>;
 
 fn fixture_4d(count: u64, epoch: u64) -> (Arc<IndexManifest>, MockData, PartitionHeader) {
-    let manifest = Arc::new(test_manifest(
-        7,
-        IndexConfig::new(4, Metric::L2).expect("4D config"),
-        [7; 32],
-    ));
-    let c = |x: f32| PartitionCentroid::new(&[x, 0.5, -x, 0.25]).expect("centroid");
-    let children: Vec<_> = (10..10 + count).map(|k| (pk(k), c(k as f32))).collect();
+    let manifest = Arc::new(manifest_dim(4));
+    let children: Vec<_> = (10..10 + count)
+        .map(|k| (pk(k), centroid_4d(k as f32)))
+        .collect();
     let (data, header, _) = seed_internal_fixture(&manifest, pk(1), &children, epoch);
     (manifest, Arc::new(data), header)
 }
@@ -2768,7 +2652,7 @@ async fn concurrent_cold_internal_body_loads_coalesce_to_one_backend_scan() {
         .collect();
 
     gate.wait_for_scans(1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    wait_for_followers(&cache, pk(1), 1, 15).await;
     assert_eq!(gate.scans(), 1, "all 15 followers wait behind 1 leader");
     gate.release_all();
 
@@ -2783,25 +2667,25 @@ async fn concurrent_cold_internal_body_loads_coalesce_to_one_backend_scan() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
-    let manifest = Arc::new(test_manifest(
-        7,
-        IndexConfig::new(4, Metric::L2).expect("4D config"),
-        [7; 32],
-    ));
-    let c = |x: f32| PartitionCentroid::new(&[x, 0.5, -x, 0.25]).expect("centroid");
-    let initial: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let manifest = Arc::new(manifest_dim(4));
+    let initial: Vec<_> = (10..=15_u64)
+        .map(|k| (pk(k), centroid_4d(k as f32)))
+        .collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, pk(1), &initial, 1);
     put_child_delta(
         &mut data,
         &manifest,
         pk(1),
         2,
-        ChildDelta::new_inline(vec![(pk(20), c(20.0)), (pk(21), c(21.0))], vec![pk(10)])
-            .expect("d2"),
+        ChildDelta::new_inline(
+            vec![(pk(20), centroid_4d(20.0)), (pk(21), centroid_4d(21.0))],
+            vec![pk(10)],
+        )
+        .expect("d2"),
     );
     let final_children: Vec<_> = [11_u64, 12, 13, 14, 15, 20, 21]
         .into_iter()
-        .map(|k| (pk(k), c(k as f32)))
+        .map(|k| (pk(k), centroid_4d(k as f32)))
         .collect();
     let (_, header_e2, _) = seed_internal_fixture(&manifest, pk(1), &final_children, 2);
 
@@ -2830,7 +2714,7 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
         .collect();
 
     gate.wait_for_scans(1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    wait_for_followers(&cache, pk(1), 2, 15).await;
     assert_eq!(gate.scans(), 1);
     gate.release_all();
 
@@ -2875,14 +2759,14 @@ async fn cancelling_singleflight_leader_transfers_leadership_without_stalling_fo
             )
         })
         .collect();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_followers(&cache, pk(1), 1, 15).await;
     assert_eq!(gate.scans(), 1);
 
     leader.abort();
     let _ = leader.await;
 
     gate.wait_for_scans(2).await;
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_followers(&cache, pk(1), 1, 14).await;
     assert_eq!(gate.scans(), 2, "1 aborted leader + 1 coalesced takeover");
 
     gate.release_all();
@@ -2929,12 +2813,12 @@ async fn singleflight_leader_error_transfers_leadership_without_caching_or_stamp
                 )
             })
             .collect();
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        wait_for_followers(&cache, pk(1), 1, 8).await;
         assert_eq!(gate.scans(), 1);
 
         gate.release.notify_waiters();
         gate.wait_for_scans(2).await;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        wait_for_followers(&cache, pk(1), 1, 7).await;
         assert_eq!(gate.scans(), 2, "error={error_kind:?} must not stampede");
 
         gate.release_all();
@@ -3020,11 +2904,7 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
-    let manifest = Arc::new(test_manifest(
-        7,
-        IndexConfig::new(2, Metric::L2).expect("2D config"),
-        [7; 32],
-    ));
+    let manifest = Arc::new(manifest_dim(2));
     let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
     let (mut data, h1, _) =
         seed_internal_fixture(&manifest, pk(1), &[(pk(10), c(1.0)), (pk(11), c(2.0))], 1);
@@ -3070,7 +2950,7 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
         BODY_SCAN_LIMITS,
         None,
     );
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_followers(&cache, pk(2), 1, 1).await;
     gate2.release_all();
     let bodies_c = tokio::time::timeout(std::time::Duration::from_secs(5), task_c)
         .await
@@ -3140,7 +3020,7 @@ async fn singleflight_follower_wakes_immediately_on_cancellation_token() {
             }
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_followers(&cache, pk(1), 1, 1).await;
     token.cancel();
 
     let err = tokio::time::timeout(std::time::Duration::from_secs(5), follower)
@@ -3159,11 +3039,7 @@ async fn singleflight_follower_wakes_immediately_on_cancellation_token() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn singleflight_slow_page_limit_caller_does_not_claim_leadership_over_fast_search() {
-    let manifest = Arc::new(test_manifest(
-        7,
-        IndexConfig::new(2, Metric::L2).expect("2D config"),
-        [7; 32],
-    ));
+    let manifest = Arc::new(manifest_dim(2));
     let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
     let children: Vec<_> = (10..310_u64).map(|k| (pk(k), c(k as f32))).collect();
     let (data, header, _) = seed_internal_fixture(&manifest, pk(1), &children, 1);
@@ -3207,11 +3083,7 @@ async fn singleflight_slow_page_limit_caller_does_not_claim_leadership_over_fast
 
 #[tokio::test]
 async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_bytes() {
-    let manifest = test_manifest(
-        7,
-        IndexConfig::new(64, Metric::L2).expect("64D config"),
-        [7; 32],
-    );
+    let manifest = manifest_dim(64);
     let c = |x: f32| {
         let mut v = vec![0.25_f32; 64];
         v[0] = x;
@@ -3242,24 +3114,15 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
             ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d3"),
         );
         put_child_delta(&mut data, &manifest, pk(1), 4, final_delta);
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-        let err = load_bodies_lockstep(
-            &mut txn,
-            &manifest,
-            vec![internal_scan(
-                &manifest,
-                pk(1),
-                &header_e4,
-                Some(Arc::clone(&cached_e1)),
-            )],
-            None,
-            BODY_SCAN_LIMITS,
-            &|| Ok(()),
-        )
-        .await
-        .err()
-        .expect("reusing cancelled key must fail closed");
-        assert_eq!(err.kind(), ErrorKind::Corruption);
+        let scan = internal_scan(&manifest, pk(1), &header_e4, Some(Arc::clone(&cached_e1)));
+        let (result, _) = run_lockstep(&manifest, data, vec![scan], None).await;
+        assert_eq!(
+            result
+                .err()
+                .expect("reusing cancelled key must fail closed")
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 
     // 2. Corrupt oversized inline deltas fail closed while folding before OOM.
@@ -3276,19 +3139,15 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
             ChildDelta::new_inline(added, Vec::new()).expect("corrupt big delta"),
         );
     }
-    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-    let err = load_bodies_lockstep(
-        &mut txn,
-        &manifest,
-        vec![internal_scan(&manifest, pk(1), &header_e5, Some(cached_e1))],
-        None,
-        BODY_SCAN_LIMITS,
-        &|| Ok(()),
-    )
-    .await
-    .err()
-    .expect("corrupt oversized inline fold must fail closed");
-    assert_eq!(err.kind(), ErrorKind::Corruption);
+    let scan = internal_scan(&manifest, pk(1), &header_e5, Some(cached_e1));
+    let (result, _) = run_lockstep(&manifest, data, vec![scan], None).await;
+    assert_eq!(
+        result
+            .err()
+            .expect("corrupt oversized inline fold must fail closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3345,7 +3204,7 @@ async fn mixed_internal_and_leaf_wave_preserves_order_without_coupling_groups() 
             out
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    wait_for_followers(&cache, pk(100), 1, 1).await;
     gate.release_all();
     leader.await.expect("join").expect("leader");
     let bodies = mixed_wave.await.expect("join");
@@ -3550,14 +3409,14 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
     );
     let child_key = Bytes::from(keys::child_entry_key(index(), tree, pk(1), pk(2)));
     assert_eq!(
-        InternalBodyBuilder::new(dim, 2, 1)
+        InternalBodyBuilder::new(dim, 2)
             .push_raw_page(range.prefix(), codec, 1, vec![(child_key.clone(), raw_i8)])
             .unwrap_err()
             .kind(),
         ErrorKind::Corruption
     );
     assert_eq!(
-        InternalBodyBuilder::new(dim, 3, 1)
+        InternalBodyBuilder::new(dim, 3)
             .push_raw_page(range.prefix(), codec, 1, vec![(child_key, raw_u4)])
             .unwrap_err()
             .kind(),

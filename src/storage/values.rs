@@ -569,30 +569,12 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         codes_out: &mut Vec<i8>,
     ) -> Result<(f32, u32, f64)> {
-        let manifest = self.require_manifest()?;
-        let dim = manifest.config().dimension();
-        let start = codes_out.len();
-        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
-        let result = (|| {
-            let code_len = crate::search::rabitq::centroid_encoded_len(
-                dim,
-                crate::search::rabitq::CentroidFormat::I8,
-            )
-            .map_err(|_| corrupt())?;
-            let (scale, norm) =
-                crate::search::rabitq::decode_i8_code_into(decoder.take(code_len)?, dim, codes_out)
-                    .map_err(|_| corrupt())?;
-            let dispersion = decoder.canonical_f64()?;
-            if !(0.0..=1.0).contains(&dispersion) {
-                return Err(corrupt());
-            }
-            decoder.finish()?;
-            Ok((scale, norm, dispersion))
-        })();
-        if result.is_err() {
-            codes_out.truncate(start);
-        }
-        result
+        self.decode_child_entry_code_into(
+            bytes.as_ref(),
+            crate::search::rabitq::CentroidFormat::I8,
+            codes_out,
+            crate::search::rabitq::decode_i8_code_into,
+        )
     }
 
     /// Decodes a canonical `U4` `ChildEntry` from a borrowed slice by appending
@@ -606,25 +588,36 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         packed_out: &mut Vec<u8>,
     ) -> Result<(f32, u32, f64)> {
+        self.decode_child_entry_code_into(
+            bytes.as_ref(),
+            crate::search::rabitq::CentroidFormat::U4,
+            packed_out,
+            crate::search::rabitq::decode_u4_code_into,
+        )
+    }
+
+    /// Shared fail-closed `ChildEntry` decoder validating format eligibility,
+    /// frame, canonical centroid code payload, canonical dispersion, and exact
+    /// byte exhaustion, rolling back `out` on any error.
+    fn decode_child_entry_code_into<T>(
+        self,
+        bytes: &[u8],
+        format: crate::search::rabitq::CentroidFormat,
+        out: &mut Vec<T>,
+        decode_code: impl FnOnce(&[u8], usize, &mut Vec<T>) -> Result<(f32, u32)>,
+    ) -> Result<(f32, u32, f64)> {
         let manifest = self.require_manifest()?;
         let dim = manifest.config().dimension();
-        if !crate::search::rabitq::CentroidFormat::U4.is_valid_for_dimension(dim) {
+        if !format.is_valid_for_dimension(dim) {
             return Err(corrupt());
         }
-        let start = packed_out.len();
-        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
+        let start = out.len();
+        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
         let result = (|| {
-            let code_len = crate::search::rabitq::centroid_encoded_len(
-                dim,
-                crate::search::rabitq::CentroidFormat::U4,
-            )
-            .map_err(|_| corrupt())?;
-            let (scale, norm) = crate::search::rabitq::decode_u4_code_into(
-                decoder.take(code_len)?,
-                dim,
-                packed_out,
-            )
-            .map_err(|_| corrupt())?;
+            let code_len =
+                crate::search::rabitq::centroid_encoded_len(dim, format).map_err(|_| corrupt())?;
+            let (scale, norm) =
+                decode_code(decoder.take(code_len)?, dim, out).map_err(|_| corrupt())?;
             let dispersion = decoder.canonical_f64()?;
             if !(0.0..=1.0).contains(&dispersion) {
                 return Err(corrupt());
@@ -633,7 +626,7 @@ impl<'a> ValueCodec<'a> {
             Ok((scale, norm, dispersion))
         })();
         if result.is_err() {
-            packed_out.truncate(start);
+            out.truncate(start);
         }
         result
     }

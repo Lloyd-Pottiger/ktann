@@ -15,7 +15,6 @@ use std::fmt;
 
 use crate::api::{Error, ErrorKind, Result};
 
-use super::LeafCenter;
 use super::codec::{self, CentroidFormat};
 use super::dot::CodeDot;
 
@@ -165,7 +164,8 @@ impl CodeRef<'_> {
 /// centroid codes.
 #[derive(Clone)]
 pub(crate) struct CentroidQuery {
-    code: LeafCenter,
+    scale: f32,
+    codes: Box<[i8]>,
     /// Exact `sum(a_i)` of quantized components in `[-127, 127]`, used by
     /// AVX-512 VNNI `I8` bias removal and `U4` odd-level bias (`-15 * sum(a)`).
     code_sum: i32,
@@ -177,10 +177,11 @@ pub(crate) struct CentroidQuery {
 impl CentroidQuery {
     /// Quantizes a finite preprocessed vector.
     pub(crate) fn new(vector: &[f32]) -> Result<Self> {
-        let (code, code_sum) = LeafCenter::quantize_with_sum(vector)?;
+        let (header, codes, code_sum) = codec::quantize_i8_with_sum(vector)?;
         let norm_sq = vector.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         Ok(Self {
-            code,
+            scale: header.scale,
+            codes,
             code_sum,
             norm_sq,
             kernel: CodeDot::detect(),
@@ -196,7 +197,7 @@ impl CentroidQuery {
 
     /// Heap bytes owned by this query.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.code.heap_bytes()
+        self.codes.len()
     }
 
     /// Routing distance to one code (`I8` or `U4`) of this dimension: squared
@@ -204,13 +205,12 @@ impl CentroidQuery {
     /// else `-<x̂, ĉ>`.
     #[inline(always)]
     pub(crate) fn distance(&self, l2: bool, code: CodeRef<'_>) -> f64 {
-        let left = self.code.i8_ref();
         let dot = match code.data {
             CodeData::I8(right) => self
                 .kernel
-                .dot_with_left_sum(left.codes, self.code_sum, right),
+                .dot_with_left_sum(&self.codes, self.code_sum, right),
             CodeData::U4(packed) => self.kernel.dot_u4_with_left_sum(
-                left.codes,
+                &self.codes,
                 self.code_sum,
                 packed,
                 code.code_norm_squared,
@@ -224,20 +224,15 @@ impl CentroidQuery {
     #[inline]
     pub(crate) fn dot_batch_i8(&self, codes: &[i8], out: &mut [i32]) {
         self.kernel
-            .dot_batch(self.code.i8_ref().codes, self.code_sum, codes, out);
+            .dot_batch(&self.codes, self.code_sum, codes, out);
     }
 
     /// Computes exact integer dots against `out.len()` contiguous canonical
     /// `U4` packed centroid codes (`packed.len() == out.len() * dimension.div_ceil(2)`).
     #[inline]
     pub(crate) fn dot_batch_u4(&self, packed: &[u8], code_norms: &[u32], out: &mut [i32]) {
-        self.kernel.dot_batch_u4(
-            self.code.i8_ref().codes,
-            self.code_sum,
-            packed,
-            code_norms,
-            out,
-        );
+        self.kernel
+            .dot_batch_u4(&self.codes, self.code_sum, packed, code_norms, out);
     }
 
     /// Converts one exact integer dot from [`Self::dot_batch_i8`] or
@@ -251,7 +246,7 @@ impl CentroidQuery {
         right_code_norm_squared: u32,
         dot: i32,
     ) -> f64 {
-        let scaled = f64::from(self.code.i8_ref().scale) * f64::from(right_scale) * f64::from(dot);
+        let scaled = f64::from(self.scale) * f64::from(right_scale) * f64::from(dot);
         if l2 {
             let s = f64::from(right_scale);
             let right_norm_sq = s * s * f64::from(right_code_norm_squared);
@@ -398,8 +393,8 @@ impl fmt::Debug for CentroidQueryBuf {
 mod tests {
     use super::*;
     use crate::api::MAX_DIMENSION;
-    use crate::search::rabitq::CentroidCode;
     use crate::search::rabitq::dot::CodeDot;
+    use crate::search::rabitq::{CentroidCode, LeafCenter};
 
     /// Deterministic `[-1, 1)` components from a SplitMix64 stream.
     fn vector(seed: u64, dimension: usize) -> Vec<f32> {
@@ -471,7 +466,7 @@ mod tests {
         ] {
             let query_vec = vector(41 + dimension as u64, dimension);
             let query = CentroidQuery::new(&query_vec).unwrap();
-            let q_codes = query.code.i8_ref().codes;
+            let q_codes: &[i8] = &query.codes;
             let q_sum = query.code_sum;
             let counts: &[usize] = if dimension == MAX_DIMENSION {
                 &[0, 1, 4, 5]
@@ -623,7 +618,7 @@ mod tests {
         ] {
             let query_vec = vector(41 + dimension as u64, dimension);
             let query = CentroidQuery::new(&query_vec).unwrap();
-            let q_codes = query.code.i8_ref().codes;
+            let q_codes: &[i8] = &query.codes;
             let q_sum = query.code_sum;
             let counts: &[usize] = if dimension == MAX_DIMENSION {
                 &[0, 1, 4, 5]
@@ -746,7 +741,7 @@ mod tests {
         ] {
             let query_vec = vector(77 + dimension as u64, dimension);
             let reference = CentroidQuery::new(&query_vec).unwrap();
-            let q_codes = reference.code.i8_ref().codes;
+            let q_codes: &[i8] = &reference.codes;
             let row_count = if dimension == MAX_DIMENSION { 6 } else { 19 };
             let mut packed = Vec::with_capacity(row_count * dimension);
             let mut scales = Vec::with_capacity(row_count);
