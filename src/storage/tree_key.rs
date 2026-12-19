@@ -233,7 +233,14 @@ impl fmt::Debug for TreeKey {
 /// (ADR 0019, design `runtime-operations.md` section 6).
 #[must_use]
 pub(crate) fn tree_key_hash(tree_key: &TreeKey) -> [u8; 32] {
-    let first = xxh3_128_with_seed(tree_key.as_bytes(), TREE_KEY_HASH_DOMAIN);
+    tree_key_hash_bytes(tree_key.as_bytes())
+}
+
+/// Computes [`tree_key_hash`] directly over canonical encoded Tree Key bytes
+/// without allocating a [`TreeKey`].
+#[must_use]
+pub(crate) fn tree_key_hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    let first = xxh3_128_with_seed(bytes, TREE_KEY_HASH_DOMAIN);
     let second = xxh3_128_with_seed(
         &first.to_le_bytes(),
         TREE_KEY_HASH_SECOND_DOMAIN ^ (first as u64),
@@ -250,9 +257,9 @@ pub(super) fn take_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     slice.try_into().map_err(|_| corrupt())
 }
 
-/// Appends `bytes` with canonical tuple escaping: `0x00` becomes `0x00 0xFF` and
-/// `0x00 0x00` terminates the string. Other bytes after `0x00` are invalid.
-pub(crate) fn push_escaped_terminated(out: &mut Vec<u8>, bytes: &[u8]) {
+/// Appends `bytes` with canonical tuple escaping (`0x00` becomes `0x00 0xFF`)
+/// without writing a trailing terminator.
+pub(crate) fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
     for &byte in bytes {
         if byte == 0x00 {
             out.extend_from_slice(&[0x00, 0xFF]);
@@ -260,6 +267,12 @@ pub(crate) fn push_escaped_terminated(out: &mut Vec<u8>, bytes: &[u8]) {
             out.push(byte);
         }
     }
+}
+
+/// Appends `bytes` with canonical tuple escaping: `0x00` becomes `0x00 0xFF` and
+/// `0x00 0x00` terminates the string. Other bytes after `0x00` are invalid.
+pub(crate) fn push_escaped_terminated(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_escaped(out, bytes);
     out.extend_from_slice(&[0x00, 0x00]);
 }
 

@@ -1,10 +1,9 @@
 //! Strictly `O(1)`-RAM Tree Manifest, reverse binding, topology, exact-count,
 //! and transition-reference verification.
 //!
-//! Instead of buffering per-tree `ManifestEntry` maps, per-partition
-//! `PartitionSummary` maps, or `ChildEntry` edge lists in memory, this module
-//! proves whole-forest topology and directory integrity with four commutative
-//! [`MultisetDigest`] conservation equations plus exact counts:
+//! Whole-forest topology and directory integrity are proven in `O(1)` memory
+//! with four commutative [`MultisetDigest`] conservation equations plus exact
+//! counts (no per-tree, per-partition, or edge maps):
 //!
 //! 1. **Directory bijection (`Domain::VerifyTreeBinding`)**: every
 //!    `TreeManifest` (`0x03`) hashes `(tree_id, tree_key_hash)` and every
@@ -38,25 +37,27 @@
 
 use bytes::Bytes;
 
-use crate::api::{PartitionKey, TreeId, VerifyIssueKind};
+use crate::api::{PartitionKey, Result, TreeId, VerifyIssueKind};
 use crate::search::rabitq::{CentroidFormat, LeafCenter};
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{TreeKey, tree_key_hash};
+use crate::storage::values::wire::{Decoder, Encoder};
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, LeafCounter, PartitionTransition, StoredHeader, TreeManifest,
     child_entry_digest_from_raw,
 };
 
-use super::Context;
 use super::records::RecordLedger;
+use super::{ConservationPair, Context};
 
-/// One decoded Leaf Entry with its key context.
+/// One validated Leaf Entry with its key context.
 pub(super) struct LeafEntryItem<'a> {
     pub(super) tree_id: TreeId,
     pub(super) partition: PartitionKey,
     pub(super) id: &'a Bytes,
-    /// The canonical scanned bytes, fingerprinted for the projection check.
-    pub(super) raw_value: &'a Bytes,
+    /// Pre-validated canonical non-Tree-Key field bytes, fingerprinted for the
+    /// projection conservation sum.
+    pub(super) fields_bytes: &'a [u8],
 }
 
 /// The validated summary returned when a single partition finishes streaming.
@@ -345,27 +346,31 @@ impl PartitionFacts {
     }
 }
 
+/// Scope governing which global topology conservation equations
+/// [`TopologyConservation::check`] evaluates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConservationScope {
+    /// Full-index or distributed shard reduction: evaluate all four equations.
+    FullForest,
+    /// Scoped `verify_tree`: the single `TreeManifest`/`TreeReverse` pair was
+    /// already checked directly, and root-flag mismatch may already have been
+    /// reported per partition.
+    SingleTree { skip_root_flag_membership: bool },
+}
+
 /// Commutative `O(1)`-RAM topology and directory conservation accumulators,
 /// shared by single-process `Index::verify`, `Index::verify_tree`, and
 /// distributed shard reduction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TopologyConservation {
-    pub(crate) manifest_count: u64,
-    pub(crate) manifest_binding_sum: MultisetDigest,
-    pub(crate) reverse_count: u64,
-    pub(crate) reverse_binding_sum: MultisetDigest,
-    pub(crate) manifest_root_count: u64,
-    pub(crate) manifest_root_sum: MultisetDigest,
-    pub(crate) header_root_count: u64,
-    pub(crate) header_root_sum: MultisetDigest,
-    pub(crate) non_root_header_count: u64,
-    pub(crate) non_root_header_sum: MultisetDigest,
-    pub(crate) incoming_edge_count: u64,
-    pub(crate) incoming_edge_sum: MultisetDigest,
-    pub(crate) draining_pair_count: u64,
-    pub(crate) draining_pair_sum: MultisetDigest,
-    pub(crate) receiving_pair_count: u64,
-    pub(crate) receiving_pair_sum: MultisetDigest,
+    /// `TreeManifest` (`lhs`) <-> `TreeReverse` (`rhs`) directory bijection.
+    pub(crate) tree_binding: ConservationPair,
+    /// `TreeManifest.root` (`lhs`) <-> `PartitionHeader(is_root)` (`rhs`).
+    pub(crate) tree_root: ConservationPair,
+    /// Non-root `PartitionHeader` (`lhs`) <-> incoming `ChildEntry` (`rhs`).
+    pub(crate) edges: ConservationPair,
+    /// `DrainingSplit` targets (`lhs`) <-> `ReceivingSplit` sources (`rhs`).
+    pub(crate) split_pairs: ConservationPair,
     pub(crate) max_observed_id: u64,
 }
 
@@ -373,69 +378,43 @@ impl TopologyConservation {
     /// Folds another disjoint shard's topology conservation accumulators into
     /// `self`.
     pub(crate) fn merge(&mut self, other: &Self) {
-        self.manifest_count = self.manifest_count.saturating_add(other.manifest_count);
-        self.manifest_binding_sum += other.manifest_binding_sum;
-        self.reverse_count = self.reverse_count.saturating_add(other.reverse_count);
-        self.reverse_binding_sum += other.reverse_binding_sum;
-        self.manifest_root_count = self
-            .manifest_root_count
-            .saturating_add(other.manifest_root_count);
-        self.manifest_root_sum += other.manifest_root_sum;
-        self.header_root_count = self
-            .header_root_count
-            .saturating_add(other.header_root_count);
-        self.header_root_sum += other.header_root_sum;
-        self.non_root_header_count = self
-            .non_root_header_count
-            .saturating_add(other.non_root_header_count);
-        self.non_root_header_sum += other.non_root_header_sum;
-        self.incoming_edge_count = self
-            .incoming_edge_count
-            .saturating_add(other.incoming_edge_count);
-        self.incoming_edge_sum += other.incoming_edge_sum;
-        self.draining_pair_count = self
-            .draining_pair_count
-            .saturating_add(other.draining_pair_count);
-        self.draining_pair_sum += other.draining_pair_sum;
-        self.receiving_pair_count = self
-            .receiving_pair_count
-            .saturating_add(other.receiving_pair_count);
-        self.receiving_pair_sum += other.receiving_pair_sum;
+        self.tree_binding.merge(&other.tree_binding);
+        self.tree_root.merge(&other.tree_root);
+        self.edges.merge(&other.edges);
+        self.split_pairs.merge(&other.split_pairs);
         self.max_observed_id = self.max_observed_id.max(other.max_observed_id);
     }
 
-    /// Evaluates the four global topology conservation equations, invoking
-    /// `emit` for each violated invariant.
-    ///
-    /// When `check_tree_binding` is `false` (single-tree `verify_tree`), the
-    /// caller already validated the single `TreeManifest`/`TreeReverse` pair
-    /// directly. When `skip_root_flag_membership` is `true`, the caller already
-    /// reported a per-partition root-flag mismatch directly.
-    pub(crate) fn check(
-        &self,
-        check_tree_binding: bool,
-        skip_root_flag_membership: bool,
-        mut emit: impl FnMut(VerifyIssueKind),
-    ) {
-        if check_tree_binding {
-            if self.manifest_count != self.reverse_count {
-                emit(VerifyIssueKind::Reachability);
-            } else if self.manifest_binding_sum != self.reverse_binding_sum {
-                emit(VerifyIssueKind::Membership);
+    /// Evaluates the global topology conservation equations applicable to
+    /// `scope`, invoking `emit` for each violated invariant.
+    pub(crate) fn check(&self, scope: ConservationScope, mut emit: impl FnMut(VerifyIssueKind)) {
+        let skip_root_flag_membership = match scope {
+            ConservationScope::FullForest => {
+                if self.tree_binding.lhs.count != self.tree_binding.rhs.count {
+                    emit(VerifyIssueKind::Reachability);
+                } else if self.tree_binding.lhs.sum != self.tree_binding.rhs.sum {
+                    emit(VerifyIssueKind::Membership);
+                }
+                false
             }
-        }
+            ConservationScope::SingleTree {
+                skip_root_flag_membership,
+            } => skip_root_flag_membership,
+        };
 
-        let roots_match = self.manifest_root_count == self.header_root_count
-            && self.manifest_root_sum == self.header_root_sum;
-        let edges_match = self.non_root_header_count == self.incoming_edge_count
-            && self.non_root_header_sum == self.incoming_edge_sum;
+        let roots_match = self.tree_root.matches();
+        let edges_match = self.edges.matches();
 
         let total_headers = self
-            .header_root_count
-            .saturating_add(self.non_root_header_count);
+            .tree_root
+            .rhs
+            .count
+            .saturating_add(self.edges.lhs.count);
         let expected_headers = self
-            .manifest_root_count
-            .saturating_add(self.incoming_edge_count);
+            .tree_root
+            .lhs
+            .count
+            .saturating_add(self.edges.rhs.count);
         let pure_root_flag_shift = !roots_match && total_headers == expected_headers;
 
         if !roots_match {
@@ -449,7 +428,7 @@ impl TopologyConservation {
         }
 
         if !edges_match {
-            if self.non_root_header_count > self.incoming_edge_count {
+            if self.edges.lhs.count > self.edges.rhs.count {
                 // When a root Header had its `parent_hint` corrupted to non-zero,
                 // `total_headers == expected_headers` already classified the
                 // mismatch as `Membership` above; any other surplus of non-root
@@ -464,11 +443,29 @@ impl TopologyConservation {
             }
         }
 
-        if self.draining_pair_count != self.receiving_pair_count
-            || self.draining_pair_sum != self.receiving_pair_sum
-        {
+        if !self.split_pairs.matches() {
             emit(VerifyIssueKind::Reachability);
         }
+    }
+
+    /// Encodes the canonical `KTANNVF` topology-conservation wire fields.
+    pub(crate) fn encode(&self, w: &mut Encoder) {
+        self.tree_binding.encode(w);
+        self.tree_root.encode(w);
+        self.edges.encode(w);
+        self.split_pairs.encode(w);
+        w.u64(self.max_observed_id);
+    }
+
+    /// Decodes the canonical `KTANNVF` topology-conservation wire fields.
+    pub(crate) fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
+        Ok(Self {
+            tree_binding: ConservationPair::decode(r)?,
+            tree_root: ConservationPair::decode(r)?,
+            edges: ConservationPair::decode(r)?,
+            split_pairs: ConservationPair::decode(r)?,
+            max_observed_id: r.u64()?,
+        })
     }
 
     fn note_id(&mut self, id: u64) {
@@ -487,10 +484,13 @@ struct ScopedTree {
 /// `O(1)`-RAM streaming directory and topology conservation ledger.
 pub(super) struct TopologyLedger {
     conservation: TopologyConservation,
-    /// Optional index-wide `KeyAllocator` high-water mark for inline checks in
-    /// single-process `verify` / `verify_tree` (`None` during sharded audits,
-    /// where `merge_verify_shards` checks `max_observed_id` globally).
-    high_water: Option<u64>,
+    /// Index-wide `KeyAllocator` high-water mark observed from `0x07` during
+    /// full/`Metadata` scans or pre-loaded for `verify_tree`, evaluated once
+    /// against `max_observed_id` on completion.
+    key_allocator_high_water: Option<u64>,
+    /// Whether `KeyAllocator` (`0x07`) was visited (valid or corrupt) or
+    /// pre-checked by `verify_tree`.
+    saw_key_allocator: bool,
     /// Single-tree authority when running `verify_tree`.
     scoped: Option<ScopedTree>,
     /// Most recent `TreeReverse` delivered ahead of `Partition` keys by the
@@ -506,10 +506,11 @@ pub(super) struct TopologyLedger {
 
 impl TopologyLedger {
     /// Creates a streaming ledger for full-index or sharded verification.
-    pub(super) fn new(high_water: Option<u64>) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             conservation: TopologyConservation::default(),
-            high_water,
+            key_allocator_high_water: None,
+            saw_key_allocator: false,
             scoped: None,
             active_reverse: None,
             active_tree: None,
@@ -519,7 +520,7 @@ impl TopologyLedger {
 
     /// Creates a streaming ledger scoped to a single tree (`verify_tree`).
     pub(super) fn for_tree(
-        high_water: Option<u64>,
+        key_allocator_high_water: Option<u64>,
         tree_key: &TreeKey,
         tree_id: TreeId,
         tree_manifest: Option<TreeManifest>,
@@ -527,7 +528,8 @@ impl TopologyLedger {
         let tk_hash = tree_key_hash(tree_key);
         Self {
             conservation: TopologyConservation::default(),
-            high_water,
+            key_allocator_high_water,
+            saw_key_allocator: true,
             scoped: Some(ScopedTree {
                 tree_key_hash: tk_hash,
                 manifest_root: tree_manifest.map(TreeManifest::root),
@@ -538,6 +540,19 @@ impl TopologyLedger {
             active_tree: None,
             current: None,
         }
+    }
+
+    /// Records that the index-scoped `KeyAllocator` (`0x07`) key was visited
+    /// (whether its value decoded cleanly or failed with `InvalidEncoding`),
+    /// preventing a duplicate `Reachability` issue on finish.
+    pub(super) fn note_key_allocator_present(&mut self) {
+        self.saw_key_allocator = true;
+    }
+
+    /// Records the decoded `KeyAllocator` (`0x07`) high-water mark.
+    pub(super) fn note_key_allocator(&mut self, high_water: u64) {
+        self.saw_key_allocator = true;
+        self.key_allocator_high_water = Some(high_water);
     }
 
     /// Resolves the best known redacted `TreeKey` hash for `tree_id` to
@@ -566,23 +581,20 @@ impl TopologyLedger {
     }
 
     /// Notes one decoded `TreeManifest` directory entry (`0x03`).
-    pub(super) fn note_tree_manifest(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_key: &TreeKey,
-        manifest: TreeManifest,
-    ) {
+    pub(super) fn note_tree_manifest(&mut self, tree_key: &TreeKey, manifest: TreeManifest) {
         let tree_id = manifest.tree_id();
         let root = manifest.root();
         self.conservation.note_id(tree_id.get());
         self.conservation.note_id(root.get());
-        super::check_manifest_high_water(cx, self.high_water, tree_key, manifest);
         let tk_hash = tree_key_hash(tree_key);
-        self.conservation.manifest_count = self.conservation.manifest_count.saturating_add(1);
-        self.conservation.manifest_binding_sum += tree_binding_hash(tree_id, tk_hash);
-        self.conservation.manifest_root_count =
-            self.conservation.manifest_root_count.saturating_add(1);
-        self.conservation.manifest_root_sum += tree_root_hash(tree_id, root);
+        self.conservation
+            .tree_binding
+            .lhs
+            .add(tree_binding_hash(tree_id, tk_hash));
+        self.conservation
+            .tree_root
+            .lhs
+            .add(tree_root_hash(tree_id, root));
     }
 
     /// Notes one decoded `TreeReverse` entry (`0x04 / [tree_id]`).
@@ -594,11 +606,10 @@ impl TopologyLedger {
     ) {
         let tk_hash = tree_key_hash(tree_key);
         self.conservation.note_id(tree_id.get());
-        if self.high_water.is_some_and(|hw| tree_id.get() > hw) {
-            cx.issue_with_hash(VerifyIssueKind::CountMismatch, tk_hash, None, None);
-        }
-        self.conservation.reverse_count = self.conservation.reverse_count.saturating_add(1);
-        self.conservation.reverse_binding_sum += tree_binding_hash(tree_id, tk_hash);
+        self.conservation
+            .tree_binding
+            .rhs
+            .add(tree_binding_hash(tree_id, tk_hash));
         if let Some(scoped) = self.scoped.as_mut() {
             scoped.saw_reverse = true;
             if tk_hash != scoped.tree_key_hash {
@@ -673,11 +684,11 @@ impl TopologyLedger {
             facts.absorb_leaf_entry(cx, hash, id);
         }
         if let Some(records) = records {
-            records.observe_leaf_entry(cx, hash, tree_id, partition, id, item.raw_value);
+            records.observe_leaf_entry(hash, tree_id, partition, id, item.fields_bytes);
         }
     }
 
-    /// Notes one decoded Child Entry: validates its partition-local digest and
+    /// Notes one validated Child Entry: validates its partition-local digest and
     /// level-specific centroid format, and folds its incoming edge into the
     /// streaming edge conservation sum.
     pub(super) fn absorb_child_entry(
@@ -699,9 +710,10 @@ impl TopologyLedger {
             return;
         };
         if let Some(child_level) = facts.absorb_child_entry(cx, hash, child, format, raw_value) {
-            self.conservation.incoming_edge_count =
-                self.conservation.incoming_edge_count.saturating_add(1);
-            self.conservation.incoming_edge_sum += edge_hash(tree_id, child, child_level);
+            self.conservation
+                .edges
+                .rhs
+                .add(edge_hash(tree_id, child, child_level));
         }
     }
 
@@ -726,21 +738,35 @@ impl TopologyLedger {
     }
 
     /// Closes the last active partition without running global conservation
-    /// checks, returning the commutative accumulators for distributed shard
-    /// reduction.
+    /// checks, returning the commutative accumulators for a `Partitions` shard.
     pub(super) fn finish_shard(mut self, cx: &mut Context<'_>) -> TopologyConservation {
         self.close_partition(cx);
         self.conservation
     }
 
+    /// Closes a completed `Metadata` shard, reporting a missing `KeyAllocator`
+    /// (`0x07`) if absent and returning the conservation accumulators plus the
+    /// observed `KeyAllocator` high-water mark for global reduction.
+    pub(super) fn finish_metadata_shard(
+        mut self,
+        cx: &mut Context<'_>,
+    ) -> (TopologyConservation, Option<u64>) {
+        self.close_partition(cx);
+        if !cx.truncated() && !self.saw_key_allocator {
+            cx.issue(VerifyIssueKind::Reachability, None, None, None);
+        }
+        (self.conservation, self.key_allocator_high_water)
+    }
+
     /// Closes the last active partition and evaluates all tree/forest-wide
-    /// conservation equations for a complete single-process audit.
+    /// conservation equations and `KeyAllocator` high-water bounds for a
+    /// complete single-process audit.
     pub(super) fn finish(mut self, cx: &mut Context<'_>) {
         self.close_partition(cx);
         if cx.truncated() {
             return;
         }
-        let (check_binding, skip_root_flag_membership, issue_hash) = match self.scoped {
+        let (scope, issue_hash) = match self.scoped {
             Some(ref scoped) => {
                 if let Some(root) = scoped.manifest_root
                     && !scoped.saw_reverse
@@ -753,20 +779,33 @@ impl TopologyLedger {
                     );
                 }
                 (
-                    false,
-                    scoped.reported_root_flag_mismatch,
+                    ConservationScope::SingleTree {
+                        skip_root_flag_membership: scoped.reported_root_flag_mismatch,
+                    },
                     scoped.tree_key_hash,
                 )
             }
-            None => (true, false, [0; 32]),
+            None => {
+                if !self.saw_key_allocator {
+                    cx.issue(VerifyIssueKind::Reachability, None, None, None);
+                }
+                (ConservationScope::FullForest, [0; 32])
+            }
         };
         if cx.truncated() {
             return;
         }
-        self.conservation
-            .check(check_binding, skip_root_flag_membership, |kind| {
-                cx.issue_with_hash(kind, issue_hash, None, None);
-            });
+        if let Some(hw) = self.key_allocator_high_water
+            && self.conservation.max_observed_id > hw
+        {
+            cx.issue_with_hash(VerifyIssueKind::CountMismatch, issue_hash, None, None);
+        }
+        if cx.truncated() {
+            return;
+        }
+        self.conservation.check(scope, |kind| {
+            cx.issue_with_hash(kind, issue_hash, None, None);
+        });
     }
 
     /// Ensures the active partition accumulator targets `(tree_id, partition)`,
@@ -786,7 +825,7 @@ impl TopologyLedger {
         let new_tree = self
             .active_tree
             .is_none_or(|(active_tid, _)| active_tid != tree_id);
-        let hash = if new_tree {
+        if new_tree {
             let captured = self
                 .active_reverse
                 .filter(|&(rev_tid, _)| rev_tid == tree_id)
@@ -794,24 +833,10 @@ impl TopologyLedger {
                 .or_else(|| self.scoped.as_ref().map(|scoped| scoped.tree_key_hash))
                 .unwrap_or([0; 32]);
             self.active_tree = Some((tree_id, captured));
-            captured
-        } else {
-            self.active_tree.map_or([0; 32], |(_, captured)| captured)
-        };
+        }
         self.conservation.note_id(tree_id.get());
         self.conservation.note_id(partition.get());
 
-        if let Some(hw) = self.high_water {
-            if new_tree
-                && tree_id.get() > hw
-                && self.active_reverse.is_none_or(|(tid, _)| tid != tree_id)
-            {
-                cx.issue_with_hash(VerifyIssueKind::CountMismatch, hash, None, None);
-            }
-            if partition.get() > hw {
-                cx.issue_with_hash(VerifyIssueKind::CountMismatch, hash, Some(partition), None);
-            }
-        }
         let facts = PartitionFacts::new(partition);
         cx.charge_memory(facts.charged);
         if cx.truncated() {
@@ -841,13 +866,15 @@ impl TopologyLedger {
         }
 
         if header.is_root() {
-            self.conservation.header_root_count =
-                self.conservation.header_root_count.saturating_add(1);
-            self.conservation.header_root_sum += tree_root_hash(tree_id, partition);
+            self.conservation
+                .tree_root
+                .rhs
+                .add(tree_root_hash(tree_id, partition));
         } else {
-            self.conservation.non_root_header_count =
-                self.conservation.non_root_header_count.saturating_add(1);
-            self.conservation.non_root_header_sum += edge_hash(tree_id, partition, header.level());
+            self.conservation
+                .edges
+                .lhs
+                .add(edge_hash(tree_id, partition, header.level()));
         }
 
         if outcome.valid_for_partition {
@@ -856,39 +883,27 @@ impl TopologyLedger {
                 PartitionTransition::DrainingSplit { left, right } => {
                     self.conservation.note_id(left.get());
                     self.conservation.note_id(right.get());
-                    if let Some(hw) = self.high_water {
-                        for target in [left, right] {
-                            if target.get() > hw {
-                                cx.issue_with_hash(
-                                    VerifyIssueKind::CountMismatch,
-                                    hash,
-                                    Some(partition),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    self.conservation.draining_pair_count =
-                        self.conservation.draining_pair_count.saturating_add(2);
-                    self.conservation.draining_pair_sum +=
-                        split_pair_hash(tree_id, partition, left, header.level());
-                    self.conservation.draining_pair_sum +=
-                        split_pair_hash(tree_id, partition, right, header.level());
+                    self.conservation.split_pairs.lhs.add(split_pair_hash(
+                        tree_id,
+                        partition,
+                        left,
+                        header.level(),
+                    ));
+                    self.conservation.split_pairs.lhs.add(split_pair_hash(
+                        tree_id,
+                        partition,
+                        right,
+                        header.level(),
+                    ));
                 }
                 PartitionTransition::ReceivingSplit { source } => {
                     self.conservation.note_id(source.get());
-                    if self.high_water.is_some_and(|hw| source.get() > hw) {
-                        cx.issue_with_hash(
-                            VerifyIssueKind::CountMismatch,
-                            hash,
-                            Some(partition),
-                            None,
-                        );
-                    }
-                    self.conservation.receiving_pair_count =
-                        self.conservation.receiving_pair_count.saturating_add(1);
-                    self.conservation.receiving_pair_sum +=
-                        split_pair_hash(tree_id, source, partition, header.level());
+                    self.conservation.split_pairs.rhs.add(split_pair_hash(
+                        tree_id,
+                        source,
+                        partition,
+                        header.level(),
+                    ));
                 }
             }
         }
@@ -948,7 +963,7 @@ mod tests {
 
     fn check(cons: &TopologyConservation) -> Vec<VerifyIssueKind> {
         let mut out = Vec::new();
-        cons.check(true, false, |kind| out.push(kind));
+        cons.check(ConservationScope::FullForest, |kind| out.push(kind));
         out
     }
 
@@ -956,22 +971,25 @@ mod tests {
     fn split_pair_conservation_catches_level_mismatch_and_unpaired_targets() {
         // Balanced level-2 DrainingSplit(10 -> {11, 12}) matches two level-2
         // ReceivingSplit(source=10) targets even across separate shards.
-        let shard_a = TopologyConservation {
-            draining_pair_count: 2,
-            draining_pair_sum: split_pair_hash(tid(1), pk(10), pk(11), 2)
-                + split_pair_hash(tid(1), pk(10), pk(12), 2),
-            ..TopologyConservation::default()
-        };
-        let shard_b = TopologyConservation {
-            receiving_pair_count: 1,
-            receiving_pair_sum: split_pair_hash(tid(1), pk(10), pk(11), 2),
-            ..TopologyConservation::default()
-        };
-        let shard_c = TopologyConservation {
-            receiving_pair_count: 1,
-            receiving_pair_sum: split_pair_hash(tid(1), pk(10), pk(12), 2),
-            ..TopologyConservation::default()
-        };
+        let mut shard_a = TopologyConservation::default();
+        shard_a
+            .split_pairs
+            .lhs
+            .add(split_pair_hash(tid(1), pk(10), pk(11), 2));
+        shard_a
+            .split_pairs
+            .lhs
+            .add(split_pair_hash(tid(1), pk(10), pk(12), 2));
+        let mut shard_b = TopologyConservation::default();
+        shard_b
+            .split_pairs
+            .rhs
+            .add(split_pair_hash(tid(1), pk(10), pk(11), 2));
+        let mut shard_c = TopologyConservation::default();
+        shard_c
+            .split_pairs
+            .rhs
+            .add(split_pair_hash(tid(1), pk(10), pk(12), 2));
 
         let mut merged = shard_a;
         merged.merge(&shard_b);
@@ -982,8 +1000,10 @@ mod tests {
         // but breaks the split-pair digest -> Reachability.
         let mut bad_level = shard_a;
         bad_level.merge(&shard_b);
-        bad_level.receiving_pair_count += 1;
-        bad_level.receiving_pair_sum += split_pair_hash(tid(1), pk(10), pk(12), 1);
+        bad_level
+            .split_pairs
+            .rhs
+            .add(split_pair_hash(tid(1), pk(10), pk(12), 1));
         assert_eq!(check(&bad_level), vec![VerifyIssueKind::Reachability]);
     }
 
@@ -993,47 +1013,37 @@ mod tests {
         let h2 = [2_u8; 32];
 
         // Healthy 2-level tree split across two shards: root pk(2) -> leaf pk(1).
-        let mut meta = TopologyConservation {
-            manifest_count: 1,
-            manifest_binding_sum: tree_binding_hash(tid(1), h1),
-            reverse_count: 1,
-            reverse_binding_sum: tree_binding_hash(tid(1), h1),
-            manifest_root_count: 1,
-            manifest_root_sum: tree_root_hash(tid(1), pk(2)),
-            ..TopologyConservation::default()
-        };
-        let parts = TopologyConservation {
-            header_root_count: 1,
-            header_root_sum: tree_root_hash(tid(1), pk(2)),
-            non_root_header_count: 1,
-            non_root_header_sum: edge_hash(tid(1), pk(1), 1),
-            incoming_edge_count: 1,
-            incoming_edge_sum: edge_hash(tid(1), pk(1), 1),
-            ..TopologyConservation::default()
-        };
+        let mut meta = TopologyConservation::default();
+        meta.tree_binding.lhs.add(tree_binding_hash(tid(1), h1));
+        meta.tree_binding.rhs.add(tree_binding_hash(tid(1), h1));
+        meta.tree_root.lhs.add(tree_root_hash(tid(1), pk(2)));
+
+        let mut parts = TopologyConservation::default();
+        parts.tree_root.rhs.add(tree_root_hash(tid(1), pk(2)));
+        parts.edges.lhs.add(edge_hash(tid(1), pk(1), 1));
+        parts.edges.rhs.add(edge_hash(tid(1), pk(1), 1));
+
         meta.merge(&parts);
         assert!(check(&meta).is_empty());
 
         // Mismatched TreeReverse value -> Membership.
         let mut bad_rev = meta;
-        bad_rev.reverse_binding_sum = tree_binding_hash(tid(1), h2);
+        bad_rev.tree_binding.rhs.sum = tree_binding_hash(tid(1), h2);
         assert_eq!(check(&bad_rev), vec![VerifyIssueKind::Membership]);
 
         // Missing TreeReverse -> Reachability.
         let mut missing_rev = meta;
-        missing_rev.reverse_count = 0;
-        missing_rev.reverse_binding_sum = MultisetDigest::ZERO;
+        missing_rev.tree_binding.rhs = super::super::DigestCount::default();
         assert_eq!(check(&missing_rev), vec![VerifyIssueKind::Reachability]);
 
         // Level mismatch (parent thinks child is level 2, child is level 1) -> Membership.
         let mut bad_edge = meta;
-        bad_edge.incoming_edge_sum = edge_hash(tid(1), pk(1), 2);
+        bad_edge.edges.rhs.sum = edge_hash(tid(1), pk(1), 2);
         assert_eq!(check(&bad_edge), vec![VerifyIssueKind::Membership]);
 
         // Orphan non-root partition -> Reachability.
         let mut orphan = meta;
-        orphan.non_root_header_count += 1;
-        orphan.non_root_header_sum += edge_hash(tid(1), pk(9), 1);
+        orphan.edges.lhs.add(edge_hash(tid(1), pk(9), 1));
         assert_eq!(check(&orphan), vec![VerifyIssueKind::Reachability]);
     }
 }

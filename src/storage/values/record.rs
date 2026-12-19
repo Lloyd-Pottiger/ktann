@@ -4,11 +4,14 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, PartitionKey, Result, TreeId, Value};
+use crate::api::{Error, MAX_FIELDS, PartitionKey, Result, TreeId, Value};
 
-use crate::storage::keys::MAX_RECORD_ID_BYTES;
+use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::tree_key::tree_key_hash_bytes;
 
-use super::data::{decode_fields, decode_vector, encode_fields, encode_vector};
+use super::data::{
+    decode_field_scalar, decode_fields, decode_vector, encode_fields, encode_vector,
+};
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
 use super::{MAX_PAYLOAD_BYTES, corrupt};
@@ -169,6 +172,65 @@ pub(super) fn decode_vector_record(
     let vector = decode_vector(decoder, manifest.config().dimension())?;
     let fields = decode_fields(decoder, manifest.config().fields())?;
     Ok(VectorRecord::new(vector, fields))
+}
+
+/// Validates a canonical `VectorRecord` body in place without allocating
+/// `Box<[f32]>` or `Box<[Value]>`, writing its canonical non-Tree-Key leaf
+/// field bytes into `leaf_fields_out` and its projected Tree Key bytes into
+/// `tree_key_out`.
+///
+/// Returns `Ok(Ok(tree_key_hash))` when both wire validation and projection
+/// succeed, `Ok(Err(()))` when the wire bytes are canonical but Tree Key
+/// projection fails (e.g., encoded Tree Key exceeds `MAX_TREE_KEY_BYTES`), and
+/// `Err(Corruption)` when the wire bytes are malformed.
+pub(super) fn validate_and_project_vector_record(
+    decoder: &mut Decoder<&[u8]>,
+    bytes: &[u8],
+    manifest: &IndexManifest,
+    leaf_fields_out: &mut Encoder,
+    tree_key_out: &mut Vec<u8>,
+) -> Result<std::result::Result<[u8; 32], ()>> {
+    decoder.validate_canonical_f32s(manifest.config().dimension())?;
+    leaf_fields_out.clear();
+    tree_key_out.clear();
+
+    let tk_ordinals = manifest.tree_key_ordinals();
+    let tk_fields = manifest.config().tree_key_fields();
+    let mut tk_spans = [(0_usize, 0_usize); MAX_FIELDS];
+    for (schema_idx, field) in manifest.config().fields().iter().enumerate() {
+        let start = decoder.position();
+        let _ = decode_field_scalar(decoder, field.data_type(), field.is_nullable())?;
+        let end = decoder.position();
+        if let Some(ord) = tk_ordinals[schema_idx] {
+            tk_spans[usize::from(ord.get()) - 1] = (start, end);
+        } else {
+            leaf_fields_out.bytes(&bytes[start..end]);
+        }
+    }
+    if decoder.remaining() != 0 {
+        return Err(corrupt());
+    }
+
+    for (tk_idx, field_id) in tk_fields.iter().enumerate() {
+        let (start, end) = tk_spans[tk_idx];
+        let field = &manifest.config().fields()[usize::from(field_id.0)];
+        let mut field_dec = Decoder::raw(&bytes[start..end])?;
+        let Some(scalar) =
+            decode_field_scalar(&mut field_dec, field.data_type(), field.is_nullable())?
+        else {
+            return Ok(Err(()));
+        };
+        TreeKey::push_scalar(scalar, tree_key_out);
+    }
+    if tree_key_out.len() > MAX_TREE_KEY_BYTES {
+        return Ok(Err(()));
+    }
+    Ok(Ok(tree_key_hash_bytes(tree_key_out)))
+}
+
+pub(super) fn validate_opaque_payload<B: AsRef<[u8]>>(decoder: &mut Decoder<B>) -> Result<()> {
+    let _ = decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
+    Ok(())
 }
 
 pub(super) fn encode_opaque_payload(encoder: &mut Encoder, payload: &OpaquePayload) -> Result<()> {
