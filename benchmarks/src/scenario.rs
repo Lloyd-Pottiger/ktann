@@ -177,10 +177,10 @@ fn smoke_scenarios() -> Vec<ScenarioSpec> {
             search_percent: 50,
             hot_updates: true,
             blocking_resource_limit: Some(1),
-            concurrency: 16,
-            foreground_limit: 4,
+            concurrency: 12,
+            foreground_limit: 2,
             dispatch: WorkloadDispatch::FixedWaves(admission_target()),
-            measured_operations: 640,
+            measured_operations: 840,
             ..common.clone()
         },
         ScenarioSpec {
@@ -254,8 +254,8 @@ fn baseline_scenarios(profile: &'static str) -> Vec<ScenarioSpec> {
                 search_percent: 50,
                 hot_updates: true,
                 blocking_resource_limit: Some(1),
-                foreground_limit: 8,
-                concurrency: 32,
+                foreground_limit: 4,
+                concurrency: 24,
                 measured_operations: 2_000,
                 dispatch: WorkloadDispatch::FixedWaves(admission_target()),
                 ..clustered.clone()
