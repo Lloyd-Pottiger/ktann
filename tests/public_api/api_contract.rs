@@ -509,14 +509,18 @@ fn independent_partition_capacity_bounds_and_recovery_probe_interval() {
             .validate()
             .unwrap();
     }
-    // Schema-aware atomic merge transaction bounds reject oversized minimums.
+    // Schema-aware atomic merge transaction bounds reject oversized minimums
+    // (<= 4 MiB physical, <= 8 MiB affected, <= 10,000 mutations).
     assert_invalid(config.clone().with_leaf_partition_entries(32_768, 65_536));
-    assert_invalid(
-        IndexConfig::new(16_384, Metric::L2)
-            .unwrap()
-            .with_internal_partition_entries(128, 16_384),
-    );
-    // Defaults (64/64) fit inside the 2 MiB atomic merge cap even at max
+    // Max dimension (16,384) with max min_internal (128) fits inside the 4 MiB
+    // physical / 8 MiB affected atomic merge ceilings (~2.18 MiB physical).
+    IndexConfig::new(16_384, Metric::L2)
+        .unwrap()
+        .with_internal_partition_entries(128, 16_384)
+        .unwrap()
+        .validate()
+        .unwrap();
+    // Defaults (64/64) fit inside the 4 MiB atomic merge cap even at max
     // dimension and 16 max-width non-Tree-Key String fields.
     let wide_fields = (0..16)
         .map(|i| FieldSchema::new(format!("s{i}"), DataType::String).unwrap())

@@ -241,7 +241,13 @@ pub(crate) async fn parent_hint_is_live<T: WriteTxn>(
     let mut keys = super::header_keys(index, tree_id, source).to_vec();
     keys.extend(incoming_edge_keys(index, tree_id, hint, source));
     let values = txn.batch_get_raw(keys).await?;
-    Ok(matches!(values.as_slice(), [_, _, Some(_), Some(_)]))
+    // When `Header(source)` is already absent, the partition retired and needs
+    // no parent descent; the subsequent transition reports `AlreadyCompleted` /
+    // `NotEligible`.
+    Ok(matches!(
+        values.as_slice(),
+        [None, ..] | [_, _, Some(_), Some(_)]
+    ))
 }
 
 /// Resolves one non-root partition's incoming `ChildEntry` from the snapshot,

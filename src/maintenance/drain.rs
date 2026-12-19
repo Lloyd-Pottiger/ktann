@@ -28,9 +28,11 @@ use crate::storage::{
 };
 
 /// Target physical mutation byte ceiling for one internal drain batch (`4 MiB`),
+/// matching `MERGE_TXN_MAX_PHYSICAL_BYTES` and Bulk Build's `DEFAULT_MAX_TXN_BYTES`,
 /// further capped by `AdmissionBudget::max_mutation_bytes` and
-/// [`MAX_TXN_AFFECTED_BYTES`]. At 1536d (~6.2 KiB/child), 4 MiB moves ~620–670
-/// children per transaction.
+/// [`MAX_TXN_AFFECTED_BYTES`]. At 1536D L2 (`U4`, ~820 B/child) or L3 (`I8`,
+/// ~1.6 KiB/child), [`MAX_INTERNAL_DRAIN_ITEMS`] caps batches at ~0.8–1.6 MiB;
+/// at 3072D L3 (`I8`, ~3.2 KiB/child), 4 MiB moves ~1,024 children (~3.3 MiB).
 const INTERNAL_DRAIN_TARGET_BYTES: usize = 4 * 1024 * 1024;
 
 /// Upper bound on Child Entries moved in one internal drain transaction so

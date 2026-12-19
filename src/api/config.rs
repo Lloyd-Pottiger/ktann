@@ -7,29 +7,13 @@ use std::time::Duration;
 
 use sysinfo::{MemoryRefreshKind, System};
 
-use super::record::MAX_RECORD_ID_BYTES;
 use super::schema::{MAX_FIELDS, MAX_STRING_BYTES};
 use super::search::{DEFAULT_LEAF_BEAM_SIZE, MAX_LEAF_BEAM_SIZE};
 use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets};
-use crate::storage::values::{CHILD_DELTA_CHILD_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN};
+use crate::storage::topology::{validate_internal_merge_budget, validate_leaf_merge_budget};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
-/// Worst-case physical mutation byte ceiling for a 1-transaction atomic merge
-/// (`2 MiB`, well inside FoundationDB's 10 MB hard limit and TLog hygiene).
-const MERGE_TXN_MAX_PHYSICAL_BYTES: usize = 2 * 1024 * 1024;
-/// Conservative affected-data byte ceiling matching `MAX_TXN_AFFECTED_BYTES`.
-const MERGE_TXN_MAX_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
-/// Mutation count ceiling matching backend `AdmissionBudget::max_mutations`.
-const MERGE_TXN_MAX_MUTATIONS: usize = 10_000;
-/// Conservative upper bound on adapter physical namespace key prefix overhead
-/// (`<= 14` header bytes + `255` max `BackendNamespace` bytes).
-const MERGE_MAX_KEY_OVERHEAD_BYTES: usize = 272;
-/// Fixed mutation count and byte allowance for parent edit, source retirement,
-/// and protected reads in one atomic merge transaction.
-const MERGE_FIXED_MUTATIONS: usize = 12;
-const MERGE_FIXED_PHYSICAL_BYTES: usize = 4 * 1024;
-const MERGE_FIXED_AFFECTED_BYTES: usize = 12 * 1024;
 // Compact 1-bit leaf codes make per-leaf overhead (metadata reads, cache
 // lookups, frontier work) cost more than scanning entries, so leaves are large;
 // 4,096-entry internal partitions keep 1M at 2 levels and 10M–1B at 3 levels
@@ -302,113 +286,6 @@ fn validate_partition_entries(minimum: u32, maximum: u32) -> Result<()> {
     if minimum == 0
         || minimum.checked_mul(2).is_none_or(|twice| twice > maximum)
         || maximum > MAX_PARTITION_ENTRIES
-    {
-        return Err(Error::invalid_argument());
-    }
-    Ok(())
-}
-
-/// Validates that a worst-case 1-transaction atomic leaf merge of
-/// `min_leaf - 1` entries fits inside the `2 MiB` physical, `8 MiB` affected,
-/// and `10,000`-mutation ceilings regardless of target dispersion.
-fn validate_leaf_merge_budget(
-    dimension: usize,
-    worst_case_leaf_field_bytes: usize,
-    min_leaf: u32,
-) -> Result<()> {
-    let bits = if dimension <= 256 { 2 } else { 1 };
-    let rabitq_bytes = dimension
-        .div_ceil(64)
-        .checked_mul(8 * bits)
-        .and_then(|n| n.checked_add(20))
-        .ok_or_else(Error::invalid_argument)?;
-    let leaf_val_len = 1_usize
-        .checked_add(worst_case_leaf_field_bytes)
-        .and_then(|n| n.checked_add(rabitq_bytes))
-        .ok_or_else(Error::invalid_argument)?;
-    // Worst case: every entry lands in a distinct target leaf (LeafEntry +
-    // RecordLocation + LeafCounter add + MaintenanceHint; target Header read).
-    check_merge_budget(
-        min_leaf,
-        &[
-            (27 + MAX_RECORD_ID_BYTES, leaf_val_len),
-            (13 + 2 * MAX_RECORD_ID_BYTES, 17),
-            (26, 17),
-            (28, 0),
-        ],
-        27,
-    )
-}
-
-/// Validates that a worst-case 1-transaction atomic internal merge of
-/// `min_internal - 1` children fits inside the `2 MiB` physical, `8 MiB`
-/// affected, and `10,000`-mutation ceilings regardless of target dispersion.
-fn validate_internal_merge_budget(dimension: usize, min_internal: u32) -> Result<()> {
-    let child_val_len = 17_usize
-        .checked_add(dimension)
-        .ok_or_else(Error::invalid_argument)?;
-    let key_only_delta_len = EMPTY_CHILD_DELTA_ENCODED_LEN + CHILD_DELTA_CHILD_ENCODED_LEN;
-    // Worst case: every child lands in a distinct target internal (ChildEntry +
-    // target Header + key-only 1-child ChildDelta put/expire + MaintenanceHint; Header read).
-    check_merge_budget(
-        min_internal,
-        &[
-            (35, child_val_len),
-            (27, 58),
-            (35, key_only_delta_len),
-            (35, 0),
-            (28, 0),
-        ],
-        27,
-    )
-}
-
-fn check_merge_budget(
-    min_entries: u32,
-    per_entry_writes: &[(usize, usize)],
-    protected_read_key_len: usize,
-) -> Result<()> {
-    let entries =
-        usize::try_from(min_entries.saturating_sub(1)).map_err(|_| Error::invalid_argument())?;
-    if entries == 0 {
-        return Ok(());
-    }
-    let mut per_phys = 0_usize;
-    let mut per_affected = protected_read_key_len
-        .checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES)
-        .and_then(|k| k.checked_mul(2))
-        .and_then(|n| n.checked_add(64))
-        .ok_or_else(Error::invalid_argument)?;
-    for &(key_len, val_len) in per_entry_writes {
-        let phys_key = key_len
-            .checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES)
-            .ok_or_else(Error::invalid_argument)?;
-        per_phys = per_phys
-            .checked_add(phys_key)
-            .and_then(|n| n.checked_add(val_len))
-            .ok_or_else(Error::invalid_argument)?;
-        per_affected = phys_key
-            .checked_mul(3)
-            .and_then(|n| n.checked_add(val_len))
-            .and_then(|n| n.checked_add(64))
-            .and_then(|n| per_affected.checked_add(n))
-            .ok_or_else(Error::invalid_argument)?;
-    }
-    let total_mutations = entries
-        .checked_mul(per_entry_writes.len())
-        .and_then(|n| n.checked_add(MERGE_FIXED_MUTATIONS))
-        .ok_or_else(Error::invalid_argument)?;
-    let total_phys = entries
-        .checked_mul(per_phys)
-        .and_then(|n| n.checked_add(MERGE_FIXED_PHYSICAL_BYTES))
-        .ok_or_else(Error::invalid_argument)?;
-    let total_affected = entries
-        .checked_mul(per_affected)
-        .and_then(|n| n.checked_add(MERGE_FIXED_AFFECTED_BYTES))
-        .ok_or_else(Error::invalid_argument)?;
-    if total_mutations > MERGE_TXN_MAX_MUTATIONS
-        || total_phys > MERGE_TXN_MAX_PHYSICAL_BYTES
-        || total_affected > MERGE_TXN_MAX_AFFECTED_BYTES
     {
         return Err(Error::invalid_argument());
     }
@@ -782,22 +659,5 @@ mod tests {
                 .with_partition_cache_bytes(auto)
                 .expect("resolved auto cache bytes")
         );
-    }
-
-    #[test]
-    fn internal_merge_budget_accounts_for_18_byte_key_only_child_delta() {
-        // At dim = 14,868 and min_internal = 128 (127 worst-case distinct target
-        // writes), the 18-byte 1-child key-only ChildDelta pushes worst-case
-        // physical bytes to 127 * 16,481 + 4,096 = 2,097,183 > 2 MiB.
-        let err = IndexConfig::new(14_868, Metric::L2)
-            .expect("14868D config")
-            .with_internal_partition_entries(128, 4096)
-            .expect_err("18-byte ChildDelta pushes worst-case atomic internal merge past 2 MiB");
-        assert_eq!(err.kind(), crate::api::ErrorKind::InvalidArgument);
-
-        IndexConfig::new(14_867, Metric::L2)
-            .expect("14867D config")
-            .with_internal_partition_entries(128, 4096)
-            .expect("14867D fits under 2 MiB with 18-byte key-only ChildDelta");
     }
 }

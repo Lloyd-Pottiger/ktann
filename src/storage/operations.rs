@@ -1218,9 +1218,10 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         scan_raw_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Reads `keys` into `read_cache` (without protecting them) and scans one
-    /// bounded raw page per `(range, cursor)` leg in one pipelined backend round
-    /// trip. Already cached keys keep their cached values.
+    /// Reads uncached `keys` into `read_cache` (without protecting them) and
+    /// scans one bounded raw page per `(range, cursor)` leg in one pipelined
+    /// backend round trip. Already cached keys are served directly from
+    /// `read_cache` without re-reading them from the backend.
     pub(crate) async fn batch_get_and_scan_raw(
         &mut self,
         keys: Vec<Bytes>,
@@ -1228,16 +1229,34 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
         self.binding.validate_keys(&keys)?;
-        let (values, pages) = batch_get_and_scan_raw_logical(
+        let mut values: Vec<Option<Bytes>> = Vec::with_capacity(keys.len());
+        let mut missing = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            match self.read_cache.get(key) {
+                Some(value) => values.push(value.clone()),
+                None => {
+                    missing.push((index, key.clone()));
+                    values.push(None);
+                }
+            }
+        }
+        missing.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        let mut missing_keys: Vec<_> = missing.iter().map(|(_, key)| key.clone()).collect();
+        missing_keys.dedup();
+        let (fetched, pages) = batch_get_and_scan_raw_logical(
             &mut self.raw,
             &self.binding,
-            keys.clone(),
+            missing_keys,
             legs,
             limits,
         )
         .await?;
-        for (key, value) in keys.into_iter().zip(values.iter()) {
-            self.read_cache.entry(key).or_insert_with(|| value.clone());
+        for (positions, value) in missing.chunk_by(|a, b| a.1 == b.1).zip(fetched) {
+            self.read_cache
+                .insert(positions[0].1.clone(), value.clone());
+            for (index, _) in positions {
+                values[*index] = value.clone();
+            }
         }
         Ok((values, pages))
     }

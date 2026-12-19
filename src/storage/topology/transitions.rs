@@ -884,10 +884,11 @@ pub async fn finalize_split<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
     source: PartitionKey,
+    parent_candidates: &[PartitionKey],
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let Some(header) = drained_source_for_update(txn, manifest, tree_id, source).await? else {
+    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
         // Header is gone: a previous committed finalize completed this split.
         return Ok(FinalizeOutcome::AlreadyCompleted);
     };
@@ -901,19 +902,32 @@ pub async fn finalize_split<T: WriteTxn>(
         return Ok(FinalizeOutcome::NotDrained);
     }
     let level = header.level();
+    let is_leaf = level == 1;
 
-    // Coalesce both targets' views and the advisory parent edge into one plain
-    // snapshot round trip; `header_for_update` and `resolve_and_lock_parent`
-    // below hit the transaction-local cache and protect only structure and the
-    // resolved incoming edge.
-    let mut warm_keys = Vec::with_capacity(6);
+    // Coalesce both targets' views, the advisory parent edge + any descent
+    // candidates, and the zero-count fail-closed entry probe into one pipelined
+    // snapshot round trip. Already-cached keys (such as a leaf's live
+    // `parent_hint` warmed by `stale_leaf_parent_candidates`) are served from
+    // `txn.read_cache` without re-reading the backend.
+    let mut warm_keys =
+        Vec::with_capacity(2 * (1 + usize::from(is_leaf)) + 2 * (1 + parent_candidates.len()));
     for target in [left, right] {
-        warm_keys.extend(header_keys(index, tree_id, target));
+        if is_leaf {
+            warm_keys.extend(header_keys(index, tree_id, target));
+        } else {
+            warm_keys.push(keys::header_key(index, tree_id, target).into());
+        }
     }
-    if let Some(hint) = header.parent_hint() {
-        warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
+    for parent in header
+        .parent_hint()
+        .into_iter()
+        .chain(parent_candidates.iter().copied())
+    {
+        warm_keys.extend(incoming_edge_keys(index, tree_id, parent, source));
     }
-    txn.batch_get_raw(warm_keys).await?;
+    if warm_and_probe_entries(txn, manifest, tree_id, source, is_leaf, &warm_keys).await? {
+        return Err(Error::corruption());
+    }
 
     // Promote both targets; a target in any other state contradicts the
     // committed DrainingSplit source and is Corruption. Only their structure
@@ -955,9 +969,10 @@ pub async fn finalize_split<T: WriteTxn>(
     }
 
     // Remove the source's unique incoming reference via advisory `parent_hint`
-    // fast path (falling back to root-down scan on stale hint). Every
-    // `DrainingSplit` partition is non-root (Invariant 3).
-    let incoming = resolve_and_lock_parent(txn, tree_id, source, header, &[]).await?;
+    // and caller-supplied descent candidates (falling back to root-down scan
+    // only when all miss). Every `DrainingSplit` partition is non-root
+    // (Invariant 3).
+    let incoming = resolve_and_lock_parent(txn, tree_id, source, header, parent_candidates).await?;
     let (parent, parent_before, parent_after) =
         stage_remove_incoming_edge(txn, &mut mutations, manifest, tree_id, source, incoming)?;
     apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header, false).await?;
@@ -1323,38 +1338,6 @@ async fn lock_root_tree_manifest<T: WriteTxn>(
 /// Reads a completing source's view with its exact count protected
 /// ([`Fence::Exact`]), probing its Leaf Entry range in the same round trip
 /// (and probing its Child Entry range when an internal source reads count zero).
-async fn drained_source_for_update<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-) -> Result<Option<PartitionHeader>> {
-    let index = manifest.logical_index_id();
-    let leaf_entry_present = warm_and_probe_entries(
-        txn,
-        manifest,
-        tree_id,
-        source,
-        true,
-        &header_keys(index, tree_id, source),
-    )
-    .await?;
-    let header = header_for_update(txn, index, tree_id, source, Fence::Exact).await?;
-    if let Some(header) = header
-        && header.entry_count() == 0
-    {
-        let entry_present = if header.level() == 1 {
-            leaf_entry_present
-        } else {
-            warm_and_probe_entries(txn, manifest, tree_id, source, false, &[]).await?
-        };
-        if entry_present {
-            return Err(Error::corruption());
-        }
-    }
-    Ok(header)
-}
-
 /// Warms `keys` (unprotected) and scans one item of `source`'s entry range
 /// (`leaf_entries` when `is_leaf`, otherwise `child_entries`) in one round
 /// trip, returning whether an entry is present.
