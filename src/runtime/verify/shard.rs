@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{
     Error, ErrorKind, LogicalIndexId, MAX_RECORD_ID_BYTES, MAX_VERIFY_ISSUES, PartitionKey, Result,
@@ -21,10 +20,9 @@ use crate::api::{
     VerifyPartitionStateCounts, VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
 };
 use crate::observe::metrics;
-use crate::storage::FORMAT_VERSION;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, LogicalKey};
-use crate::storage::values::wire::{Decoder, Encoder};
+use crate::storage::values::wire::{ChecksummedFrame, Decoder, Encoder};
 use crate::storage::values::{IndexManifest, PersistentValue, ValueCodec};
 
 use super::super::OperationContext;
@@ -35,9 +33,7 @@ use super::{
     Context, Ledgers, ReverseCursor, SnapshotReader, check_index_id_allocator, scan_segments,
 };
 
-const MAGIC: &[u8; 7] = b"KTANNVF";
-const PREFIX_BYTES: usize = 7 + 2 + 1;
-const CHECKSUM_BYTES: usize = 8;
+const FRAME: ChecksummedFrame = ChecksummedFrame::new(b"KTANNVF");
 const KIND_SHARD_RANGE: u8 = 1;
 const KIND_SHARD_SUMMARY: u8 = 2;
 
@@ -565,42 +561,6 @@ fn merge_topology(dst: &mut VerifyTopology, src: &VerifyTopology) {
 // Canonical versioned, checksummed wire framing (`KTANNVF`)
 // ---------------------------------------------------------------------------
 
-fn frame_writer(kind: u8) -> Encoder {
-    let mut w = Encoder::raw();
-    w.bytes(MAGIC);
-    w.u16(FORMAT_VERSION);
-    w.u8(kind);
-    w
-}
-
-fn finish_frame(mut w: Encoder) -> Bytes {
-    let checksum = xxh3_64(w.as_bytes());
-    w.u64(checksum);
-    Bytes::from(w.into_bytes())
-}
-
-fn decode_frame(bytes: &[u8], expected_kind: u8) -> Result<&[u8]> {
-    if bytes.len() < PREFIX_BYTES + CHECKSUM_BYTES {
-        return Err(corrupt());
-    }
-    let payload_len = bytes.len() - CHECKSUM_BYTES;
-    if &bytes[..MAGIC.len()] != MAGIC {
-        return Err(corrupt());
-    }
-    let version = u16::from_be_bytes([bytes[7], bytes[8]]);
-    if version != FORMAT_VERSION {
-        return Err(Error::new(ErrorKind::UnsupportedFormat));
-    }
-    if bytes[9] != expected_kind {
-        return Err(corrupt());
-    }
-    let expected = u64::from_be_bytes(bytes[payload_len..].try_into().map_err(|_| corrupt())?);
-    if xxh3_64(&bytes[..payload_len]) != expected {
-        return Err(corrupt());
-    }
-    Ok(&bytes[PREFIX_BYTES..payload_len])
-}
-
 fn encode_range_body(w: &mut Encoder, range: &VerifyShardRange) -> Result<()> {
     range.validate()?;
     match range {
@@ -679,14 +639,12 @@ fn decode_opt_partition_bound(r: &mut Decoder<&[u8]>) -> Result<Option<(TreeId, 
 /// Encodes one [`VerifyShardRange`] into its canonical versioned, checksummed
 /// binary representation.
 pub(crate) fn encode_shard_range(range: &VerifyShardRange) -> Result<Bytes> {
-    let mut w = frame_writer(KIND_SHARD_RANGE);
-    encode_range_body(&mut w, range)?;
-    Ok(finish_frame(w))
+    FRAME.build(KIND_SHARD_RANGE, |w| encode_range_body(w, range))
 }
 
 /// Decodes one [`VerifyShardRange`] produced by [`encode_shard_range`].
 pub(crate) fn decode_shard_range(bytes: &[u8]) -> Result<VerifyShardRange> {
-    let body = decode_frame(bytes, KIND_SHARD_RANGE)?;
+    let body = FRAME.decode_kind(bytes, KIND_SHARD_RANGE)?;
     let mut r = Decoder::unbounded(body);
     let range = decode_range_body(&mut r)?;
     r.finish()?;
@@ -750,7 +708,7 @@ fn decode_level_map<'a, V>(
 /// Encodes one [`VerifyShardSummary`] into its canonical versioned, checksummed
 /// binary representation.
 pub(crate) fn encode_shard_summary(summary: &VerifyShardSummary) -> Result<Bytes> {
-    let mut w = frame_writer(KIND_SHARD_SUMMARY);
+    let mut w = FRAME.writer(KIND_SHARD_SUMMARY);
     w.u64(summary.logical_index_id().get());
     w.bytes(&summary.manifest_digest());
     encode_range_body(&mut w, summary.range())?;
@@ -806,12 +764,12 @@ pub(crate) fn encode_shard_summary(summary: &VerifyShardSummary) -> Result<Bytes
     summary.records_conservation().encode(&mut w);
     summary.topology_conservation().encode(&mut w);
 
-    Ok(finish_frame(w))
+    Ok(ChecksummedFrame::finish(w))
 }
 
 /// Decodes one [`VerifyShardSummary`] produced by [`encode_shard_summary`].
 pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
-    let body = decode_frame(bytes, KIND_SHARD_SUMMARY)?;
+    let body = FRAME.decode_kind(bytes, KIND_SHARD_SUMMARY)?;
     let mut r = Decoder::unbounded(body);
 
     let logical_index_id = LogicalIndexId::new(r.u64()?).map_err(|_| corrupt())?;
@@ -955,8 +913,8 @@ mod tests {
     /// Recomputes the trailing `xxh3_64` checksum on a mutated `KTANNVF` frame
     /// so tests can isolate payload-level validation failures.
     fn resign_frame(mut frame: Vec<u8>) -> Vec<u8> {
-        let payload_len = frame.len() - CHECKSUM_BYTES;
-        let checksum = xxh3_64(&frame[..payload_len]);
+        let payload_len = frame.len() - ChecksummedFrame::CHECKSUM_BYTES;
+        let checksum = xxhash_rust::xxh3::xxh3_64(&frame[..payload_len]);
         frame[payload_len..].copy_from_slice(&checksum.to_be_bytes());
         frame
     }
@@ -989,7 +947,7 @@ mod tests {
             Some(5),
         ))
         .unwrap();
-        let hw_offset = PREFIX_BYTES + 8 + 32 + 1 + 1 + 1;
+        let hw_offset = ChecksummedFrame::PREFIX_BYTES + 8 + 32 + 1 + 1 + 1;
         let mut zero_hw = valid_meta.to_vec();
         zero_hw[hw_offset..hw_offset + 8].copy_from_slice(&0_u64.to_be_bytes());
         assert_eq!(

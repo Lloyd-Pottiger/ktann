@@ -10,6 +10,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::footprint::{Footprint, grow_within};
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::digest::MultisetDigest;
+use crate::storage::keys::parse_raw_child_key;
 #[cfg(test)]
 use crate::storage::values::ChildEntry;
 use crate::storage::values::{
@@ -17,7 +18,6 @@ use crate::storage::values::{
 };
 
 use super::leaf::LeafBody;
-use super::loader::parse_raw_child_key;
 
 /// Contiguous packed centroid codes owned by an [`InternalBody`], matching the
 /// partition's canonical [`CentroidFormat`].

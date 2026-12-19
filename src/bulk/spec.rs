@@ -83,7 +83,7 @@ impl BuildSpec {
     /// Canonical versioned, checksummed encoding for shipping to stateless workers.
     ///
     /// # Errors
-    /// Returns [`ErrorKind::InvalidArgument`] if the manifest or hard limits are invalid.
+    /// Returns [`ErrorKind::InvalidArgument`](crate::api::ErrorKind::InvalidArgument) if the manifest or hard limits are invalid.
     pub fn to_bytes(&self) -> Result<Bytes> {
         if self.manifest.lifecycle() != IndexLifecycle::Building
             || self.hard_limits.max_key_bytes == 0

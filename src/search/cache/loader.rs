@@ -216,18 +216,6 @@ pub(super) fn parse_raw_leaf_entry_key<'a>(
     }
 }
 
-/// Validates one raw Child Entry key against its range prefix, returning the
-/// child `PartitionKey` without allocating a `LogicalKey`.
-pub(super) fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
-    let suffix = raw_key
-        .strip_prefix(prefix)
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let bytes: [u8; 8] = suffix
-        .try_into()
-        .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| Error::new(ErrorKind::Corruption))
-}
-
 /// Typed incremental body accumulator owned by [`BodyDecoder`].
 enum DecoderBody {
     Leaf(LeafBodyBuilder),

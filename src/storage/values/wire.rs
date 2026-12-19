@@ -9,10 +9,102 @@
 //! [`Decoder::unbounded`]) serve multi-MiB Bulk Build tokens, row shuffles, and spill frames.
 
 use bytes::Bytes;
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
+use crate::storage::FORMAT_VERSION;
 
 use super::{MAX_VALUE_BYTES, ValueKind, corrupt};
+
+/// Magic-tagged, [`FORMAT_VERSION`]-checked, `xxh3_64`-checksummed boundary frame codec.
+///
+/// Wire layout: `magic (7 bytes) || u16(FORMAT_VERSION) || u8(kind) || body || u64(xxh3_64)`.
+/// A version mismatch returns [`ErrorKind::UnsupportedFormat`]; truncation, bad magic, bad
+/// checksum, or kind mismatch returns [`ErrorKind::Corruption`].
+#[derive(Clone, Copy)]
+pub(crate) struct ChecksummedFrame {
+    magic: &'static [u8; 7],
+}
+
+impl ChecksummedFrame {
+    /// Bytes preceding the body (`magic[7] || version[2] || kind[1]`).
+    pub(crate) const PREFIX_BYTES: usize = 7 + 2 + 1;
+
+    /// Trailing big-endian `xxh3_64` checksum size in bytes.
+    pub(crate) const CHECKSUM_BYTES: usize = 8;
+
+    /// Creates a frame codec bound to a 7-byte ASCII `magic` tag (e.g., `b"KTANNBF"` or `b"KTANNVF"`).
+    pub(crate) const fn new(magic: &'static [u8; 7]) -> Self {
+        Self { magic }
+    }
+
+    /// Starts a checksummed frame of `kind`; the returned [`Encoder`] already holds the frame prefix.
+    pub(crate) fn writer(self, kind: u8) -> Encoder {
+        let mut w = Encoder::with_capacity(64);
+        w.bytes(self.magic);
+        w.u16(FORMAT_VERSION);
+        w.u8(kind);
+        w
+    }
+
+    /// Finalizes a frame started by [`Self::writer`] by appending its big-endian `xxh3_64` checksum.
+    pub(crate) fn finish(w: Encoder) -> Bytes {
+        let mut buf = w.into_bytes();
+        let sum = xxh3_64(&buf);
+        buf.reserve_exact(Self::CHECKSUM_BYTES);
+        buf.extend_from_slice(&sum.to_be_bytes());
+        Bytes::from(buf)
+    }
+
+    /// Encodes one framed value of `kind`, appending the trailing `xxh3_64` checksum.
+    pub(crate) fn build(
+        self,
+        kind: u8,
+        encode: impl FnOnce(&mut Encoder) -> Result<()>,
+    ) -> Result<Bytes> {
+        let mut w = self.writer(kind);
+        encode(&mut w)?;
+        Ok(Self::finish(w))
+    }
+
+    /// Validates `magic`, [`FORMAT_VERSION`], and trailing `xxh3_64`, returning `(kind, body)`.
+    pub(crate) fn decode(self, bytes: &[u8]) -> Result<(u8, &[u8])> {
+        if bytes.len() < Self::PREFIX_BYTES + Self::CHECKSUM_BYTES || &bytes[..7] != self.magic {
+            return Err(corrupt());
+        }
+        if u16::from_be_bytes([bytes[7], bytes[8]]) != FORMAT_VERSION {
+            return Err(Error::new(ErrorKind::UnsupportedFormat));
+        }
+        let (framed, sum) = bytes.split_at(bytes.len() - Self::CHECKSUM_BYTES);
+        if xxh3_64(framed).to_be_bytes() != sum {
+            return Err(corrupt());
+        }
+        Ok((bytes[9], &framed[Self::PREFIX_BYTES..]))
+    }
+
+    /// Validates `magic`, [`FORMAT_VERSION`], checksum, and exact `expected_kind`, returning the body slice.
+    pub(crate) fn decode_kind(self, bytes: &[u8], expected_kind: u8) -> Result<&[u8]> {
+        let (kind, body) = self.decode(bytes)?;
+        if kind != expected_kind {
+            return Err(corrupt());
+        }
+        Ok(body)
+    }
+
+    /// Validates `magic`, [`FORMAT_VERSION`], checksum, and exact `expected_kind`, returning a
+    /// zero-copy [`Bytes`] body slice.
+    pub(crate) fn decode_bytes(self, bytes: &Bytes, expected_kind: u8) -> Result<Bytes> {
+        self.decode_kind(bytes, expected_kind)?;
+        Ok(Self::validated_body(bytes))
+    }
+
+    /// Returns the zero-copy body slice of a frame already validated by [`Self::decode_bytes`]
+    /// or built by [`Self::build`], without recomputing `xxh3_64`.
+    pub(crate) fn validated_body(bytes: &Bytes) -> Bytes {
+        debug_assert!(bytes.len() >= Self::PREFIX_BYTES + Self::CHECKSUM_BYTES);
+        bytes.slice(Self::PREFIX_BYTES..bytes.len() - Self::CHECKSUM_BYTES)
+    }
+}
 
 /// Builds canonical wire payloads; format-specific callers supply the field order.
 pub(crate) struct Encoder {
@@ -468,5 +560,53 @@ mod tests {
             ErrorKind::InvalidArgument
         );
         assert_eq!(w.len(), 4);
+    }
+
+    #[test]
+    fn checksummed_frame_validates_magic_version_kind_and_checksum() {
+        const FRAME_A: ChecksummedFrame = ChecksummedFrame::new(b"KTANNBF");
+        const FRAME_B: ChecksummedFrame = ChecksummedFrame::new(b"KTANNVF");
+
+        let encoded = FRAME_A
+            .build(3, |w| {
+                w.bytes(b"hello");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(FRAME_A.decode(&encoded).unwrap(), (3, &b"hello"[..]));
+        assert_eq!(
+            FRAME_A.decode_bytes(&encoded, 3).unwrap().as_ref(),
+            b"hello"
+        );
+        assert_eq!(
+            FRAME_B.decode(&encoded).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            FRAME_A.decode_kind(&encoded, 4).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        let mut bad_version = encoded.to_vec();
+        bad_version[8] ^= 1;
+        assert_eq!(
+            FRAME_A.decode(&bad_version).unwrap_err().kind(),
+            ErrorKind::UnsupportedFormat
+        );
+
+        let mut bad_sum = encoded.to_vec();
+        *bad_sum.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            FRAME_A.decode(&bad_sum).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        assert_eq!(
+            FRAME_A
+                .decode(&encoded[..encoded.len() - 1])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 }
