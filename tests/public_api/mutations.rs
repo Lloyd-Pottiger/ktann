@@ -880,7 +880,12 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_routing_scans_wide_bodies_in_lockstep() {
-    let backend = backend(TestConfig::default());
+    // Cap backend scan pages at 256 items so 520-child bodies span three
+    // lockstep continuation rounds under `BODY_SCAN_LIMITS`.
+    let backend = backend(TestConfig {
+        max_scan_page_items: 256,
+        ..TestConfig::default()
+    });
     // Exact backend operation counts are incompatible with background fixup
     // workers; this test drives no maintenance, so it runs workerless.
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
@@ -1194,7 +1199,12 @@ async fn batched_routing_scans_each_split_family_body_once() {
         (0, 6, 520),
         (1 << 20, 6, 520),
     ] {
-        let backend = backend(TestConfig::default());
+        // Cap backend scan pages at 256 items so 520-child bodies span three
+        // lockstep continuation rounds under `BODY_SCAN_LIMITS`.
+        let backend = backend(TestConfig {
+            max_scan_page_items: 256,
+            ..TestConfig::default()
+        });
         let runtime = Runtime::new(
             backend.clone(),
             crate::support::manual_maintenance_config()

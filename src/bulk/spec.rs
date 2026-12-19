@@ -26,7 +26,6 @@ use crate::storage::values::{
 };
 
 use super::artifact::{KIND_BUILD_SPEC, build_frame, decode_frame_kind};
-use super::corrupt;
 use super::plan::{FootprintMode, ShardPlan};
 use super::plan_two_stage::{
     CoarsePlan, PlanBucket, build_coarse_plan, finish_coarse_plan, route_plan_sample_stream,
@@ -109,13 +108,13 @@ impl BuildSpec {
         let mut r = Decoder::unbounded(body);
         let manifest = decode_index_manifest(&mut r)?;
         if manifest.lifecycle() != IndexLifecycle::Building {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
-        let max_key_bytes = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
-        let max_value_bytes = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
+        let max_key_bytes = usize::try_from(r.u64()?).map_err(|_| Error::corruption())?;
+        let max_value_bytes = usize::try_from(r.u64()?).map_err(|_| Error::corruption())?;
         r.finish()?;
         if max_key_bytes == 0 || max_value_bytes == 0 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(Self {
             manifest,

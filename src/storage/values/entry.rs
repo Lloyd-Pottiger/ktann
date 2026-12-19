@@ -8,7 +8,6 @@ use crate::api::{Error, Result, Value};
 use crate::search::rabitq::{self, CentroidFormat, LeafCenter, ValidatedRaBitQ};
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
-use super::corrupt;
 use super::data::{decode_fields, encode_fields};
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
@@ -54,6 +53,7 @@ impl ChildEntry {
     }
 
     /// Returns the dequantized child centroid projection.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn centroid(&self) -> Box<[f32]> {
         self.model.components()
@@ -72,12 +72,12 @@ impl ChildEntry {
         let expected_centroid_len = rabitq::centroid_encoded_len(dimension, format)
             .ok()
             .and_then(|n| n.checked_add(8))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         let centroid = encoded
             .strip_prefix(&[super::TAG_CHILD_ENTRY])
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         if centroid.len() != expected_centroid_len {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(centroid)
     }
@@ -96,6 +96,7 @@ impl fmt::Debug for ChildEntry {
 /// distinguishing already-validated crate producers from untrusted callers.
 #[derive(Clone)]
 enum LeafRaBitQ {
+    #[cfg(any(test, feature = "test-support"))]
     Unvalidated(Bytes),
     Validated(ValidatedRaBitQ),
 }
@@ -103,6 +104,7 @@ enum LeafRaBitQ {
 impl LeafRaBitQ {
     const fn as_bytes(&self) -> &Bytes {
         match self {
+            #[cfg(any(test, feature = "test-support"))]
             Self::Unvalidated(bytes) => bytes,
             Self::Validated(validated) => validated.as_bytes(),
         }
@@ -138,6 +140,7 @@ pub struct LeafEntry {
 impl LeafEntry {
     /// Creates a Leaf Entry envelope from untrusted RaBitQ bytes that will be
     /// validated against the target Index Manifest on encode.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn new(fields: impl Into<Box<[Value]>>, rabitq: Bytes) -> Self {
         Self {
@@ -158,12 +161,14 @@ impl LeafEntry {
 
     /// Returns the exact non-Tree-Key typed filter projection in ascending
     /// schema order (empty for pure-vector and Tree-Key-only indexes).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn fields(&self) -> &[Value] {
         &self.fields
     }
 
     /// Returns the canonical center-relative sign-code bytes.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn rabitq(&self) -> &Bytes {
         self.rabitq.as_bytes()
@@ -184,8 +189,11 @@ impl LeafEntry {
         // Layout: `[tag: 1B][non-TK fields...][rabitq]`.
         let rest = encoded
             .strip_prefix(&[super::TAG_LEAF_ENTRY])
-            .ok_or_else(corrupt)?;
-        let rabitq_start = rest.len().checked_sub(rabitq_len).ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
+        let rabitq_start = rest
+            .len()
+            .checked_sub(rabitq_len)
+            .ok_or_else(Error::corruption)?;
         Ok(&rest[..rabitq_start])
     }
 }
@@ -253,8 +261,9 @@ pub(super) fn decode_leaf_center(
     manifest: &IndexManifest,
 ) -> Result<LeafCenterValue> {
     let dimension = manifest.config().dimension();
-    let expected = rabitq::center_encoded_len(dimension).map_err(|_| corrupt())?;
-    let center = LeafCenter::decode(decoder.take(expected)?, dimension).map_err(|_| corrupt())?;
+    let expected = rabitq::center_encoded_len(dimension).map_err(|_| Error::corruption())?;
+    let center =
+        LeafCenter::decode(decoder.take(expected)?, dimension).map_err(|_| Error::corruption())?;
     Ok(LeafCenterValue::new(center))
 }
 
@@ -287,24 +296,13 @@ pub(super) fn encode_leaf_entry(
             }
             validated.as_bytes()
         }
+        #[cfg(any(test, feature = "test-support"))]
         LeafRaBitQ::Unvalidated(bytes) => {
             rabitq::validate(bytes, dimension).map_err(|_| Error::invalid_argument())?;
             bytes
         }
     };
     encode_leaf_entry_raw(encoder, manifest, &entry.fields, rabitq)
-}
-
-pub(super) fn encode_leaf_entry_parts(
-    encoder: &mut Encoder,
-    manifest: &IndexManifest,
-    fields: &[Value],
-    rabitq: &ValidatedRaBitQ,
-) -> Result<()> {
-    if rabitq.dimension() != manifest.config().dimension() {
-        return Err(Error::invalid_argument());
-    }
-    encode_leaf_entry_raw(encoder, manifest, fields, rabitq.as_bytes())
 }
 
 pub(super) fn encode_fields_only(
@@ -336,7 +334,7 @@ pub(super) fn decode_leaf_entry(
 ) -> Result<LeafEntry> {
     let fields = decode_fields(decoder, manifest.leaf_field_schemas())?;
     let dimension = manifest.config().dimension();
-    let expected = rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+    let expected = rabitq::encoded_len(dimension).map_err(|_| Error::corruption())?;
     let rabitq = decoder.take_bytes(expected)?;
     let validated = ValidatedRaBitQ::validate_bytes(rabitq, dimension)?;
     Ok(LeafEntry::new_validated(fields, validated))
@@ -400,7 +398,7 @@ mod tests {
         );
         // Wrong tag byte fails closed as Corruption.
         let mut wrong_tag = enc_child.clone();
-        wrong_tag[0] = 0x08;
+        wrong_tag[0] = 0x11;
         assert_eq!(
             ChildEntry::encoded_centroid_slice_for_level(&wrong_tag, 4, 2)
                 .unwrap_err()

@@ -55,7 +55,7 @@ lint:
 	$(CARGO) clippy $(PACKAGES) --all-targets -- -D warnings
 
 doc:
-	$(CARGO) doc $(PACKAGES) --no-deps
+	RUSTDOCFLAGS='-Dwarnings' $(CARGO) doc $(PACKAGES) --no-deps
 
 verify: fmt-check lint test
 

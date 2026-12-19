@@ -1,9 +1,8 @@
 //! Atomic merge and single-child root collapse contract tests (ADR 0008).
 //!
 //! Every leaf and internal merge executes in one atomic write transaction
-//! (`Ready -> retired`), preserving searchability and exact membership without
-//! any persisted `Merging` state. Entries route to current `Ready` same-level
-//! peers; empty sources protect a `Ready` witness peer; single-child internal
+//! (`Ready -> retired`), preserving searchability and exact membership.
+//! Entries route to current `Ready` same-level peers; empty sources protect a `Ready` witness peer; single-child internal
 //! roots collapse atomically onto their sole child; crashes, unknown commit
 //! outcomes, concurrent writes, and corruption fail-closed paths are covered.
 

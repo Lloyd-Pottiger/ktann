@@ -31,9 +31,7 @@ pub mod topology_probe;
 /// configuration so demand-driven Fixup scheduling cannot race their manual
 /// drives. Scheduling itself is covered by `tests/runtime_ops/maintenance_scheduling.rs`.
 pub fn manual_maintenance_config() -> RuntimeConfig {
-    RuntimeConfig::default()
-        .with_maintenance(0, 1)
-        .expect("valid manual-maintenance config")
+    RuntimeConfig::read_only()
 }
 
 #[allow(unused_imports, reason = "only replay suites draw seeded randomness")]

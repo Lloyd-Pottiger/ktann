@@ -8,11 +8,8 @@
 //! re-encoding each sign code against its target `LeafCenter`) without reading
 //! `VectorRecord`s or running FWHT.
 //!
-//! Also provides shared key warming ([`warm_drain_keys`]), remaining-count
-//! accounting ([`checked_remaining`]), and `remaining == 0` completion chaining
-//! ([`finish_drain_step`]).
-
-use std::future::Future;
+//! Also provides shared key warming ([`warm_drain_keys`]) and batch routing
+//! vector loading ([`for_each_leaf_routing_vector`]).
 
 use bytes::Bytes;
 
@@ -30,10 +27,6 @@ use crate::storage::{
     LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes,
     topology,
 };
-
-use super::fixup::{StepOutcome, StepResult, StepStatus};
-use crate::observe::labels::FixupKind;
-use crate::observe::metrics;
 
 /// Target physical mutation byte ceiling for one internal drain batch (`4 MiB`),
 /// further capped by `AdmissionBudget::max_mutation_bytes` and
@@ -237,14 +230,89 @@ impl DrainCostModel {
 
 /// One split drain batch fixed by the read snapshot: leaf Record IDs
 /// (extracted from raw keys without decoding `LeafEntry` payloads) or internal
-/// child Partition Keys with tightly packed row-major dequantized centroids
-/// (`children.len() * dim`).
+/// child Partition Keys with their tightly packed raw centroid codes.
 pub(super) enum DrainBatch {
     Leaf(Vec<Bytes>),
-    Child {
-        children: Vec<PartitionKey>,
-        flat_centroids: Vec<f32>,
-    },
+    Child(DrainChildBatch),
+}
+
+/// Tightly packed raw child centroid codes for one internal drain batch,
+/// scored directly via `CentroidQuery::reload_code` without dequantizing to
+/// `f32` or requantizing.
+pub(super) struct DrainChildBatch {
+    children: Vec<PartitionKey>,
+    scales: Vec<f32>,
+    code_norms_squared: Vec<u32>,
+    dimension: usize,
+    codes: DrainChildCodes,
+}
+
+enum DrainChildCodes {
+    I8(Vec<i8>),
+    U4(Vec<u8>),
+}
+
+impl DrainChildBatch {
+    fn new(dimension: usize, format: CentroidFormat) -> Self {
+        let codes = match format {
+            CentroidFormat::I8 => DrainChildCodes::I8(Vec::new()),
+            CentroidFormat::U4 => DrainChildCodes::U4(Vec::new()),
+        };
+        Self {
+            children: Vec::new(),
+            scales: Vec::new(),
+            code_norms_squared: Vec::new(),
+            dimension,
+            codes,
+        }
+    }
+
+    pub(super) fn children(&self) -> &[PartitionKey] {
+        &self.children
+    }
+
+    pub(super) fn into_children(self) -> Vec<PartitionKey> {
+        self.children
+    }
+
+    pub(super) fn code_ref(&self, index: usize) -> CodeRef<'_> {
+        let data = match &self.codes {
+            DrainChildCodes::I8(codes) => {
+                let start = index * self.dimension;
+                CodeData::I8(&codes[start..start + self.dimension])
+            }
+            DrainChildCodes::U4(bytes) => {
+                let stride = CentroidFormat::U4.code_bytes(self.dimension);
+                let start = index * stride;
+                CodeData::U4(&bytes[start..start + stride])
+            }
+        };
+        CodeRef {
+            scale: self.scales[index],
+            code_norm_squared: self.code_norms_squared[index],
+            dimension: self.dimension,
+            data,
+        }
+    }
+
+    /// Validates and appends one raw scanned `ChildEntry` under `prefix`.
+    fn push_raw(
+        &mut self,
+        prefix: &[u8],
+        raw_key: &[u8],
+        raw_value: &[u8],
+        codec: ValueCodec<'_>,
+    ) -> Result<()> {
+        let child = keys::parse_raw_child_key(prefix, raw_key)?;
+        let (scale, code_norm_squared, _) = match &mut self.codes {
+            DrainChildCodes::I8(codes) => codec.decode_child_entry_i8_into(raw_value, codes)?,
+            DrainChildCodes::U4(bytes) => codec.decode_child_entry_u4_into(raw_value, bytes)?,
+        };
+        self.children.push(child);
+        self.scales.push(scale);
+        self.code_norms_squared.push(code_norm_squared);
+        Ok(())
+    }
 }
 
 /// Validates and extracts one leaf Record ID from a raw scanned `LeafEntry`
@@ -271,54 +339,6 @@ fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
         return Err(Error::new(ErrorKind::Corruption));
     }
     Ok(id)
-}
-
-/// Reusable per-batch decode scratch buffer for raw `ChildEntry` codes.
-enum ChildCodeScratch {
-    I8(Vec<i8>),
-    U4(Vec<u8>),
-}
-
-/// Validates and extracts one child Partition Key and appends its dequantized
-/// centroid components into `flat_centroids` from a raw scanned `ChildEntry`
-/// pair, reusing `scratch` across entries in the batch.
-fn parse_raw_child_entry(
-    prefix: &[u8],
-    raw_key: &[u8],
-    raw_value: &[u8],
-    codec: ValueCodec<'_>,
-    dimension: usize,
-    scratch: &mut ChildCodeScratch,
-    flat_centroids: &mut Vec<f32>,
-) -> Result<PartitionKey> {
-    let child = keys::parse_raw_child_key(prefix, raw_key)?;
-    match scratch {
-        ChildCodeScratch::I8(codes) => {
-            codes.clear();
-            let (scale, code_norm_squared, _) =
-                codec.decode_child_entry_i8_into(raw_value, codes)?;
-            CodeRef {
-                scale,
-                code_norm_squared,
-                dimension,
-                data: CodeData::I8(codes),
-            }
-            .dequantize_into(flat_centroids);
-        }
-        ChildCodeScratch::U4(packed) => {
-            packed.clear();
-            let (scale, code_norm_squared, _) =
-                codec.decode_child_entry_u4_into(raw_value, packed)?;
-            CodeRef {
-                scale,
-                code_norm_squared,
-                dimension,
-                data: CodeData::U4(packed),
-            }
-            .dequantize_into(flat_centroids);
-        }
-    }
-    Ok(child)
 }
 
 /// Loads raw `VectorRecord`s for `ids` in one read snapshot, decoding and
@@ -392,20 +412,18 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     let prefix = range.prefix();
     let codec = ValueCodec::for_index(manifest);
     let dim = manifest.config().dimension();
-    let mut child_scratch = if is_leaf {
-        ChildCodeScratch::U4(Vec::new())
-    } else {
-        match CentroidFormat::for_child_level(dim, header.level()) {
-            CentroidFormat::I8 => ChildCodeScratch::I8(Vec::new()),
-            CentroidFormat::U4 => ChildCodeScratch::U4(Vec::new()),
-        }
-    };
     let mut cursor = None;
     let mut running = TxnCharge::default();
     let mut collected = 0_usize;
     let mut leaf_ids = Vec::new();
-    let mut children = Vec::new();
-    let mut flat_centroids = Vec::new();
+    let mut child_batch = DrainChildBatch::new(
+        dim,
+        if is_leaf {
+            CentroidFormat::I8
+        } else {
+            CentroidFormat::for_child_level(dim, header.level())
+        },
+    );
 
     'scan: loop {
         if collected >= max_items {
@@ -459,20 +477,11 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                     }
                     break 'scan;
                 }
-                let child = parse_raw_child_entry(
-                    prefix,
-                    &raw_key,
-                    &raw_value,
-                    codec,
-                    dim,
-                    &mut child_scratch,
-                    &mut flat_centroids,
-                )?;
+                child_batch.push_raw(prefix, &raw_key, &raw_value, codec)?;
                 running = running
                     .checked_add(charge)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 collected += 1;
-                children.push(child);
             }
         }
         if next_cursor.is_none() {
@@ -484,10 +493,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     let batch = if is_leaf {
         DrainBatch::Leaf(leaf_ids)
     } else {
-        DrainBatch::Child {
-            children,
-            flat_centroids,
-        }
+        DrainBatch::Child(child_batch)
     };
     Ok(Some(batch))
 }
@@ -498,10 +504,14 @@ pub(super) enum WarmCandidates<'a> {
     Child(&'a [PartitionKey]),
 }
 
-/// Warms source and `[left, right]` target views, target `LeafCenter`s, and
-/// all candidate entries/locations in one coalesced snapshot read, so
-/// revalidation, candidate checks, and relocation execute from the
-/// transaction-local cache and protect only the keys their outcome depends on.
+/// Warms source and `[left, right]` target views and all candidate
+/// entries/locations in one coalesced snapshot read, so revalidation,
+/// candidate checks, and relocation execute from the transaction-local cache
+/// and protect only the keys their outcome depends on.
+///
+/// Target `LeafCenter`s are immutable once exposed and passed directly from
+/// the read snapshot (`relocate_raw_leaf_entries_with_centers`), so write
+/// attempts do not warm or refetch `LeafCenter` keys.
 pub(super) async fn warm_drain_keys<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -511,179 +521,60 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
     candidates: WarmCandidates<'_>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
-    let is_leaf = matches!(candidates, WarmCandidates::Leaf(_));
-    let candidate_count = match candidates {
-        WarmCandidates::Leaf(ids) => ids.len() * 2,
-        WarmCandidates::Child(children) => children.len(),
-    };
-    let mut warm_keys =
-        Vec::with_capacity(2 + targets.len() * (2 + usize::from(is_leaf)) + candidate_count);
-    warm_keys.extend(topology::header_keys(index, tree_id, source));
-    for target in targets {
-        warm_keys.extend(topology::header_keys(index, tree_id, target));
-        if is_leaf {
-            // Moved entries are re-encoded against the target's center.
-            warm_keys.push(LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition: target,
-            });
-        }
-    }
-    match candidates {
+    let warm_keys = match candidates {
         WarmCandidates::Leaf(ids) => {
+            let mut keys = Vec::with_capacity(2 + targets.len() * 2 + ids.len() * 2);
+            keys.extend(topology::header_keys(index, tree_id, source));
+            for target in targets {
+                keys.extend(topology::header_keys(index, tree_id, target));
+            }
             for id in ids {
-                warm_keys.push(LogicalKey::LeafEntry {
+                keys.push(LogicalKey::LeafEntry {
                     index,
                     tree_id,
                     partition: source,
                     id: id.clone(),
                 });
-                warm_keys.push(LogicalKey::Location {
+                keys.push(LogicalKey::Location {
                     index,
                     id: id.clone(),
                 });
             }
+            keys
         }
         WarmCandidates::Child(children) => {
+            let mut keys = Vec::with_capacity(1 + targets.len() + children.len());
+            keys.push(LogicalKey::Header {
+                index,
+                tree_id,
+                partition: source,
+            });
+            for target in targets {
+                keys.push(LogicalKey::Header {
+                    index,
+                    tree_id,
+                    partition: target,
+                });
+            }
             for &child in children {
-                warm_keys.push(LogicalKey::ChildEntry {
+                keys.push(LogicalKey::ChildEntry {
                     index,
                     tree_id,
                     partition: source,
                     child,
                 });
             }
+            keys
         }
-    }
+    };
     txn.batch_get_raw_plain(warm_keys).await.map(drop)
-}
-
-/// Computes the exact remaining source entry count after moving `moved` entries.
-pub(super) fn checked_remaining(source_count: u32, moved: usize) -> Result<u32> {
-    source_count
-        .checked_sub(u32::try_from(moved).map_err(|_| Error::new(ErrorKind::Corruption))?)
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))
-}
-
-/// Split drain phase outcome consumed by [`finish_drain_step`].
-pub(super) enum DrainOutcome {
-    /// A drain batch committed `moved > 0` entries, or the source was already
-    /// at exact count zero (`moved == 0`).
-    Drained { moved: usize, remaining: u32 },
-    /// The source left its draining state concurrently (e.g., finalized by a peer).
-    SourceAdvanced,
-}
-
-/// Finalization outcome consumed by [`finish_drain_step`].
-pub(super) enum FinalizeStep {
-    /// Finalization completed (by this transaction or a peer); carries the
-    /// completed step's status and extra followups.
-    Completed(StepOutcome),
-    /// Source count is unexpectedly non-zero; continue draining.
-    NotDrained,
-}
-
-/// Records one committed split drain batch (`moved > 0`) at its commit point,
-/// so the metric survives a failure of any chained finalization.
-pub(super) fn observe_committed_batch(outcome: &DrainOutcome) {
-    if let DrainOutcome::Drained { moved, .. } = *outcome
-        && moved > 0
-    {
-        metrics::fixup_drain_step(FixupKind::Split, moved);
-    }
-}
-
-/// Chains `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` for the
-/// split drain state machine. A source that advanced concurrently reports
-/// `on_source_advanced`'s completed outcome.
-///
-/// When finalization fails after this step's drain batch committed (`moved >
-/// 0`), the step still reports `Drained`, so the caller sees the commit; the
-/// next step re-reads the source at count zero and retries finalization,
-/// reporting a persistent failure itself.
-pub(super) async fn finish_drain_step<F, Fut>(
-    drain: DrainOutcome,
-    on_source_advanced: impl FnOnce() -> StepOutcome,
-    finalize: F,
-) -> StepResult
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<FinalizeStep>>,
-{
-    match drain {
-        DrainOutcome::Drained {
-            moved,
-            remaining: 0,
-        } => {
-            let drained = StepStatus::Drained {
-                moved,
-                remaining: 0,
-            };
-            match finalize().await {
-                Ok(FinalizeStep::Completed(completed)) => Ok(completed),
-                Ok(FinalizeStep::NotDrained) => Ok(StepOutcome::status(drained)),
-                Err(error) if moved > 0 && error.kind() != ErrorKind::CommitOutcomeUnknown => {
-                    Ok(StepOutcome::status(drained))
-                }
-                Err(error) => Err(error),
-            }
-        }
-        DrainOutcome::Drained { moved, remaining } => {
-            Ok(StepOutcome::status(StepStatus::Drained {
-                moved,
-                remaining,
-            }))
-        }
-        DrainOutcome::SourceAdvanced => Ok(on_source_advanced()),
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::api::ErrorKind;
     use crate::storage::backend::AdmissionBudget;
 
     use super::{DrainCostModel, INTERNAL_DRAIN_TARGET_BYTES, MAX_INTERNAL_DRAIN_ITEMS};
-
-    /// A finalization failure after a committed drain batch still reports the
-    /// batch (`Drained`); without a committed batch it fails.
-    #[tokio::test]
-    async fn failed_finalize_after_a_committed_batch_reports_the_batch() {
-        use super::{DrainOutcome, FinalizeStep, StepOutcome, StepStatus, finish_drain_step};
-        let fail = || async {
-            Err::<FinalizeStep, _>(crate::api::Error::new(ErrorKind::ContentionExhausted))
-        };
-        let drained = |moved| DrainOutcome::Drained {
-            moved,
-            remaining: 0,
-        };
-        let advanced = || StepOutcome::status(StepStatus::Idle);
-        let step = finish_drain_step(drained(3), advanced, fail).await.unwrap();
-        assert_eq!(
-            step.status,
-            StepStatus::Drained {
-                moved: 3,
-                remaining: 0
-            }
-        );
-        assert!(step.followups.is_empty());
-        let error = finish_drain_step(drained(0), advanced, fail)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
-
-        // `CommitOutcomeUnknown` from finalize must propagate even when `moved > 0`,
-        // because finalize may have committed and retired the source without
-        // returning promoted targets or waking same-tree stalled merges.
-        let unknown = || async {
-            Err::<FinalizeStep, _>(crate::api::Error::new(ErrorKind::CommitOutcomeUnknown))
-        };
-        let error = finish_drain_step(drained(3), advanced, unknown)
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
-    }
 
     fn fdb_budget() -> AdmissionBudget {
         AdmissionBudget {

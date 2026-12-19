@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
-    OperationOptions, Result,
+    LogicalIndexId, OperationOptions, Result,
 };
 use crate::bulk::WriterGrant;
 use crate::observe::labels::Operation;
@@ -24,12 +24,10 @@ use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
 
-#[path = "bulk_pipeline.rs"]
-pub(crate) mod bulk_pipeline;
-#[path = "bulk_primitives.rs"]
-pub(crate) mod bulk_primitives;
-#[path = "bulk_units.rs"]
-pub(crate) mod bulk_units;
+pub(crate) mod pipeline;
+pub(crate) mod primitives;
+pub(crate) mod publish;
+pub(crate) mod units;
 
 pub(super) const MAX_WRITER_LANES: usize = 64;
 
@@ -81,25 +79,28 @@ impl<'a, B: Backend> BulkContext<'a, B> {
     ) -> Result<T> {
         self.context.compute(|_options| work()).await
     }
+}
 
-    /// Commits an optional prepared write transaction through the foreground commit boundary,
-    /// classifying prepare-time aborts separately from commit-time errors for retry loops.
-    async fn commit_prepared<W, T>(
-        &mut self,
-        prepared: Result<(Option<WriteLogicalTxn<'_, W>>, T)>,
-    ) -> CommitStep<T>
-    where
-        W: WriteTxn,
-    {
-        match prepared {
-            Ok((None, out)) => CommitStep::Done(out),
-            Ok((Some(txn), out)) => match self.context.commit(|start| txn.commit_with(start)).await
-            {
-                Ok(()) => CommitStep::Done(out),
-                Err(e) => CommitStep::CommitFailed(e),
-            },
-            Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
-            Err(e) => CommitStep::Fatal(e),
+/// Commit target for [`retry_write_loop`]: either a foreground [`BulkContext`]
+/// (committing through its cancellation boundary) or an unlocked
+/// [`OperationOptions`] reference (committing directly via `txn.commit()`).
+pub(super) enum BulkWriteCommit<'a, 'b, B: Backend> {
+    Context(&'a mut BulkContext<'b, B>),
+    Direct(&'a OperationOptions),
+}
+
+impl<B: Backend> BulkWriteCommit<'_, '_, B> {
+    fn checkpoint(&self) -> Result<()> {
+        match self {
+            Self::Context(bulk) => bulk.checkpoint(),
+            Self::Direct(options) => crate::runtime::check_control(options),
+        }
+    }
+
+    async fn commit<W: WriteTxn>(&mut self, txn: WriteLogicalTxn<'_, W>) -> Result<()> {
+        match self {
+            Self::Context(bulk) => bulk.context.commit(|start| txn.commit_with(start)).await,
+            Self::Direct(_) => txn.commit().await,
         }
     }
 }
@@ -114,7 +115,7 @@ pub(crate) enum UnknownCommit {
 }
 
 /// Outcome of one prepare-and-commit write attempt before retry policy resolution.
-pub(crate) enum CommitStep<T> {
+enum CommitStep<T> {
     Done(T),
     PrepareAbort,
     CommitFailed(Error),
@@ -122,7 +123,7 @@ pub(crate) enum CommitStep<T> {
 }
 
 impl<T> CommitStep<T> {
-    pub(crate) async fn resolve(
+    async fn resolve(
         self,
         op: Operation,
         retry: RetryPolicy,
@@ -150,6 +151,40 @@ impl<T> CommitStep<T> {
     }
 }
 
+/// Executes one prepare-and-commit write loop with bounded retries and explicit
+/// [`UnknownCommit`] handling.
+pub(super) async fn retry_write_loop<'b, B, T, F, Fut>(
+    mut commit: BulkWriteCommit<'_, '_, B>,
+    op: Operation,
+    retry: RetryPolicy,
+    unknown: UnknownCommit,
+    mut prepare: F,
+) -> Result<T>
+where
+    B: Backend,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(Option<WriteLogicalTxn<'b, B::WriteTxn<'b>>>, T)>>,
+{
+    let mut attempts = 0;
+    loop {
+        let step = {
+            commit.checkpoint()?;
+            match prepare().await {
+                Ok((None, out)) => CommitStep::Done(out),
+                Ok((Some(txn), out)) => match commit.commit(txn).await {
+                    Ok(()) => CommitStep::Done(out),
+                    Err(e) => CommitStep::CommitFailed(e),
+                },
+                Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
+                Err(e) => CommitStep::Fatal(e),
+            }
+        };
+        if let Some(done) = step.resolve(op, retry, &mut attempts, unknown).await? {
+            return Ok(done);
+        }
+    }
+}
+
 /// Executes a context-managed index-bound write transaction with bounded retries.
 pub(crate) async fn retry_ctx_write<'b, B, T, F, Fut>(
     bulk: &mut BulkContext<'_, B>,
@@ -158,39 +193,35 @@ pub(crate) async fn retry_ctx_write<'b, B, T, F, Fut>(
     budget: AdmissionBudget,
     op: Operation,
     unknown: UnknownCommit,
-    mut prepare: F,
+    prepare: F,
 ) -> Result<T>
 where
     B: Backend,
-    F: FnMut(WriteLogicalTxn<'b, B::WriteTxn<'b>>) -> Fut,
+    F: Fn(WriteLogicalTxn<'b, B::WriteTxn<'b>>) -> Fut,
     Fut: Future<Output = Result<(Option<WriteLogicalTxn<'b, B::WriteTxn<'b>>>, T)>>,
 {
     let retry = bulk.retry();
-    let mut attempts = 0;
-    loop {
-        let step = {
-            bulk.checkpoint()?;
-            let prepared = match backend.begin_write().await {
-                Ok(raw) => {
-                    prepare(WriteLogicalTxn::for_index(
-                        raw,
-                        manifest,
-                        backend.hard_limits(),
-                        budget,
-                    ))
-                    .await
-                }
-                Err(e) => Err(e),
-            };
-            bulk.commit_prepared(prepared).await
-        };
-        if let Some(done) = step.resolve(op, retry, &mut attempts, unknown).await? {
-            return Ok(done);
-        }
-    }
+    let prepare_ref = &prepare;
+    retry_write_loop(
+        BulkWriteCommit::Context(bulk),
+        op,
+        retry,
+        unknown,
+        || async move {
+            let raw = backend.begin_write().await?;
+            prepare_ref(WriteLogicalTxn::for_index(
+                raw,
+                manifest,
+                backend.hard_limits(),
+                budget,
+            ))
+            .await
+        },
+    )
+    .await
 }
 
-pub(crate) use super::reads::retry_read;
+use super::reads::retry_read;
 
 /// Reads and conflict-protects the exact handle identity before lifecycle decisions.
 pub(crate) async fn manifest<T: WriteTxn>(
@@ -205,7 +236,7 @@ pub(crate) async fn manifest<T: WriteTxn>(
             Ok(*m)
         }
         None => Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -226,7 +257,7 @@ fn check_manifest_building_in_flight(
         Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
             check_building_in_flight(m.lifecycle())
         }
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -246,6 +277,27 @@ pub(crate) enum BuildView {
     Building(BuildState),
 }
 
+/// Reads `(IndexManifest, BuildState)` in one retried read-only snapshot.
+pub(super) async fn read_build_pair<B: Backend>(
+    backend: &Arc<B>,
+    options: &OperationOptions,
+    retry: RetryPolicy,
+    id: LogicalIndexId,
+) -> Result<[Option<PersistentValue>; 2]> {
+    let fetched = retry_read(options, retry, || {
+        let backend = Arc::clone(backend);
+        async move {
+            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+            txn.batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                .await
+        }
+    })
+    .await?;
+    fetched
+        .try_into()
+        .map_err(|_| Error::new(ErrorKind::Backend))
+}
+
 /// Reads `(Index Manifest, BuildState)` in one snapshot with retry.
 ///
 /// An absent manifest surfaces as `IndexNotFound`; a foreign identity or `BuildState` is
@@ -254,20 +306,13 @@ pub(crate) async fn read_build_view<B: Backend>(
     bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
 ) -> Result<BuildView> {
-    let id = expected.logical_index_id();
-    let backend = bulk.backend();
-    let fetched = retry_read(bulk.options(), bulk.retry(), || {
-        let backend = Arc::clone(&backend);
-        async move {
-            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            txn.batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                .await
-        }
-    })
+    let [manifest, state] = read_build_pair(
+        &bulk.backend(),
+        bulk.options(),
+        bulk.retry(),
+        expected.logical_index_id(),
+    )
     .await?;
-    let [manifest, state]: [Option<PersistentValue>; 2] = fetched
-        .try_into()
-        .map_err(|_| Error::new(ErrorKind::Backend))?;
     match manifest {
         Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
             match m.lifecycle() {
@@ -276,11 +321,11 @@ pub(crate) async fn read_build_view<B: Backend>(
             }
         }
         None => return Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => return Err(corrupt()),
+        _ => return Err(Error::corruption()),
     }
     match state {
         Some(PersistentValue::BuildState(s)) => Ok(BuildView::Building(*s)),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -300,7 +345,7 @@ where
         return Ok(m);
     }
     let (active, attempt) =
-        bulk_pipeline::run_pipeline(bulk, index, source, build_options, options).await?;
+        pipeline::run_pipeline(bulk, index, source, build_options, options).await?;
     *report = attempt;
     Ok(active)
 }
@@ -395,7 +440,7 @@ async fn read_active<T: ReadTxn>(
             }
         }
         None => Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -441,7 +486,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
             building_in_flight(&mut txn, index).await?;
             let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) => *s,
-                _ => return Err(corrupt()),
+                _ => return Err(Error::corruption()),
             };
             let next_epoch = existing
                 .epoch
@@ -449,7 +494,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
             let same_map = existing.epoch > 0 && existing.shard_map == digest;
             if same_map && (existing.units != units || existing.total_items != total_items) {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let map_epoch = if same_map {
                 existing.map_epoch
@@ -511,7 +556,7 @@ pub(crate) fn check_in_flight_fence<'a>(
     let state = match state_val {
         Some(PersistentValue::BuildState(s)) => s,
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-        _ => return Err(corrupt()),
+        _ => return Err(Error::corruption()),
     };
     if state.epoch != grant.epoch
         || state.map_epoch != grant.map_epoch
@@ -532,8 +577,4 @@ pub(crate) async fn check_txn_fence<T: WriteTxn>(
     let m = txn.get_for_update(LogicalKey::Manifest(id)).await?;
     let s = txn.get_for_update(LogicalKey::BuildState(id)).await?;
     Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, grant)?.clone())
-}
-
-pub(crate) fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
 }

@@ -1063,9 +1063,7 @@ fn retry_runtime(
 ) -> ktann::runtime::Runtime<FaultingReadBackend> {
     ktann::runtime::Runtime::new(
         backend,
-        RuntimeConfig::default()
-            .with_maintenance(0, 1)
-            .expect("valid maintenance config")
+        RuntimeConfig::read_only()
             .with_attempts(attempts, attempts)
             .expect("valid attempts")
             .with_retry_backoff(backoff, backoff)

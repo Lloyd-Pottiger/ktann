@@ -376,17 +376,16 @@ and retains runtime admission until exit.
 
 Stage primitives split exchange data into two layers:
 
-- **Typed framed boundary tokens (`KTANNBF`)**: `BuildSpec`, `CoarsePlan`,
-  `PlanBucket`, `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`,
-  `WriterGrant`, and `UnitReceipt`. Each exposes `to_bytes` / `from_bytes`,
-  carries a `KTANNBF` header (format version, kind) and trailing `xxh3_64`
-  checksum (`PlanBucket` binds the `CoarsePlan` digest; `BuildPlan`,
-  `ScatterSummary`, `ShardMap`, and `ShardUpper` bind the `BuildPlan` digest).
-  Layouts are not a public contract and change freely with
-  `storage::FORMAT_VERSION`. Decoding rejects a version mismatch with
-  `UnsupportedFormat`, a bad checksum, unknown kind, truncation, trailing bytes,
-  or noncanonical content with `Corruption`, and a token belonging to another
-  plan or unit with `InvalidArgument`.
+- **Typed framed boundary tokens**: `BuildSpec`, `CoarsePlan`, `PlanBucket`,
+  `BuildPlan`, `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, and
+  `UnitReceipt`. Each exposes `to_bytes` / `from_bytes` over the shared
+  versioned, checksummed `KTANNBF` frame
+  ([Storage](storage.md#63-build-metadata-and-bulk-artifact-formats))
+  (`PlanBucket` binds the `CoarsePlan` digest; `BuildPlan`, `ScatterSummary`,
+  `ShardMap`, and `ShardUpper` bind the `BuildPlan` digest). Decoding rejects a
+  version mismatch with `UnsupportedFormat`, a bad checksum, unknown kind,
+  truncation, trailing bytes, or noncanonical content with `Corruption`, and a
+  token belonging to another plan or unit with `InvalidArgument`.
 - **Plain self-delimiting row shuffles**: `PlanSampleRows` (emitted row-by-row
   by `BuildSpec::route_plan_sample`, consumed as an iterator of `Bytes` chunks
   by `BuildSpec::train_plan_bucket`), `ScatterRows` (emitted row-by-row by
@@ -831,8 +830,8 @@ worker memory stays bounded even under extreme data skew.
 ## 6. Verification
 
 - `src/api/bulk.rs`,
-  `src/bulk/{artifact,spec,stage,plan,plan_two_stage,sharded,receipt,spill}.rs`,
-  and `src/runtime/bulk_pipeline.rs` unit tests:
+  `src/bulk/{artifact,clustering,plan,plan_two_stage,receipt,refine,sharded,spec,spill,stage}.rs`,
+  and `src/runtime/bulk/` unit tests:
   `SampledSource` and `BulkBuildOptions::recommended_sample_items` bounds,
   `BuildSpec`, boundary token (`CoarsePlan`, `PlanBucket`, `BuildPlan`,
   `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, `UnitReceipt`), and

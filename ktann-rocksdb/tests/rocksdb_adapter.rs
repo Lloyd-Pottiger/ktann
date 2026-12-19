@@ -1766,13 +1766,7 @@ async fn rocksdb_bulk_build_ingests_ssts_and_verifies_across_reopen() {
         options.set_block_based_table_factory(&table);
         let db = open_database_with(&db_path, &options);
         let backend = RocksDbBackend::new(db.clone(), namespace.clone());
-        let runtime = Runtime::new(
-            backend,
-            RuntimeConfig::default()
-                .with_maintenance(0, 1)
-                .expect("maintenance"),
-        )
-        .expect("runtime");
+        let runtime = Runtime::new(backend, RuntimeConfig::read_only()).expect("runtime");
 
         let config = IndexConfig::new(dim, Metric::L2)
             .and_then(|c| c.with_leaf_partition_entries(4, 16))
@@ -1837,13 +1831,7 @@ async fn rocksdb_bulk_build_ingests_ssts_and_verifies_across_reopen() {
     // Reopen and verify all records and foreground updates persisted.
     let db = open_database(&db_path);
     let backend = RocksDbBackend::new(db, namespace);
-    let runtime = Runtime::new(
-        backend,
-        RuntimeConfig::default()
-            .with_maintenance(0, 1)
-            .expect("maintenance"),
-    )
-    .expect("runtime");
+    let runtime = Runtime::new(backend, RuntimeConfig::read_only()).expect("runtime");
     let index = runtime.open_index("sst-index").await.expect("open index");
     let report = index
         .verify(VerifyOptions::default())

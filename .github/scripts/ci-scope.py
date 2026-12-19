@@ -13,6 +13,8 @@ def documentation_only(path):
         "AGENTS.md",
         "ktann-rocksdb/README.md",
         "ktann-foundationdb/README.md",
+        "tests/README.md",
+        "tests/datadriven/data/README.md",
     } or (
         (path.startswith("docs/") or path.startswith("benchmarks/"))
         and PurePosixPath(path).suffix == ".md"

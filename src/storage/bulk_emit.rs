@@ -14,19 +14,15 @@ use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::logical_keys::{
     KIND_LEAF_COUNTER, KIND_PARTITION, KIND_RECORD_GROUP, KIND_TREE_MANIFEST, KIND_TREE_REVERSE,
-    index_key_family,
+    RECORD_LOCATION, RECORD_PAYLOAD, index_key_family,
 };
 use crate::storage::operations::{MAX_TXN_AFFECTED_BYTES, mutation_affected_bytes};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafHeader, OPAQUE_PAYLOAD_HEADER_LEN,
     PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue,
-    RECORD_LOCATION_ENCODED_LEN, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
-    child_entries_digest, source,
+    RECORD_LOCATION_ENCODED_LEN, StoredHeader, TAG_RECORD_LOCATION, TreeManifest, TreeReverse,
+    ValueCodec, child_entries_digest, source,
 };
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
 
 fn encode_kv(
     codec: ValueCodec<'_>,
@@ -137,7 +133,7 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
 
     fn validate_and_measure(&self, key: &[u8], val: &[u8]) -> Result<(usize, usize)> {
         if index_key_family(key) != Some(self.family_tag) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let prev = match &self.storage {
             BufferStorage::Inline { kvs, .. } => kvs
@@ -147,7 +143,7 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
             BufferStorage::Bulk(_) => self.prev_flushed_key.as_deref(),
         };
         if prev.is_some_and(|p| p >= key) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         if matches!(self.storage, BufferStorage::Bulk(_)) {
             // Once promoted to a `BulkRunWriter`, transaction chunk sizing and
@@ -243,13 +239,13 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
             } => {
                 *bytes += item_bytes;
                 *affected += item_affected;
-                self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
+                self.pushed = self.pushed.checked_add(1).ok_or_else(Error::corruption)?;
                 kvs.push((key, val));
                 Ok(())
             }
             BufferStorage::Bulk(writer) => {
                 push_bulk_kv(writer, &mut self.prev_flushed_key, key, val, flush)?;
-                self.pushed = self.pushed.checked_add(1).ok_or_else(corrupt)?;
+                self.pushed = self.pushed.checked_add(1).ok_or_else(Error::corruption)?;
                 Ok(())
             }
         }
@@ -286,7 +282,7 @@ impl<'b, B: Backend> ChunkBuffer<'b, B> {
 }
 
 /// Flushes remaining partial tails from disjoint ascending key families
-/// (`LeafCounter 0x02 < TreeManifest 0x03 < TreeReverse 0x04 < Partition 0x05`).
+/// (`LeafCounter < TreeManifest < TreeReverse < Partition`).
 ///
 /// Inline tails coalesce greedily only when combining them fits one transaction
 /// budget (saving a commit); families promoted to [`BulkRunWriter`] finalize
@@ -333,7 +329,7 @@ fn flush_tails_coalesced<'b, B: Backend>(
                         let last = cur.kvs.last().expect("non-empty").0.as_ref();
                         let first = next.kvs[0].0.as_ref();
                         if last >= first {
-                            return Err(corrupt());
+                            return Err(Error::corruption());
                         }
                         let extra_affected = next.affected.saturating_sub(next.base_affected);
                         let fits = cur.kvs.len().saturating_add(next.kvs.len())
@@ -478,7 +474,10 @@ impl PartitionEmitSummary {
         partition_key: PartitionKey,
         non_root_centroid: Option<&PartitionCentroid>,
     ) -> Result<()> {
-        self.partitions = self.partitions.checked_add(1).ok_or_else(corrupt)?;
+        self.partitions = self
+            .partitions
+            .checked_add(1)
+            .ok_or_else(Error::corruption)?;
         update_min(&mut self.min_tree_id, tree_id);
         update_max(&mut self.max_tree_id, tree_id);
         update_min(&mut self.min_partition_key, partition_key);
@@ -505,7 +504,7 @@ impl PartitionEmitSummary {
         self.partitions = self
             .partitions
             .checked_add(other.partitions)
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         merge_min(&mut self.min_tree_id, other.min_tree_id);
         merge_max(&mut self.max_tree_id, other.max_tree_id);
         merge_min(&mut self.min_partition_key, other.min_partition_key);
@@ -636,18 +635,12 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
         parts: source::ServingParts,
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
-        // Subkind tags for RecordGroup keys (`0x00` = Record, `0x01` = Location, `0x02` = Payload)
-        // and the fixed 17-byte RecordLocation value tag (`0x06`), per `docs/design/storage.md`.
-        const SUB_LOCATION: u8 = 0x01;
-        const SUB_PAYLOAD: u8 = 0x02;
-        const TAG_RECORD_LOCATION: u8 = 0x06;
-
         if self.last_id.as_ref().is_some_and(|prev| prev >= &id) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let index_id = self.manifest.logical_index_id();
         // Escape `Record ID` once via `record_key`, then share the prefix for
-        // `Location` (`0x01`) and optional `OpaquePayload` (`0x02`) in one slab.
+        // `Location` and optional `OpaquePayload` in one slab.
         let rec_key_vec = keys::record_key(index_id, &id)?;
         let key_len = rec_key_vec.len();
         if key_len > self.hard_limits.max_key_bytes
@@ -666,11 +659,11 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
             key_len * (1 + usize::from(has_payload)) + RECORD_LOCATION_ENCODED_LEN,
         );
         slab.extend_from_slice(&rec_key_vec[..prefix_len]);
-        slab.put_u8(SUB_LOCATION);
+        slab.put_u8(RECORD_LOCATION);
         let loc_key = slab.split().freeze();
         let pay_key = if has_payload {
             slab.extend_from_slice(&rec_key_vec[..prefix_len]);
-            slab.put_u8(SUB_PAYLOAD);
+            slab.put_u8(RECORD_PAYLOAD);
             Some(slab.split().freeze())
         } else {
             None
@@ -692,9 +685,17 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
                 .transpose()?
                 .as_deref()
         );
+        debug_assert_eq!(
+            loc_val.as_ref(),
+            ValueCodec::for_index(self.manifest)
+                .encode(&PersistentValue::RecordLocation(
+                    crate::storage::values::RecordLocation::new(tree_id, leaf),
+                ))?
+                .as_slice()
+        );
 
         self.location_digest += membership_digest(tree_id, leaf, &id, &parts.leaf_fields);
-        self.records = self.records.checked_add(1).ok_or_else(corrupt)?;
+        self.records = self.records.checked_add(1).ok_or_else(Error::corruption)?;
         if self.first_id.is_none() {
             self.first_id = Some(id.clone());
         }
@@ -713,7 +714,7 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<RecordEmitSummary> {
         let (Some(first_id), Some(last_id)) = (self.first_id, self.last_id) else {
-            return Err(corrupt());
+            return Err(Error::corruption());
         };
         let kvs = self.chunk.pushed;
         self.chunk.finish(flush)?;
@@ -741,12 +742,13 @@ pub(crate) struct LeafTarget<'a> {
 /// Streaming encoder for one Build Unit's partitions and optional tree-directory rows
 /// (`EmitShard` and `EmitTreeTop`).
 ///
-/// Streams partition body KVs (`0x05`: `Header < LeafCenter < LeafEntry`, plus optional
-/// internal partitions in strictly ascending order), `LeafCounter` (`0x02`), and optional
-/// `TreeManifest` (`0x03`) / `TreeReverse` (`0x04`) KVs through separate transaction-budget
+/// Streams partition body KVs (`Header < LeafCenter < LeafEntry`, plus optional
+/// internal partitions in strictly ascending order), `LeafCounter`, and optional
+/// `TreeManifest` / `TreeReverse` KVs through separate transaction-budget
 /// [`ChunkBuffer`]s, so every flushed batch is tightly packed to `AdmissionBudget` without
 /// re-splitting. At completion, remaining partial tails coalesce greedily in ascending
-/// family order (`0x02 < 0x03 < 0x04 < 0x05`) only when combining them saves a commit.
+/// family order (`LeafCounter < TreeManifest < TreeReverse < Partition`) only when
+/// combining them saves a commit.
 #[must_use]
 pub(crate) struct TreeBatchEmitter<'a, 'b, B: Backend> {
     manifest: &'a IndexManifest,
@@ -779,7 +781,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
         })
     }
 
-    /// Streams one tree's `TreeManifest` (`0x03`) and `TreeReverse` (`0x04`) KVs in ascending
+    /// Streams one tree's `TreeManifest` and `TreeReverse` KVs in ascending
     /// `tree_key` / `tree_id` order, validating both buffers before pushing either and folding
     /// `root_binding_digest` plus O(1) emitted Tree Key bounds into the summary.
     pub(crate) fn push_tree_directory(
@@ -810,7 +812,11 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
         self.manifests
             .push_measured(mk, mv, m_bytes, m_aff, flush)?;
         self.reverses.push_measured(rk, rv, r_bytes, r_aff, flush)?;
-        self.summary.trees = self.summary.trees.checked_add(1).ok_or_else(corrupt)?;
+        self.summary.trees = self
+            .summary
+            .trees
+            .checked_add(1)
+            .ok_or_else(Error::corruption)?;
         update_min(&mut self.summary.min_tree_id, tree_id);
         update_max(&mut self.summary.max_tree_id, tree_id);
         let tk_bytes = tree_key.to_bytes();
@@ -852,7 +858,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
         let parent_hint = target.parent.map(|(hint, _)| hint);
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_none() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
 
         let (header_k, header_v) = encode_kv(
@@ -893,7 +899,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
                 Some(std::cmp::Ordering::Equal) => {
                     return Err(Error::new(ErrorKind::RecordAlreadyExists));
                 }
-                Some(std::cmp::Ordering::Greater) => return Err(corrupt()),
+                Some(std::cmp::Ordering::Greater) => return Err(Error::corruption()),
                 _ => previous_id = Some(id),
             }
             count = count
@@ -929,7 +935,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
             .summary
             .leaf_entries
             .checked_add(u64::from(count))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         self.summary.record_partition(
             target.tree_id,
             target.partition_key,
@@ -937,7 +943,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
         )
     }
 
-    /// Streams one pre-encoded batch of internal partitions (`0x05`) through the body chunk
+    /// Streams one pre-encoded batch of internal partitions through the body chunk
     /// buffer and folds its summary only after every KV is pushed.
     pub(crate) fn push_internal_batch(
         &mut self,
@@ -951,15 +957,15 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
     }
 
     /// Verifies unit-local root-binding (`TreeManifest <-> root Header`) before flushing
-    /// remaining `LeafCounter` (`0x02`), `TreeManifest` (`0x03`), `TreeReverse` (`0x04`), and
-    /// partition body (`0x05`) tails in strict ascending family order, coalescing whole tails
-    /// only when combining them saves a commit.
+    /// remaining `LeafCounter`, `TreeManifest`, `TreeReverse`, and partition body tails in
+    /// strict ascending family order, coalescing whole tails only when combining them saves
+    /// a commit.
     pub(crate) fn finish(
         mut self,
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<PartitionEmitSummary> {
         if self.summary.root_digest != MultisetDigest::ZERO {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut total_kvs = 0_u64;
         for buf in [
@@ -968,7 +974,9 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
             &self.reverses,
             &self.bodies,
         ] {
-            total_kvs = total_kvs.checked_add(buf.pushed).ok_or_else(corrupt)?;
+            total_kvs = total_kvs
+                .checked_add(buf.pushed)
+                .ok_or_else(Error::corruption)?;
         }
         self.summary.kvs = total_kvs;
         flush_tails_coalesced(

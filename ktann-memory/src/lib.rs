@@ -211,7 +211,7 @@ impl MemoryReadTxn {
         #[cfg(feature = "test-support")]
         let limits = self.lease.0.scan_limits(limits);
         let mut page = ScanPageBuilder::new(limits)?;
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(page.terminal());
         }
         self.validate_key(range.start())?;
@@ -409,7 +409,7 @@ impl ReadOps for MemoryWriteTxn<'_> {
 impl MemoryWriteTxn<'_> {
     #[cfg(feature = "test-support")]
     fn check_buffer(&self, added: usize) -> Result<()> {
-        if self.writes.len() + self.clears.len() + added
+        if self.writes.len() + self.adds.len() + self.clears.len() + added
             > self.backend.control.config.max_mutation_buffer
         {
             return Err(Error::new(ErrorKind::LimitExceeded));
@@ -479,7 +479,7 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             self.backend.control.count(|c| c.protect += 1);
             self.backend.check_write_fault(WriteFaultPoint::Protect)?;
         }
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(());
         }
         self.view.validate_key(range.start())?;
@@ -660,7 +660,7 @@ impl WriteTxn for MemoryWriteTxn<'_> {
 impl MemoryWriteTxn<'_> {
     /// Stages a transactional range clear in the private read view and commit delta.
     fn stage_clear(&mut self, range: &KeyRange) -> Result<()> {
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(());
         }
         self.view.validate_key(range.start())?;
@@ -674,15 +674,15 @@ impl MemoryWriteTxn<'_> {
                 .writes
                 .keys()
                 .chain(self.adds.keys())
-                .filter(|key| !range_contains(range, key))
+                .filter(|key| !range.contains(key))
                 .count();
             if retained + clears.len() > self.backend.control.config.max_mutation_buffer {
                 return Err(Error::new(ErrorKind::LimitExceeded));
             }
         }
         self.size = self.size.with_charge(1, bytes, budget)?;
-        self.writes.retain(|key, _| !range_contains(range, key));
-        self.adds.retain(|key, _| !range_contains(range, key));
+        self.writes.retain(|key, _| !range.contains(key));
+        self.adds.retain(|key, _| !range.contains(key));
         let keys: Vec<_> = self
             .view
             .data
@@ -695,10 +695,6 @@ impl MemoryWriteTxn<'_> {
         self.clears = clears;
         Ok(())
     }
-}
-
-fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
-    range.start() <= key && key < range.end()
 }
 
 impl Drop for MemoryWriteTxn<'_> {

@@ -115,9 +115,9 @@ impl LeafAccumulator {
         if update.snapshot.is_none() {
             let snapshot = topology::read_header_opt(txn, index, target.tree_id(), target.leaf())
                 .await?
-                .ok_or_else(corrupt)?;
+                .ok_or_else(Error::corruption)?;
             if snapshot.level() != 1 || !snapshot.state().accepts_writes() {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             txn.protect(&[header_key(index, target)])?;
             update.snapshot = Some(snapshot);
@@ -360,10 +360,6 @@ pub(crate) async fn warm_keys<T: WriteTxn>(txn: &mut WriteLogicalTxn<'_, T>, key
             return;
         }
     }
-}
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
 }
 
 fn record_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {

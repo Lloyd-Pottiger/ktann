@@ -98,17 +98,20 @@ by a previous process crash during Bulk Build.
 
 A write transaction captures a native `rocksdb::DB` snapshot and stages puts,
 deletes, adds, and range clears in an in-memory read-your-writes overlay.
-Commit validates the transaction's protected keys against the adapter's
-in-process conflict history (covering point writes, cleared ranges, and the
-covering range of each sorted put run) and publishes validated mutations
-through an async leader-follower group commit with WAL enabled, merging
+Commit validates the transaction's protected keys and protected key ranges
+(`protect` and `protect_range`) against the adapter's in-process conflict
+history (covering point writes, cleared ranges, and the covering range of each
+sorted put run and ingested `BulkRun`) and publishes validated mutations
+through an async leader-follower group commit with WAL enabled (or a solo
+conflict-validated `ingest_bulk_run` commit for staged external SSTs), merging
 queued commits into one ordered `WriteBatch` per WAL write while keeping
 transaction opens and queued followers off the sync path. The write syncs the
 WAL (`sync=true`) unless every commit in the group staged only sorted put runs
-(see below). A commit aborts with `RetryableAbort` only when another
-commit wrote or cleared a protected key after its snapshot; blind writes and
-adds never conflict, matching FoundationDB. Every write to the adapter's
-Backend Namespace must therefore go through one `RocksDbBackend` instance.
+(see below). A commit aborts with `RetryableAbort` only when another commit
+wrote, cleared, or ingested a key overlapping a protected key or protected
+range after its snapshot; blind writes and adds never conflict, matching
+FoundationDB. Every write to the adapter's Backend Namespace must therefore go
+through one `RocksDbBackend` instance.
 
 The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is

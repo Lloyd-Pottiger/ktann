@@ -38,11 +38,11 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, PersistentValue, UnitAttempt, expect_unit_attempt, source,
 };
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, WriteLogicalTxn};
 
 use super::{
-    BulkContext, CommitStep, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit,
-    check_in_flight_fence, check_txn_fence, corrupt, effective_budget, retry_read,
+    BulkContext, BulkWriteCommit, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit,
+    check_in_flight_fence, check_txn_fence, effective_budget, read_build_pair, retry_write_loop,
 };
 
 /// Maximum internal nodes encoded together in one upper-tree batch.
@@ -117,13 +117,7 @@ impl<B: Backend> StageEnv<B> {
         &self,
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        crate::runtime::check_control(&self.control)?;
-        crate::runtime::compute::controlled_compute(
-            self.control.clone(),
-            self.admission.clone(),
-            work,
-        )
-        .await
+        self.admission.run(&self.control, work).await
     }
 
     /// Opens an index-bound write transaction that conflict-protects the writer fence
@@ -158,33 +152,23 @@ impl<B: Backend> StageEnv<B> {
 
     /// Executes one write-transaction closure with bounded retries and explicit
     /// [`UnknownCommit`] handling.
-    async fn retry_write<'a, T, F, Fut>(
-        &'a self,
-        unknown: UnknownCommit,
-        mut prepare: F,
-    ) -> Result<T>
+    async fn retry_write<'a, T, F, Fut>(&'a self, unknown: UnknownCommit, prepare: F) -> Result<T>
     where
-        F: FnMut() -> Fut,
+        F: Fn() -> Fut,
         Fut: Future<Output = Result<(WriteLogicalTxn<'a, B::WriteTxn<'a>>, T)>>,
     {
-        let mut attempts = 0;
-        loop {
-            crate::runtime::check_control(&self.control)?;
-            let step = match prepare().await {
-                Ok((txn, out)) => match txn.commit().await {
-                    Ok(()) => CommitStep::Done(out),
-                    Err(e) => CommitStep::CommitFailed(e),
-                },
-                Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
-                Err(e) => CommitStep::Fatal(e),
-            };
-            if let Some(done) = step
-                .resolve(Operation::RunBulkBuild, self.retry, &mut attempts, unknown)
-                .await?
-            {
-                return Ok(done);
-            }
-        }
+        let prepare_ref = &prepare;
+        retry_write_loop(
+            BulkWriteCommit::<B>::Direct(&self.control),
+            Operation::RunBulkBuild,
+            self.retry,
+            unknown,
+            || async move {
+                let (txn, out) = prepare_ref().await?;
+                Ok((Some(txn), out))
+            },
+        )
+        .await
     }
 
     /// Executes one write-transaction closure fenced on `(Manifest, BuildState, UnitAttempt)`
@@ -245,20 +229,13 @@ impl<B: Backend> StageEnv<B> {
     /// using a retried read-only snapshot before a unit decodes inputs or runs expensive
     /// clustering or planning.
     pub(crate) async fn check_fence(&self) -> Result<()> {
-        let id = self.manifest.logical_index_id();
-        let backend = Arc::clone(&self.backend);
-        let fetched = retry_read(&self.control, self.retry, || {
-            let backend = Arc::clone(&backend);
-            async move {
-                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                txn.batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                    .await
-            }
-        })
+        let [manifest_val, state_val] = read_build_pair(
+            &self.backend,
+            &self.control,
+            self.retry,
+            self.manifest.logical_index_id(),
+        )
         .await?;
-        let [manifest_val, state_val]: [Option<PersistentValue>; 2] = fetched
-            .try_into()
-            .map_err(|_| Error::new(ErrorKind::Backend))?;
         check_in_flight_fence(
             manifest_val.as_ref(),
             state_val.as_ref(),
@@ -323,7 +300,10 @@ impl<B: Backend> StageEnv<B> {
                             let built =
                                 unit_clear_ops(&self.manifest, map, heavy_trees, spec.kind)?;
                             let _ = clear_ops_ref.set(built);
-                            clear_ops_ref.get().ok_or_else(corrupt)?.as_slice()
+                            clear_ops_ref
+                                .get()
+                                .ok_or_else(Error::corruption)?
+                                .as_slice()
                         }
                     };
                     while idx < ops.len() && can_apply_clear_op(&txn, &ops[idx]) {
@@ -398,7 +378,9 @@ fn unit_clear_ops(
             ShardRole::MultiShardHeavy { tree, .. } => {
                 let tid = heavy_tree_id(tree)?;
                 let base = shard_key_base(shard);
-                let end = base.checked_add(SHARD_KEY_STRIDE).ok_or_else(corrupt)?;
+                let end = base
+                    .checked_add(SHARD_KEY_STRIDE)
+                    .ok_or_else(Error::corruption)?;
                 Ok(vec![
                     UnitClearOp::ClearRange(LogicalRange::leaf_counter_pk_slice(
                         manifest,
@@ -416,7 +398,9 @@ fn unit_clear_ops(
             }
             ShardRole::HeavySingleShard { tree } => {
                 let tid = heavy_tree_id(tree)?;
-                let tk = heavy_trees.get(tree as usize).ok_or_else(corrupt)?;
+                let tk = heavy_trees
+                    .get(tree as usize)
+                    .ok_or_else(Error::corruption)?;
                 Ok(vec![
                     UnitClearOp::ClearRange(LogicalRange::tree_leaf_counters(manifest, tid)?),
                     UnitClearOp::Delete(LogicalKey::TreeManifest {
@@ -432,7 +416,7 @@ fn unit_clear_ops(
             }
             ShardRole::Light => {
                 if manifest.is_zero_tree_key() {
-                    let empty = TreeKey::encode(&[], &[]).map_err(|_| corrupt())?;
+                    let empty = TreeKey::encode(&[], &[]).map_err(|_| Error::corruption())?;
                     return Ok(vec![
                         UnitClearOp::ClearRange(LogicalRange::tree_leaf_counters(
                             manifest,
@@ -455,7 +439,7 @@ fn unit_clear_ops(
                 let start_tid = light_tree_id(shard, 0)?.get();
                 let end_tid = start_tid
                     .checked_add(LIGHT_TREE_ID_STRIDE)
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(Error::corruption)?;
                 let bounds = map.light_shard_bounds(shard)?;
                 let excluded: Vec<&[u8]> = map
                     .heavy_trees_in_bounds(bounds)
@@ -482,7 +466,9 @@ fn unit_clear_ops(
         },
         UnitKind::EmitTreeTop { tree } => {
             let tid = heavy_tree_id(tree)?;
-            let tk = heavy_trees.get(tree as usize).ok_or_else(corrupt)?;
+            let tk = heavy_trees
+                .get(tree as usize)
+                .ok_or_else(Error::corruption)?;
             Ok(vec![
                 UnitClearOp::Delete(LogicalKey::TreeManifest {
                     index,
@@ -508,7 +494,7 @@ fn unit_clear_ops(
         UnitKind::EmitRecords { bucket } => {
             let bucket = bucket as usize;
             if bucket >= map.bucket_ids().len() {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let id_bounds = map.id_bounds();
             let start = bucket.checked_sub(1).and_then(|i| id_bounds.get(i));
@@ -796,10 +782,13 @@ impl UnitContext<'_> {
     /// Returns heavy tree `tree`'s Tree Key and its deterministic `TreeId`,
     /// which a zero-Tree-Key index only admits as `TreeId(1)`.
     fn heavy_tree(&self, tree: u32) -> Result<(&TreeKey, TreeId)> {
-        let tree_key = self.heavy_trees.get(tree as usize).ok_or_else(corrupt)?;
+        let tree_key = self
+            .heavy_trees
+            .get(tree as usize)
+            .ok_or_else(Error::corruption)?;
         let tree_id = heavy_tree_id(tree)?;
         if !self.manifest.allows_tree_id(tree_id) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok((tree_key, tree_id))
     }
@@ -894,7 +883,7 @@ impl UnitContext<'_> {
             |i| {
                 let pk = locs_slice[i].1;
                 let parent = match &leaf_parents {
-                    Some(map) => *map.get(&pk).ok_or_else(corrupt)?,
+                    Some(map) => *map.get(&pk).ok_or_else(Error::corruption)?,
                     None => PartitionKey::INITIAL_ROOT,
                 };
                 Ok((pk, Some(parent)))
@@ -926,9 +915,9 @@ impl UnitContext<'_> {
         // Leaves take the first keys of the shard's slice; a 3-level shard's level-2
         // nodes take the keys after them, so its leaves leave at least one spare.
         let base = shard_key_base(shard);
-        let count = u64::try_from(built.leaves.len()).map_err(|_| corrupt())?;
+        let count = u64::try_from(built.leaves.len()).map_err(|_| Error::corruption())?;
         if count == 0 {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         if count > SHARD_KEY_STRIDE || (three_level && count == SHARD_KEY_STRIDE) {
             return Err(Error::new(ErrorKind::LimitExceeded));
@@ -962,7 +951,7 @@ impl UnitContext<'_> {
             |i| {
                 let pk = leaf_locs[i].1;
                 let parent = if three_level {
-                    *leaf_parents.get(&pk).ok_or_else(corrupt)?
+                    *leaf_parents.get(&pk).ok_or_else(Error::corruption)?
                 } else {
                     PartitionKey::INITIAL_ROOT
                 };
@@ -992,7 +981,7 @@ impl UnitContext<'_> {
             .copied()
             .unwrap_or(0);
         if expected == 0 || rows.rows.len() as u64 != expected {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let role = self.map.shard_role(shard)?;
         let ownership = match role {
@@ -1019,7 +1008,7 @@ impl UnitContext<'_> {
             check,
         )?;
         if built.leaves.is_empty() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(PreparedShard { shard, role, built })
     }
@@ -1084,7 +1073,7 @@ impl UnitContext<'_> {
                     let tree_key = &run[0].tree_key;
                     let tree_id = if zero_tree_key {
                         if local_tree_idx != 0 || !tree_key.as_bytes().is_empty() {
-                            return Err(corrupt());
+                            return Err(Error::corruption());
                         }
                         TreeId::INITIAL
                     } else {
@@ -1146,7 +1135,7 @@ impl UnitContext<'_> {
         let entry = self.map.heavy_tree(tree)?;
         let _ = self.heavy_tree(tree)?;
         if shard_uppers.len() != entry.active_shards.len() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut children = Vec::new();
         for (&expected_shard, (shard, shard_entries)) in
@@ -1154,13 +1143,13 @@ impl UnitContext<'_> {
         {
             check()?;
             if shard != expected_shard {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             validate_shard_upper(shard, &shard_entries)?;
             children.extend(shard_entries);
         }
         if children.is_empty() {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let start_level = if entry.three_level { 3 } else { 2 };
         let internal_nodes = plan_upper_levels(
@@ -1223,15 +1212,15 @@ fn assign_leaf_keys(
     let mut high_water = 0_u64;
     for (i, leaf) in leaves.iter().enumerate() {
         let raw_pk = base
-            .checked_add(u64::try_from(i).map_err(|_| corrupt())?)
-            .ok_or_else(corrupt)?;
-        let pk = PartitionKey::new(raw_pk).map_err(|_| corrupt())?;
+            .checked_add(u64::try_from(i).map_err(|_| Error::corruption())?)
+            .ok_or_else(Error::corruption)?;
+        let pk = PartitionKey::new(raw_pk).map_err(|_| Error::corruption())?;
         leaf_locs.push((tree_id, pk));
         children.push((pk, leaf.centroid.clone()));
         high_water = raw_pk;
     }
     if children.is_empty() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok((children, high_water))
 }
@@ -1240,17 +1229,17 @@ fn assign_leaf_keys(
 /// ascending, and strictly within that shard's bit-partitioned Partition Key slice.
 fn validate_shard_upper(shard: u32, entries: &[(PartitionKey, TrainedCentroid)]) -> Result<()> {
     if entries.is_empty() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let slice_start = shard_key_base(shard);
     let slice_end = slice_start
         .checked_add(SHARD_KEY_STRIDE)
-        .ok_or_else(corrupt)?;
+        .ok_or_else(Error::corruption)?;
     let mut prev_pk: Option<u64> = None;
     for &(pk, _) in entries {
         let raw = pk.get();
         if raw < slice_start || raw >= slice_end || prev_pk.is_some_and(|prev| prev >= raw) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         prev_pk = Some(raw);
     }

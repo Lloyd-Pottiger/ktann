@@ -16,7 +16,7 @@ use crate::storage::FORMAT_VERSION;
 use crate::storage::keys;
 
 use super::wire::{Decoder, Encoder};
-use super::{ROTATION_SEED_BYTES, ValueKind, corrupt};
+use super::{ROTATION_SEED_BYTES, ValueKind};
 
 /// The lifecycle state persisted in an Index Manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -401,23 +401,23 @@ pub(crate) fn decode_index_manifest<B: AsRef<[u8]>>(
     let lifecycle = match decoder.u8()? {
         0 => IndexLifecycle::Active,
         1 => IndexLifecycle::Building,
-        _ => return Err(corrupt()),
+        _ => return Err(Error::corruption()),
     };
     let logical_index_id = decoder.logical_index_id()?;
-    let dimension = usize::try_from(decoder.u32()?).map_err(|_| corrupt())?;
+    let dimension = usize::try_from(decoder.u32()?).map_err(|_| Error::corruption())?;
     let metric = decode_metric(decoder.u8()?)?;
     let field_count = usize::from(decoder.u16()?);
     if field_count > MAX_FIELDS {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut fields = Vec::with_capacity(field_count);
     for _ in 0..field_count {
         let name = std::str::from_utf8(decoder.sized_u8_bytes()?)
-            .map_err(|_| corrupt())?
+            .map_err(|_| Error::corruption())?
             .to_owned();
         let data_type = decode_data_type(decoder.u8()?)?;
         let nullable = decoder.bool()?;
-        let mut field = FieldSchema::new(name, data_type).map_err(|_| corrupt())?;
+        let mut field = FieldSchema::new(name, data_type).map_err(|_| Error::corruption())?;
         if nullable {
             field = field.nullable();
         }
@@ -425,7 +425,7 @@ pub(crate) fn decode_index_manifest<B: AsRef<[u8]>>(
     }
     let tree_key_count = usize::from(decoder.u16()?);
     if tree_key_count > field_count {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut tree_key_fields = Vec::with_capacity(tree_key_count);
     for _ in 0..tree_key_count {
@@ -443,8 +443,9 @@ pub(crate) fn decode_index_manifest<B: AsRef<[u8]>>(
         .and_then(|config| {
             config.with_internal_partition_entries(internal_minimum, internal_maximum)
         })
-        .map_err(|_| corrupt())?;
-    IndexManifest::new(lifecycle, logical_index_id, config, rotation_seed).map_err(|_| corrupt())
+        .map_err(|_| Error::corruption())?;
+    IndexManifest::new(lifecycle, logical_index_id, config, rotation_seed)
+        .map_err(|_| Error::corruption())
 }
 
 const fn encode_metric(metric: Metric) -> u8 {
@@ -460,7 +461,7 @@ fn decode_metric(tag: u8) -> Result<Metric> {
         0 => Ok(Metric::L2),
         1 => Ok(Metric::Cosine),
         2 => Ok(Metric::InnerProduct),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -479,7 +480,7 @@ fn decode_data_type(tag: u8) -> Result<DataType> {
         1 => Ok(DataType::I64),
         2 => Ok(DataType::F64),
         3 => Ok(DataType::String),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 

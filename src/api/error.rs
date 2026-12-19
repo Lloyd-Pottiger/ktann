@@ -135,6 +135,10 @@ impl Error {
         Self::new(ErrorKind::InvalidArgument)
     }
 
+    pub(crate) const fn corruption() -> Self {
+        Self::new(ErrorKind::Corruption)
+    }
+
     pub(crate) const fn at_position(mut self, position: usize) -> Self {
         self.position = Some(position);
         self

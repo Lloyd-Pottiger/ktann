@@ -28,7 +28,8 @@ use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, NoBulkRun,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    PhysicalPrefix, PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder,
+    ValidatedSortedRun, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -49,82 +50,12 @@ const FDB_TRANSACTION_TOO_LARGE: i32 = 2101;
 const FDB_KEY_TOO_LARGE: i32 = 2102;
 const FDB_VALUE_TOO_LARGE: i32 = 2103;
 
-/// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.
-#[derive(Debug)]
-struct PhysicalPrefix {
-    bytes: Bytes,
+fn fdb_prefix(namespace: &BackendNamespace) -> PhysicalPrefix {
+    PhysicalPrefix::new(PHYSICAL_PREFIX_HEADER, namespace, FDB_MAX_KEY_BYTES)
 }
 
-impl PhysicalPrefix {
-    fn new(namespace: &BackendNamespace) -> Self {
-        let namespace = namespace.as_bytes();
-        let mut bytes = Vec::with_capacity(PHYSICAL_PREFIX_HEADER.len() + 1 + namespace.len());
-        bytes.extend_from_slice(PHYSICAL_PREFIX_HEADER);
-        bytes.push(namespace.len() as u8);
-        bytes.extend_from_slice(namespace);
-        Self {
-            bytes: Bytes::from(bytes),
-        }
-    }
-
-    fn max_logical_key_bytes(&self) -> usize {
-        FDB_MAX_KEY_BYTES - self.bytes.len()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        AdmissionBudget {
-            max_mutations: DEFAULT_MAX_MUTATIONS,
-            max_mutation_bytes: DEFAULT_MAX_MUTATION_BYTES,
-            mutation_key_overhead_bytes: self.bytes.len(),
-        }
-    }
-
-    fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
-        if logical_key.len() > self.max_logical_key_bytes() {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        let mut physical_key = Vec::with_capacity(self.bytes.len() + logical_key.len());
-        physical_key.extend_from_slice(&self.bytes);
-        physical_key.extend_from_slice(logical_key);
-        Ok(Bytes::from(physical_key))
-    }
-
-    /// Packs a batch of logical keys into one contiguous physical-key `BytesMut`
-    /// slab, validating every key against the logical key ceiling before
-    /// reserving or writing bytes.
-    fn encode_keys_slab(
-        &self,
-        logical_keys: &[Bytes],
-        slab: &mut BytesMut,
-        spans: &mut Vec<(usize, usize)>,
-    ) -> Result<()> {
-        slab.clear();
-        spans.clear();
-        let max_len = self.max_logical_key_bytes();
-        let mut total_bytes = 0_usize;
-        for key in logical_keys {
-            if key.len() > max_len {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-            total_bytes = total_bytes
-                .checked_add(self.bytes.len() + key.len())
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        }
-        slab.reserve(total_bytes);
-        for key in logical_keys {
-            let start = slab.len();
-            slab.extend_from_slice(&self.bytes);
-            slab.extend_from_slice(key);
-            spans.push((start, slab.len()));
-        }
-        Ok(())
-    }
-
-    fn decode_key<'a>(&self, physical_key: &'a [u8]) -> Result<&'a [u8]> {
-        physical_key
-            .strip_prefix(self.bytes.as_ref())
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))
-    }
+fn fdb_budget(prefix: &PhysicalPrefix) -> AdmissionBudget {
+    prefix.admission_budget(DEFAULT_MAX_MUTATIONS, DEFAULT_MAX_MUTATION_BYTES)
 }
 
 /// The FoundationDB adapter for KTANN's backend-neutral transaction seam.
@@ -145,7 +76,7 @@ impl FoundationDbBackend {
     /// adapter and all transactions opened from it.
     #[must_use]
     pub fn new(database: Database, namespace: BackendNamespace) -> Self {
-        let prefix = PhysicalPrefix::new(&namespace);
+        let prefix = fdb_prefix(&namespace);
         Self {
             database,
             namespace,
@@ -226,7 +157,7 @@ impl Backend for FoundationDbBackend {
     }
 
     fn admission_budget(&self) -> AdmissionBudget {
-        self.prefix.admission_budget()
+        fdb_budget(&self.prefix)
     }
 
     /// FoundationDB acknowledges a commit only once it is durable.
@@ -304,11 +235,9 @@ impl ReadTxn for FoundationDbReadTxn<'_> {}
 
 impl FoundationDbWriteTxn<'_> {
     fn charge(&mut self, mutation_count: usize, mutation_bytes: usize) -> Result<()> {
-        self.size = self.size.with_charge(
-            mutation_count,
-            mutation_bytes,
-            self.prefix.admission_budget(),
-        )?;
+        self.size =
+            self.size
+                .with_charge(mutation_count, mutation_bytes, fdb_budget(self.prefix))?;
         Ok(())
     }
 
@@ -340,7 +269,7 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     /// Adds one native half-open read-conflict range `[encode(start), encode(end))`
     /// at the pinned read version.
     fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(());
         }
         let start = self.prefix.encode_key(range.start())?;
@@ -351,12 +280,10 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-        let (prepared, size) = PreparedMutation::batch(
-            mutations,
-            self.size,
-            self.prefix.admission_budget(),
-            |mutation| self.prepare(mutation),
-        )?;
+        let (prepared, size) =
+            PreparedMutation::batch(mutations, self.size, fdb_budget(self.prefix), |mutation| {
+                self.prepare(mutation)
+            })?;
         self.size = size;
         for mutation in prepared {
             apply(&self.transaction, mutation);
@@ -370,45 +297,31 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     /// work O(1) per run while preserving read-your-writes and admission
     /// accounting.
     async fn put_sorted_run(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
-        let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
+        let Some(ValidatedSortedRun {
+            next_size,
+            covering_range,
+            max_key_len,
+        }) = self.prefix.validate_sorted_run(
+            kvs,
+            self.size,
+            fdb_budget(self.prefix),
+            FDB_MAX_VALUE_BYTES,
+        )?
+        else {
             return Ok(());
         };
-        if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-
-        let budget = self.prefix.admission_budget();
-        let prefix = self.prefix.bytes.as_ref();
-        let max_logical_key = self.prefix.max_logical_key_bytes();
-        let mut size = self.size.with_charge(kvs.len(), 0, budget)?;
-        let mut max_key_len = 0_usize;
-        for (key, value) in kvs {
-            if key.len() > max_logical_key || value.len() > FDB_MAX_VALUE_BYTES {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-            let charged = prefix
-                .len()
-                .checked_add(key.len())
-                .and_then(|n| n.checked_add(value.len()))
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            size = size.with_charge(0, charged, budget)?;
-            max_key_len = max_key_len.max(key.len());
-        }
-
-        // The physical prefix preserves key order, so `[encode(first), keyAfter(encode(last)))`
-        // covers every key in `[first, last]` and nothing outside it.
-        let mut phys_key = Vec::with_capacity(prefix.len() + max_key_len);
-        phys_key.extend_from_slice(prefix);
-        phys_key.extend_from_slice(first);
-        let mut last_phys_end = Vec::with_capacity(prefix.len() + last.len() + 1);
-        last_phys_end.extend_from_slice(prefix);
-        last_phys_end.extend_from_slice(last);
-        last_phys_end.push(0x00);
 
         self.transaction
-            .add_conflict_range(&phys_key, &last_phys_end, ConflictRangeType::Write)
+            .add_conflict_range(
+                covering_range.start(),
+                covering_range.end(),
+                ConflictRangeType::Write,
+            )
             .map_err(map_operation_error)?;
 
+        let prefix = self.prefix.as_bytes();
+        let mut phys_key = Vec::with_capacity(prefix.len() + max_key_len);
+        phys_key.extend_from_slice(prefix);
         for (key, value) in kvs {
             phys_key.truncate(prefix.len());
             phys_key.extend_from_slice(key);
@@ -417,7 +330,7 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
                 .map_err(map_operation_error)?;
             self.transaction.set(&phys_key, value);
         }
-        self.size = size;
+        self.size = next_size;
         Ok(())
     }
 
@@ -426,7 +339,7 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(());
         }
         let start = self.prefix.encode_key(range.start())?;
@@ -625,7 +538,7 @@ async fn scan(
         byte_limit,
         ..limits
     })?;
-    if range.start() >= range.end() {
+    if range.is_empty() {
         return Ok(page.terminal());
     }
     let start = prefix.encode_key(range.start())?;
@@ -636,7 +549,6 @@ async fn scan(
         .saturating_add(1)
         .min(byte_limit.saturating_add(1));
     let target_bytes = prefix
-        .bytes
         .len()
         .saturating_mul(candidate_items)
         .saturating_add(byte_limit);
@@ -762,18 +674,22 @@ mod tests {
 
     #[test]
     fn physical_prefix_is_length_delimited_and_order_preserving() {
-        let a = PhysicalPrefix::new(&BackendNamespace::new("a").expect("namespace"));
-        let aa = PhysicalPrefix::new(&BackendNamespace::new("aa").expect("namespace"));
+        let a = fdb_prefix(&BackendNamespace::new("a").expect("namespace"));
+        let aa = fdb_prefix(&BackendNamespace::new("aa").expect("namespace"));
 
-        assert_ne!(a.bytes, aa.bytes);
-        assert_eq!(a.bytes.as_ref(), b"\0ktann\x01a");
+        assert_ne!(a.as_bytes(), aa.as_bytes());
+        assert_eq!(a.as_bytes(), b"\0ktann\x01a");
         assert!(a.encode_key(b"left").expect("key") < a.encode_key(b"right").expect("key"));
-        assert!(!aa.encode_key(b"key").expect("key").starts_with(&a.bytes));
+        assert!(
+            !aa.encode_key(b"key")
+                .expect("key")
+                .starts_with(a.as_bytes())
+        );
     }
 
     #[test]
     fn logical_key_limit_accounts_for_the_physical_prefix() {
-        let prefix = PhysicalPrefix::new(&BackendNamespace::new("scope").expect("namespace"));
+        let prefix = fdb_prefix(&BackendNamespace::new("scope").expect("namespace"));
         let maximum = vec![0; prefix.max_logical_key_bytes()];
         assert_eq!(
             prefix.encode_key(&maximum).expect("maximum").len(),
@@ -818,7 +734,7 @@ mod tests {
 
     #[test]
     fn encode_keys_slab_packs_physical_keys_contiguously_and_checks_limits() {
-        let prefix = PhysicalPrefix::new(&BackendNamespace::new("slab").expect("namespace"));
+        let prefix = fdb_prefix(&BackendNamespace::new("slab").expect("namespace"));
         let logical = vec![
             Bytes::from_static(b"k/0"),
             Bytes::from_static(b"k/1"),

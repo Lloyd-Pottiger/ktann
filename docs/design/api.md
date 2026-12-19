@@ -109,18 +109,21 @@ impl Record {
     pub fn with_payload(self, payload: Bytes) -> Result<Self>;
 }
 
+#[non_exhaustive]
 pub enum Mutation {
     Insert(Record),
     Upsert(Record),
     Delete(Bytes),
 }
 
+#[non_exhaustive]
 pub enum MutationOutcome {
     Inserted,
     Upserted { replaced: bool },
     Deleted { existed: bool },
 }
 
+#[non_exhaustive]
 pub enum UpsertResult { Created, Replaced }
 ```
 
@@ -165,13 +168,20 @@ evaluation, and conservative Tree Key planning invariants.
 
 ```rust
 pub struct FieldId(pub u16);
+
+#[non_exhaustive]
 pub enum Metric { L2, Cosine, InnerProduct }
+
+#[non_exhaustive]
 pub enum DataType { Bool, I64, F64, String }
 
 #[non_exhaustive]
 pub enum Value { Null, Bool(bool), I64(i64), F64(f64), String(String) }
+
+#[non_exhaustive]
 pub enum CompareOp { Eq, NotEq, Lt, LessOrEqual, Gt, GreaterOrEqual }
 
+#[non_exhaustive]
 pub enum Predicate {
     And(Vec<Predicate>),
     Or(Vec<Predicate>),
@@ -188,11 +198,18 @@ pub enum Predicate {
 field values are persisted in each `LeafEntry` for exact evaluation during leaf
 scans.
 
-Configuration, option, status, and report structs across the public API —
-including Bulk Build types (`BulkBuildOptions`, `BulkWorkerOptions`,
-`BulkBuildStatus`, `BulkBuildReport`) — use private fields,
-`#[non_exhaustive]`, `Default` where meaningful, validated consuming `with_*`
-builders, and read-only getters. Public configuration types do not expose serde.
+Configuration, option, and getter-backed report structs (`IndexConfig`,
+`RuntimeConfig`, `FieldSchema`, `OperationOptions`, `GetOptions`,
+`SearchOptions`, `VerifyOptions`, `BulkBuildOptions`, `BulkWorkerOptions`,
+`BulkBuildReport`, `SearchHit`) use private fields, `#[non_exhaustive]`,
+`Default` where meaningful, validated consuming `with_*` builders, and
+read-only getters. Data-bearing outcome and report structs (`SearchOutcome`,
+`SearchBudgetUsage`, `SearchBudgetExhaustion`, `VerifyReport`, `VerifyIssue`,
+`VerifyObjectCounts`, `VerifyPartitionStateCounts`, `VerifyTopologySummary`,
+`ShardOutput`) expose `pub` fields with `#[non_exhaustive]`, and opaque
+wire-codec summary/status types (`BulkBuildStatus`, `VerifyMode`,
+`VerifyIssueKind`, `VerifyShardRange`, `VerifyShardSummary`) are likewise
+`#[non_exhaustive]`. Public configuration types do not expose serde.
 
 Field names are nonempty, at most 255 UTF-8 bytes, unique by case-sensitive
 bytes, and unnormalized. Strings are at most 1 KiB and compare by raw UTF-8
@@ -225,8 +242,8 @@ immutable identity comparisons. Limits are:
 | Dimension | `1..=16,384` |
 | Fields | at most 16 |
 | Encoded Tree Key | schema worst case at most 8 KiB |
-| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`, plus schema-aware 1-txn atomic merge cap (`<= 2 MiB` physical, `<= 8 MiB` affected, `<= 10,000` mutations for `min - 1` entries); defaults `64 / 512` |
-| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`, plus schema-aware 1-txn atomic merge cap (`<= 2 MiB` physical, `<= 8 MiB` affected, `<= 10,000` mutations for `min - 1` entries); defaults `64 / 4,096` |
+| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`, plus schema-aware 1-txn atomic merge cap ([Maintenance](maintenance.md#5-merge)); defaults `64 / 512` |
+| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`, plus schema-aware 1-txn atomic merge cap ([Maintenance](maintenance.md#5-merge)); defaults `64 / 4,096` |
 
 Level 1 selects leaf bounds; higher levels select internal bounds, including
 roots. Level-1 roots are exempt from minimum occupancy; internal (`level > 1`)

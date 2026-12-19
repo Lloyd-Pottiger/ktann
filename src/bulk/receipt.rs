@@ -18,7 +18,7 @@ use std::num::NonZeroU64;
 
 use bytes::Bytes;
 
-use crate::api::{DataType, Error, ErrorKind, MAX_FIELDS, PartitionKey, Result, TreeId};
+use crate::api::{DataType, Error, MAX_FIELDS, PartitionKey, Result, TreeId};
 use crate::storage::bulk_emit::{PartitionEmitSummary, RecordEmitSummary};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
@@ -83,7 +83,7 @@ impl WriterGrant {
             || grant.map_epoch > grant.epoch
             || grant.shard_map == [0; 32]
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(grant)
     }
@@ -185,7 +185,7 @@ fn detach_bytes(bytes: &[u8]) -> Bytes {
 fn inclusive_span_len(min: u64, max: u64) -> Result<u64> {
     max.checked_sub(min)
         .and_then(|d| d.checked_add(1))
-        .ok_or_else(corrupt)
+        .ok_or_else(Error::corruption)
 }
 
 /// Checks that closed `[first, last]` bounds match a non-zero distinct-key count (`first == last`
@@ -207,7 +207,7 @@ fn partition_bounds(
         (Some(min_tid), Some(max_tid), Some(min_pk), Some(max_pk)) => {
             Ok((min_tid, max_tid, min_pk, max_pk))
         }
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -215,7 +215,7 @@ fn partition_bounds(
 fn single_tree_key(summary: &PartitionEmitSummary) -> Result<Bytes> {
     match (&summary.first_tree_key, &summary.last_tree_key) {
         (Some(first), Some(last)) if summary.trees == 1 && first == last => Ok(detach_bytes(first)),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -243,7 +243,7 @@ impl UnitTally {
             || summary.min_non_root_partition_key != Some(min_pk)
             || inclusive_span_len(min_pk.get(), max_pk.get())? != summary.partitions
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let tally = Self::HeavySlice {
             tree_id: min_tid,
@@ -268,21 +268,23 @@ impl UnitTally {
             || min_tid != max_tid
             || min_pk != PartitionKey::INITIAL_ROOT
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let upper_partitions = if summary.partitions == 1 {
             if max_pk != PartitionKey::INITIAL_ROOT || summary.min_non_root_partition_key.is_some()
             {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             None
         } else {
-            let lo = summary.min_non_root_partition_key.ok_or_else(corrupt)?;
+            let lo = summary
+                .min_non_root_partition_key
+                .ok_or_else(Error::corruption)?;
             let expected = inclusive_span_len(lo.get(), max_pk.get())?
                 .checked_add(1)
-                .ok_or_else(corrupt)?;
+                .ok_or_else(Error::corruption)?;
             if expected != summary.partitions {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             Some((lo, max_pk))
         };
@@ -310,7 +312,7 @@ impl UnitTally {
             summary.first_tree_key.as_ref(),
             summary.last_tree_key.as_ref(),
         ) else {
-            return Err(corrupt());
+            return Err(Error::corruption());
         };
         let bounds = TreeKeyBounds::LightRange {
             first: detach_bytes(first),
@@ -328,7 +330,7 @@ impl UnitTally {
             || min_pk != PartitionKey::INITIAL_ROOT
             || inclusive_span_len(min_tid.get(), max_tid.get())? != summary.trees
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let tally = Self::CompleteTrees {
             tree_keys,
@@ -437,7 +439,7 @@ impl UnitTally {
                     || last_id.len() > MAX_RECORD_ID_BYTES
                     || !valid_closed_span(first_id, last_id, *records)
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
             }
             Self::HeavySlice {
@@ -450,7 +452,7 @@ impl UnitTally {
                     || inclusive_span_len(min_partition_key.get(), max_partition_key.get()).is_err()
                     || *leaf_entries == 0
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
             }
             Self::TreeTop {
@@ -462,7 +464,7 @@ impl UnitTally {
                 if tree_key.len() > MAX_TREE_KEY_BYTES
                     || (upper_partitions.is_none() && *partition_digest != MultisetDigest::ZERO)
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 if let Some((lo, hi)) = *upper_partitions
                     && (lo.get() < 2
@@ -470,7 +472,7 @@ impl UnitTally {
                             .checked_add(1)
                             .is_none())
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
             }
             Self::CompleteTrees {
@@ -486,13 +488,13 @@ impl UnitTally {
                 let max_valid_pk = partitions
                     .checked_sub(trees)
                     .and_then(|d| d.checked_add(1))
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(Error::corruption)?;
                 let max_pk = max_partition_key.get();
                 if *leaf_entries < trees
                     || max_pk < partitions.div_ceil(trees)
                     || max_pk > max_valid_pk
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 match tree_keys {
                     TreeKeyBounds::Heavy(tk) if trees == 1 && tk.len() <= MAX_TREE_KEY_BYTES => {}
@@ -500,7 +502,7 @@ impl UnitTally {
                         if first.len() <= MAX_TREE_KEY_BYTES
                             && last.len() <= MAX_TREE_KEY_BYTES
                             && valid_closed_span(first, last, trees) => {}
-                    _ => return Err(corrupt()),
+                    _ => return Err(Error::corruption()),
                 }
             }
         }
@@ -701,7 +703,7 @@ impl UnitReceipt {
         let map_epoch = r.u64()?;
         let shard_map = r.array()?;
         let unit = r.u32()?;
-        let attempt = UnitAttempt::new(r.u64()?).map_err(|_| corrupt())?;
+        let attempt = UnitAttempt::new(r.u64()?).map_err(|_| Error::corruption())?;
         let tally = match r.u8()? {
             0 => UnitTally::Records {
                 first_id: r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?,
@@ -739,7 +741,7 @@ impl UnitReceipt {
                         first: r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?,
                         last: r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?,
                     },
-                    _ => return Err(corrupt()),
+                    _ => return Err(Error::corruption()),
                 };
                 UnitTally::CompleteTrees {
                     tree_keys,
@@ -752,11 +754,11 @@ impl UnitReceipt {
                     entry_digest: MultisetDigest::from_be_bytes(r.array()?),
                 }
             }
-            _ => return Err(corrupt()),
+            _ => return Err(Error::corruption()),
         };
         r.finish()?;
         if map_epoch == 0 || shard_map == [0; 32] {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         tally.validate()?;
         Ok(Self {
@@ -849,7 +851,7 @@ pub(crate) fn verify_receipts(
         || (binding.items == 0 && binding.units != 0)
         || (binding.items > 0 && binding.units < 2)
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let unique = dedup_and_check_binding(binding, receipts)?;
 
@@ -867,15 +869,21 @@ pub(crate) fn verify_receipts(
 
     for r in &unique {
         r.tally.validate()?;
-        records = records.checked_add(r.tally.records()).ok_or_else(corrupt)?;
+        records = records
+            .checked_add(r.tally.records())
+            .ok_or_else(Error::corruption)?;
         leaf_entries = leaf_entries
             .checked_add(r.tally.leaf_entries())
-            .ok_or_else(corrupt)?;
-        trees = trees.checked_add(r.tally.trees()).ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
+        trees = trees
+            .checked_add(r.tally.trees())
+            .ok_or_else(Error::corruption)?;
         partitions = partitions
             .checked_add(r.tally.partitions())
-            .ok_or_else(corrupt)?;
-        entries = entries.checked_add(r.tally.kvs()).ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
+        entries = entries
+            .checked_add(r.tally.kvs())
+            .ok_or_else(Error::corruption)?;
 
         match &r.tally {
             UnitTally::Records {
@@ -944,13 +952,13 @@ pub(crate) fn verify_receipts(
         || location_digest != entry_digest
         || (binding.items > 0 && (trees == 0 || trees > binding.items))
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     // Cross-unit `TreeId` span disjointness across all tree-owning units.
     tree_id_ranges.sort_unstable();
     if tree_id_ranges.windows(2).any(|w| w[0].1 >= w[1].0) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     // Heavy multi-shard pairing, `PartitionKey` span disjointness, and per-tree edge closure.
@@ -967,7 +975,7 @@ pub(crate) fn verify_receipts(
 
     let max_key_id = max_tree_id.max(max_partition_key).max(1);
     if max_key_id == u64::MAX {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let expected_attempts = unique.iter().map(|r| r.attempt).collect();
     Ok((
@@ -976,7 +984,7 @@ pub(crate) fn verify_receipts(
             trees,
             partitions,
             entries,
-            max_key_id: NonZeroU64::new(max_key_id).ok_or_else(corrupt)?,
+            max_key_id: NonZeroU64::new(max_key_id).ok_or_else(Error::corruption)?,
         },
         expected_attempts,
     ))
@@ -1044,7 +1052,7 @@ fn verify_heavy_trees(tops: &mut [HeavyTopEntry], slices: &mut [HeavySliceEntry]
             if prev_max_pk.is_some_and(|prev| prev >= min_pk)
                 || upper.is_some_and(|(u_lo, u_hi)| !(max_pk < u_lo || min_pk > u_hi))
             {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             prev_max_pk = Some(max_pk);
             part_d += pd;
@@ -1052,11 +1060,11 @@ fn verify_heavy_trees(tops: &mut [HeavyTopEntry], slices: &mut [HeavySliceEntry]
             si += 1;
         }
         if si - start < 2 || part_d != child_d {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
     }
     if si != slices.len() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -1079,10 +1087,10 @@ fn verify_tree_key_bounds(
             heavy_keys.binary_search(&first).is_ok() || heavy_keys.binary_search(&last).is_ok()
         })
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if binding.is_zero_tree_key() && (trees != u64::from(binding.items > 0) || max_tree_id > 1) {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let key_types = binding.key_types();
     let all_bounds = heavy_keys
@@ -1090,19 +1098,15 @@ fn verify_tree_key_bounds(
         .copied()
         .chain(light_ranges.iter().flat_map(|&(first, last)| [first, last]));
     for tk in all_bounds {
-        TreeKey::validate_encoded(key_types, tk).map_err(|_| corrupt())?;
+        TreeKey::validate_encoded(key_types, tk).map_err(|_| Error::corruption())?;
     }
     Ok(())
-}
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::Value;
+    use crate::api::{ErrorKind, Value};
     use crate::storage::digest::Domain;
 
     fn d(seed: u8) -> MultisetDigest {

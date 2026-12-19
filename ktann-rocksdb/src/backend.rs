@@ -44,10 +44,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
+pub(crate) use ktann::storage::backend::PhysicalPrefix;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, BulkRun, CommitStart, HardLimits, Mutation, MutationOp,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le,
-    coalesce_range, fold_adds, sorted_ranges_contain,
+    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, ValidatedSortedRun,
+    WriteTxn, add_le, coalesce_range, fold_adds, sorted_ranges_contain,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
@@ -165,84 +166,16 @@ pub fn open_database(
     })
 }
 
-/// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.
-#[derive(Clone, Debug)]
-pub(crate) struct PhysicalPrefix {
-    bytes: Bytes,
+fn rocksdb_prefix(namespace: &BackendNamespace) -> PhysicalPrefix {
+    PhysicalPrefix::new(
+        PHYSICAL_PREFIX_HEADER,
+        namespace,
+        ROCKSDB_MAX_PHYSICAL_KEY_BYTES,
+    )
 }
 
-/// A half-open physical scan range after namespace encoding and cursor adjustment.
-struct PhysicalRange {
-    start: Bytes,
-    end: Bytes,
-}
-
-impl PhysicalPrefix {
-    fn new(namespace: &BackendNamespace) -> Self {
-        let namespace = namespace.as_bytes();
-        let mut bytes = Vec::with_capacity(PHYSICAL_PREFIX_HEADER.len() + 1 + namespace.len());
-        bytes.extend_from_slice(PHYSICAL_PREFIX_HEADER);
-        bytes.push(namespace.len() as u8);
-        bytes.extend_from_slice(namespace);
-        Self {
-            bytes: Bytes::from(bytes),
-        }
-    }
-
-    fn max_logical_key_bytes(&self) -> usize {
-        ROCKSDB_MAX_PHYSICAL_KEY_BYTES - self.bytes.len()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        AdmissionBudget {
-            max_mutations: DEFAULT_MAX_MUTATIONS,
-            max_mutation_bytes: DEFAULT_MAX_MUTATION_BYTES,
-            mutation_key_overhead_bytes: self.bytes.len(),
-        }
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub(crate) fn check_key_len(&self, logical_key: &[u8]) -> Result<()> {
-        if logical_key.len() > self.max_logical_key_bytes() {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn encode_key_vec(&self, logical_key: &[u8]) -> Result<Vec<u8>> {
-        self.check_key_len(logical_key)?;
-        let mut physical_key = Vec::with_capacity(self.bytes.len() + logical_key.len());
-        physical_key.extend_from_slice(&self.bytes);
-        physical_key.extend_from_slice(logical_key);
-        Ok(physical_key)
-    }
-
-    pub(crate) fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
-        self.encode_key_vec(logical_key).map(Bytes::from)
-    }
-
-    fn decode_key<'a>(&self, physical_key: &'a [u8]) -> Result<&'a [u8]> {
-        physical_key
-            .strip_prefix(self.bytes.as_ref())
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))
-    }
-
-    fn encode_range(&self, range: &KeyRange) -> Result<PhysicalRange> {
-        Ok(PhysicalRange {
-            start: self.encode_key(range.start())?,
-            end: self.encode_key(range.end())?,
-        })
-    }
-
-    fn encode_key_range(&self, range: &KeyRange) -> Result<KeyRange> {
-        Ok(KeyRange::new(
-            self.encode_key_vec(range.start())?,
-            self.encode_key_vec(range.end())?,
-        ))
-    }
+fn rocksdb_budget(prefix: &PhysicalPrefix) -> AdmissionBudget {
+    prefix.admission_budget(DEFAULT_MAX_MUTATIONS, DEFAULT_MAX_MUTATION_BYTES)
 }
 
 /// One staged point mutation in a write transaction's read-your-writes overlay.
@@ -385,7 +318,7 @@ impl RocksDbBackend {
     ) -> Self {
         let RocksDbDatabase { database, options } = database;
         let bulk_ingest = BulkIngestContext::new(database.path(), options);
-        let prefix = PhysicalPrefix::new(&namespace);
+        let prefix = rocksdb_prefix(&namespace);
         let blocking = BlockingPool::new(config.blocking_resource_limit());
         Self {
             database,
@@ -544,7 +477,7 @@ impl Backend for RocksDbBackend {
     }
 
     fn admission_budget(&self) -> AdmissionBudget {
-        self.prefix.admission_budget()
+        rocksdb_budget(&self.prefix)
     }
 
     async fn shutdown(&self) {
@@ -722,8 +655,8 @@ impl RocksDbReadTxn<'_> {
         // cold/uncached batches pay one memory-only probe before `MultiGet`.
         let first_resident = self.blocking.run_resident(|| {
             let read_options = resident_read_options(&self.snapshot);
-            let mut physical = Vec::with_capacity(self.prefix.bytes.len() + keys[0].len());
-            physical.extend_from_slice(&self.prefix.bytes);
+            let mut physical = Vec::with_capacity(self.prefix.len() + keys[0].len());
+            physical.extend_from_slice(self.prefix.as_bytes());
             physical.extend_from_slice(&keys[0]);
             get_resident(db_cf, &read_options, &physical)
         })?;
@@ -844,7 +777,7 @@ impl RocksDbWriteTxn<'_> {
         let (prepared, size) = PreparedMutation::batch(
             mutations,
             self.size,
-            self.view.prefix.admission_budget(),
+            rocksdb_budget(self.view.prefix),
             |mutation| self.prepare(mutation),
         )?;
         self.size = size;
@@ -1021,7 +954,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 
     fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(());
         }
         let phys_range = self.view.prefix.encode_key_range(range)?;
@@ -1046,40 +979,28 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         let StagedMutations::Batch { writes, runs, .. } = &mut self.staged else {
             return Err(Error::new(ErrorKind::InvalidArgument));
         };
-        let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
+        let Some(ValidatedSortedRun {
+            next_size,
+            covering_range,
+            ..
+        }) = self.view.prefix.validate_sorted_run(
+            kvs,
+            self.size,
+            rocksdb_budget(self.view.prefix),
+            ROCKSDB_MAX_VALUE_BYTES,
+        )?
+        else {
             return Ok(());
         };
-        if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-        let budget = self.view.prefix.admission_budget();
         let prefix = self.view.prefix.as_bytes();
-        let max_logical_key = self.view.prefix.max_logical_key_bytes();
-        let mut size = self.size.with_charge(kvs.len(), 0, budget)?;
-        for (key, value) in kvs {
-            if key.len() > max_logical_key || value.len() > ROCKSDB_MAX_VALUE_BYTES {
-                return Err(Error::new(ErrorKind::LimitExceeded));
-            }
-            let charged = prefix
-                .len()
-                .checked_add(key.len())
-                .and_then(|n| n.checked_add(value.len()))
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            size = size.with_charge(0, charged, budget)?;
-        }
-        // The prefix encoding preserves order, so the physical run spans
-        // `[encode(first), successor(encode(last)))`.
-        let start = self.view.prefix.encode_key_vec(first)?;
-        let mut end = self.view.prefix.encode_key_vec(last)?;
-        end.push(0);
         for (key, value) in kvs {
             let mut physical = Vec::with_capacity(prefix.len() + key.len());
             physical.extend_from_slice(prefix);
             physical.extend_from_slice(key);
             writes.insert(Bytes::from(physical), StagedWrite::Put(value.clone()));
         }
-        self.size = size;
-        *runs = coalesce_range(runs, &KeyRange::new(start, end));
+        self.size = next_size;
+        *runs = coalesce_range(runs, &covering_range);
         Ok(())
     }
 
@@ -1111,7 +1032,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         let StagedMutations::Batch { writes, clears, .. } = &mut self.staged else {
             return Err(Error::new(ErrorKind::InvalidArgument));
         };
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return Ok(());
         }
         let phys_range = self.view.prefix.encode_key_range(range)?;
@@ -1122,9 +1043,8 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         self.size = self
             .size
-            .with_charge(1, bytes, self.view.prefix.admission_budget())?;
-        writes
-            .retain(|key, _| key.as_ref() < phys_range.start() || key.as_ref() >= phys_range.end());
+            .with_charge(1, bytes, rocksdb_budget(self.view.prefix))?;
+        writes.retain(|key, _| !phys_range.contains(key.as_ref()));
         *clears = coalesce_range(clears, &phys_range);
         Ok(())
     }
@@ -1268,9 +1188,7 @@ fn publish_group(
         for range in clears {
             batch.delete_range_cf(default_cf, range.start(), range.end());
             if !added.is_empty() {
-                latest.retain(|key, _| {
-                    !(range.start() <= key.as_ref() && key.as_ref() < range.end())
-                });
+                latest.retain(|key, _| !range.contains(key.as_ref()));
                 cleared = coalesce_range(&cleared, &range);
             }
         }
@@ -1307,7 +1225,7 @@ fn publish_group(
 /// Result of prevalidating a batched scan before acquiring a blocking slot.
 enum PreparedBatchScan {
     Immediate(Vec<ScanPage>),
-    Execute(Vec<PhysicalRange>),
+    Execute(Vec<KeyRange>),
 }
 
 /// Validates limits and every logical range, short-circuiting empty or
@@ -1320,15 +1238,12 @@ fn prepare_batch_scan_ranges(
     limits.validate()?;
     let mut physical_ranges = Vec::with_capacity(ranges.len());
     for range in ranges {
-        physical_ranges.push(prefix.encode_range(range)?);
+        physical_ranges.push(prefix.encode_key_range(range)?);
     }
     if physical_ranges.is_empty() {
         return Ok(PreparedBatchScan::Immediate(Vec::new()));
     }
-    if physical_ranges
-        .iter()
-        .all(|range| range.start.as_ref() >= range.end.as_ref())
-    {
+    if physical_ranges.iter().all(KeyRange::is_empty) {
         let pages = (0..physical_ranges.len())
             .map(|_| empty_scan_page(limits))
             .collect::<Result<Vec<_>>>()?;
@@ -1339,9 +1254,10 @@ fn prepare_batch_scan_ranges(
 
 /// Returns the default column family handle that batch reads and range deletes use.
 ///
-/// [`RocksDbBackend`] construction rejects databases without it, and nothing
-/// can drop it afterward: dropping a column family needs exclusive access to
-/// the database, which the adapter shares through its `Arc`.
+/// [`open_database`] guarantees the default column family exists when opening a
+/// [`RocksDbDatabase`], and nothing can drop it afterward: dropping a column
+/// family needs exclusive access to the database, which the adapter shares
+/// through its `Arc`.
 fn default_column_family(database: &DB) -> Result<&ColumnFamily> {
     database
         .cf_handle(DEFAULT_COLUMN_FAMILY_NAME)
@@ -1411,9 +1327,9 @@ fn batch_get_resident(
         return Ok(Vec::new());
     }
     let read_options = resident_read_options(snapshot);
-    let prefix_len = prefix.bytes.len();
+    let prefix_len = prefix.len();
     let mut physical = Vec::with_capacity(prefix_len + 64);
-    physical.extend_from_slice(&prefix.bytes);
+    physical.extend_from_slice(prefix.as_bytes());
     let mut slab = BytesMut::new();
     let mut spans: Vec<Option<(usize, usize)>> = Vec::new();
     for key in keys {
@@ -1498,15 +1414,15 @@ fn batch_get_resident_sorted_chunk(
     // key so absent keys past this chunk never step into colder key families or
     // sibling `BackendNamespace`s sharing the same `DB`.
     let last_key = &keys[order[order.len() - 1]];
-    let mut upper_bound = Vec::with_capacity(prefix.bytes.len() + last_key.len() + 1);
-    upper_bound.extend_from_slice(&prefix.bytes);
+    let mut upper_bound = Vec::with_capacity(prefix.len() + last_key.len() + 1);
+    upper_bound.extend_from_slice(prefix.as_bytes());
     upper_bound.extend_from_slice(last_key);
     upper_bound.push(0);
     read_options.set_iterate_upper_bound(upper_bound);
     let mut iter = database.raw_iterator_cf_opt(cf, read_options);
-    let prefix_len = prefix.bytes.len();
+    let prefix_len = prefix.len();
     let mut physical = Vec::with_capacity(prefix_len + 64);
-    physical.extend_from_slice(&prefix.bytes);
+    physical.extend_from_slice(prefix.as_bytes());
 
     let mut slab = BytesMut::new();
     let mut present: Vec<(usize, usize, usize)> = Vec::new();
@@ -1685,7 +1601,7 @@ fn batch_get_sorted_indices(
         while scan < order.len() && groups.len() < MAX_BATCH_POINT_READS {
             let key = &keys[order[scan]];
             chunk_bytes = chunk_bytes
-                .checked_add(prefix.bytes.len() + key.len())
+                .checked_add(prefix.len() + key.len())
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             let mut end = scan + 1;
             while end < order.len() && keys[order[end]] == *key {
@@ -1697,7 +1613,7 @@ fn batch_get_sorted_indices(
         key_slab.reserve(chunk_bytes);
         for &(group_start, _) in &groups {
             let span_start = key_slab.len();
-            key_slab.extend_from_slice(&prefix.bytes);
+            key_slab.extend_from_slice(prefix.as_bytes());
             key_slab.extend_from_slice(&keys[order[group_start]]);
             key_spans.push((span_start, key_slab.len()));
         }
@@ -1781,7 +1697,7 @@ fn scan_range(
     iterator: &mut DBRawIteratorWithThreadMode<'_, DB>,
     prefix: &PhysicalPrefix,
     overlay: Overlay<'_>,
-    range: &PhysicalRange,
+    range: &KeyRange,
     limits: ScanLimits,
     byte_limit: usize,
     spans: &mut Vec<(usize, usize)>,
@@ -1791,11 +1707,11 @@ fn scan_range(
         ..limits
     })?;
     spans.clear();
-    iterator.seek(&range.start);
-    let end = range.end.as_ref();
+    iterator.seek(range.start());
+    let end = range.end();
     let mut staged_writes = overlay
         .writes
-        .range::<[u8], _>((Included(range.start.as_ref()), Excluded(end)));
+        .range::<[u8], _>((Included(range.start()), Excluded(end)));
     let mut staged = staged_writes.next();
     // Whether no live committed row remains in the range.
     let mut committed_done = false;
@@ -1947,14 +1863,14 @@ fn batch_scan(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
     prefix: &PhysicalPrefix,
     overlay: Overlay<'_>,
-    ranges: &[PhysicalRange],
+    ranges: &[KeyRange],
     limits: ScanLimits,
 ) -> Result<Vec<ScanPage>> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
     let mut pages: Vec<Option<ScanPage>> = vec![None; ranges.len()];
     let mut non_empty = Vec::with_capacity(ranges.len());
     for (index, range) in ranges.iter().enumerate() {
-        if range.start.as_ref() >= range.end.as_ref() {
+        if range.is_empty() {
             pages[index] = Some(empty_scan_page(limits)?);
         } else {
             non_empty.push(index);
@@ -1964,16 +1880,15 @@ fn batch_scan(
     if !non_empty.is_empty() {
         non_empty.sort_unstable_by(|&left, &right| {
             ranges[left]
-                .start
-                .as_ref()
-                .cmp(ranges[right].start.as_ref())
-                .then_with(|| ranges[left].end.as_ref().cmp(ranges[right].end.as_ref()))
+                .start()
+                .cmp(ranges[right].start())
+                .then_with(|| ranges[left].end().cmp(ranges[right].end()))
         });
 
-        let min_start = ranges[non_empty[0]].start.as_ref();
-        let mut max_end = ranges[non_empty[0]].end.as_ref();
+        let min_start = ranges[non_empty[0]].start();
+        let mut max_end = ranges[non_empty[0]].end();
         for &index in &non_empty[1..] {
-            let end = ranges[index].end.as_ref();
+            let end = ranges[index].end();
             if end > max_end {
                 max_end = end;
             }
@@ -1993,7 +1908,7 @@ fn batch_scan(
             let mut group_end = group_start + 1;
             while group_end < non_empty.len() {
                 let next = &ranges[non_empty[group_end]];
-                if next.start == range.start && next.end == range.end {
+                if next == range {
                     group_end += 1;
                 } else {
                     break;
@@ -2067,20 +1982,20 @@ mod tests {
 
     #[test]
     fn physical_prefix_is_backend_specific_length_delimited_and_order_preserving() {
-        let a = PhysicalPrefix::new(&BackendNamespace::new("a").expect("namespace"));
-        let aa = PhysicalPrefix::new(&BackendNamespace::new("aa").expect("namespace"));
+        let a = rocksdb_prefix(&BackendNamespace::new("a").expect("namespace"));
+        let aa = rocksdb_prefix(&BackendNamespace::new("aa").expect("namespace"));
 
-        assert_ne!(a.bytes, aa.bytes);
-        assert!(!aa.bytes.starts_with(&a.bytes));
+        assert_ne!(a.as_bytes(), aa.as_bytes());
+        assert!(!aa.as_bytes().starts_with(a.as_bytes()));
         assert!(a.encode_key(b"a").expect("key") < a.encode_key(b"b").expect("key"));
-        assert_eq!(a.bytes.as_ref(), b"\0ktann-rocksdb\x01a");
+        assert_eq!(a.as_bytes(), b"\0ktann-rocksdb\x01a");
     }
 
     #[test]
     fn hard_key_limit_accounts_for_the_complete_physical_prefix() {
-        let prefix = PhysicalPrefix::new(&BackendNamespace::new("scope").expect("namespace"));
+        let prefix = rocksdb_prefix(&BackendNamespace::new("scope").expect("namespace"));
         assert_eq!(
-            prefix.max_logical_key_bytes() + prefix.bytes.len(),
+            prefix.max_logical_key_bytes() + prefix.len(),
             ROCKSDB_MAX_PHYSICAL_KEY_BYTES,
         );
     }
@@ -2250,8 +2165,8 @@ mod tests {
                 table.disable_cache();
             }
             options.set_block_based_table_factory(&table);
-            let prefix = PhysicalPrefix::new(&BackendNamespace::new("probe").expect("namespace"));
-            let physical = |key: &[u8]| [prefix.bytes.as_ref(), key].concat();
+            let prefix = rocksdb_prefix(&BackendNamespace::new("probe").expect("namespace"));
+            let physical = |key: &[u8]| [prefix.as_bytes(), key].concat();
             let flushed: Vec<Bytes> = (0..4_u8).map(|i| Bytes::from(vec![b'f', i])).collect();
             {
                 let db = open_database(&options, dir.path()).expect("open rocksdb");
@@ -2353,7 +2268,7 @@ mod tests {
             None,
             Some(Bytes::from_static(b"f")),
         ];
-        let prefix = PhysicalPrefix::new(&BackendNamespace::new("tiered").expect("namespace"));
+        let prefix = rocksdb_prefix(&BackendNamespace::new("tiered").expect("namespace"));
         let cf = default_column_family(&db).expect("default column family");
         let resident = batch_get_resident(&db.snapshot(), (&*db, cf), &prefix, &keys())
             .expect("probe")
@@ -2589,7 +2504,7 @@ mod tests {
         drop(cold);
 
         // 2. Direct sorted-chunk resident probe on the warm cache performs zero block reads.
-        let prefix = PhysicalPrefix::new(&BackendNamespace::new("sorted-probe").expect("ns"));
+        let prefix = rocksdb_prefix(&BackendNamespace::new("sorted-probe").expect("ns"));
         let cf = default_column_family(&db).expect("cf");
         let snap = db.snapshot();
         let mut order: Vec<usize> = (0..keys.len()).collect();

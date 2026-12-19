@@ -50,13 +50,7 @@ async fn foundationdb_verify_completes_within_one_snapshot() {
     );
     clear_test_keys(&backend).await;
 
-    let runtime = Runtime::new(
-        backend,
-        RuntimeConfig::default()
-            .with_maintenance(0, 1)
-            .expect("valid maintenance config"),
-    )
-    .expect("runtime");
+    let runtime = Runtime::new(backend, RuntimeConfig::read_only()).expect("runtime");
     let index = runtime
         .create_index("verify", config())
         .await

@@ -1162,7 +1162,7 @@ impl CompiledExpression {
                 }
                 None => Ok(None),
             },
-            // Tree Key fields are non-nullable; `compile_null_check` already folded them away.
+            // Tree Key fields are non-nullable; `visit_null_check` already folded them away.
             Self::NullCheck { .. } => Ok(None),
             Self::And(_) | Self::Or(_) => Err(corrupt()),
         }

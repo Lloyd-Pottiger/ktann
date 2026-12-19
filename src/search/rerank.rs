@@ -103,7 +103,7 @@ impl ExactRerankOutcome {
 /// deterministic for identical inputs.
 #[expect(
     clippy::too_many_arguments,
-    reason = "rerank stage borrows snapshot transaction, shared cache, tree keys, prepared query, candidates, and cooperative check without wrapping allocations"
+    reason = "rerank stage borrows snapshot transaction, shared cache, tree IDs, prepared query, candidates, and cooperative check without wrapping allocations"
 )]
 pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,

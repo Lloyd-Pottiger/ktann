@@ -9,14 +9,12 @@
 
 use std::time::Duration;
 
-use ktann::api::ErrorKind;
+use ktann::storage::backend::{adapter_commit_keys, adapter_commit_labels, record_adapter_commit};
 use metrics::{Key, Label, Level, Metadata};
 
 /// The fixed `backend` label of this adapter.
 const BACKEND: &str = "rocksdb";
 
-/// Native commit outcomes by backend and bounded outcome.
-const COMMIT: &str = "ktann.backend.commit";
 /// Async wait for a bounded native blocking slot, in seconds.
 const BLOCKING_WAIT: &str = "ktann.backend.blocking.wait";
 /// Duration an in-flight native RocksDB call held its blocking permit, in seconds.
@@ -27,78 +25,15 @@ static METADATA: Metadata<'static> =
 
 static BACKEND_LABELS: [Label; 1] = [Label::from_static_parts("backend", BACKEND)];
 
-static COMMIT_LABELS: [[Label; 2]; 4] = [
-    [
-        Label::from_static_parts("backend", BACKEND),
-        Label::from_static_parts("outcome", CommitOutcome::Committed.as_str()),
-    ],
-    [
-        Label::from_static_parts("backend", BACKEND),
-        Label::from_static_parts("outcome", CommitOutcome::Retryable.as_str()),
-    ],
-    [
-        Label::from_static_parts("backend", BACKEND),
-        Label::from_static_parts("outcome", CommitOutcome::Unknown.as_str()),
-    ],
-    [
-        Label::from_static_parts("backend", BACKEND),
-        Label::from_static_parts("outcome", CommitOutcome::Failed.as_str()),
-    ],
-];
-
-static COMMIT_KEYS: [Key; 4] = [
-    Key::from_static_parts(COMMIT, &COMMIT_LABELS[0]),
-    Key::from_static_parts(COMMIT, &COMMIT_LABELS[1]),
-    Key::from_static_parts(COMMIT, &COMMIT_LABELS[2]),
-    Key::from_static_parts(COMMIT, &COMMIT_LABELS[3]),
-];
+static COMMIT_LABELS: [[Label; 2]; 4] = adapter_commit_labels(BACKEND);
+static COMMIT_KEYS: [Key; 4] = adapter_commit_keys(&COMMIT_LABELS);
 
 static BLOCKING_WAIT_KEY: Key = Key::from_static_parts(BLOCKING_WAIT, &BACKEND_LABELS);
 static BLOCKING_HELD_KEY: Key = Key::from_static_parts(BLOCKING_HELD, &BACKEND_LABELS);
 
-#[derive(Clone, Copy)]
-enum CommitOutcome {
-    Committed,
-    Retryable,
-    Unknown,
-    Failed,
-}
-
-impl CommitOutcome {
-    fn from_result(result: &ktann::api::Result<()>) -> Self {
-        match result {
-            Ok(()) => Self::Committed,
-            Err(error) => match error.kind() {
-                ErrorKind::RetryableAbort => Self::Retryable,
-                ErrorKind::CommitOutcomeUnknown => Self::Unknown,
-                _ => Self::Failed,
-            },
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Committed => "committed",
-            Self::Retryable => "retryable",
-            Self::Unknown => "unknown",
-            Self::Failed => "failed",
-        }
-    }
-
-    const fn key(self) -> &'static Key {
-        match self {
-            Self::Committed => &COMMIT_KEYS[0],
-            Self::Retryable => &COMMIT_KEYS[1],
-            Self::Unknown => &COMMIT_KEYS[2],
-            Self::Failed => &COMMIT_KEYS[3],
-        }
-    }
-}
-
 /// Counts one native commit by its bounded outcome category.
 pub(crate) fn commit(result: &ktann::api::Result<()>) {
-    let key = CommitOutcome::from_result(result).key();
-    metrics::with_recorder(|recorder| recorder.register_counter(key, &METADATA)).increment(1);
+    record_adapter_commit(&COMMIT_KEYS, &METADATA, result);
 }
 
 /// Records one async wait for a native blocking permit.
@@ -115,6 +50,8 @@ pub(crate) fn blocking_held(duration: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use ktann::storage::backend::{AdapterCommitOutcome, BACKEND_COMMIT_METRIC};
+
     use super::*;
 
     fn assert_key_matches(
@@ -135,15 +72,10 @@ mod tests {
 
     #[test]
     fn static_keys_match_dynamic_names_labels_and_hashes() {
-        for outcome in [
-            CommitOutcome::Committed,
-            CommitOutcome::Retryable,
-            CommitOutcome::Unknown,
-            CommitOutcome::Failed,
-        ] {
+        for outcome in AdapterCommitOutcome::ALL {
             assert_key_matches(
-                outcome.key(),
-                COMMIT,
+                &COMMIT_KEYS[outcome.index()],
+                BACKEND_COMMIT_METRIC,
                 &[("backend", BACKEND), ("outcome", outcome.as_str())],
             );
         }

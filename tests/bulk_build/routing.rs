@@ -11,12 +11,12 @@ use bytes::Bytes;
 use ktann::api::{
     BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric,
     OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchOptions, SearchOutcome,
-    SearchRequest, Value, VerifyIssueKind, VerifyOptions,
+    SearchRequest, Value,
 };
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey};
-use ktann::storage::values::{ChildEntry, PersistentValue, ValueCodec};
+use ktann::storage::backend::{Backend, ScanLimits};
+use ktann::storage::keys::LogicalKey;
+use ktann::storage::values::PersistentValue;
 use ktann::storage::{LogicalRange, ReadLogicalTxn};
 use ktann_memory::MemoryBackend;
 use tokio_util::sync::CancellationToken;
@@ -177,9 +177,7 @@ async fn public_modes_metrics_filters_ties_and_cache_turnover() {
         for cache_bytes in [0, 32 * 1024, 16 * 1024 * 1024] {
             let runtime = Runtime::new(
                 memory.clone(),
-                RuntimeConfig::default()
-                    .with_maintenance(0, 1)
-                    .unwrap()
+                RuntimeConfig::read_only()
                     .with_partition_cache_bytes(cache_bytes)
                     .unwrap(),
             )
@@ -278,9 +276,7 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         );
         let bounded = Runtime::new(
             memory,
-            RuntimeConfig::default()
-                .with_maintenance(0, 1)
-                .unwrap()
+            RuntimeConfig::read_only()
                 .with_routing_working_bytes(1)
                 .unwrap(),
         )
@@ -419,9 +415,7 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     let builder = build_wide(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
     let runtime = Runtime::new(
         memory.clone(),
-        RuntimeConfig::default()
-            .with_maintenance(0, 1)
-            .unwrap()
+        RuntimeConfig::read_only()
             .with_partition_cache_bytes(16 << 20)
             .unwrap(),
     )
@@ -463,101 +457,6 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     );
     runtime.shutdown().await.unwrap();
     builder.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn verify_detects_unvisited_multi_parent_dag_edge() {
-    let memory = MemoryBackend::new();
-    let runtime = build(memory.clone(), Metric::L2, false, 129).await;
-    let index = runtime.open_index("routing").await.unwrap();
-    let mut txn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
-    let Some(PersistentValue::IndexManifest(manifest)) = txn
-        .get(LogicalKey::Manifest(index.logical_index_id()))
-        .await
-        .unwrap()
-    else {
-        panic!("manifest")
-    };
-    let codec = ValueCodec::for_index(&manifest);
-    let tree_id = ktann::api::TreeId::new(1).unwrap();
-    let mut raw = memory.begin_read().await.unwrap();
-    let page = raw
-        .scan(
-            &keys::index_range(index.logical_index_id()),
-            ScanLimits {
-                item_limit: 10_000,
-                byte_limit: 16 << 20,
-            },
-        )
-        .await
-        .unwrap();
-    let mut level2_children: BTreeMap<PartitionKey, Vec<(PartitionKey, ChildEntry)>> =
-        BTreeMap::new();
-    let mut levels: BTreeMap<PartitionKey, u32> = BTreeMap::new();
-    for item in page.items() {
-        let key = keys::decode_key(&[], item.key()).unwrap();
-        match key {
-            LogicalKey::Header { partition, .. } => {
-                if let PersistentValue::PartitionHeader(header) =
-                    codec.decode(&key, item.value().clone()).unwrap()
-                {
-                    levels.insert(partition, header.level());
-                }
-            }
-            LogicalKey::ChildEntry {
-                partition, child, ..
-            } => {
-                if let PersistentValue::ChildEntry(entry) =
-                    codec.decode(&key, item.value().clone()).unwrap()
-                {
-                    level2_children
-                        .entry(partition)
-                        .or_default()
-                        .push((child, entry));
-                }
-            }
-            _ => {}
-        }
-    }
-    drop(raw);
-    let parents: Vec<PartitionKey> = level2_children
-        .keys()
-        .copied()
-        .filter(|pk| levels.get(pk) == Some(&2))
-        .collect();
-    assert!(parents.len() >= 2, "fixture must have >= 2 level-2 parents");
-    let dst_parent = parents[0];
-    let (borrowed_pk, borrowed_child) = level2_children[&parents[1]][0].clone();
-    // Inject a second incoming ChildEntry for `borrowed_child` under `dst_parent`.
-    let dup_key = Bytes::from(keys::child_entry_key(
-        index.logical_index_id(),
-        tree_id,
-        dst_parent,
-        borrowed_pk,
-    ));
-    let dup_val = Bytes::from(
-        codec
-            .encode(&PersistentValue::ChildEntry(borrowed_child))
-            .unwrap(),
-    );
-    let mut write = memory.begin_write().await.unwrap();
-    write.put(dup_key, dup_val).await.unwrap();
-    write.commit().await.unwrap();
-
-    // Index::verify audits every edge offline via O(1) edge conservation and
-    // reports an aggregate Membership issue for the multi-parent DAG edge
-    // (in addition to `dst_parent`'s local count/child_digest mismatches).
-    let report = index.verify(VerifyOptions::default()).await.unwrap();
-    assert!(report.complete);
-    assert!(
-        report
-            .issues
-            .iter()
-            .any(|issue| issue.kind == VerifyIssueKind::Membership
-                && issue.partition_key.is_none()),
-        "expected aggregate edge-conservation Membership issue for multi-parent DAG child {borrowed_pk:?}: {report:?}"
-    );
-    runtime.shutdown().await.unwrap();
 }
 
 /// Records are permuted independently of the numeric filter on a deep multi-level

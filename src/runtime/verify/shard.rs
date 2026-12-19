@@ -15,9 +15,9 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use crate::api::{
-    Error, ErrorKind, LogicalIndexId, MAX_RECORD_ID_BYTES, MAX_VERIFY_ISSUES, PartitionKey, Result,
-    TreeId, VerifyIssue, VerifyIssueKind, VerifyObjectCounts, VerifyOptions,
-    VerifyPartitionStateCounts, VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
+    Error, LogicalIndexId, MAX_RECORD_ID_BYTES, MAX_VERIFY_ISSUES, PartitionKey, Result, TreeId,
+    VerifyIssue, VerifyIssueKind, VerifyObjectCounts, VerifyOptions, VerifyPartitionStateCounts,
+    VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
 };
 use crate::observe::metrics;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
@@ -44,10 +44,6 @@ const RANGE_TAG_PARTITIONS: u8 = 2;
 const MAX_PLANNED_SHARDS: usize = 65_536;
 const PLAN_TREE_SCAN_LIMIT: usize = 1_024;
 const PLAN_TREE_SCAN_BYTES: usize = 1 << 20;
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
 
 /// Computes the canonical 32-byte digest binding a shard summary to one exact
 /// Active `IndexManifest`.
@@ -590,9 +586,9 @@ fn decode_range_body(r: &mut Decoder<&[u8]>) -> Result<VerifyShardRange> {
             start: decode_opt_partition_bound(r)?,
             end: decode_opt_partition_bound(r)?,
         },
-        _ => return Err(corrupt()),
+        _ => return Err(Error::corruption()),
     };
-    range.validate().map_err(|_| corrupt())?;
+    range.validate().map_err(|_| Error::corruption())?;
     Ok(range)
 }
 
@@ -613,7 +609,7 @@ fn decode_opt_bytes(r: &mut Decoder<&[u8]>) -> Result<Option<Bytes>> {
     match r.u8()? {
         0 => Ok(None),
         1 => Ok(Some(r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?)),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -632,7 +628,7 @@ fn decode_opt_partition_bound(r: &mut Decoder<&[u8]>) -> Result<Option<(TreeId, 
     match r.u8()? {
         0 => Ok(None),
         1 => Ok(Some((r.tree_id()?, r.partition_key()?))),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -668,7 +664,7 @@ fn issue_kind_from_u8(byte: u8) -> Result<VerifyIssueKind> {
         2 => Ok(VerifyIssueKind::Membership),
         3 => Ok(VerifyIssueKind::CountMismatch),
         4 => Ok(VerifyIssueKind::RecordProjectionMismatch),
-        _ => Err(corrupt()),
+        _ => Err(Error::corruption()),
     }
 }
 
@@ -697,7 +693,7 @@ fn decode_level_map<'a, V>(
         let level = r.u32()?;
         let value = read_value(r)?;
         if level == 0 || prev.is_some_and(|p| level <= p) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         prev = Some(level);
         map.insert(level, value);
@@ -772,7 +768,7 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
     let body = FRAME.decode_kind(bytes, KIND_SHARD_SUMMARY)?;
     let mut r = Decoder::unbounded(body);
 
-    let logical_index_id = LogicalIndexId::new(r.u64()?).map_err(|_| corrupt())?;
+    let logical_index_id = LogicalIndexId::new(r.u64()?).map_err(|_| Error::corruption())?;
     let manifest_digest = r.array()?;
     let range = decode_range_body(&mut r)?;
     let complete = r.bool()?;
@@ -781,30 +777,30 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
         1 => {
             let hw = r.u64()?;
             if hw == 0 || !matches!(range, VerifyShardRange::Metadata) {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             Some(hw)
         }
-        _ => return Err(corrupt()),
+        _ => return Err(Error::corruption()),
     };
 
     // Each issue is at least 1 + 8 + 32 + 1 + 1 = 43 bytes on the wire.
     let issue_count = r.count(43)?;
     if issue_count > MAX_VERIFY_ISSUES {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut issues = Vec::with_capacity(issue_count);
     for _ in 0..issue_count {
         let kind = issue_kind_from_u8(r.u8()?)?;
-        let issue_index = LogicalIndexId::new(r.u64()?).map_err(|_| corrupt())?;
+        let issue_index = LogicalIndexId::new(r.u64()?).map_err(|_| Error::corruption())?;
         if issue_index != logical_index_id {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let tree_key_hash = r.array()?;
         let partition_key = match r.u8()? {
             0 => None,
             1 => Some(r.partition_key()?),
-            _ => return Err(corrupt()),
+            _ => return Err(Error::corruption()),
         };
         let record_id = decode_opt_bytes(&mut r)?;
         issues.push(VerifyIssue {
@@ -830,11 +826,11 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
         1 => {
             let level = r.u32()?;
             if level == 0 {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             Some(level)
         }
-        _ => return Err(corrupt()),
+        _ => return Err(Error::corruption()),
     };
     let partitions_by_level = decode_level_map(&mut r, 8, Decoder::u64)?;
     let entries_by_level = decode_level_map(&mut r, 8, Decoder::u64)?;
@@ -877,6 +873,7 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::ErrorKind;
 
     fn idx(v: u64) -> LogicalIndexId {
         LogicalIndexId::new(v).expect("index id")

@@ -9,12 +9,12 @@ use crate::api::{Error, MAX_FIELDS, PartitionKey, Result, TreeId, Value};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::tree_key::tree_key_hash_bytes;
 
+use super::MAX_PAYLOAD_BYTES;
 use super::data::{
     decode_field_scalar, decode_fields, decode_vector, encode_fields, encode_vector,
 };
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
-use super::{MAX_PAYLOAD_BYTES, corrupt};
 
 /// A persistent Vector Record body, excluding its key-carried Record ID and
 /// separately stored payload.
@@ -35,6 +35,7 @@ impl VectorRecord {
     }
 
     /// Returns the original vector.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn vector(&self) -> &[f32] {
         &self.vector
@@ -65,6 +66,7 @@ pub struct OpaquePayload(Bytes);
 
 impl OpaquePayload {
     /// Creates a bounded Opaque Payload.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(bytes: Bytes) -> Result<Self> {
         if bytes.len() > MAX_PAYLOAD_BYTES {
             return Err(Error::invalid_argument());
@@ -142,7 +144,7 @@ pub(super) fn encode_record_id(encoder: &mut Encoder, record_id: &[u8]) -> Resul
 pub(super) fn decode_record_id(decoder: &mut Decoder) -> Result<Bytes> {
     let record_id = decoder.sized_u16_bytes(MAX_RECORD_ID_BYTES)?;
     if record_id.is_empty() {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(record_id)
 }
@@ -152,7 +154,7 @@ pub(super) fn encode_vector_record(
     manifest: &IndexManifest,
     record: &VectorRecord,
 ) -> Result<()> {
-    encode_vector_record_parts(encoder, manifest, record.vector(), record.fields())
+    encode_vector_record_parts(encoder, manifest, &record.vector, &record.fields)
 }
 
 pub(super) fn encode_vector_record_parts(
@@ -208,7 +210,7 @@ pub(super) fn validate_and_project_vector_record(
         }
     }
     if decoder.remaining() != 0 {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     for (tk_idx, field_id) in tk_fields.iter().enumerate() {

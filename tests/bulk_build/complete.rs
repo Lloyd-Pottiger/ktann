@@ -41,7 +41,7 @@ fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
         .unwrap()
 }
 
-fn artifact_directories(root: &std::path::Path) -> usize {
+fn spill_directories(root: &std::path::Path) -> usize {
     fs::read_dir(root)
         .unwrap()
         .map(|x| x.unwrap())
@@ -57,7 +57,7 @@ fn gated_runtime() -> (MemoryBackend, Arc<Gate>, Runtime<Gated>) {
             memory: memory.clone(),
             gate: gate.clone(),
         },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        RuntimeConfig::read_only(),
     )
     .unwrap();
     (memory, gate, rt)
@@ -178,7 +178,7 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
             job.abort().await.unwrap_err().kind(),
             ErrorKind::InvalidArgument
         );
-        assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+        assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
         assert_verified(&index, Some(count)).await;
 
         for n in 0..count {
@@ -255,7 +255,7 @@ async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
         pending.await.unwrap().unwrap_err().kind(),
         ErrorKind::IndexNotFound
     );
-    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+    assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
     rt.shutdown().await.unwrap();
 }
 
@@ -339,7 +339,7 @@ async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
         job.publish(Vec::new()).await.unwrap_err().kind(),
         ErrorKind::BulkBuildBusy
     );
-    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+    assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
     job.abort().await.unwrap();
     rt.shutdown().await.unwrap();
 }
@@ -520,7 +520,7 @@ async fn publication_does_not_read_back_serving_data() {
             inner: MemoryBackend::new(),
             counters: counters.clone(),
         },
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
+        RuntimeConfig::read_only(),
     )
     .unwrap();
     let (job, records) = reservation(&rt, 73).await;
@@ -561,7 +561,7 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
     assert!(!report.in_memory_mode());
     assert_eq!((report.records(), report.trees()), (1_500, 1));
     assert_verified(&index, Some(1_500)).await;
-    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+    assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
 
     let options = ktann::api::SearchOptions::default()
         .with_leaf_beam_size(4_096)
@@ -594,17 +594,21 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
         fields[0] = ktann::api::Value::I64(99);
         with_contents(record, record.vector().to_vec(), fields)
     }
+
     fn drift_vector(record: &Record) -> Record {
         let mut vector = record.vector().to_vec();
         vector[0] += 0.5;
         with_contents(record, vector, record.fields().to_vec())
     }
+
     // Repeats record 6's Record ID (and contents) in place of the record it
     // replaces.
     fn drift_duplicate(_: &Record) -> Record {
         record(6)
     }
+
     type Drift = fn(&Record) -> Record;
+
     // Adds a payload to a record without one, removes an empty one, and changes
     // a non-empty one.
     fn drift_payload(record: &Record) -> Record {
@@ -668,7 +672,7 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
                     "keyed: {keyed}, resident: {resident}, record {drifted_index}"
                 );
                 assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
-                assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+                assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
             }
             let (index, report) = job
                 .complete_with_report(
@@ -962,7 +966,7 @@ async fn underestimated_caller_sample_promotes_to_spill_or_fails_closed() {
     assert_eq!(record_passes.load(Ordering::SeqCst), 2);
     assert!(!report.in_memory_mode());
     assert!(report.scratch_written_bytes() > 0);
-    assert_eq!(artifact_directories(tight_ws.workspace().unwrap()), 0);
+    assert_eq!(spill_directories(tight_ws.workspace().unwrap()), 0);
     assert_verified(&index, Some(160)).await;
     rt.shutdown().await.unwrap();
 
@@ -1014,7 +1018,7 @@ async fn underestimated_caller_sample_promotes_to_spill_or_fails_closed() {
         .unwrap();
     assert!(report.in_memory_mode());
     assert_eq!(report.scratch_written_bytes(), 0);
-    assert_eq!(artifact_directories(ample_ws.workspace().unwrap()), 0);
+    assert_eq!(spill_directories(ample_ws.workspace().unwrap()), 0);
     assert_verified(&index, Some(160)).await;
     rt.shutdown().await.unwrap();
 
@@ -1064,7 +1068,7 @@ async fn underestimated_caller_sample_promotes_to_spill_or_fails_closed() {
         .unwrap();
     assert!(!report.in_memory_mode());
     assert!(report.scratch_written_bytes() > 0);
-    assert_eq!(artifact_directories(pay_ws.workspace().unwrap()), 0);
+    assert_eq!(spill_directories(pay_ws.workspace().unwrap()), 0);
     assert_verified(&index, Some(80)).await;
     let fetched = index
         .get(

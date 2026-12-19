@@ -20,7 +20,7 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn, tree_manifest};
 
-use super::{corrupt, read_header, read_headers};
+use super::{read_header, read_headers};
 
 /// Maximum concurrent discovery pages, independent of the tree's fanout.
 /// Each leg retains the ordinary page bound; at most eight pages are live.
@@ -105,13 +105,13 @@ async fn probe_parents<R: LogicalReader>(
         };
         // A parent is internal, so its `Header` alone is its complete view.
         let header = expect_stored_header(header)?
-            .ok_or_else(corrupt)?
+            .ok_or_else(Error::corruption)?
             .with_counter(None)?;
         if header.level() != parent_level
             || edge.model().format()
                 != CentroidFormat::for_child_level(edge.model().dimension(), parent_level)
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         return Ok(Some((parent, header, edge)));
     }
@@ -136,7 +136,7 @@ async fn find_parent_in_bodies<R: LogicalReader>(
             return Ok(found);
         }
     }
-    Err(corrupt())
+    Err(Error::corruption())
 }
 
 /// Reads the immutable `PartitionCentroid`s of an internal `DrainingSplit`
@@ -156,7 +156,7 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
     right: PartitionKey,
 ) -> Result<[PartitionCentroid; 2]> {
     let index = manifest.logical_index_id();
-    let parent_hint = source_header.parent_hint().ok_or_else(corrupt)?;
+    let parent_hint = source_header.parent_hint().ok_or_else(Error::corruption)?;
     let mut values = reader
         .batch_get(vec![
             LogicalKey::ChildEntry {
@@ -179,7 +179,10 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
     };
     let mut left_entry = expect_child_entry(left_raw)?;
     let mut right_entry = expect_child_entry(right_raw)?;
-    let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
+    let parent_level = source_header
+        .level()
+        .checked_add(1)
+        .ok_or_else(Error::corruption)?;
     let expected_format =
         CentroidFormat::for_child_level(manifest.config().dimension(), parent_level);
     if left_entry.is_none() || right_entry.is_none() {
@@ -199,10 +202,10 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
             }
         }
     }
-    let left_centroid = left_entry.ok_or_else(corrupt)?.into_model();
-    let right_centroid = right_entry.ok_or_else(corrupt)?.into_model();
+    let left_centroid = left_entry.ok_or_else(Error::corruption)?.into_model();
+    let right_centroid = right_entry.ok_or_else(Error::corruption)?.into_model();
     if left_centroid.format() != expected_format || right_centroid.format() != expected_format {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok([left_centroid, right_centroid])
 }
@@ -272,7 +275,10 @@ pub(super) async fn resolve_parent<R: LogicalReader>(
     candidates: &[PartitionKey],
 ) -> Result<IncomingEdge> {
     let index = manifest.logical_index_id();
-    let parent_level = child_header.level().checked_add(1).ok_or_else(corrupt)?;
+    let parent_level = child_header
+        .level()
+        .checked_add(1)
+        .ok_or_else(Error::corruption)?;
     let mut first = Vec::with_capacity(1 + candidates.len());
     for parent in child_header
         .parent_hint()
@@ -330,7 +336,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let level = source_header.level();
-    let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
+    let parent_level = level.checked_add(1).ok_or_else(Error::corruption)?;
     let incoming =
         resolve_parent(txn, manifest, tree_id, source, source_header, candidates).await?;
     let parent = incoming.0;
@@ -431,7 +437,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
             return Err(Error::new(ErrorKind::Backend));
         };
         siblings.clear();
-        let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
+        let parent_level = level.checked_add(1).ok_or_else(Error::corruption)?;
         for (raw_key, raw_value) in items {
             let child = parse_raw_child_key(prefix, dimension, parent_level, &raw_key, &raw_value)?;
             if child != source {
@@ -443,9 +449,9 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
                 chunk.iter().map(|(partition, _)| *partition).collect();
             let headers = read_headers(reader, index, tree_id, &partitions).await?;
             for ((child, raw_value), header) in chunk.iter().zip(headers) {
-                let header = header.ok_or_else(corrupt)?;
+                let header = header.ok_or_else(Error::corruption)?;
                 if header.level() != level {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 if target_use.admits(header) {
                     return Ok(Some((*child, raw_value.clone(), header)));
@@ -522,7 +528,7 @@ async fn level_bodies<R: LogicalReader>(
         || root_header.transition() != PartitionTransition::Ready
         || root_header.level() < level
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
 
     let mut current_level = root_header.level();
@@ -550,9 +556,9 @@ async fn level_bodies<R: LogicalReader>(
                     .collect();
                 // Only the level is checked, so the structural `Header` suffices.
                 for value in reader.batch_get(header_keys).await? {
-                    let header = expect_stored_header(value)?.ok_or_else(corrupt)?;
+                    let header = expect_stored_header(value)?.ok_or_else(Error::corruption)?;
                     if header.level() != current_level {
-                        return Err(corrupt());
+                        return Err(Error::corruption());
                     }
                 }
             }
@@ -561,7 +567,7 @@ async fn level_bodies<R: LogicalReader>(
         if next.is_empty() {
             // A level above one that cannot be reached contradicts the
             // level-decrement invariant.
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         bodies = next;
         current_level -= 1;
@@ -612,7 +618,7 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
     target_use: TargetUse,
 ) -> Result<Option<LevelCandidate>> {
     let index = manifest.logical_index_id();
-    let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
+    let parent_level = level.checked_add(1).ok_or_else(Error::corruption)?;
     let bodies = level_bodies(reader, manifest, tree_id, parent_level).await?;
     let codec = ValueCodec::for_index(manifest);
     for &parent in &bodies {
@@ -633,12 +639,12 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
                 partition: parent,
                 child,
             };
-            let entry =
-                expect_child_entry(Some(codec.decode(&key, raw_value)?))?.ok_or_else(corrupt)?;
+            let entry = expect_child_entry(Some(codec.decode(&key, raw_value)?))?
+                .ok_or_else(Error::corruption)?;
             if entry.model().format()
                 != CentroidFormat::for_child_level(manifest.config().dimension(), parent_level)
             {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             return Ok(Some(LevelCandidate {
                 partition: child,

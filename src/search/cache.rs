@@ -36,7 +36,7 @@ pub(crate) use internal::{BodyEntries, CachedBody, InternalBody, InternalCodes};
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,
-    BodyWave, leg_scan_limits, load_internal_body, max_round_legs, visit_internal_bodies,
+    BodyWave, leg_scan_limits, load_internal_bodies, load_internal_body, max_round_legs,
 };
 #[cfg(test)]
 pub(crate) use loader::{MIN_LEG_PAGE_BYTES, load_bodies_lockstep, take_wave_peaks};

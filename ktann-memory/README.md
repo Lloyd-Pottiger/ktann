@@ -57,7 +57,7 @@ root instead of copying the whole keyspace; mutations copy affected tree paths.
 Keys and values use reference-counted `Bytes`. Commits apply only the final
 changed keys to the latest root, preserving unrelated concurrent commits.
 
-One mutex serializes snapshot registration and commits. In-memory operations
+An `RwLock` coordinates concurrent read snapshots and serialized commits. In-memory operations
 execute on the calling thread, with no IO or worker threads. Long-lived snapshots
 retain old tree nodes and values. Keep transactions short. Dataset size and
 the number of live snapshots are application-managed; there is no total-memory

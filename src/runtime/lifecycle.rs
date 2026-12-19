@@ -225,32 +225,21 @@ impl RetryPolicy {
     }
 }
 
-/// Result of [`create_index`] / [`reserve_index`], distinguishing a brand-new
-/// empty index committed by this call from an idempotent reopen or recovery.
+/// Result of [`reserve_index`], distinguishing a brand-new empty index
+/// committed by this call from an idempotent reopen or recovery.
 pub(crate) struct CreateOutcome {
     pub(crate) manifest: IndexManifest,
     pub(crate) freshly_created: bool,
 }
 
-/// Creates one Active Logical Index idempotently for `name`.
-///
-/// A definite transaction abort restarts the complete create attempt from a
-/// fresh snapshot. A commit of unknown outcome is never retried blindly:
-/// recovery reads the Index Name once from a fresh snapshot and either returns
-/// the current matching index, reports the current conflicting or Building
-/// state, or — when the Name is absent — returns `CommitOutcomeUnknown`
-/// without reserving another ID.
-pub(crate) async fn create_index<B: Backend>(
-    context: &mut OperationContext<B>,
-    name: IndexName,
-    config: IndexConfig,
-    retry: RetryPolicy,
-) -> Result<CreateOutcome> {
-    reserve_index(context, name, config, IndexLifecycle::Active, retry).await
-}
-
 /// Atomically allocates identity, reserves the name, and writes lifecycle metadata.
-/// `IndexLifecycle::Building` creates a hidden Bulk Build reservation; `Active` is ordinary create.
+///
+/// `IndexLifecycle::Building` creates a hidden Bulk Build reservation; `Active`
+/// creates a normal serving index. A definite transaction abort restarts the
+/// complete attempt from a fresh snapshot. A commit of unknown outcome is never
+/// retried blindly: recovery reads the Index Name once from a fresh snapshot and
+/// either returns the matching index, reports a conflicting or Building state,
+/// or returns `CommitOutcomeUnknown` without reserving another ID.
 pub(crate) async fn reserve_index<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
@@ -476,20 +465,15 @@ pub(crate) async fn open_index<B: Backend>(
 /// One write transaction atomically range-clears the complete index-owned
 /// range (including its Manifest) and deletes the Index Name mapping. After a
 /// commit of unknown outcome the next attempt starts from a fresh snapshot.
-pub(crate) async fn drop_index<B: Backend>(
-    context: &mut OperationContext<B>,
-    name: IndexName,
-    retry: RetryPolicy,
-) -> Result<Option<LogicalIndexId>> {
-    drop_index_bound(context, name, retry, None).await
-}
-
-/// A build abort can only remove its original, unpublished identity.
+/// When `build_id` is `Some`, only that unpublished `Building` identity may be
+/// removed (for `BulkBuildJob::abort`); an `Active` index fails with
+/// `InvalidArgument`.
 pub(crate) async fn drop_index_bound<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
     retry: RetryPolicy,
     build_id: Option<LogicalIndexId>,
+    operation: Operation,
 ) -> Result<Option<LogicalIndexId>> {
     let name_key = LogicalKey::IndexNameDirectory(name);
     let mut failed_attempts = 0_u32;
@@ -539,7 +523,7 @@ pub(crate) async fn drop_index_bound<B: Backend>(
             Ok(DropAttempt::Complete) => return Ok(target_id),
             Err(error) if error.kind() == ErrorKind::RetryableAbort => {
                 retry
-                    .wait_or_exhaust(Operation::DropIndex, &mut failed_attempts)
+                    .wait_or_exhaust(operation, &mut failed_attempts)
                     .await?;
             }
             Ok(DropAttempt::Recover(id)) => {

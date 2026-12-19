@@ -121,7 +121,7 @@ A successful search response containing Search Hits, observational work usage, a
 _Avoid_: Exact top-k result, timeout error
 
 **Partition Header**:
-Small mutable operational metadata recording a partition's structure (level, advisory parent hint, inline transition state), exact entry count, and monotonic cache epoch, plus internal child-membership metadata. Only Structure Maintenance changes a partition's structure.
+Small mutable operational metadata recording a partition's structural identity, advisory parent hint, transition state, exact entry count, and monotonic cache epoch. Only Structure Maintenance changes a partition's structure.
 _Avoid_: Weak count hint, separate state key
 
 **Leaf Counter**:
@@ -157,7 +157,7 @@ The process-local count of pending plus running actionable Fixups used to observ
 _Avoid_: Partition count, convergence state
 
 **Build State**:
-The index-scoped authoritative record for one `Building` Logical Index tracking its monotonic claimed epoch, Shard Map generation, bound Shard Map digest, unit count, and authoritative total record count.
+The index-scoped authoritative record for one `Building` Logical Index binding its active writer-fencing epoch and claimed Shard Map generation until publication or abort.
 _Avoid_: Active manifest, durable work queue
 
 **Build Spec**:
@@ -173,7 +173,7 @@ One emission task of a Shard Map owning a disjoint serving key slice, fenced by 
 _Avoid_: Lease, task attempt
 
 **Unit Receipt**:
-The O(1)-size plain record of what one Build Unit attempt wrote under a Shard Map generation — Record-ID and Tree Key bounds, counts, identifier spans and high-water marks, attempt number, and conservation digests — checked as a complete set against stored unit attempt counters before publication.
+The compact canonical record of what one Build Unit attempt wrote under a Shard Map generation, verified as a complete set against stored unit attempt counters before publication.
 _Avoid_: Signed token, checkpoint
 
 ## Relationships
@@ -183,7 +183,7 @@ _Avoid_: Signed token, checkpoint
 - A **Logical Index** has one **Index Manifest** until drop completes; **Persistent Format** version is bound in the manifest and never migrated in place.
 - A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest** binding it to a unique immutable **Tree ID** and current root.
 - A **Vector Record** belongs to one tree selected by its **Tree Key**, has zero or one **Opaque Payload**, and in every committed Active state has one **Record Location** and one corresponding **Leaf Entry** (**Foreground Mutations** update all of them atomically).
-- Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has exactly one incoming **Child Entry** in one parent partition, and each **Tree Manifest** names its tree's current `Ready` root.
+- Every **Leaf Partition** holds **Leaf Entries** at the lowest tree level; internal partitions above it hold **Child Entries**. Every non-root partition has exactly one incoming **Child Entry** in one parent partition, and each **Tree Manifest** names its tree's current `Ready` root.
 - A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Tree Keys** conservatively select trees before exact per-entry evaluation in leaves.

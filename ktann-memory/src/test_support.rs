@@ -528,7 +528,7 @@ pub(crate) fn fingerprint(
     adds: &BTreeMap<Bytes, Vec<Bytes>>,
 ) -> u64 {
     let mut hasher = Fnv1a::new();
-    hasher.write(b"ktann-deterministic-history-v1");
+    hasher.write(b"ktann-deterministic-history");
     for range in clear_ranges {
         hasher.write(&[3]);
         hasher.write_field(range.start());

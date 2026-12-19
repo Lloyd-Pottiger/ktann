@@ -63,7 +63,6 @@ use crate::storage::values::{
     PersistentValue, StoredHeader, TreeManifest, ValueCodec, source,
 };
 
-use super::compute::controlled_compute;
 use super::reads::open_validated_read;
 use super::{OperationContext, check_control};
 
@@ -1291,10 +1290,8 @@ async fn verify_leaf_entries<B: Backend, T: ReadOps>(
             && let Some(center) = center.cloned()
         {
             let kernel = kernel.clone();
-            let mismatched_slots = controlled_compute(
-                context.options.clone(),
-                context.cpu_admission(),
-                move |options| {
+            let mismatched_slots = context
+                .compute(move |options| {
                     let mut mismatched = Vec::new();
                     for (slot, vector, actual_code) in rabitq_work {
                         check_control(options)?;
@@ -1307,9 +1304,8 @@ async fn verify_leaf_entries<B: Backend, T: ReadOps>(
                         }
                     }
                     Ok(mismatched)
-                },
-            )
-            .await?;
+                })
+                .await?;
             for slot in mismatched_slots {
                 slot_issues[slot] = Some(VerifyIssueKind::RecordProjectionMismatch);
             }
@@ -1359,30 +1355,15 @@ impl Ledgers<'_> {
         // Fast zero-allocation streaming validation for bulk data families.
         match &key {
             LogicalKey::Record { id, .. } => {
-                if let Some(records) = self.records.as_deref_mut() {
-                    if records
-                        .validate_and_note_record(cx, &key, id, item.value())
-                        .is_err()
-                    {
-                        self.report_invalid(cx, &key);
-                    }
-                } else {
-                    let mut leaf_scratch = Encoder::raw();
-                    let mut tk_scratch = Vec::new();
-                    if cx
-                        .codec
-                        .validate_and_project_vector_record(
-                            &key,
-                            item.value(),
-                            &mut leaf_scratch,
-                            &mut tk_scratch,
-                        )
-                        .is_err()
-                    {
-                        self.report_invalid(cx, &key);
-                        return;
-                    }
-                    cx.count_vector_record();
+                let Some(records) = self.records.as_deref_mut() else {
+                    self.report_invalid(cx, &key);
+                    return;
+                };
+                if records
+                    .validate_and_note_record(cx, &key, id, item.value())
+                    .is_err()
+                {
+                    self.report_invalid(cx, &key);
                 }
                 return;
             }

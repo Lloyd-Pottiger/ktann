@@ -5,10 +5,9 @@ use std::num::NonZeroU64;
 
 use crate::api::{Error, ErrorKind, Result};
 
-use super::corrupt;
 use super::wire::{Decoder, Encoder};
 
-/// Authoritative index-scoped state of one `Building` Logical Index (`0x06`).
+/// Authoritative index-scoped state of one `Building` Logical Index.
 ///
 /// Tracks the monotonic claimed epoch (`0` while unclaimed, `>= 1` once claimed under
 /// `get_for_update`), the Shard Map generation `map_epoch` (`0` while unclaimed,
@@ -101,11 +100,12 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
         units,
         total_items,
     };
-    value.validate().map_err(|_| corrupt())?;
+    value.validate().map_err(|_| Error::corruption())?;
     Ok(value)
 }
 
-/// Authoritative current attempt counter of one Build Unit (`0x09` / tag `0x19`).
+/// Authoritative current attempt counter of one Build Unit (see
+/// `docs/design/storage.md`).
 ///
 /// Starts absent (`None`), advances monotonically from `1` whenever an attempt begins
 /// writing for that unit within a `map_epoch`, fences older concurrent attempts of the
@@ -146,5 +146,5 @@ pub(super) fn encode_unit_attempt(encoder: &mut Encoder, attempt: UnitAttempt) {
 pub(super) fn decode_unit_attempt(decoder: &mut Decoder) -> Result<UnitAttempt> {
     NonZeroU64::new(decoder.u64()?)
         .map(UnitAttempt)
-        .ok_or_else(corrupt)
+        .ok_or_else(Error::corruption)
 }

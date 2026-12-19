@@ -64,12 +64,12 @@ updates, and search options. For initial datasets, see
   candidate selection. Filtered traversal fills an effective-leaf beam per tree
   while unfiltered searches use level-scaled beam traversal.
 - **Combine partitioned storage with quantized SIMD routing.** Wide internal
-  partitions score quantized `i8` child centroids directly via tiled SIMD
-  without maintaining any persisted or resident graph. Compact 1-bit RaBitQ codes,
-  relative to a per-leaf center, screen leaf candidates with probabilistic error bounds
-  before exact `f64` reranking over original vectors,
-  backed by a runtime-owned **Partition Cache**. L2, cosine, and inner-product
-  metrics are supported.
+  partitions score quantized `i8`/`u4` child centroids directly via tiled SIMD
+  without maintaining any persisted or resident graph. Compact dimension-adaptive
+  1/2-bit RaBitQ codes, relative to a per-leaf center, screen leaf candidates
+  with probabilistic error bounds before exact `f64` reranking over original
+  vectors, backed by a runtime-owned **Partition Cache**. L2, cosine, and
+  inner-product metrics are supported.
 - **Choose storage to fit the deployment.** Use FoundationDB for distributed
   transactional storage, RocksDB for embedded persistence on smaller datasets,
   or Memory for ephemeral indexes, through the same index API and logical
@@ -121,8 +121,9 @@ partitioned trees with the broader centroid exploration of
 [SPANN](https://www.microsoft.com/en-us/research/wp-content/uploads/2021/11/SPANN_finalversion1.pdf)
 and [SPFresh](https://arxiv.org/html/2410.14452v1). KTANN uses wide internal
 partitions (see [index configuration](docs/design/api.md#41-index-configuration))
-scored directly with tiled `i8` SIMD so more child centroids compete at each
-routing step while keeping the tree as the sole storage and maintenance unit.
+scored directly with tiled `i8`/`u4` SIMD so more child centroids compete at
+each routing step while keeping the tree as the sole storage and maintenance
+unit.
 
 Search is approximate: exact `f64` reranking scores an engine-sized candidate
 pool rather than guaranteeing global top-k results. Caller-configurable

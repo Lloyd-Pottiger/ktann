@@ -663,7 +663,7 @@ impl<B: Backend> Build<B> {
     }
 }
 
-/// Core stage timings describe only the successful completion call, including reused stages.
+/// Core stage timings describe the successful completion call.
 fn completion_report(
     stages: BulkBuildReport,
     elapsed: Duration,
@@ -706,11 +706,7 @@ mod tests {
         options.create_if_missing(true);
         let database = ktann_rocksdb::open_database(&options, directory.path().join("db")).unwrap();
         let backend = RocksDbBackend::new(database, BackendNamespace::new("resume").unwrap());
-        let runtime = Runtime::new(
-            backend,
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-        )
-        .unwrap();
+        let runtime = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
         let mut build = Build::new(
             directory.path().join("build"),
             IndexConfig::new(2, Metric::L2).unwrap(),
@@ -769,11 +765,7 @@ mod tests {
         options.create_if_missing(true);
         let database = ktann_rocksdb::open_database(&options, directory.path().join("db")).unwrap();
         let backend = RocksDbBackend::new(database, BackendNamespace::new("disk-sample").unwrap());
-        let runtime = Runtime::new(
-            backend,
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-        )
-        .unwrap();
+        let runtime = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
         let config = IndexConfig::new(2, Metric::L2)
             .unwrap()
             .with_leaf_partition_entries(4, 16)

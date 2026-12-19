@@ -464,6 +464,68 @@ pub(super) fn unpack_u4_nibble(packed: &[u8], dimension: usize, i: usize) -> u8 
     if rem & 1 == 0 { byte & 0x0f } else { byte >> 4 }
 }
 
+/// Unpacks a nonzero canonical `U4` centroid code's symmetric odd levels
+/// `g_i = 2 * u_i - 15 ∈ {-15, -13, ..., +15}` into `out` in logical coordinate
+/// order `0..out.len()`, returning the exact `sum(g_i)`.
+pub(super) fn unpack_u4_to_i8(packed: &[u8], out: &mut [i8]) -> i32 {
+    let dimension = out.len();
+    let mut sum = 0_i32;
+    let mut d = 0_usize;
+    let mut b = 0_usize;
+    while d + 128 <= dimension {
+        for j in 0..64 {
+            let byte = packed[b + j];
+            let lo = 2 * i32::from(byte & 0x0f) - 15;
+            let hi = 2 * i32::from(byte >> 4) - 15;
+            out[d + j] = lo as i8;
+            out[d + 64 + j] = hi as i8;
+            sum += lo + hi;
+        }
+        d += 128;
+        b += 64;
+    }
+    if d + 64 <= dimension {
+        for j in 0..32 {
+            let byte = packed[b + j];
+            let lo = 2 * i32::from(byte & 0x0f) - 15;
+            let hi = 2 * i32::from(byte >> 4) - 15;
+            out[d + j] = lo as i8;
+            out[d + 32 + j] = hi as i8;
+            sum += lo + hi;
+        }
+        d += 64;
+        b += 32;
+    }
+    if d + 32 <= dimension {
+        for j in 0..16 {
+            let byte = packed[b + j];
+            let lo = 2 * i32::from(byte & 0x0f) - 15;
+            let hi = 2 * i32::from(byte >> 4) - 15;
+            out[d + j] = lo as i8;
+            out[d + 16 + j] = hi as i8;
+            sum += lo + hi;
+        }
+        d += 32;
+        b += 16;
+    }
+    while d + 2 <= dimension {
+        let byte = packed[b];
+        let lo = 2 * i32::from(byte & 0x0f) - 15;
+        let hi = 2 * i32::from(byte >> 4) - 15;
+        out[d] = lo as i8;
+        out[d + 1] = hi as i8;
+        sum += lo + hi;
+        d += 2;
+        b += 1;
+    }
+    if d < dimension {
+        let lo = 2 * i32::from(packed[b] & 0x0f) - 15;
+        out[d] = lo as i8;
+        sum += lo;
+    }
+    sum
+}
+
 /// Appends the `dimension` dequantized `f32` components of a canonical `U4`
 /// centroid code to `out` in logical coordinate order `0..dimension`.
 pub(super) fn dequantize_u4_into(

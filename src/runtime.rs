@@ -47,8 +47,7 @@ use self::fixup::FixupMaintenance;
 
 pub(crate) mod compute;
 
-pub(crate) mod bulk_publish;
-pub(crate) mod bulk_worker;
+pub(crate) mod bulk;
 pub(crate) mod fixup;
 pub(crate) mod key_pool;
 pub(crate) mod lifecycle;
@@ -233,7 +232,14 @@ impl<B: Backend> Runtime<B> {
                 None,
                 options,
                 move |mut context| async move {
-                    lifecycle::create_index(&mut context, name, config, retry).await
+                    lifecycle::reserve_index(
+                        &mut context,
+                        name,
+                        config,
+                        crate::storage::values::IndexLifecycle::Active,
+                        retry,
+                    )
+                    .await
                 },
             )
             .await?;
@@ -283,7 +289,16 @@ impl<B: Backend> Runtime<B> {
                 Operation::DropIndex,
                 None,
                 options,
-                move |mut context| async move { lifecycle::drop_index(&mut context, name, retry).await },
+                move |mut context| async move {
+                    lifecycle::drop_index_bound(
+                        &mut context,
+                        name,
+                        retry,
+                        None,
+                        Operation::DropIndex,
+                    )
+                    .await
+                },
             )
             .await?;
         if let Some(id) = dropped_id {
@@ -384,6 +399,19 @@ pub(crate) struct CpuAdmission<B: Backend>(
 impl<B: Backend> Clone for CpuAdmission<B> {
     fn clone(&self) -> Self {
         Self(self.0.clone(), std::marker::PhantomData)
+    }
+}
+
+impl<B: Backend> CpuAdmission<B> {
+    /// Runs synchronous CPU or blocking disk work off Tokio while retaining
+    /// foreground admission and cancelling inner loops if the owning future drops.
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        options: &OperationOptions,
+        work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        check_control(options)?;
+        compute::controlled_compute(options.clone(), self.clone(), work).await
     }
 }
 
@@ -495,7 +523,7 @@ impl<B: Backend> OperationContext<B> {
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.checkpoint()?;
-        compute::controlled_compute(self.options.clone(), self.cpu_admission(), work).await
+        self.cpu_admission().run(&self.options, work).await
     }
 
     /// Starts one commit attempt at the Runtime's cancellation boundary.
@@ -542,17 +570,7 @@ impl<B: Backend> Drop for LazyAdmissionGuard<'_, B> {
         };
         admission.finish_with_promoted(self.promoted.take());
         if !self.finished {
-            let kind = if std::thread::panicking() {
-                ErrorKind::Other
-            } else {
-                ErrorKind::Cancelled
-            };
-            observe_operation(
-                self.operation,
-                OperationOutcome::Error(kind),
-                Some(&Error::new(kind)),
-                self.started,
-            );
+            observe_dropped_operation(self.operation, self.started);
         }
     }
 }
@@ -629,17 +647,7 @@ impl<B: Backend> Drop for ReadOperationGuard<'_, B> {
             return;
         };
         drop(admission);
-        let kind = if std::thread::panicking() {
-            ErrorKind::Other
-        } else {
-            ErrorKind::Cancelled
-        };
-        observe_operation(
-            self.operation,
-            OperationOutcome::Error(kind),
-            Some(&Error::new(kind)),
-            self.started,
-        );
+        observe_dropped_operation(self.operation, self.started);
     }
 }
 
@@ -682,6 +690,24 @@ fn observe_operation(
     if let Some(error) = error {
         trace::operation_failed(operation, error);
     }
+}
+
+fn observe_error(operation: Operation, error: &Error, started: Instant) {
+    observe_operation(
+        operation,
+        OperationOutcome::Error(error.kind()),
+        Some(error),
+        started,
+    );
+}
+
+fn observe_dropped_operation(operation: Operation, started: Instant) {
+    let kind = if std::thread::panicking() {
+        ErrorKind::Other
+    } else {
+        ErrorKind::Cancelled
+    };
+    observe_error(operation, &Error::new(kind), started);
 }
 
 fn observe_result<T>(operation: Operation, result: &Result<T>, started: Instant) {
@@ -743,7 +769,6 @@ pub(crate) struct RuntimeInner<B: Backend> {
     maintenance_cancel: CancellationToken,
     /// ADR 0013 process-local index-wide `TreeId` / `PartitionKey` reservation pool.
     key_pool: Arc<key_pool::KeyPool>,
-    /// Lightweight advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
     activity: AtomicUsize,
@@ -833,12 +858,7 @@ impl<B: Backend> RuntimeInner<B> {
         let (admission, backend) = match self.admit(operation, &options).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                observe_operation(
-                    operation,
-                    OperationOutcome::Error(error.kind()),
-                    Some(&error),
-                    started,
-                );
+                observe_error(operation, &error, started);
                 return Err(error);
             }
         };
@@ -874,12 +894,7 @@ impl<B: Backend> RuntimeInner<B> {
         let (admission, backend) = match self.admit_borrowed(operation, &options).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                observe_operation(
-                    operation,
-                    OperationOutcome::Error(error.kind()),
-                    Some(&error),
-                    started,
-                );
+                observe_error(operation, &error, started);
                 return Err(error);
             }
         };
@@ -925,12 +940,7 @@ impl<B: Backend> RuntimeInner<B> {
         let (admission, backend) = match self.admit(operation, &options).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                observe_operation(
-                    operation,
-                    OperationOutcome::Error(error.kind()),
-                    Some(&error),
-                    started,
-                );
+                observe_error(operation, &error, started);
                 return Err(error);
             }
         };
@@ -1310,6 +1320,26 @@ impl<B: Backend> Drop for OwnedAdmission<B> {
         self.inner.foreground.add_permits(1);
         self.inner.finish_activity();
     }
+}
+
+/// Acquires a [`std::sync::Mutex`], recovering the inner guard if a prior
+/// holder panicked.
+pub(crate) fn lock_mutex<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquires a shared [`std::sync::RwLock`] read guard, recovering if poisoned.
+pub(crate) fn read_rwlock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Acquires an exclusive [`std::sync::RwLock`] write guard, recovering if poisoned.
+pub(crate) fn write_rwlock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) fn check_control(options: &OperationOptions) -> Result<()> {

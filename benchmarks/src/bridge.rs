@@ -90,10 +90,8 @@ pub fn run() -> Result<(), String> {
     {
         return Err("--socket, --database, and --report are required (database is the FDB namespace for foundationdb)".into());
     }
-    // Artifact refinement and publication produce settled topology before serving.
-    let runtime_config = RuntimeConfig::default()
-        .with_maintenance(0, 1)
-        .map_err(|e| e.to_string())?;
+    // Bulk Build and publication produce settled topology before serving.
+    let runtime_config = RuntimeConfig::read_only();
     let runtime_config = match options.partition_cache_bytes {
         Some(bytes) => runtime_config
             .with_partition_cache_bytes(bytes)
@@ -126,7 +124,7 @@ pub fn run() -> Result<(), String> {
             );
             serve(
                 backend,
-                "rust-rocksdb=0.24.0; rocksdb=10.4.2".into(),
+                crate::cli::ROCKSDB_RUNTIME_IDENTITY.into(),
                 &options,
                 runtime_config,
             )

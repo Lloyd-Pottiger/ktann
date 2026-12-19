@@ -249,7 +249,7 @@ pub fn ranges_overlap_any(ranges: &[KeyRange], sorted_targets: &[KeyRange]) -> b
         return false;
     }
     ranges.iter().any(|range| {
-        if range.start() >= range.end() {
+        if range.is_empty() {
             return false;
         }
         let index = sorted_targets.partition_point(|target| target.end() <= range.start());

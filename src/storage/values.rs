@@ -6,9 +6,9 @@
 //! floating-point zero has exactly one representation: positive zero.
 //!
 //! The Index Manifest declares the persistent format version. An unsupported
-//! Manifest format is [`ErrorKind::UnsupportedFormat`]. An unknown type tag,
-//! discriminant, malformed length, noncanonical scalar, inconsistent identity,
-//! or trailing byte is [`ErrorKind::Corruption`].
+//! Manifest format is [`crate::api::ErrorKind::UnsupportedFormat`]. An unknown
+//! type tag, discriminant, malformed length, noncanonical scalar, inconsistent
+//! identity, or trailing byte is [`crate::api::ErrorKind::Corruption`].
 //!
 //! [`ValueCodec::bootstrap`] handles namespace values, Index Manifests, and
 //! schema-independent Bulk Build metadata.
@@ -19,7 +19,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result, Value};
+use crate::api::{Error, Result, Value};
 
 use super::keys::LogicalKey;
 
@@ -85,18 +85,17 @@ const TAG_INDEX_MANIFEST: u8 = 0x02;
 const TAG_TREE_MANIFEST: u8 = 0x03;
 const TAG_VECTOR_RECORD: u8 = 0x04;
 const TAG_OPAQUE_PAYLOAD: u8 = 0x05;
-const TAG_RECORD_LOCATION: u8 = 0x06;
+pub(super) const TAG_RECORD_LOCATION: u8 = 0x06;
 const TAG_PARTITION_HEADER: u8 = 0x07;
-const TAG_CHILD_ENTRY: u8 = 0x09;
-const TAG_LEAF_ENTRY: u8 = 0x0a;
-const TAG_LEAF_CENTER: u8 = 0x0c;
-const TAG_BUILD_STATE: u8 = 0x0d;
-// Unassigned type tags fail closed as `Corruption`.
-const TAG_CHILD_DELTA: u8 = 0x15;
-const TAG_LEAF_COUNTER: u8 = 0x16;
-const TAG_KEY_ALLOCATOR: u8 = 0x17;
-const TAG_TREE_REVERSE: u8 = 0x18;
-const TAG_UNIT_ATTEMPT: u8 = 0x19;
+const TAG_CHILD_ENTRY: u8 = 0x08;
+const TAG_LEAF_ENTRY: u8 = 0x09;
+const TAG_LEAF_CENTER: u8 = 0x0a;
+const TAG_BUILD_STATE: u8 = 0x0b;
+const TAG_CHILD_DELTA: u8 = 0x0c;
+const TAG_LEAF_COUNTER: u8 = 0x0d;
+const TAG_KEY_ALLOCATOR: u8 = 0x0e;
+const TAG_TREE_REVERSE: u8 = 0x0f;
+const TAG_UNIT_ATTEMPT: u8 = 0x10;
 
 /// The persistent value family expected at a logical key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,7 +111,7 @@ pub enum ValueKind {
     IndexManifest,
     /// A Tree Manifest.
     TreeManifest,
-    /// An immutable `TreeId -> TreeKey` reverse binding (`0x04 / [tree_id]`).
+    /// An immutable `TreeId -> TreeKey` reverse binding.
     TreeReverse,
     /// A Vector Record body.
     VectorRecord,
@@ -245,7 +244,7 @@ macro_rules! expect_variant {
         pub(crate) fn $name(value: Option<PersistentValue>) -> Result<Option<$ty>> {
             match value {
                 Some(PersistentValue::$variant(value)) => Ok(Some(value)),
-                Some(_) => Err(corrupt()),
+                Some(_) => Err(Error::corruption()),
                 None => Ok(None),
             }
         }
@@ -394,20 +393,6 @@ impl<'a> ValueCodec<'a> {
         Ok(Bytes::from(encoder.finish()?))
     }
 
-    /// Encodes a canonical `LeafEntry` directly from borrowed slices and
-    /// already-validated RaBitQ bytes without allocating an intermediate
-    /// [`LeafEntry`].
-    pub(crate) fn encode_leaf_entry_parts(
-        self,
-        leaf_fields: &[Value],
-        rabitq: &crate::search::rabitq::ValidatedRaBitQ,
-    ) -> Result<Bytes> {
-        let manifest = self.require_manifest()?;
-        let mut encoder = Encoder::new(ValueKind::LeafEntry);
-        entry::encode_leaf_entry_parts(&mut encoder, manifest, leaf_fields, rabitq)?;
-        Ok(Bytes::from(encoder.finish()?))
-    }
-
     /// Encodes the canonical non-Tree-Key field bytes of a Leaf Entry, exactly
     /// as [`LeafEntry::encoded_fields_slice`] returns them from a stored entry.
     pub(crate) fn encode_leaf_fields(self, leaf_fields: &[Value]) -> Result<Vec<u8>> {
@@ -417,17 +402,36 @@ impl<'a> ValueCodec<'a> {
         encoder.finish()
     }
 
+    /// Encodes a canonical `LeafEntry` from pre-encoded canonical non-Tree-Key
+    /// field bytes (as produced by [`Self::encode_leaf_fields`]) and an
+    /// already-validated RaBitQ code.
+    pub(crate) fn encode_leaf_entry_from_fields(
+        self,
+        encoded_fields: &[u8],
+        rabitq: &crate::search::rabitq::ValidatedRaBitQ,
+    ) -> Result<Bytes> {
+        let manifest = self.require_manifest()?;
+        if rabitq.dimension() != manifest.config().dimension() {
+            return Err(Error::invalid_argument());
+        }
+        let mut encoder = Encoder::new(ValueKind::LeafEntry);
+        encoder.bytes(encoded_fields);
+        encoder.bytes(rabitq.as_bytes());
+        Ok(Bytes::from(encoder.finish()?))
+    }
+
     /// Decodes owned backend bytes and rejects every noncanonical byte.
     ///
     /// Index-owned values other than the Index Manifest require a codec made
-    /// with [`ValueCodec::for_index`]. Owned byte fields retain zero-copy slices
-    /// of `bytes`.
+    /// with [`ValueCodec::for_index`]. `OpaquePayload` and `TreeReverse` copy
+    /// their variable-length payloads out of backend slabs so decoded values
+    /// do not pin large scan buffers.
     pub fn decode(self, key: &LogicalKey, bytes: Bytes) -> Result<PersistentValue> {
         let expected = value_kind_for_key(key);
         if expected == ValueKind::MaintenanceHint {
             self.require_manifest()?;
             if !bytes.is_empty() {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             let value = PersistentValue::MaintenanceHint;
             validate_key_identity(key, &value, self.manifest)?;
@@ -514,7 +518,8 @@ impl<'a> ValueCodec<'a> {
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes.as_ref())?;
         data::validate_fields(&mut decoder, manifest.leaf_field_schemas())?;
         let dimension = manifest.config().dimension();
-        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+        let expected_len =
+            crate::search::rabitq::encoded_len(dimension).map_err(|_| Error::corruption())?;
         let rabitq = decoder.take(expected_len)?;
         crate::search::rabitq::validate(rabitq, dimension)?;
         decoder.finish()
@@ -528,7 +533,7 @@ impl<'a> ValueCodec<'a> {
         let location = record::decode_record_location(&mut decoder)?;
         decoder.finish()?;
         if !manifest.allows_tree_id(location.tree_id()) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         Ok(location)
     }
@@ -548,7 +553,7 @@ impl<'a> ValueCodec<'a> {
             .config()
             .dimension()
             .checked_mul(4)
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         let vec_start = decoder.position();
         let _ = decoder.take(byte_count)?;
         let vec_end = decoder.position();
@@ -607,18 +612,18 @@ impl<'a> ValueCodec<'a> {
         let manifest = self.require_manifest()?;
         let dim = manifest.config().dimension();
         if !format.is_valid_for_dimension(dim) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let start = out.len();
         let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
         let result = (|| {
-            let code_len =
-                crate::search::rabitq::centroid_encoded_len(dim, format).map_err(|_| corrupt())?;
+            let code_len = crate::search::rabitq::centroid_encoded_len(dim, format)
+                .map_err(|_| Error::corruption())?;
             let (scale, norm) =
-                decode_code(decoder.take(code_len)?, dim, out).map_err(|_| corrupt())?;
+                decode_code(decoder.take(code_len)?, dim, out).map_err(|_| Error::corruption())?;
             let dispersion = decoder.canonical_f64()?;
             if !(0.0..=1.0).contains(&dispersion) {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             decoder.finish()?;
             Ok((scale, norm, dispersion))
@@ -657,9 +662,10 @@ impl<'a> ValueCodec<'a> {
             }
         }
         let dimension = manifest.config().dimension();
-        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+        let expected_len =
+            crate::search::rabitq::encoded_len(dimension).map_err(|_| Error::corruption())?;
         if decoder.position().checked_add(expected_len) != Some(bytes.len()) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let payload = decoder.take(expected_len)?;
         codes_out.push(payload)?;
@@ -696,7 +702,7 @@ impl<'a> ValueCodec<'a> {
     ) -> Result<std::result::Result<[u8; 32], ()>> {
         let manifest = self.require_manifest()?;
         if value_kind_for_key(key) != ValueKind::VectorRecord {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         validate_key_scope(key, manifest)?;
         let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
@@ -716,7 +722,7 @@ impl<'a> ValueCodec<'a> {
     pub(crate) fn validate_opaque_payload(self, key: &LogicalKey, bytes: &[u8]) -> Result<()> {
         let manifest = self.require_manifest()?;
         if value_kind_for_key(key) != ValueKind::OpaquePayload {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         validate_key_scope(key, manifest)?;
         let mut decoder = Decoder::framed(ValueKind::OpaquePayload, bytes)?;
@@ -734,7 +740,7 @@ impl<'a> ValueCodec<'a> {
     ) -> Result<&'b [u8]> {
         let manifest = self.require_manifest()?;
         if value_kind_for_key(key) != ValueKind::LeafEntry {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         validate_key_scope(key, manifest)?;
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
@@ -742,7 +748,8 @@ impl<'a> ValueCodec<'a> {
         data::validate_fields(&mut decoder, manifest.leaf_field_schemas())?;
         let fields_end = decoder.position();
         let dimension = manifest.config().dimension();
-        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+        let expected_len =
+            crate::search::rabitq::encoded_len(dimension).map_err(|_| Error::corruption())?;
         let rabitq = decoder.take(expected_len)?;
         crate::search::rabitq::validate(rabitq, dimension)?;
         decoder.finish()?;
@@ -762,48 +769,30 @@ impl<'a> ValueCodec<'a> {
 
         let manifest = self.require_manifest()?;
         if value_kind_for_key(key) != ValueKind::ChildEntry {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         validate_key_scope(key, manifest)?;
         let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
         let dim = manifest.config().dimension();
-        let i8_len = rabitq::centroid_encoded_len(dim, CentroidFormat::I8)
-            .map_err(|_| corrupt())?
-            .checked_add(8)
-            .ok_or_else(corrupt)?;
-        let remaining = decoder.remaining();
-        let format = if remaining == i8_len {
-            CentroidFormat::I8
-        } else if CentroidFormat::U4.is_valid_for_dimension(dim) {
-            let u4_len = rabitq::centroid_encoded_len(dim, CentroidFormat::U4)
-                .map_err(|_| corrupt())?
-                .checked_add(8)
-                .ok_or_else(corrupt)?;
-            if remaining == u4_len {
-                CentroidFormat::U4
-            } else {
-                return Err(corrupt());
-            }
-        } else {
-            return Err(corrupt());
-        };
-        let code_len = rabitq::centroid_encoded_len(dim, format).map_err(|_| corrupt())?;
+        let format = authority::infer_centroid_format(dim, decoder.remaining())?;
+        let code_len =
+            rabitq::centroid_encoded_len(dim, format).map_err(|_| Error::corruption())?;
         let code_bytes = decoder.take(code_len)?;
         match format {
             CentroidFormat::I8 => {
                 scratch.i8_codes.clear();
                 rabitq::decode_i8_code_into(code_bytes, dim, &mut scratch.i8_codes)
-                    .map_err(|_| corrupt())?;
+                    .map_err(|_| Error::corruption())?;
             }
             CentroidFormat::U4 => {
                 scratch.u4_packed.clear();
                 rabitq::decode_u4_code_into(code_bytes, dim, &mut scratch.u4_packed)
-                    .map_err(|_| corrupt())?;
+                    .map_err(|_| Error::corruption())?;
             }
         }
         let dispersion = decoder.canonical_f64()?;
         if !(0.0..=1.0).contains(&dispersion) {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         decoder.finish()?;
         Ok(format)
@@ -828,13 +817,13 @@ fn validate_key_scope(key: &LogicalKey, manifest: &IndexManifest) -> Result<()> 
         .index()
         .is_some_and(|actual| manifest.logical_index_id() != actual)
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if key
         .tree_id()
         .is_some_and(|tree_id| !manifest.allows_tree_id(tree_id))
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -871,20 +860,20 @@ fn validate_key_identity(
     if let (Some(expected), Some(actual)) = (manifest, key.index())
         && expected.logical_index_id() != actual
     {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     if let Some(expected) = manifest {
         if let Some(tree_id) = key.tree_id()
             && !expected.allows_tree_id(tree_id)
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         match value {
             PersistentValue::TreeManifest(tm) if !expected.allows_tree_id(tm.tree_id()) => {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             PersistentValue::RecordLocation(loc) if !expected.allows_tree_id(loc.tree_id()) => {
-                return Err(corrupt());
+                return Err(Error::corruption());
             }
             _ => {}
         }
@@ -893,22 +882,18 @@ fn validate_key_identity(
         (LogicalKey::Manifest(expected), PersistentValue::IndexManifest(actual))
             if *expected != actual.logical_index_id() =>
         {
-            Err(corrupt())
+            Err(Error::corruption())
         }
         (LogicalKey::Manifest(_), PersistentValue::IndexManifest(actual))
             if manifest.is_some_and(|expected| !expected.has_same_immutable_identity(actual)) =>
         {
-            Err(corrupt())
+            Err(Error::corruption())
         }
         (LogicalKey::Header { partition, .. }, PersistentValue::PartitionHeader(actual)) => {
             actual.validate_for_partition(*partition)
         }
         _ => Ok(()),
     }
-}
-
-fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
 }
 
 const _: () = assert!(size_of::<PersistentValue>() <= 96);
@@ -918,6 +903,8 @@ mod codec_tests;
 
 #[cfg(test)]
 mod tests {
+    use crate::api::ErrorKind;
+
     use super::*;
 
     #[test]

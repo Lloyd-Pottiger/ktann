@@ -11,11 +11,9 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
-use crate::api::Result;
+use crate::api::{Error, Result};
 use crate::storage::values::IndexManifest;
 use crate::storage::values::wire::{ChecksummedFrame, Encoder};
-
-use super::invalid;
 
 const FRAME: ChecksummedFrame = ChecksummedFrame::new(b"KTANNBF");
 
@@ -110,18 +108,18 @@ impl<T> BoundCache<T> {
         decode: impl FnOnce() -> Result<T>,
     ) -> Result<Arc<T>> {
         if expected_index_id != manifest.logical_index_id().get() {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         if let Some((bound_manifest, value)) = self.inner.get() {
             if !bound_manifest.has_same_immutable_identity(manifest) {
-                return Err(invalid());
+                return Err(Error::invalid_argument());
             }
             return Ok(Arc::clone(value));
         }
         let decoded = Arc::new(decode()?);
         let (bound_manifest, cached) = self.inner.get_or_init(|| (manifest.clone(), decoded));
         if !bound_manifest.has_same_immutable_identity(manifest) {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         Ok(Arc::clone(cached))
     }

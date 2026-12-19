@@ -84,8 +84,9 @@ cargo run --release -p ktann-benchmarks --bin ktann-bench -- \
 Each curve uses `k=100`, 1,000 held-out queries, 1,000 warmups, 16 concurrent
 clients, 10,000 measured operations per beam, 50-record import batches, and leaf
 beams `1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 192, 256, 384`. Defaults use
-library `IndexConfig` and `RuntimeConfig` settings (effective rerank pool is
-`125` at `k = 100`). Workers assert an internal root over leaves (at least two
+library `IndexConfig` and `RuntimeConfig` settings (exact reranking uses KTANN's
+engine-sized certified candidate pool derived from `k`; see
+[Search](../docs/design/search.md#63-candidate-selection)). Workers assert an internal root over leaves (at least two
 topology levels) and variation in recall and visited Leaf Entries. The
 [large ANN workflow](../.github/workflows/large-ann-quality.yml) runs weekly on
 GitHub Actions.
@@ -164,12 +165,14 @@ Default regression thresholds (overridable via
 
 ## Harness source layout
 
-- `src/scenario.rs`: deterministic scenario matrix and validated configuration.
-- `src/runner.rs`: dataset loading, measurement dispatch, and report assembly,
-  split into `runner/construction.rs`, `runner/workload.rs`,
-  `runner/lifecycle.rs`, and `runner/quality.rs`.
-- `src/bridge.rs` and `src/bridge/bulk.rs`: VectorDBBench Unix socket bridge.
-- `src/bin/mutable_tree.rs`: multi-round mutable tree lifecycle runner.
+- `benchmarks/src/scenario.rs`: deterministic scenario matrix and validated configuration.
+- `benchmarks/src/routing.rs`: frozen-layout routing experiment settings.
+- `benchmarks/src/runner.rs`: dataset loading, measurement dispatch, and report assembly,
+  split into `benchmarks/src/runner/construction.rs`, `benchmarks/src/runner/workload.rs`,
+  `benchmarks/src/runner/lifecycle.rs`, and `benchmarks/src/runner/quality.rs`.
+- `benchmarks/src/bridge.rs` and `benchmarks/src/bridge/bulk.rs`: VectorDBBench Unix socket bridge.
+- `benchmarks/src/bin/mutable_tree.rs`: multi-round mutable tree lifecycle runner.
+- `benchmarks/src/bin/multi_tenant.rs`: multi-tenant filtered Tree-Key forest experiment runner.
 
 Keep setup, warmup, timed execution, resource sampling, maintenance waits, and
 verification in order so report comparability stays intact.

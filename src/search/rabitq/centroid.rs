@@ -188,6 +188,76 @@ impl CentroidQuery {
         })
     }
 
+    /// Allocates one reusable query buffer for `dimension` and detects the
+    /// fastest supported [`CodeDot`] kernel once; populate it with
+    /// [`Self::reload`] or [`Self::reload_code`] before scoring.
+    pub(crate) fn new_reusable(dimension: usize) -> Result<Self> {
+        CentroidFormat::I8.encoded_len(dimension)?;
+        let mut codes = Vec::new();
+        codes
+            .try_reserve_exact(dimension)
+            .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+        codes.resize(dimension, 0);
+        Ok(Self {
+            scale: 0.0,
+            codes: codes.into_boxed_slice(),
+            code_sum: 0,
+            norm_sq: 0.0,
+            kernel: CodeDot::detect(),
+        })
+    }
+
+    /// Builds a query directly from an already-quantized `i8` leaf encoding
+    /// center without dequantizing or re-quantizing.
+    pub(crate) fn from_i8_center(center: I8CodeRef<'_>) -> Self {
+        let code_sum = center.codes.iter().map(|&c| i32::from(c)).sum();
+        Self {
+            scale: center.scale,
+            codes: Box::from(center.codes),
+            code_sum,
+            norm_sq: center.norm_sq(),
+            kernel: CodeDot::detect(),
+        }
+    }
+
+    /// Quantizes `vector` in place into this buffer, producing bit-identical
+    /// routing distances to [`Self::new`] with zero heap allocation.
+    #[inline]
+    pub(crate) fn reload(&mut self, vector: &[f32]) -> Result<()> {
+        let (header, code_sum) = codec::quantize_i8_into(vector, &mut self.codes)?;
+        self.scale = header.scale;
+        self.code_sum = code_sum;
+        self.norm_sq = vector.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        Ok(())
+    }
+
+    /// Loads an already-quantized `I8` or `U4` centroid code directly into this
+    /// buffer without dequantizing to `f32` or re-quantizing.
+    #[inline]
+    pub(crate) fn reload_code(&mut self, code: CodeRef<'_>) -> Result<()> {
+        if code.dimension != self.codes.len() {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let s = f64::from(code.scale);
+        self.scale = code.scale;
+        self.norm_sq = s * s * f64::from(code.code_norm_squared);
+        self.code_sum = match code.data {
+            CodeData::I8(src) => {
+                self.codes.copy_from_slice(src);
+                src.iter().map(|&c| i32::from(c)).sum()
+            }
+            CodeData::U4(packed) => {
+                if code.code_norm_squared == 0 {
+                    self.codes.fill(0);
+                    0
+                } else {
+                    codec::unpack_u4_to_i8(packed, &mut self.codes)
+                }
+            }
+        };
+        Ok(())
+    }
+
     /// Replaces the detected kernel, for cross-kernel parity tests.
     #[cfg(test)]
     pub(super) fn with_kernel(mut self, kernel: CodeDot) -> Self {
@@ -836,6 +906,65 @@ mod tests {
         }
         for x in [127.0_f64.next_up(), 127.0 + 1e-12] {
             assert_eq!(((x + codec::HALF_DOWN) as u8).min(127), 127);
+        }
+    }
+
+    #[test]
+    fn reusable_and_code_queries_match_exact_dot_math() {
+        for dimension in [1, 7, 32, 64, 128, 257, 320, 768] {
+            let query_vec = vector(41, dimension);
+            let reference = CentroidQuery::new(&query_vec).unwrap();
+            let mut reusable = CentroidQuery::new_reusable(dimension).unwrap();
+            reusable.reload(&query_vec).unwrap();
+
+            let i8_target = CentroidCode::quantize_i8(&vector(42, dimension)).unwrap();
+            let u4_target = CentroidCode::quantize_u4(&vector(43, dimension)).unwrap();
+            for l2 in [false, true] {
+                assert_eq!(
+                    reusable.distance(l2, i8_target.code_ref()).to_bits(),
+                    reference.distance(l2, i8_target.code_ref()).to_bits()
+                );
+                assert_eq!(
+                    reusable.distance(l2, u4_target.code_ref()).to_bits(),
+                    reference.distance(l2, u4_target.code_ref()).to_bits()
+                );
+            }
+
+            let center = LeafCenter::quantize(&vector(44, dimension)).unwrap();
+            let from_center = CentroidQuery::from_i8_center(center.i8_ref());
+            reusable.reload_code(center.code_ref()).unwrap();
+            for l2 in [false, true] {
+                assert_eq!(
+                    reusable.distance(l2, i8_target.code_ref()).to_bits(),
+                    from_center.distance(l2, i8_target.code_ref()).to_bits()
+                );
+                assert_eq!(
+                    reusable.distance(l2, u4_target.code_ref()).to_bits(),
+                    from_center.distance(l2, u4_target.code_ref()).to_bits()
+                );
+            }
+
+            // `reload_code` on a U4 code reproduces exact `<ĉ_left, ĉ_right>` across both targets.
+            let u4_left = CentroidCode::quantize_u4(&vector(45, dimension)).unwrap();
+            reusable.reload_code(u4_left.code_ref()).unwrap();
+            let exact_i8_dot: f64 = (0..dimension)
+                .map(|i| u4_left.code_ref().component(i) * i8_target.code_ref().component(i))
+                .sum();
+            assert!(
+                (reusable.distance(false, i8_target.code_ref()) - (-exact_i8_dot)).abs() <= 1e-5
+            );
+            let exact_u4_dot: f64 = (0..dimension)
+                .map(|i| u4_left.code_ref().component(i) * u4_target.code_ref().component(i))
+                .sum();
+            assert!(
+                (reusable.distance(false, u4_target.code_ref()) - (-exact_u4_dot)).abs() <= 1e-5
+            );
+
+            // All-zero U4 code reloads cleanly to zero distances.
+            let u4_zero = CentroidCode::quantize_u4(&vec![0.0_f32; dimension]).unwrap();
+            reusable.reload_code(u4_zero.code_ref()).unwrap();
+            assert_eq!(reusable.distance(false, u4_target.code_ref()), 0.0);
+            assert_eq!(reusable.distance(false, i8_target.code_ref()), 0.0);
         }
     }
 }

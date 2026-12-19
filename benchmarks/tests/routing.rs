@@ -159,11 +159,7 @@ async fn leaf_layout_fingerprint_supports_sparse_bit_partitioned_keys_and_single
     options.create_if_missing(true);
     let database = ktann_rocksdb::open_database(&options, dir.path().join("db")).unwrap();
     let backend = RocksDbBackend::new(database, BackendNamespace::new("fingerprint").unwrap());
-    let runtime = Runtime::new(
-        backend,
-        RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-    )
-    .unwrap();
+    let runtime = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
 
     // 1. Single-leaf root (`tree.root()` is level 1 with no `ChildEntry`).
     let single_cfg = IndexConfig::new(4, Metric::L2)
@@ -251,7 +247,7 @@ async fn leaf_layout_fingerprint_supports_sparse_bit_partitioned_keys_and_single
         .await
         .unwrap();
 
-    // Confirm multi-shard bit-partitioned leaves exceed the old dense-slot ceiling (`262,144`).
+    // Confirm multi-shard bit-partitioned leaves exceed 262,144.
     let (_, diagnostics) = ktann::benchmark::search_diagnostics(
         &multi_index,
         SearchRequest::new(vec![0.0, 0.0, 0.0, 1.0], 10)

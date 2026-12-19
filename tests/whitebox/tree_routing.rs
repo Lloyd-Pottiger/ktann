@@ -742,8 +742,8 @@ async fn a_merging_root_is_corruption() {
             .expect("create");
         txn.commit().await.expect("commit");
     }
-    // The root cannot enter DrainingSplit or ReceivingSplit (or carry the
-    // removed Merging wire tag 3). Inject raw bytes to reach decode/routing.
+    // The root cannot enter DrainingSplit or ReceivingSplit (or carry an
+    // unassigned PartitionTransition wire tag). Inject raw bytes to reach decode/routing.
     let mut encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&header_with(pk(1), 1, 0, PartitionTransition::Ready))
         .expect("encode root");
@@ -760,7 +760,7 @@ async fn a_merging_root_is_corruption() {
 
     let error = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[1.0])
         .await
-        .expect_err("removed Merging tag fails closed");
+        .expect_err("unassigned PartitionTransition tag fails closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 

@@ -19,7 +19,7 @@ use super::record::{
     OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_opaque_payload_bytes, encode_record_id,
 };
 use super::wire::{Decoder, Encoder};
-use super::{IndexManifest, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD, ValueKind, corrupt};
+use super::{IndexManifest, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD, ValueKind};
 
 /// Projects the canonical `TreeKey` from positional `fields` using checked indexing.
 pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Result<TreeKey> {
@@ -40,7 +40,7 @@ pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Re
 
 /// Exact encoded serving `VectorRecord` value length for a validated `Record`, without allocating.
 pub(crate) fn encoded_vector_record_len(config: &IndexConfig, record: &Record) -> Result<usize> {
-    // Tag byte (`0x04`) + vector (`dim * 4`) + encoded fields.
+    // Tag byte (`TAG_VECTOR_RECORD`) + vector (`dim * 4`) + encoded fields.
     let mut len = 1_usize.saturating_add(config.dimension().saturating_mul(4));
     for (schema, value) in config.fields().iter().zip(record.fields()) {
         visit_typed_value_bytes(schema.data_type(), schema.is_nullable(), value, |bytes| {
@@ -172,10 +172,10 @@ pub(crate) fn decode_spill_frame(
     let config = manifest.config();
     let mut decoder = Decoder::raw(frame.clone())?;
     let id = decode_record_id(&mut decoder)?;
-    validate_id(&id).map_err(|_| corrupt())?;
+    validate_id(&id).map_err(|_| Error::corruption())?;
     let record_start = decoder.position();
     if decoder.u8()? != TAG_VECTOR_RECORD {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     validate_vector(&mut decoder, config.dimension())?;
     let fields_start = decoder.position();
@@ -194,7 +194,7 @@ pub(crate) fn decode_spill_frame(
         None
     } else {
         if decoder.u8()? != TAG_OPAQUE_PAYLOAD {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
         Some(frame.slice(payload_start..decoder.position()))
@@ -216,14 +216,14 @@ pub(crate) fn peek_record_id(reader: &mut impl Read) -> Result<Bytes> {
         .map_err(|e| Error::with_source(ErrorKind::Other, e))?;
     let len = usize::from(u16::from_be_bytes(len_buf));
     if len == 0 || len > MAX_RECORD_ID_BYTES {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let mut id = vec![0_u8; len];
     reader
         .read_exact(&mut id)
         .map_err(|e| Error::with_source(ErrorKind::Other, e))?;
     let id = Bytes::from(id);
-    validate_id(&id).map_err(|_| corrupt())?;
+    validate_id(&id).map_err(|_| Error::corruption())?;
     Ok(id)
 }
 

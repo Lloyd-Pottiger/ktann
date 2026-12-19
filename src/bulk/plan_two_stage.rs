@@ -54,7 +54,6 @@ use super::stage::{
     encode_sorted_bounds, read_i8_centers, read_optional_spans, read_tree_key, read_u32s, sha256,
     write_i8_centers, write_optional_spans, write_u32s,
 };
-use super::{corrupt, invalid};
 
 /// Upper row cap for Stage 0a driver sampling (`65,536` rows ≈ `200 MiB` at `768D`).
 pub(crate) const STAGE0A_MAX_SAMPLE_ROWS: usize = 65_536;
@@ -196,14 +195,14 @@ impl CoarsePlan {
             || (!empty && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
             || (plan_buckets as usize) != data.bucket_owners.len()
         {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         if memory_bytes == 0
             || (plan_buckets as usize) > MAX_TOTAL_SHARDS
             || (plan_buckets == 0 && (target_sample_rows != 0 || sample_threshold != 0))
             || (plan_buckets > 0 && (target_sample_rows == 0 || sample_threshold == 0))
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let index_id = manifest.logical_index_id().get();
         let mut body_offset = 0_usize;
@@ -259,7 +258,7 @@ impl CoarsePlan {
             || (plan_buckets == 0 && (target_sample_rows != 0 || sample_threshold != 0))
             || (plan_buckets > 0 && (target_sample_rows == 0 || sample_threshold == 0))
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let body_offset = body_len - r.remaining();
         let digest = sha256(&bytes);
@@ -384,7 +383,7 @@ impl PlanBucket {
             || centers.is_empty()
             || centers.len() != spans.len()
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let offsets = spans_to_offsets(spans, sub_k)?;
         let mut body_offset = 0_usize;
@@ -425,7 +424,7 @@ impl PlanBucket {
             || (sub_k as usize) > MAX_TOTAL_SHARDS
             || r.remaining() < 5
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let body_offset = body_len - r.remaining();
         Ok(Self {
@@ -455,11 +454,11 @@ impl PlanBucket {
 
     fn decode_body(&self, dim: usize, expected_sub_k: u32) -> Result<(PackedI8Centers, Vec<u32>)> {
         if self.sub_k != expected_sub_k {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let body = validated_frame_body(&self.bytes);
         if body.len() < self.body_offset {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         let mut r = Decoder::unbounded(&body[self.body_offset..]);
         let centers = read_i8_centers(&mut r, dim, 1, expected_sub_k as usize)?;
@@ -525,11 +524,11 @@ fn decode_coarse_plan_body(
     let dim = manifest.config().dimension();
     let entry_len = crate::search::rabitq::CentroidFormat::I8
         .encoded_len(dim)
-        .map_err(|_| corrupt())?;
+        .map_err(|_| Error::corruption())?;
     let min_tree_bytes = 21_usize.saturating_add(entry_len);
     let n = r.count(min_tree_bytes)?;
     if n > MAX_TOTAL_SHARDS {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
     let mut heavy_trees: Vec<CoarseHeavyTree> = Vec::new();
@@ -553,13 +552,15 @@ fn decode_coarse_plan_body(
                 let shard_start = r.u32()?;
                 let shard_count = r.u32()?;
                 let bucket_start = r.u32()?;
-                let next_shard_end = next_shard.checked_add(shard_count).ok_or_else(corrupt)?;
+                let next_shard_end = next_shard
+                    .checked_add(shard_count)
+                    .ok_or_else(Error::corruption)?;
                 if shard_start != next_shard
                     || shard_count < 2
                     || (next_shard_end as usize) > MAX_TOTAL_SHARDS
                     || bucket_start != next_bucket
                 {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 let max_k1 = MAX_SUPER_BUCKETS.min(shard_count as usize);
                 let super_centers = read_i8_centers(r, dim, 1, max_k1)?;
@@ -567,17 +568,19 @@ fn decode_coarse_plan_body(
                 let mut sub_sum = 0_u32;
                 for &sk in &bucket_sub_ks {
                     if sk == 0 {
-                        return Err(corrupt());
+                        return Err(Error::corruption());
                     }
-                    sub_sum = sub_sum.checked_add(sk).ok_or_else(corrupt)?;
+                    sub_sum = sub_sum.checked_add(sk).ok_or_else(Error::corruption)?;
                 }
                 if sub_sum != shard_count {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 let k1_u32 = bucket_sub_ks.len() as u32;
-                let next_bucket_end = next_bucket.checked_add(k1_u32).ok_or_else(corrupt)?;
+                let next_bucket_end = next_bucket
+                    .checked_add(k1_u32)
+                    .ok_or_else(Error::corruption)?;
                 if next_bucket_end > expected_buckets {
-                    return Err(corrupt());
+                    return Err(Error::corruption());
                 }
                 for local_sc in 0..bucket_sub_ks.len() {
                     bucket_owners.push((tree_idx, local_sc));
@@ -592,22 +595,22 @@ fn decode_coarse_plan_body(
                     bucket_sub_ks,
                 }
             }
-            _ => return Err(corrupt()),
+            _ => return Err(Error::corruption()),
         };
         if heavy_trees
             .last()
             .is_some_and(|prev| prev.tree_key().as_bytes() >= tree.tree_key().as_bytes())
         {
-            return Err(corrupt());
+            return Err(Error::corruption());
         }
         next_shard = next_shard
             .checked_add(tree.shard_count())
-            .ok_or_else(corrupt)?;
+            .ok_or_else(Error::corruption)?;
         heavy_trees.push(tree);
     }
 
     if next_bucket != expected_buckets {
-        return Err(corrupt());
+        return Err(Error::corruption());
     }
     let (light_pool, total_shards) = decode_light_pool(
         r,
@@ -628,7 +631,7 @@ fn decode_coarse_plan_body(
 
 fn write_plan_sample_row(w: &mut Encoder, id: &[u8], rot_vec: &[f32]) -> Result<()> {
     w.sized_u32_bytes(id)?;
-    w.f32s_le(rot_vec).map_err(|_| corrupt())
+    w.f32s_le(rot_vec).map_err(|_| Error::corruption())
 }
 
 // ============================================================================
@@ -652,7 +655,7 @@ where
     build_options.validate()?;
     worker_options.validate()?;
     if scatter_units > MAX_SCATTER_UNITS {
-        return Err(invalid());
+        return Err(Error::invalid_argument());
     }
     let worker_memory_bytes = worker_options.memory_bytes;
     let parallelism = worker_options.parallelism.max(1);
@@ -917,25 +920,20 @@ where
         if coarse.plan_buckets() == 0 {
             continue;
         }
-        let two_stage_idx = match &empty_tree_key {
+        let tree_idx = match &empty_tree_key {
             Some(_) => empty_two_stage,
             None => {
                 let tk = source::project_tree_key(manifest, record.fields())?;
-                data.heavy_tree_index(&tk).filter(|&idx| {
-                    matches!(data.heavy_trees[idx], CoarseHeavyTree::TwoStage { .. })
-                })
+                data.heavy_tree_index(&tk)
             }
         };
-        let Some(tree_idx) = two_stage_idx else {
-            continue;
-        };
-        let CoarseHeavyTree::TwoStage {
+        let Some(CoarseHeavyTree::TwoStage {
             bucket_start,
             super_centers,
             ..
-        } = &data.heavy_trees[tree_idx]
+        }) = tree_idx.map(|idx| &data.heavy_trees[idx])
         else {
-            return Err(corrupt());
+            continue;
         };
         kernel.preprocess_into(record.vector(), &mut rot_vec)?;
         let bucket = if super_centers.len() <= 1 {
@@ -971,7 +969,7 @@ where
 {
     let data = coarse.bind(manifest)?;
     let Some(&(tree_idx, local_sc)) = data.bucket_owners.get(bucket as usize) else {
-        return Err(invalid());
+        return Err(Error::invalid_argument());
     };
     let CoarseHeavyTree::TwoStage {
         super_centers,
@@ -979,7 +977,7 @@ where
         ..
     } = &data.heavy_trees[tree_idx]
     else {
-        return Err(corrupt());
+        return Err(Error::corruption());
     };
     let sub_k = bucket_sub_ks[local_sc] as usize;
     let dim = manifest.config().dimension();
@@ -1096,43 +1094,19 @@ pub(crate) fn finish_coarse_plan(
 ) -> Result<BuildPlan> {
     let data = coarse.bind(manifest)?;
     let expected = coarse.plan_buckets() as usize;
-    if expected == 0 {
-        if !buckets.is_empty() {
-            return Err(invalid());
-        }
-        let mut heavy_trees = Vec::with_capacity(data.heavy_trees.len());
-        for tree in &data.heavy_trees {
-            let CoarseHeavyTree::Ready(h) = tree else {
-                return Err(corrupt());
-            };
-            heavy_trees.push(h.clone());
-        }
-        return BuildPlan::new(
-            manifest,
-            coarse.options(),
-            coarse.scatter_units(),
-            ShardPlan {
-                id_bounds: data.id_bounds.clone(),
-                heavy_trees,
-                light_pool: data.light_pool.clone(),
-                total_shards: data.total_shards,
-            },
-        );
-    }
-
     let mut by_bucket: Vec<Option<&PlanBucket>> = vec![None; expected];
     let mut covered = 0_usize;
     for part in buckets {
         if part.coarse_plan() != coarse.digest() {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         let idx = part.bucket() as usize;
         if idx >= expected {
-            return Err(invalid());
+            return Err(Error::invalid_argument());
         }
         match by_bucket[idx] {
             Some(existing) if existing == part => {}
-            Some(_) => return Err(corrupt()),
+            Some(_) => return Err(Error::corruption()),
             None => {
                 by_bucket[idx] = Some(part);
                 covered += 1;
@@ -1140,11 +1114,13 @@ pub(crate) fn finish_coarse_plan(
         }
     }
     if covered != expected {
-        return Err(invalid());
+        return Err(Error::invalid_argument());
     }
 
     let dim = manifest.config().dimension();
-    let kernel = manifest.vector_kernel()?;
+    let kernel = (expected > 0)
+        .then(|| manifest.vector_kernel())
+        .transpose()?;
     let mut heavy_trees = Vec::with_capacity(data.heavy_trees.len());
 
     for tree in &data.heavy_trees {
@@ -1158,11 +1134,15 @@ pub(crate) fn finish_coarse_plan(
                 super_centers,
                 bucket_sub_ks,
             } => {
+                let kernel = kernel.ok_or_else(Error::corruption)?;
                 let mut raw_centers = PackedI8Centers::empty(dim);
                 let mut raw_spans: Vec<u32> = Vec::with_capacity(*shard_count as usize);
                 for (offset, &expected_sub_k) in bucket_sub_ks.iter().enumerate() {
                     let b_idx = (*bucket_start as usize) + offset;
-                    let part = by_bucket[b_idx].ok_or_else(invalid)?;
+                    let part = by_bucket
+                        .get(b_idx)
+                        .and_then(|slot| *slot)
+                        .ok_or_else(Error::corruption)?;
                     let (b_centers, b_spans) = part.decode_body(dim, expected_sub_k)?;
                     raw_centers.extend_from(&b_centers)?;
                     raw_spans.extend(b_spans);

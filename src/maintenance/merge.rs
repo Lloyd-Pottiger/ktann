@@ -127,7 +127,8 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
 }
 
 /// Collapses a single-child internal (`level > 1`) root onto its sole `Ready`
-/// child in one atomic write transaction, updating `RootHintCache` post-commit.
+/// child in one atomic write transaction, updating `PartitionCache`'s root
+/// hints post-commit.
 async fn collapse_root_step<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,

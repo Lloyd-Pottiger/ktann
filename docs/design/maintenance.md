@@ -57,7 +57,7 @@ Foreground writes execute along a single atomic pipeline across
    disagrees with its hint:
    - Missing Tree Keys lazily create the `TreeManifest`, immutable
      `TreeReverse`, and initial empty level-1 root
-     (`tree_manifest::create_tree_with_reserved_id`), allocating a never-reused
+     (`tree_manifest::create_tree_with_id`), allocating a never-reused
      `TreeId` from the Runtime's pooled `KeyPool` on keyed indexes (or fixed
      `TreeId(1)` on zero-Tree-Key indexes). On a cold or exhausted `KeyPool`,
      the foreground attempt rolls back cleanly without writing `KeyAllocator`,
@@ -419,13 +419,13 @@ resolved parent while rewriting its `Header`; children are never rewritten.
 ## 5. Merge
 
 Every leaf and internal merge executes in a single atomic transaction
-(`atomic_merge`, `Ready -> retired`), with no durable `Merging` state
+(`atomic_merge`, `Ready -> retired`)
 ([ADR 0008](../adr/0008-reselect-merge-targets.md)). Index configuration
 validation caps `min_leaf_partition_entries` and
 `min_internal_partition_entries` against the index's worst-case schema byte
 footprint (`<= 2 MiB` physical bytes, `<= 8 MiB` affected bytes, `<= 10,000`
-mutations) so every eligible undersized source fits one transaction on all
-production backends.
+mutations for `min - 1` entries) so every eligible undersized source fits one
+transaction on all production backends.
 
 ### 5.1 1-transaction atomic merge (`atomic_merge`)
 
@@ -484,7 +484,7 @@ drops to `entry_count == 1`, `MaintenanceHint` marks it actionable and
 (preserving `C`'s immutable level and entries), updates `MaintenanceHint(C)`
 against `C`'s exact root eligibility (chaining cascading multi-level collapses
 when `C` is itself a single-child internal), retires `root` via transactional
-`clear_range`, and refreshes `RootHintCache`.
+`clear_range`, and refreshes `PartitionCache`'s root hint tier.
 
 ## 6. Contention and recovery
 
@@ -521,14 +521,9 @@ its count may be stale, and a stale-hint cleanup may delete the hint between
 the transition's read and its commit. Only split drains skip the marks: the source is hinted for
 its whole transition, and `finalize_split` protects the source count that every
 drain batch changes, so promotion always sees the targets' drained counts;
-foreground writes to a `ReceivingSplit` target still mark it. Hint scans and
-local confirmation batches
-([Runtime operations](runtime-operations.md#31-queue-and-worker-lifecycle))
-confirm marked partitions against their exact views in batches; stale-hint
-cleanup revalidates views first and protects `[Header, LeafCounter]` for
-non-actionable `Ready` leaves (and `Header` alone for absent, internal, and
-`ReceivingSplit` partitions), so any concurrent change that makes a partition
-actionable again aborts its cleanup without spurious `LeafCounter` aborts.
+foreground writes to a `ReceivingSplit` target still mark it. Hint scans,
+local confirmation batches, and fenced stale-hint cleanup are owned by
+[Runtime operations](runtime-operations.md#31-queue-and-worker-lifecycle).
 Natural invariant violations fail closed as `Corruption` without automatic
 repair.
 

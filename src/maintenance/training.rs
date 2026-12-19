@@ -50,7 +50,7 @@ use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::cache::PartitionCache;
+use crate::search::cache::{BODY_SCAN_LIMITS, PartitionCache};
 use crate::search::numeric::{
     TrainedCentroid, VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
@@ -71,11 +71,12 @@ const MAX_TRAINING_ROUNDS: usize = 10;
 /// offloads off the Tokio async worker via `tokio::task::spawn_blocking`.
 const OFFLOAD_TRAINING_FLOATS: usize = 65_536;
 
-/// The bounds on one source-entry scan page.
+/// The bounds on one leaf source-entry scan page.
 ///
 /// Paging only shapes I/O: training deliberately loads the complete source
-/// (ADR 0014), and canonical reordering before seeding makes the result
-/// independent of page boundaries.
+/// (or its deterministic stride sample above `LEAF_TRAINING_SAMPLE`, ADR 0014),
+/// and canonical reordering before seeding makes the result independent of
+/// page boundaries.
 const ENTRY_SCAN_LIMITS: ScanLimits = ScanLimits {
     item_limit: 1_024,
     byte_limit: 1_048_576,
@@ -337,16 +338,15 @@ fn train_and_partition_leaf(
         left_center.center().code_ref(),
         right_center.center().code_ref(),
     );
-    let assign_left = flat
-        .chunks_exact(kernel.dimension())
-        .map(|routing| {
-            let query = CentroidQuery::new(routing)?;
-            balance.choose_left(
-                kernel.placement_distance_code(&query, left),
-                kernel.placement_distance_code(&query, right),
-            )
-        })
-        .collect::<Result<Vec<bool>>>()?;
+    let mut query = CentroidQuery::new_reusable(kernel.dimension())?;
+    let mut assign_left = Vec::with_capacity(total as usize);
+    for routing in flat.chunks_exact(kernel.dimension()) {
+        query.reload(routing)?;
+        assign_left.push(balance.choose_left(
+            kernel.placement_distance_code(&query, left),
+            kernel.placement_distance_code(&query, right),
+        )?);
+    }
     Ok((centroids, assign_left))
 }
 
@@ -528,7 +528,7 @@ async fn load_internal_source<T: ReadOps>(
             source,
             header,
             cache,
-            ENTRY_SCAN_LIMITS,
+            BODY_SCAN_LIMITS,
             &|| check_cancel(cancel),
         ),
     )
@@ -585,9 +585,6 @@ fn normalize_cosine_flat(
     for (idx, vector) in flat.chunks_exact_mut(dim).enumerate() {
         if idx & 255 == 0 {
             check_cancel(cancel)?;
-        }
-        if vector.iter().any(|c| !c.is_finite()) {
-            return Err(Error::new(ErrorKind::Corruption));
         }
         kernel.normalize_centroid_in_place(vector)?;
     }

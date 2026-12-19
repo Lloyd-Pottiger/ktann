@@ -11,6 +11,7 @@ struct Bridge {
     directory: tempfile::TempDir,
     stream: UnixStream,
 }
+
 impl Bridge {
     fn start() -> Self {
         Self::start_with(None)
@@ -79,9 +80,11 @@ impl Bridge {
             stream,
         }
     }
+
     fn request(&mut self, request: Value) -> Value {
         self.exchange(&serde_json::to_vec(&request).unwrap())
     }
+
     fn insert(&mut self, ids: &[i64], vectors: &[Vec<f32>]) -> Value {
         assert_eq!(ids.len(), vectors.len());
         let dimension = vectors[0].len();
@@ -100,6 +103,7 @@ impl Bridge {
         data.push(0);
         self.exchange(&data)
     }
+
     fn exchange(&mut self, data: &[u8]) -> Value {
         self.stream
             .write_all(&(data.len() as u32).to_be_bytes())
@@ -111,6 +115,7 @@ impl Bridge {
         self.stream.read_exact(&mut bytes).unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
+
     fn stop(&mut self) {
         assert_eq!(self.request(json!({"op":"shutdown"}))["ok"], true);
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -131,6 +136,7 @@ impl Bridge {
         }
     }
 }
+
 impl Drop for Bridge {
     fn drop(&mut self) {
         if self.process.try_wait().ok().flatten().is_none() {
@@ -139,6 +145,7 @@ impl Drop for Bridge {
         }
     }
 }
+
 #[test]
 fn staged_bulk_build_publishes_and_reports_real_build_phases() {
     let mut bridge = Bridge::start();
@@ -185,6 +192,7 @@ fn staged_bulk_build_publishes_and_reports_real_build_phases() {
         assert!(report["bulk_build"][phase].as_f64().unwrap() > 0.);
     }
 }
+
 #[test]
 fn duplicate_staged_ids_fail_before_publication() {
     let mut bridge = Bridge::start();
@@ -243,7 +251,7 @@ fn refinement_limit_failure_stays_terminal_and_keeps_search_closed() {
 }
 
 #[test]
-fn fixed_bridge_routes_after_artifact_refinement() {
+fn fixed_bridge_routes_after_bulk_build() {
     let mut bridge = Bridge::start_with(Some(json!({"build_memory_bytes": 33554432})));
     let reset = bridge.request(json!({"op":"reset","dimension":4,"metric":"L2","refinement_rounds":1,
         "refinement_memory_bytes":8388608,"dataset":"fixed", "min_leaf_partition_entries":4,
