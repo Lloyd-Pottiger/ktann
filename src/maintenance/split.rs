@@ -13,7 +13,7 @@
 //! to `Ready` at completion), which internal splits (`level > 1`) always use.
 //!
 //! Two-phase dynamic draining, key warming, and `remaining == 0` finalization
-//! chaining are shared with [`super::merge`] via `super::drain`.
+//! chaining live in `super::drain`.
 
 use std::sync::Arc;
 
@@ -21,8 +21,8 @@ use bytes::Bytes;
 
 #[cfg(feature = "test-support")]
 use crate::api::OperationOptions;
-use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::observe::labels::{FixupKind, Operation};
+use crate::api::{Error, ErrorKind, IndexConfig, PartitionKey, Result, TreeId};
+use crate::observe::labels::Operation;
 #[cfg(feature = "test-support")]
 use crate::runtime::{RetryPolicy, Runtime};
 use crate::runtime::{reads, writes};
@@ -35,7 +35,7 @@ use crate::storage::values::{
 };
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
 
-use super::drain::{self, DrainBatch, DrainOutcome, FinalizeStep, WarmCandidates, WarmTargets};
+use super::drain::{self, DrainBatch, DrainOutcome, FinalizeStep, WarmCandidates};
 use super::fixup::{StepContext, StepOutcome, StepResult, StepStatus};
 use super::routing;
 use super::training;
@@ -498,9 +498,7 @@ pub async fn drain_batch<B: Backend>(
     )
     .await?
     {
-        DrainOutcome::Drained {
-            moved, remaining, ..
-        } => Ok(DrainStep::Drained { moved, remaining }),
+        DrainOutcome::Drained { moved, remaining } => Ok(DrainStep::Drained { moved, remaining }),
         DrainOutcome::SourceAdvanced => Ok(DrainStep::SourceAdvanced),
     }
 }
@@ -595,7 +593,6 @@ async fn drain_observed<B: Backend>(
         return Ok(DrainOutcome::Drained {
             moved: 0,
             remaining: 0,
-            followups: Vec::new(),
         });
     };
     // Target centroids are immutable once exposed (ADR 0014): leaves read
@@ -722,7 +719,7 @@ async fn drain_observed<B: Backend>(
         },
     )
     .await?;
-    drain::observe_committed_batch(FixupKind::Split, &outcome);
+    drain::observe_committed_batch(&outcome);
     Ok(outcome)
 }
 
@@ -768,7 +765,7 @@ async fn drain_attempt<T: WriteTxn>(
                 manifest,
                 tree_id,
                 source,
-                WarmTargets(&[plan.left, plan.right]),
+                [plan.left, plan.right],
                 WarmCandidates::Leaf(ids),
             )
             .await?;
@@ -780,7 +777,7 @@ async fn drain_attempt<T: WriteTxn>(
                 manifest,
                 tree_id,
                 source,
-                WarmTargets(&[plan.left, plan.right]),
+                [plan.left, plan.right],
                 WarmCandidates::Child(&child_keys),
             )
             .await?;
@@ -852,9 +849,7 @@ async fn drain_attempt<T: WriteTxn>(
                     });
                 }
             }
-            topology::relocate_raw_leaf_entries(txn, tree_id, &targets, &entries)
-                .await?
-                .0
+            topology::relocate_raw_leaf_entries(txn, tree_id, &targets, &entries).await?
         }
         SplitDrainBatch::Child(candidates) => {
             let child_keys: Vec<PartitionKey> = candidates.iter().map(|c| c.child).collect();
@@ -872,17 +867,11 @@ async fn drain_attempt<T: WriteTxn>(
                     moves.push((candidate.child, entry, target));
                 }
             }
-            topology::relocate_child_entries(txn, tree_id, &targets, moves)
-                .await?
-                .0
+            topology::relocate_child_entries(txn, tree_id, &targets, moves).await?
         }
     };
     let remaining = drain::checked_remaining(source_header.entry_count(), moved)?;
-    Ok(DrainOutcome::Drained {
-        moved,
-        remaining,
-        followups: Vec::new(),
-    })
+    Ok(DrainOutcome::Drained { moved, remaining })
 }
 
 /// Runs [`topology::finalize_split`] as one bounded whole-retrying step,
@@ -1088,7 +1077,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                                 .or_else(|| new_root.map(|(root, _)| root)),
                         )),
                     },
-                    followups: super::fixup::split_followups(
+                    followups: split_followups(
                         manifest.config(),
                         left,
                         right,
@@ -1144,13 +1133,8 @@ pub(crate) async fn advance_observed<B: Backend>(
                 status: StepStatus::TopologyCompleted {
                     split: Some((left, right, parent)),
                 },
-                followups: super::fixup::split_followups(manifest.config(), left, right, finalized),
-                confirm_hints: super::fixup::split_confirm_hints(
-                    manifest.config(),
-                    left,
-                    right,
-                    finalized,
-                ),
+                followups: split_followups(manifest.config(), left, right, finalized),
+                confirm_hints: split_confirm_hints(manifest.config(), left, right, finalized),
             };
             drain::finish_drain_step(
                 drain,
@@ -1176,6 +1160,61 @@ pub(crate) async fn advance_observed<B: Backend>(
         }
         PartitionTransition::ReceivingSplit { .. } => Ok(StepOutcome::status(StepStatus::Idle)),
     }
+}
+
+/// Committed target Headers and optional parent transition from a finished split.
+type FinalizedSplitHeaders = (
+    [PartitionHeader; 2],
+    Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
+);
+
+/// Selects post-split follow-up partitions whose committed Headers are
+/// immediately actionable (and for `parent`, only on an actionable boundary
+/// crossing), or conservatively offers `[left, right]` when an idempotent
+/// replay observes an already-finalized split without target Headers.
+fn split_followups(
+    config: &IndexConfig,
+    left: PartitionKey,
+    right: PartitionKey,
+    finalized: Option<FinalizedSplitHeaders>,
+) -> Vec<PartitionKey> {
+    let Some(([left_header, right_header], updated_parent)) = finalized else {
+        return vec![left, right];
+    };
+    let mut out = Vec::with_capacity(3);
+    if maintenance_hints::is_actionable(config, left_header) {
+        out.push(left);
+    }
+    if maintenance_hints::is_actionable(config, right_header) {
+        out.push(right);
+    }
+    if let Some((parent, parent_before, parent_after)) = updated_parent
+        && maintenance_hints::crossed_actionable(config, parent_before, parent_after)
+    {
+        out.push(parent);
+    }
+    out
+}
+
+/// Returns non-actionable promoted leaf targets whose `MaintenanceHint` was
+/// marked unconditionally by `finalize_split` (ADR 0032), for delayed local
+/// confirmation.
+fn split_confirm_hints(
+    config: &IndexConfig,
+    left: PartitionKey,
+    right: PartitionKey,
+    finalized: Option<FinalizedSplitHeaders>,
+) -> Vec<PartitionKey> {
+    let Some(([left_header, right_header], _)) = finalized else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (partition, header) in [(left, left_header), (right, right_header)] {
+        if header.level() == 1 && !maintenance_hints::is_actionable(config, header) {
+            out.push(partition);
+        }
+    }
+    out
 }
 
 /// Exact remaining counts that keep both split targets viable while preserving

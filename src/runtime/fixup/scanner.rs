@@ -432,18 +432,22 @@ impl ScannerControl {
         let Some(entry) = self.tracked_indexes.get_mut(&index) else {
             return false;
         };
+        // A full-ring scan not yet started and due at or before `target` will
+        // visit every hint committed before it starts.
+        let ring_cover_at = if entry.ring_scan.is_none() {
+            match entry.scan_need {
+                ScanNeed::Now => return false,
+                ScanNeed::At(at) => Some(at),
+                ScanNeed::None => None,
+            }
+        } else {
+            None
+        };
+        let prev_earliest = entry.earliest_confirm_due();
         let mut earliest_armed: Option<Instant> = None;
         let mut overflow_at: Option<Instant> = None;
         for (tree_id, partition, target) in entries {
-            // A full-ring scan not yet started and due at or before `target`
-            // will visit every hint committed before it starts.
-            let covered_by_ring = entry.ring_scan.is_none()
-                && match entry.scan_need {
-                    ScanNeed::Now => true,
-                    ScanNeed::At(at) => at <= target,
-                    ScanNeed::None => false,
-                };
-            if covered_by_ring {
+            if ring_cover_at.is_some_and(|at| at <= target) {
                 continue;
             }
             let part = (tree_id, partition);
@@ -460,13 +464,14 @@ impl ScannerControl {
                 overflow_at = Some(overflow_at.map_or(target, |e| e.min(target)));
                 continue;
             }
-            let prev_earliest = entry.earliest_confirm_due();
             entry.confirm_due.insert(part, target);
             entry.confirm_order.insert((target, tree_id, partition));
             self.confirm_pending_total += 1;
-            if prev_earliest.is_none_or(|prev| target < prev) {
-                earliest_armed = Some(earliest_armed.map_or(target, |e| e.min(target)));
-            }
+        }
+        if let Some(after_earliest) = entry.earliest_confirm_due()
+            && prev_earliest.is_none_or(|prev| after_earliest < prev)
+        {
+            earliest_armed = Some(earliest_armed.map_or(after_earliest, |e| e.min(after_earliest)));
         }
         if let Some(target) = overflow_at {
             if entry.schedule_at(target) {

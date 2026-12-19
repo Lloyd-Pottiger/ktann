@@ -136,7 +136,7 @@ Foreground writes execute along a single atomic pipeline across
    writes to one leaf therefore never conflict on its count or epoch, and a
    `ReceivingSplit` target needs no separate drain accounting.
 6. **Retry vs unknown outcome & post-commit offers**: Definite
-   `RetryableAbort` or `NoReadyMergeTarget` discards all routes and replays the
+   `RetryableAbort` or `NoPopulatedPeer` discards all routes and replays the
    complete attempt from a fresh snapshot under one shared `RetryPolicy`
    (`ContentionExhausted` on exhaustion); `CommitOutcomeUnknown` returns
    immediately without retry. After commit, target leaves whose snapshot view
@@ -306,7 +306,7 @@ protocol (`Ready -> DrainingSplit -> completed`):
 
 ### 4.2 Drain
 
-Split and merge share one two-phase bounded drain engine
+Split draining uses a two-phase bounded drain engine
 ([`maintenance::drain`](../../src/maintenance/drain.rs)). Each drain iteration
 scans the source's lowest-key entries across bounded `1 MiB` pages inside one
 validated read snapshot (extracting leaf Record IDs directly from raw keys
@@ -331,9 +331,7 @@ loses entries, so a still-present entry's snapshot vector is current (skipping
 concurrently deleted entries; any remaining inconsistency is `Corruption`):
 
 - Leaf drain batches cut dynamically from actual scanned entry byte lengths and
-  distinct targets (for merge, cutting the scanned prefix via
-  `cut_merge_prefix` against actual distinct selected targets so wide-String
-  schemas with few targets do not collapse), capped at
+  distinct targets (at most two split targets), capped at
   `2 * max_leaf_partition_entries` so newly-split leaves (`max + 1`) drain in a
   single transaction instead of leaving a one-entry tail.
 - Internal drain batches cut dynamically from actual scanned `ChildEntry` byte

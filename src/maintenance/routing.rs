@@ -263,13 +263,13 @@ pub(crate) enum GroupedDescent {
     /// An empty non-root internal partition blocked the descent and no
     /// populated `Ready` same-level peer exists; the operation retries under
     /// its bounded policy and surfaces `ContentionExhausted` on exhaustion.
-    NoReadyMergeTarget,
+    NoPopulatedPeer,
 }
 
 /// Internal result of [`descend_grouped_with_beam`].
 enum BeamDescent {
     Routed(Vec<Route>),
-    NoReadyMergeTarget,
+    NoPopulatedPeer,
 }
 
 /// Outcome of [`ensure_tree`].
@@ -346,7 +346,7 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
             created,
             routes,
         }),
-        BeamDescent::NoReadyMergeTarget => Ok(GroupedDescent::NoReadyMergeTarget),
+        BeamDescent::NoPopulatedPeer => Ok(GroupedDescent::NoPopulatedPeer),
     }
 }
 
@@ -477,7 +477,7 @@ async fn descend_one<R: LogicalReader>(
             .into_iter()
             .next()
             .ok_or_else(|| Error::new(ErrorKind::Corruption)),
-        BeamDescent::NoReadyMergeTarget => Err(Error::new(ErrorKind::ContentionExhausted)),
+        BeamDescent::NoPopulatedPeer => Err(Error::new(ErrorKind::ContentionExhausted)),
     }
 }
 
@@ -497,7 +497,7 @@ struct PendingBeamMember {
 /// per input vector in input order. [`resolve_hop`] owns the fail-closed level
 /// and state contract. A descent blocked by an empty non-root internal
 /// partition with no populated `Ready` same-level peer reports
-/// [`BeamDescent::NoReadyMergeTarget`] instead of routes.
+/// [`BeamDescent::NoPopulatedPeer`] instead of routes.
 ///
 /// The grouped shape is important for imports: all vectors that currently
 /// share a partition scan its Child Entry bodies once, while each vector keeps
@@ -558,7 +558,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         )
         .await?
         else {
-            return Ok(BeamDescent::NoReadyMergeTarget);
+            return Ok(BeamDescent::NoPopulatedPeer);
         };
 
         // The wave's hops are resolved; now every collected Child Entry body
@@ -625,7 +625,7 @@ enum WaveResolution {
         nearest: Option<Vec<NearestChildren>>,
     },
     /// An empty internal partition had no populated `Ready` same-level peer.
-    NoReadyMergeTarget,
+    NoPopulatedPeer,
 }
 
 /// Upper-level (`level >= 2`) beam ceiling for foreground write descent.
@@ -786,7 +786,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                 )
                 .await?
                 else {
-                    return Ok(WaveResolution::NoReadyMergeTarget);
+                    return Ok(WaveResolution::NoPopulatedPeer);
                 };
                 for (member, target) in members.into_iter().zip(targets) {
                     headers.entry(target.partition).or_insert(target.header);

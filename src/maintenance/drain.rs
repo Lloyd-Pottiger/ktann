@@ -273,48 +273,47 @@ fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
     Ok(id)
 }
 
+/// Reusable per-batch decode scratch buffer for raw `ChildEntry` codes.
+enum ChildCodeScratch {
+    I8(Vec<i8>),
+    U4(Vec<u8>),
+}
+
 /// Validates and extracts one child Partition Key and appends its dequantized
 /// centroid components into `flat_centroids` from a raw scanned `ChildEntry`
-/// pair, enforcing the parent level's canonical [`CentroidFormat`].
+/// pair, reusing `scratch` across entries in the batch.
 fn parse_raw_child_entry(
     prefix: &[u8],
     raw_key: &[u8],
     raw_value: &[u8],
     codec: ValueCodec<'_>,
     dimension: usize,
-    parent_level: u32,
+    scratch: &mut ChildCodeScratch,
     flat_centroids: &mut Vec<f32>,
 ) -> Result<PartitionKey> {
-    let suffix = raw_key
-        .strip_prefix(prefix)
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let bytes: [u8; 8] = suffix
-        .try_into()
-        .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    let child = PartitionKey::new(u64::from_be_bytes(bytes))
-        .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    match CentroidFormat::for_child_level(dimension, parent_level) {
-        CentroidFormat::I8 => {
-            let mut codes = Vec::new();
+    let child = keys::parse_raw_child_key(prefix, raw_key)?;
+    match scratch {
+        ChildCodeScratch::I8(codes) => {
+            codes.clear();
             let (scale, code_norm_squared, _) =
-                codec.decode_child_entry_i8_into(raw_value, &mut codes)?;
+                codec.decode_child_entry_i8_into(raw_value, codes)?;
             CodeRef {
                 scale,
                 code_norm_squared,
                 dimension,
-                data: CodeData::I8(&codes),
+                data: CodeData::I8(codes),
             }
             .dequantize_into(flat_centroids);
         }
-        CentroidFormat::U4 => {
-            let mut packed = Vec::new();
+        ChildCodeScratch::U4(packed) => {
+            packed.clear();
             let (scale, code_norm_squared, _) =
-                codec.decode_child_entry_u4_into(raw_value, &mut packed)?;
+                codec.decode_child_entry_u4_into(raw_value, packed)?;
             CodeRef {
                 scale,
                 code_norm_squared,
                 dimension,
-                data: CodeData::U4(&packed),
+                data: CodeData::U4(packed),
             }
             .dequantize_into(flat_centroids);
         }
@@ -392,6 +391,15 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     };
     let prefix = range.prefix();
     let codec = ValueCodec::for_index(manifest);
+    let dim = manifest.config().dimension();
+    let mut child_scratch = if is_leaf {
+        ChildCodeScratch::U4(Vec::new())
+    } else {
+        match CentroidFormat::for_child_level(dim, header.level()) {
+            CentroidFormat::I8 => ChildCodeScratch::I8(Vec::new()),
+            CentroidFormat::U4 => ChildCodeScratch::U4(Vec::new()),
+        }
+    };
     let mut cursor = None;
     let mut running = TxnCharge::default();
     let mut collected = 0_usize;
@@ -456,8 +464,8 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                     &raw_key,
                     &raw_value,
                     codec,
-                    manifest.config().dimension(),
-                    header.level(),
+                    dim,
+                    &mut child_scratch,
                     &mut flat_centroids,
                 )?;
                 running = running
@@ -484,25 +492,22 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     Ok(Some(batch))
 }
 
-/// Target partitions whose views are warmed before one drain write attempt.
-pub(super) struct WarmTargets<'a>(pub(super) &'a [PartitionKey]);
-
 /// Source candidate keys warmed before one drain write attempt.
 pub(super) enum WarmCandidates<'a> {
     Leaf(&'a [Bytes]),
     Child(&'a [PartitionKey]),
 }
 
-/// Warms source and target views, target `LeafCenter`s, and all candidate
-/// entries/locations in one coalesced snapshot read, so revalidation,
-/// candidate checks, and relocation execute from the transaction-local cache
-/// and protect only the keys their outcome depends on.
+/// Warms source and `[left, right]` target views, target `LeafCenter`s, and
+/// all candidate entries/locations in one coalesced snapshot read, so
+/// revalidation, candidate checks, and relocation execute from the
+/// transaction-local cache and protect only the keys their outcome depends on.
 pub(super) async fn warm_drain_keys<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_id: TreeId,
     source: PartitionKey,
-    WarmTargets(targets): WarmTargets<'_>,
+    targets: [PartitionKey; 2],
     candidates: WarmCandidates<'_>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
@@ -514,7 +519,7 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
     let mut warm_keys =
         Vec::with_capacity(2 + targets.len() * (2 + usize::from(is_leaf)) + candidate_count);
     warm_keys.extend(topology::header_keys(index, tree_id, source));
-    for &target in targets {
+    for target in targets {
         warm_keys.extend(topology::header_keys(index, tree_id, target));
         if is_leaf {
             // Moved entries are re-encoded against the target's center.
@@ -561,20 +566,16 @@ pub(super) fn checked_remaining(source_count: u32, moved: usize) -> Result<u32> 
         .ok_or_else(|| Error::new(ErrorKind::Corruption))
 }
 
-/// Unified drain phase outcome consumed by [`finish_drain_step`].
+/// Split drain phase outcome consumed by [`finish_drain_step`].
 pub(super) enum DrainOutcome {
     /// A drain batch committed `moved > 0` entries, or the source was already
     /// at exact count zero (`moved == 0`).
-    Drained {
-        moved: usize,
-        remaining: u32,
-        followups: Vec<PartitionKey>,
-    },
+    Drained { moved: usize, remaining: u32 },
     /// The source left its draining state concurrently (e.g., finalized by a peer).
     SourceAdvanced,
 }
 
-/// Unified finalization outcome consumed by [`finish_drain_step`].
+/// Finalization outcome consumed by [`finish_drain_step`].
 pub(super) enum FinalizeStep {
     /// Finalization completed (by this transaction or a peer); carries the
     /// completed step's status and extra followups.
@@ -583,24 +584,24 @@ pub(super) enum FinalizeStep {
     NotDrained,
 }
 
-/// Records one committed drain batch (`moved > 0`) at its commit point, so the
-/// metric survives a failure of any chained finalization.
-pub(super) fn observe_committed_batch(kind: FixupKind, outcome: &DrainOutcome) {
+/// Records one committed split drain batch (`moved > 0`) at its commit point,
+/// so the metric survives a failure of any chained finalization.
+pub(super) fn observe_committed_batch(outcome: &DrainOutcome) {
     if let DrainOutcome::Drained { moved, .. } = *outcome
         && moved > 0
     {
-        metrics::fixup_drain_step(kind, moved);
+        metrics::fixup_drain_step(FixupKind::Split, moved);
     }
 }
 
-/// Shared `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` chaining
-/// for the split drain state machine. A source that advanced concurrently
-/// reports `on_source_advanced`'s completed outcome.
+/// Chains `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` for the
+/// split drain state machine. A source that advanced concurrently reports
+/// `on_source_advanced`'s completed outcome.
 ///
 /// When finalization fails after this step's drain batch committed (`moved >
-/// 0`), the step still reports `Drained` with the batch's followups, so the
-/// caller sees the commit; the next step re-reads the source at count zero
-/// and retries finalization, reporting a persistent failure itself.
+/// 0`), the step still reports `Drained`, so the caller sees the commit; the
+/// next step re-reads the source at count zero and retries finalization,
+/// reporting a persistent failure itself.
 pub(super) async fn finish_drain_step<F, Fut>(
     drain: DrainOutcome,
     on_source_advanced: impl FnOnce() -> StepOutcome,
@@ -614,62 +615,39 @@ where
         DrainOutcome::Drained {
             moved,
             remaining: 0,
-            mut followups,
         } => {
             let drained = StepStatus::Drained {
                 moved,
                 remaining: 0,
             };
             match finalize().await {
-                Ok(FinalizeStep::Completed(completed)) => {
-                    followups.extend(completed.followups);
-                    Ok(StepOutcome {
-                        status: completed.status,
-                        followups,
-                        confirm_hints: completed.confirm_hints,
-                    })
-                }
-                Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
-                    status: drained,
-                    followups,
-                    confirm_hints: Vec::new(),
-                }),
+                Ok(FinalizeStep::Completed(completed)) => Ok(completed),
+                Ok(FinalizeStep::NotDrained) => Ok(StepOutcome::status(drained)),
                 Err(error) if moved > 0 && error.kind() != ErrorKind::CommitOutcomeUnknown => {
-                    Ok(StepOutcome {
-                        status: drained,
-                        followups,
-                        confirm_hints: Vec::new(),
-                    })
+                    Ok(StepOutcome::status(drained))
                 }
                 Err(error) => Err(error),
             }
         }
-        DrainOutcome::Drained {
-            moved,
-            remaining,
-            followups,
-        } => Ok(StepOutcome {
-            status: StepStatus::Drained { moved, remaining },
-            followups,
-            confirm_hints: Vec::new(),
-        }),
+        DrainOutcome::Drained { moved, remaining } => {
+            Ok(StepOutcome::status(StepStatus::Drained {
+                moved,
+                remaining,
+            }))
+        }
         DrainOutcome::SourceAdvanced => Ok(on_source_advanced()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::api::{ErrorKind, PartitionKey};
+    use crate::api::ErrorKind;
     use crate::storage::backend::AdmissionBudget;
 
     use super::{DrainCostModel, INTERNAL_DRAIN_TARGET_BYTES, MAX_INTERNAL_DRAIN_ITEMS};
 
-    fn pk(n: u64) -> PartitionKey {
-        PartitionKey::new(n).expect("nonzero")
-    }
-
     /// A finalization failure after a committed drain batch still reports the
-    /// batch (`Drained` with its followups); without a committed batch it fails.
+    /// batch (`Drained`); without a committed batch it fails.
     #[tokio::test]
     async fn failed_finalize_after_a_committed_batch_reports_the_batch() {
         use super::{DrainOutcome, FinalizeStep, StepOutcome, StepStatus, finish_drain_step};
@@ -679,7 +657,6 @@ mod tests {
         let drained = |moved| DrainOutcome::Drained {
             moved,
             remaining: 0,
-            followups: vec![pk(7)],
         };
         let advanced = || StepOutcome::status(StepStatus::Idle);
         let step = finish_drain_step(drained(3), advanced, fail).await.unwrap();
@@ -690,7 +667,7 @@ mod tests {
                 remaining: 0
             }
         );
-        assert_eq!(step.followups, vec![pk(7)]);
+        assert!(step.followups.is_empty());
         let error = finish_drain_step(drained(0), advanced, fail)
             .await
             .unwrap_err();

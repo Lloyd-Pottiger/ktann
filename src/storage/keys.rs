@@ -914,6 +914,14 @@ pub(crate) fn encode_partition_meta_keys_slab(
     Ok(encoded)
 }
 
+/// Validates one raw `ChildEntry` key against its `SUB_CHILD_ENTRY` prefix and
+/// returns the child [`PartitionKey`] without allocating a [`LogicalKey`].
+pub(crate) fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+    let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
+    PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())
+}
+
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
 /// returns the nonzero big-endian `u64` epoch without allocating a [`LogicalKey`].
 pub(crate) fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
