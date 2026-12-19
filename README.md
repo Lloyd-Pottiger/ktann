@@ -149,13 +149,16 @@ runtime before the backend. Physical index data is not portable between backends
 ## Project goals
 
 Strong scalability, query and filtering capabilities, continuous updates, and
-ease of use define the product requirements. KTANN primarily targets large-scale
-datasets on distributed transactional KV storage (such as FoundationDB) with
-continuous online updates and concurrent readers and writers, while RocksDB
-serves as an embedded single-node optimization for smaller datasets and Memory
-supports ephemeral indexes and local development. All adapters share the logical
-transaction contract and core algorithms; where trade-offs arise, the design
-prioritizes distributed multi-reader/multi-writer KV scalability.
+ease of use define the product requirements. KTANN targets large-scale datasets
+(billion- to ten-billion-vector scale) on distributed transactional KV storage
+(such as FoundationDB) from day one, with continuous online updates and
+concurrent multi-node readers and writers. RocksDB is scoped specifically to
+embedded single-node small and medium datasets while pursuing extreme
+single-node performance, and Memory supports ephemeral indexes and local
+development. All adapters share the logical transaction contract and core
+algorithms; where trade-offs arise, distributed multi-reader/multi-writer KV
+scalability is the highest priority, with no temporary or single-node-first
+intermediate designs.
 
 Bulk Build runs as deterministic stage primitives: a memory-bounded local driver
 runs a job on one machine, spilling to local scratch when the input exceeds
@@ -170,12 +173,15 @@ Strict read/write separation keeps queries free of index mutations and Structure
 Maintenance over a single consistent snapshot, supporting independent read
 scaling alongside concurrent writers subject to shared-storage contention.
 
-Within the required capabilities and correctness guarantees, continuously pursue
+Within the required capabilities and correctness guarantees, performance and
+scalability take precedence over implementation simplicity: continuously pursue
 faster Bulk Build, higher query throughput, and lower latency at comparable
-recall. Additional complexity must provide a required capability or a meaningful,
-measured benefit; when outcomes are comparable, choose the simpler design.
-Observability supports validation and operation. [AGENTS.md](AGENTS.md) records
-the engineering rules.
+recall on both distributed FoundationDB and embedded RocksDB. At the same time,
+keep the design as simple and clean as possible—every piece of complexity must
+earn its keep through a required capability, distributed fault tolerance, or a
+meaningful, measured performance benefit; when outcomes are comparable, choose
+the simpler design. Observability supports validation and operation.
+[AGENTS.md](AGENTS.md) records the engineering rules.
 
 ## Development and benchmarks
 
