@@ -29,9 +29,8 @@ use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::{PartitionKey, Result, TreeId, VerifyIssueKind};
 use crate::storage::digest::{Domain, MultisetDigest};
-use crate::storage::keys::LogicalKey;
-use crate::storage::values::RecordLocation;
 use crate::storage::values::wire::{Decoder, Encoder};
+use crate::storage::values::{RecordLocation, VectorRecord};
 
 use super::{ConservationPair, Context};
 
@@ -161,12 +160,11 @@ impl RecordLedger {
     pub(super) fn validate_and_note_record(
         &mut self,
         cx: &mut Context<'_>,
-        key: &LogicalKey,
         id: &Bytes,
         raw_value: &[u8],
     ) -> Result<()> {
-        let projected = cx.codec.validate_and_project_vector_record(
-            key,
+        let projected = VectorRecord::validate_and_project(
+            cx.manifest,
             raw_value,
             &mut self.leaf_fields_scratch,
             &mut self.tree_key_scratch,
@@ -235,7 +233,7 @@ impl RecordLedger {
     /// `TreeReverse`), whose bijection with `TreeManifest` is proven by
     /// `VerifyTreeBinding`; the projection sum binds it to each record's
     /// projected Tree Key. Structural framing, fields, and `rabitq::validate`
-    /// were already checked by `ValueCodec::validate_leaf_entry_fields`.
+    /// were already checked by `LeafEntry::validate_fields`.
     pub(super) fn observe_leaf_entry(
         &mut self,
         tree_key_hash: [u8; 32],

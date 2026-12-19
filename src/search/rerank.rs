@@ -5,7 +5,7 @@
 //! [`PartitionCache`] for validated canonical `f32` vectors keyed by each
 //! candidate's leaf provenance `(index, tree_id, partition, record_id,
 //! cache_epoch)` (zero KV reads on warm hits). Cache misses batch-read only
-//! `LogicalKey::Record` from one snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
+//! `VectorRecord` keys from one snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
 //! and exact exhaustion before validating canonical little-endian `f32` bits
 //! and exact eight-chain `f64` distance ranking — and only after full
 //! fail-closed validation succeeds are leaf vectors published to
@@ -19,7 +19,7 @@ use bytes::{Bytes, BytesMut};
 use crate::api::{Error, ErrorKind, LogicalIndexId, Result, SearchHit, TreeId};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
-use crate::storage::values::ValueCodec;
+use crate::storage::values::VectorRecord;
 
 use super::CoopBudget;
 use super::cache::{
@@ -77,7 +77,7 @@ impl ExactRerankOutcome {
 ///
 /// `candidates` are the certified candidates in ascending `(optimistic bound,
 /// Record ID)` order; `exact_query` borrows the original unrotated caller
-/// vector. Every load reads only `LogicalKey::Record` from `txn`'s one
+/// vector. Every load reads only `VectorRecord` keys from `txn`'s one
 /// consistent snapshot in bounded batches.
 ///
 /// Candidates are reranked in that order and reranking stops at the first
@@ -123,7 +123,6 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let dimension = manifest.config().dimension();
-        let codec = ValueCodec::for_index(manifest);
         let batch_size = record_load_batch(dimension);
         let record_work = 64 + dimension.saturating_mul(2);
         let cache_enabled = cache.capacity_bytes() > 0;
@@ -277,16 +276,18 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 // Validate frame, trailing filter fields, exact exhaustion, and
                 // canonical LE f32 vector bits before publishing validated
                 // `CachedRecord` entries (ADR 0019).
-                let (ranking, cached_rec) = codec.decode_vector_record_with(raw, |vec_bytes| {
-                    if ready_to_cache.is_some() {
-                        let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
-                        let (ranking, norm) = exact_query.distance_validated_with_norm(&vector)?;
-                        Ok((ranking, Some(CachedRecord::new(vector, norm))))
-                    } else {
-                        let ranking = exact_query.distance_le_bytes(vec_bytes)?;
-                        Ok((ranking, None))
-                    }
-                })?;
+                let (ranking, cached_rec) =
+                    VectorRecord::decode_with(manifest, &raw, |vec_bytes| {
+                        if ready_to_cache.is_some() {
+                            let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
+                            let (ranking, norm) =
+                                exact_query.distance_validated_with_norm(&vector)?;
+                            Ok((ranking, Some(CachedRecord::new(vector, norm))))
+                        } else {
+                            let ranking = exact_query.distance_le_bytes(vec_bytes)?;
+                            Ok((ranking, None))
+                        }
+                    })?;
                 if let Some(((tree_id, ready, entry_bytes), record)) =
                     ready_to_cache.zip(cached_rec)
                 {
@@ -512,9 +513,7 @@ mod tests {
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, tid};
-    use crate::storage::values::{
-        IndexManifest, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
-    };
+    use crate::storage::values::{IndexManifest, RecordLocation, VectorRecord};
 
     use super::super::CoopBudget;
     use super::super::cache::PartitionCache;
@@ -616,11 +615,8 @@ mod tests {
     fn record_item(manifest: &IndexManifest, record: &TestRecord) -> (Vec<u8>, Vec<u8>) {
         let id = Bytes::copy_from_slice(record.id.as_bytes());
         let key = keys::record_key(manifest.logical_index_id(), &id).expect("record key");
-        let value = ValueCodec::for_index(manifest)
-            .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-                record.vector.to_vec(),
-                record.fields(),
-            )))
+        let value = VectorRecord::new(record.vector.to_vec(), record.fields())
+            .encode(manifest)
             .expect("encode record");
         (key, value)
     }
@@ -632,12 +628,7 @@ mod tests {
     ) -> (Vec<u8>, Vec<u8>) {
         let id = Bytes::copy_from_slice(record.id.as_bytes());
         let key = keys::location_key(manifest.logical_index_id(), &id).expect("location key");
-        let value = ValueCodec::for_index(manifest)
-            .encode(&PersistentValue::RecordLocation(RecordLocation::new(
-                tree_id(record.bucket),
-                self::leaf(leaf),
-            )))
-            .expect("encode location");
+        let value = RecordLocation::new(tree_id(record.bucket), self::leaf(leaf)).encode();
         (key, value)
     }
 
@@ -757,7 +748,7 @@ mod tests {
         let records = fixture_records(6);
 
         // No RecordLocation rows exist at all (or they point elsewhere): rerank
-        // reads only LogicalKey::Record, issuing exactly N point reads.
+        // reads only VectorRecord keys, issuing exactly N point reads.
         let mut data = record_data(&manifest, &records);
         data.push(location_item(&manifest, &records[0], 99));
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
@@ -1226,7 +1217,7 @@ mod tests {
             .expect("warm rerank");
             assert!(
                 warm_txn.into_raw().batch_sizes.is_empty(),
-                "warm rerank must issue zero KV LogicalKey::Record reads"
+                "warm rerank must issue zero KV VectorRecord reads"
             );
             assert_eq!(
                 warm.exact_rerank_candidates(),

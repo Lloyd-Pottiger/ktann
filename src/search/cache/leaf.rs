@@ -16,11 +16,9 @@ use bytes::Bytes;
 #[cfg(test)]
 use crate::api::Value;
 use crate::api::{DataType, Error, ErrorKind, FieldSchema, Result};
-use crate::search::footprint::{Footprint, grow_within};
+use crate::search::grow_within;
 use crate::search::rabitq::{LeafCenter, SignBlocks, SignBlocksBuilder};
-#[cfg(test)]
-use crate::storage::values::LeafEntry;
-use crate::storage::values::{IndexManifest, ValueCodec};
+use crate::storage::values::{IndexManifest, LeafCenterValue, LeafEntry};
 
 use super::loader::parse_raw_leaf_entry_key;
 
@@ -104,10 +102,6 @@ impl PackedBytesBuilder {
     fn reserve(&mut self, rows: usize, row_limit: usize, bytes: usize) -> Result<()> {
         grow_within(&mut self.offsets, rows, row_limit.saturating_add(1))?;
         grow_within(&mut self.bytes, bytes, usize::MAX)
-    }
-
-    fn footprint(&self) -> Footprint {
-        Footprint::of(&self.bytes) + Footprint::of(&self.offsets)
     }
 
     fn finish(self, row_count: usize) -> (Box<[u8]>, Box<[u32]>) {
@@ -248,16 +242,6 @@ impl LeafColumnBuilder {
         }
     }
 
-    fn footprint(&self) -> Footprint {
-        let data = match &self.data {
-            ColumnDataBuilder::Bool(values) => Footprint::of(values),
-            ColumnDataBuilder::I64(values) => Footprint::of(values),
-            ColumnDataBuilder::F64(values) => Footprint::of(values),
-            ColumnDataBuilder::String(packed) => packed.footprint(),
-        };
-        data + Footprint::of(&self.nulls)
-    }
-
     fn finish(mut self, row_count: usize) -> LeafColumn {
         let nulls = if self.nulls.is_empty() {
             NullBitmap { bits: Box::new([]) }
@@ -330,14 +314,6 @@ impl LeafColumnsBuilder {
             .try_for_each(|column| column.reserve(rows, limit))
     }
 
-    fn footprint(&self) -> Footprint {
-        self.columns
-            .iter()
-            .fold(Footprint::of(&self.columns), |sum, column| {
-                sum + column.footprint()
-            })
-    }
-
     /// Appends a `NULL` value to column `col` at ordinal `row`.
     pub(crate) fn push_null(&mut self, col: usize, row: usize) {
         let column = &mut self.columns[col];
@@ -397,8 +373,8 @@ impl LeafColumnsBuilder {
 
 /// Compact Structure-of-Arrays decoded Leaf Partition body.
 ///
-/// Immutable after validation and shared inside `Arc<CachedBody>` without
-/// double-`Arc` indirection.
+/// Immutable after validation and stored directly as `Arc<LeafBody>` inside
+/// the `Leaf` cache tier without wrapper indirection.
 pub(crate) struct LeafBody {
     id_bytes: Box<[u8]>,
     id_offsets: Box<[u32]>,
@@ -548,15 +524,6 @@ impl LeafBodyBuilder {
         self.codes.len()
     }
 
-    /// The bytes this builder holds and fills; O(fields).
-    pub(super) fn footprint(&self) -> Footprint {
-        let center = self.center.as_ref().map_or(0, LeafCenter::heap_bytes);
-        Footprint::fixed(size_of::<LeafBody>().saturating_add(center))
-            + self.ids.footprint()
-            + self.codes.footprint()
-            + self.columns.footprint()
-    }
-
     /// Decodes one raw page of a leaf-body range, which starts at the leaf's
     /// exact `LeafCenter` key (`center_key`); Leaf Entry keys replace its
     /// final subkind byte with `LeafEntry`.
@@ -568,7 +535,7 @@ impl LeafBodyBuilder {
     pub(super) fn push_raw_page(
         &mut self,
         center_key: &[u8],
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
         expected_count: usize,
         items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
@@ -593,7 +560,7 @@ impl LeafBodyBuilder {
                 if raw_key.as_ref() != center_key {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
-                let center = codec.decode_leaf_center(raw_value)?;
+                let center = LeafCenterValue::decode_center(manifest, &raw_value)?;
                 if center.dimension() != self.dimension {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
@@ -606,7 +573,13 @@ impl LeafBodyBuilder {
             }
             self.ids
                 .push(parse_raw_leaf_entry_key(center_key, &raw_key)?)?;
-            codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)?;
+            LeafEntry::decode_into(
+                manifest,
+                &raw_value,
+                row,
+                &mut self.columns,
+                &mut self.codes,
+            )?;
         }
         Ok(())
     }
@@ -627,6 +600,60 @@ impl LeafBodyBuilder {
             columns: self.columns.finish(count),
         })
     }
+}
+
+/// Conservative upfront estimate of one decoded [`LeafBody`]'s byte footprint
+/// from its snapshot `LeafCounter` entry count, vector dimension, and schema:
+/// exact fixed bytes (`LeafBody`, `LeafCenter`, `SignBlocks`, `id_offsets`,
+/// fixed-width columns, and nullable bitmaps) plus a per-entry allowance for
+/// Record IDs (`16 B`) and variable-length string columns (`64 B` per string
+/// column).
+pub(crate) fn estimated_leaf_body_bytes(manifest: &IndexManifest, count: usize) -> usize {
+    const RECORD_ID_EST_BYTES: usize = 16;
+    const STRING_COL_EST_BYTES: usize = 64;
+
+    let dim = manifest.config().dimension();
+    let codes_bytes = SignBlocks::estimated_bytes(dim, count);
+    let center_bytes = size_of::<LeafBody>()
+        .saturating_add(size_of::<LeafCenter>())
+        .saturating_add(dim);
+    let id_bytes = count
+        .saturating_add(1)
+        .saturating_mul(size_of::<u32>())
+        .saturating_add(count.saturating_mul(RECORD_ID_EST_BYTES));
+    let null_words_bytes = count.div_ceil(64).saturating_mul(size_of::<u64>());
+    let mut col_bytes = 0_usize;
+    let mut string_cols = 0_usize;
+    for field in manifest.leaf_field_schemas() {
+        col_bytes = col_bytes.saturating_add(size_of::<LeafColumn>());
+        if field.is_nullable() {
+            col_bytes = col_bytes.saturating_add(null_words_bytes);
+        }
+        match field.data_type() {
+            DataType::Bool => {
+                col_bytes = col_bytes.saturating_add(count.saturating_mul(size_of::<bool>()));
+            }
+            DataType::I64 => {
+                col_bytes = col_bytes.saturating_add(count.saturating_mul(size_of::<i64>()));
+            }
+            DataType::F64 => {
+                col_bytes = col_bytes.saturating_add(count.saturating_mul(size_of::<f64>()));
+            }
+            DataType::String => {
+                col_bytes = col_bytes
+                    .saturating_add(count.saturating_add(1).saturating_mul(size_of::<u32>()));
+                string_cols += 1;
+            }
+        }
+    }
+    let string_est = string_cols
+        .saturating_mul(STRING_COL_EST_BYTES)
+        .saturating_mul(count);
+    center_bytes
+        .saturating_add(codes_bytes)
+        .saturating_add(id_bytes)
+        .saturating_add(col_bytes)
+        .saturating_add(string_est)
 }
 
 #[cfg(test)]

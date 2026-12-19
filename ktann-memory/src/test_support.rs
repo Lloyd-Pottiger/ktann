@@ -63,8 +63,7 @@ pub enum CommitFault {
 ///
 /// This is distinct from [`CommitFault`]: a `Normal` step can resolve to
 /// [`Committed`](CommitOutcome::Committed) or [`Aborted`](CommitOutcome::Aborted)
-/// depending on conflict detection, and a commit that would exceed a database
-/// capacity limit resolves to [`LimitExceeded`](CommitOutcome::LimitExceeded).
+/// depending on conflict detection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitOutcome {
     /// Definite success; the mutation is applied.
@@ -75,8 +74,6 @@ pub enum CommitOutcome {
     UnknownApplied,
     /// Unknown outcome; nothing is applied.
     UnknownNotApplied,
-    /// A database capacity limit was exceeded; nothing is applied.
-    LimitExceeded,
 }
 
 /// One redacted history entry describing a commit attempt.
@@ -130,15 +127,6 @@ pub struct TestConfig {
     /// Maximum input length of `batch_get`,
     /// `batch_scan`, and `batch_mutate`.
     pub max_batch_size: usize,
-    /// Maximum number of distinct keys in one transaction's conflict set.
-    pub max_read_set: usize,
-    /// Maximum number of distinct point keys plus logical range clears in one
-    /// transaction's mutation overlay.
-    pub max_mutation_buffer: usize,
-    /// Maximum number of distinct committed keys.
-    pub max_db_keys: usize,
-    /// Maximum total committed key-plus-value bytes.
-    pub max_db_bytes: usize,
     /// Maximum number of fault-plan steps accepted by
     /// [`MemoryBackend::push_fault`],
     /// [`MemoryBackend::set_fault_plan`], and [`MemoryBackend::set_write_fault_plan`].
@@ -160,10 +148,6 @@ impl TestConfig {
             max_scan_page_items: 10_000,
             max_scan_page_bytes: 80 * 1_024,
             max_batch_size: 10_000,
-            max_read_set: 10_000,
-            max_mutation_buffer: 10_000,
-            max_db_keys: 1_000_000,
-            max_db_bytes: 1 << 30,
             max_fault_plan: 1_024,
         }
     }
@@ -223,10 +207,6 @@ impl TestConfig {
             max_scan_page_items: usize::MAX,
             max_scan_page_bytes: usize::MAX,
             max_batch_size: usize::MAX,
-            max_read_set: usize::MAX,
-            max_mutation_buffer: usize::MAX,
-            max_db_keys: usize::MAX,
-            max_db_bytes: usize::MAX,
             ..Self::new(HARD_LIMITS, BUDGET)
         }
     }
@@ -317,15 +297,12 @@ pub(crate) struct Diagnostics {
     pub(crate) faults: VecDeque<CommitFault>,
     write_faults: Option<(WriteFaultPoint, VecDeque<ErrorKind>)>,
     entries: VecDeque<HistoryEntry>,
-    truncated: bool,
-    pub(crate) db_bytes: usize,
 }
 
 impl Diagnostics {
     pub(crate) fn record(&mut self, entry: HistoryEntry, capacity: usize) {
         if self.entries.len() == capacity {
             self.entries.pop_front();
-            self.truncated = true;
         }
         self.entries.push_back(entry);
     }
@@ -342,19 +319,23 @@ impl MemoryBackend {
         };
         Self {
             state: Arc::new(RwLock::new(state)),
-            control,
+            hooks: crate::hooks::Hooks::from_control(control),
         }
+    }
+
+    fn control(&self) -> &Control {
+        self.hooks.control()
     }
 
     /// Native operation counts since the last reset.
     #[must_use]
     pub fn operation_counts(&self) -> OperationCounts {
-        *self.control.counts.lock().expect("counts lock poisoned")
+        *self.control().counts.lock().expect("counts lock poisoned")
     }
 
     /// Resets operation counts without changing data or faults.
     pub fn reset_operation_counts(&self) {
-        *self.control.counts.lock().expect("counts lock poisoned") = OperationCounts::default();
+        *self.control().counts.lock().expect("counts lock poisoned") = OperationCounts::default();
     }
 
     /// Starts logging every key passed to a point read (`get`, `batch_get`,
@@ -363,7 +344,7 @@ impl MemoryBackend {
     /// backend and are not logged.
     pub fn record_point_reads(&self) {
         *self
-            .control
+            .control()
             .point_reads
             .lock()
             .expect("point-read log lock poisoned") = Some(Vec::new());
@@ -373,7 +354,7 @@ impl MemoryBackend {
     /// [`record_point_reads`](Self::record_point_reads), in call order.
     #[must_use]
     pub fn take_point_reads(&self) -> Vec<Bytes> {
-        self.control
+        self.control()
             .point_reads
             .lock()
             .expect("point-read log lock poisoned")
@@ -384,7 +365,7 @@ impl MemoryBackend {
     /// Appends a fault for the next commit attempt.
     pub fn push_fault(&self, fault: CommitFault) -> Result<()> {
         let mut state = self.lock()?;
-        if state.diagnostics.faults.len() >= self.control.config.max_fault_plan {
+        if state.diagnostics.faults.len() >= self.control().config.max_fault_plan {
             return Err(limit_exceeded());
         }
         state.diagnostics.faults.push_back(fault);
@@ -393,7 +374,7 @@ impl MemoryBackend {
 
     /// Replaces the replayable commit fault plan.
     pub fn set_fault_plan(&self, plan: Vec<CommitFault>) -> Result<()> {
-        if plan.len() > self.control.config.max_fault_plan {
+        if plan.len() > self.control().config.max_fault_plan {
             return Err(limit_exceeded());
         }
         self.lock()?.diagnostics.faults = plan.into();
@@ -412,7 +393,7 @@ impl MemoryBackend {
         point: WriteFaultPoint,
         errors: Vec<ErrorKind>,
     ) -> Result<()> {
-        if errors.len() > self.control.config.max_fault_plan {
+        if errors.len() > self.control().config.max_fault_plan {
             return Err(limit_exceeded());
         }
         self.lock()?.diagnostics.write_faults = Some((point, errors.into()));
@@ -434,22 +415,13 @@ impl MemoryBackend {
     /// Number of live read and write transactions.
     #[must_use]
     pub fn active_transactions(&self) -> usize {
-        self.control.active.load(Ordering::Acquire)
+        self.control().active.load(Ordering::Acquire)
     }
 
     /// Number of committed keys.
     #[must_use]
     pub fn db_key_count(&self) -> usize {
         self.read_state().expect("state lock poisoned").data.len()
-    }
-
-    /// Sum of committed key and value lengths.
-    #[must_use]
-    pub fn db_byte_count(&self) -> usize {
-        self.read_state()
-            .expect("state lock poisoned")
-            .diagnostics
-            .db_bytes
     }
 
     /// Retained redacted commit outcomes in attempt order.
@@ -464,25 +436,15 @@ impl MemoryBackend {
             .collect()
     }
 
-    /// Whether any diagnostic history has been evicted.
-    #[must_use]
-    pub fn history_truncated(&self) -> bool {
-        self.read_state()
-            .expect("state lock poisoned")
-            .diagnostics
-            .truncated
-    }
-
     /// Simulates a restart with a fresh fault plan, history, and counters.
     /// Durable simulation carries the current immutable keyspace to the new instance.
     #[must_use]
     pub fn reopen(&self) -> Self {
-        let reopened = Self::with_test_config(self.control.config);
-        if self.control.config.durability == Durability::Durable {
+        let reopened = Self::with_test_config(self.control().config);
+        if self.control().config.durability == Durability::Durable {
             let source = self.read_state().expect("state lock poisoned");
             let mut target = reopened.lock().expect("state lock poisoned");
             target.data = source.data.clone();
-            target.diagnostics.db_bytes = source.diagnostics.db_bytes;
         }
         reopened
     }

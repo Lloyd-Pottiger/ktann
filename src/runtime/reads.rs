@@ -25,16 +25,14 @@ use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
     TreeId,
 };
-use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, LogicalKey};
+use crate::storage::backend::{Backend, ReadOps, ScanLimits, TxnPriority};
+use crate::storage::keys::{self, KeyRange};
 use crate::storage::maintenance_hints::{self, HintedPartitions};
 use crate::storage::values::{
-    IndexLifecycle, IndexManifest, LeafCounter, PartitionHeader, PersistentValue, StoredHeader,
-    ValueCodec,
+    IndexLifecycle, IndexManifest, LeafCounter, PartitionHeader, StoredHeader,
 };
 use crate::storage::{
-    LogicalRange, LogicalScanCursor, ReadLogicalTxn, RecordGroupRead, decode_record_groups,
-    encode_record_group_keys,
+    ReadLogicalTxn, RecordGroupRead, decode_record_groups, encode_record_group_keys,
 };
 
 use super::lifecycle::RetryPolicy;
@@ -139,7 +137,7 @@ async fn read_coalesced_record_groups<B: Backend>(
         let _ = open_validated_read(backend, handle_manifest).await?;
         return Ok(Vec::new());
     }
-    let (keys, encoded) = encode_record_group_keys(handle_manifest, ids, include_payload)?;
+    let encoded = encode_record_group_keys(handle_manifest, ids, include_payload)?;
     let manifest_key = handle_manifest.manifest_key();
     let mut all_keys = Vec::with_capacity(1 + encoded.len());
     all_keys.push(manifest_key);
@@ -153,7 +151,7 @@ async fn read_coalesced_record_groups<B: Backend>(
     }
     let manifest_raw = values.remove(0);
     validate_raw_active_manifest(manifest_raw, handle_manifest)?;
-    decode_record_groups(handle_manifest, &keys, values, ids.len(), include_payload)
+    decode_record_groups(handle_manifest, values, ids.len(), include_payload)
 }
 
 /// Validates raw persisted Manifest bytes against the opened Active handle.
@@ -172,13 +170,15 @@ pub(crate) fn validate_raw_active_manifest(
     {
         return Ok(());
     }
-    let value = raw
-        .map(|bytes| {
-            ValueCodec::bootstrap().decode(&LogicalKey::Manifest(handle.logical_index_id()), bytes)
-        })
-        .transpose()?;
-    opened_manifest(value, handle)?;
-    Ok(())
+    let Some(bytes) = raw else {
+        return Err(Error::new(ErrorKind::IndexNotFound));
+    };
+    let current = IndexManifest::decode_for_id(handle.logical_index_id(), bytes)?;
+    match current.lifecycle() {
+        IndexLifecycle::Active if current.has_same_immutable_identity(handle) => Ok(()),
+        IndexLifecycle::Active => Err(Error::new(ErrorKind::Corruption)),
+        IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
+    }
 }
 
 /// Opens one read transaction bound to the Logical Index, validating the
@@ -256,7 +256,7 @@ async fn open_authority_read_inner<'b, 'm, B: Backend>(
     }
     let expected = batch.len();
 
-    let mut raw = backend.begin_read().await?;
+    let mut raw = backend.begin_read_with(TxnPriority::Background).await?;
     let values = raw.batch_get(batch).await?;
     if values.len() != expected {
         return Err(Error::new(ErrorKind::Backend));
@@ -284,10 +284,10 @@ fn decode_partition_view(
     raw_header: Option<Bytes>,
     raw_counter: Option<Bytes>,
 ) -> Result<Option<PartitionHeader>> {
-    let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
+    let counter = raw_counter.map(LeafCounter::decode).transpose()?;
     match raw_header {
         Some(bytes) => Ok(Some(
-            StoredHeader::decode_raw_for_partition(partition, bytes)?.with_counter(counter)?,
+            StoredHeader::decode_for_partition(partition, bytes)?.with_counter(counter)?,
         )),
         None if counter.is_none() => Ok(None),
         None => Err(Error::new(ErrorKind::Corruption)),
@@ -302,16 +302,24 @@ fn decode_partition_view(
 pub(crate) async fn open_validated_hint_scan_page<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
-    range: &LogicalRange,
-    cursor: Option<&LogicalScanCursor>,
+    range: &KeyRange,
+    cursor: Option<&Bytes>,
     limits: ScanLimits,
 ) -> Result<(
     ReadLogicalTxn<'m, B::ReadTxn<'b>>,
     Vec<(TreeId, PartitionKey)>,
-    Option<LogicalScanCursor>,
+    Option<Bytes>,
 )> {
-    let raw_range = range.raw_with_cursor_for(handle_manifest, cursor)?;
-    let mut raw = backend.begin_read().await?;
+    let raw_range = match cursor {
+        Some(next_start) => {
+            if next_start.as_ref() < range.start() || next_start.as_ref() >= range.end() {
+                return Err(Error::invalid_argument());
+            }
+            KeyRange::new(next_start.to_vec(), range.end().to_vec())
+        }
+        None => range.clone(),
+    };
+    let mut raw = backend.begin_read_with(TxnPriority::Background).await?;
     let (mut manifest_values, mut raw_pages) = raw
         .batch_get_and_scan(
             vec![handle_manifest.manifest_key()],
@@ -323,12 +331,8 @@ pub(crate) async fn open_validated_hint_scan_page<'b, 'm, B: Backend>(
         return Err(Error::new(ErrorKind::Backend));
     }
     validate_raw_active_manifest(manifest_values.remove(0), handle_manifest)?;
-    let (hints, next_cursor) = maintenance_hints::decode_raw_hint_page(
-        handle_manifest,
-        range,
-        &raw_range,
-        raw_pages.remove(0),
-    )?;
+    let (hints, next_cursor) =
+        maintenance_hints::decode_raw_hint_page(handle_manifest, &raw_range, raw_pages.remove(0))?;
     Ok((
         ReadLogicalTxn::for_index(raw, handle_manifest),
         hints,
@@ -367,7 +371,7 @@ pub(crate) async fn confirm_hint_batch<B: Backend>(
     }
     let expected = batch.len();
 
-    let mut raw = backend.begin_read().await?;
+    let mut raw = backend.begin_read_with(TxnPriority::Background).await?;
     let values = raw.batch_get(batch).await?;
     if values.len() != expected {
         return Err(Error::new(ErrorKind::Backend));
@@ -381,7 +385,7 @@ pub(crate) async fn confirm_hint_batch<B: Backend>(
         let raw_hint = values.next().flatten();
         let view = decode_partition_view(partition, raw_header, raw_counter)?;
         let hint_present =
-            maintenance_hints::decode_raw_present(handle_manifest, tree_id, partition, raw_hint)?;
+            maintenance_hints::decode_raw_present(handle_manifest, tree_id, raw_hint)?;
         if let Some(view) = view
             && maintenance_hints::is_actionable(handle_manifest.config(), view)
         {
@@ -391,26 +395,6 @@ pub(crate) async fn confirm_hint_batch<B: Backend>(
         }
     }
     Ok(partitioned)
-}
-
-/// Classifies the persisted Manifest of the opened handle in one snapshot.
-///
-/// The handle never retargets to a newer Logical Index, so the persisted
-/// Manifest must be Active and carry the handle's exact immutable identity.
-/// An absent Manifest means the Logical Index no longer exists.
-fn opened_manifest(
-    value: Option<PersistentValue>,
-    handle: &IndexManifest,
-) -> Result<IndexManifest> {
-    match value {
-        Some(PersistentValue::IndexManifest(current)) => match current.lifecycle() {
-            IndexLifecycle::Active if current.has_same_immutable_identity(handle) => Ok(*current),
-            IndexLifecycle::Active => Err(Error::new(ErrorKind::Corruption)),
-            IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
-        },
-        Some(_) => Err(Error::new(ErrorKind::Corruption)),
-        None => Err(Error::new(ErrorKind::IndexNotFound)),
-    }
 }
 
 /// Projects one validated Record Group into the public point-read shape.
@@ -440,7 +424,7 @@ mod tests {
 
     use super::validate_raw_active_manifest;
     use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric};
-    use crate::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+    use crate::storage::values::{IndexLifecycle, IndexManifest};
 
     fn test_manifest(
         lifecycle: IndexLifecycle,
@@ -460,7 +444,6 @@ mod tests {
     #[test]
     fn validate_raw_active_manifest_fast_path_and_error_classification() {
         let handle = test_manifest(IndexLifecycle::Active, 7, 4, [1; 32]);
-        let codec = ValueCodec::bootstrap();
 
         // Fast path: exact canonical bytes pass via memcmp.
         let canonical = Bytes::copy_from_slice(handle.expected_active_manifest_bytes());
@@ -476,11 +459,7 @@ mod tests {
 
         // Building lifecycle classifies distinctly on mismatch fallback.
         let building = test_manifest(IndexLifecycle::Building, 7, 4, [1; 32]);
-        let building_bytes = Bytes::from(
-            codec
-                .encode(&PersistentValue::IndexManifest(Box::new(building)))
-                .expect("encode building"),
-        );
+        let building_bytes = Bytes::from(building.encode().unwrap());
         assert_eq!(
             validate_raw_active_manifest(Some(building_bytes), &handle)
                 .unwrap_err()
@@ -490,11 +469,7 @@ mod tests {
 
         // Different immutable identity -> Corruption.
         let wrong_seed = test_manifest(IndexLifecycle::Active, 7, 4, [2; 32]);
-        let wrong_seed_bytes = Bytes::from(
-            codec
-                .encode(&PersistentValue::IndexManifest(Box::new(wrong_seed)))
-                .expect("encode wrong seed"),
-        );
+        let wrong_seed_bytes = Bytes::from(wrong_seed.encode().unwrap());
         assert_eq!(
             validate_raw_active_manifest(Some(wrong_seed_bytes), &handle)
                 .unwrap_err()
@@ -502,7 +477,7 @@ mod tests {
             ErrorKind::Corruption
         );
 
-        // Unsupported format version bytes (after 1-byte ValueKind tag) -> UnsupportedFormat.
+        // Unsupported format version bytes (after 1-byte value type tag) -> UnsupportedFormat.
         let mut future_version = canonical.to_vec();
         future_version[1] = 0x7f;
         assert_eq!(

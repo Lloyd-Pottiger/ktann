@@ -117,14 +117,12 @@ async fn memory_backend_runs_the_shared_contract_suite_durable() {
 
 #[tokio::test]
 async fn test_config_hard_and_resource_limits_are_enforced() {
-    // Hard key limits reject oversized keys on every read and write path
-    // without consuming protected read-set capacity on rejection.
+    // Hard key limits reject oversized keys on every read and write path.
     let key_limited = MemoryBackend::with_test_config(TestConfig {
         hard_limits: HardLimits {
             max_key_bytes: 1,
             max_value_bytes: 2,
         },
-        max_read_set: 1,
         ..Default::default()
     });
     let oversized = Bytes::from_static(b"too long");
@@ -217,41 +215,13 @@ async fn test_config_hard_and_resource_limits_are_enforced() {
         .rollback()
         .await;
 
-    // Read-set cap (deduplicates repeated keys).
-    let read_set_limited = MemoryBackend::with_test_config(TestConfig {
-        max_read_set: 1,
-        ..Default::default()
-    });
-    for first_reads in [vec![key(b"a")], vec![key(b"a"), key(b"a")]] {
-        let mut txn = read_set_limited.begin_write().await.expect("begin write");
-        txn.batch_get_for_update(first_reads)
-            .await
-            .expect("one distinct key fits");
-        txn.get_for_update(key(b"a"))
-            .await
-            .expect("already-protected key needs no capacity");
-        assert_eq!(
-            txn.get_for_update(key(b"b")).await.unwrap_err().kind(),
-            ErrorKind::LimitExceeded
-        );
-        txn.rollback().await;
-    }
-
-    // Mutation buffer and batch size caps.
-    let buf_limited = MemoryBackend::with_test_config(TestConfig {
-        max_mutation_buffer: 1,
+    // Batch size cap.
+    let batch_limited = MemoryBackend::with_test_config(TestConfig {
         max_batch_size: 2,
         ..Default::default()
     });
-    let mut txn = buf_limited.begin_write().await.expect("begin write");
-    txn.put(key(b"a"), key(b"1")).await.expect("first key");
-    assert_eq!(
-        txn.put(key(b"b"), key(b"2")).await.unwrap_err().kind(),
-        ErrorKind::LimitExceeded
-    );
-    txn.rollback().await;
 
-    let mut reader = buf_limited.begin_read().await.expect("begin read");
+    let mut reader = batch_limited.begin_read().await.expect("begin read");
     assert_eq!(
         reader
             .batch_get(vec![key(b"a"), key(b"b"), key(b"c")])
@@ -313,33 +283,6 @@ async fn test_config_hard_and_resource_limits_are_enforced() {
         .await
         .expect("scan");
     assert_eq!(scanned_keys(&page), vec![&b"a"[..]]);
-
-    // Database key and byte caps.
-    let db_key_capped = MemoryBackend::with_test_config(TestConfig {
-        max_db_keys: 1,
-        ..Default::default()
-    });
-    seed(&db_key_capped, &[(b"a", b"1")]).await;
-    let mut txn = db_key_capped.begin_write().await.expect("begin write");
-    txn.put(key(b"b"), key(b"2")).await.expect("put accepted");
-    assert_eq!(
-        txn.commit().await.unwrap_err().kind(),
-        ErrorKind::LimitExceeded
-    );
-    assert_eq!(db_key_capped.db_key_count(), 1);
-
-    let db_byte_capped = MemoryBackend::with_test_config(TestConfig {
-        max_db_bytes: 4,
-        ..Default::default()
-    });
-    seed(&db_byte_capped, &[(b"a", b"1"), (b"b", b"2")]).await;
-    let mut txn = db_byte_capped.begin_write().await.expect("begin write");
-    txn.put(key(b"c"), key(b"3")).await.expect("put accepted");
-    assert_eq!(
-        txn.commit().await.unwrap_err().kind(),
-        ErrorKind::LimitExceeded
-    );
-    assert_eq!(db_byte_capped.db_byte_count(), 4);
 
     // Retained version eviction aborts stale protected commits.
     let version_capped = MemoryBackend::with_test_config(TestConfig {
@@ -513,17 +456,15 @@ async fn history_and_debug_redact_bytes_record_outcomes_and_reproduce() {
         assert!(!debug.contains("secret-"));
     }
 
-    // Ring truncation flag.
-    let truncated = MemoryBackend::with_test_config(TestConfig {
+    // Bounded history ring drops oldest entries at capacity.
+    let bounded = MemoryBackend::with_test_config(TestConfig {
         max_history_entries: 2,
         ..Default::default()
     });
-    assert!(!truncated.history_truncated());
-    seed(&truncated, &[(b"a", b"1")]).await;
-    seed(&truncated, &[(b"b", b"2")]).await;
-    seed(&truncated, &[(b"c", b"3")]).await;
-    assert_eq!(truncated.history().len(), 2);
-    assert!(truncated.history_truncated());
+    seed(&bounded, &[(b"a", b"1")]).await;
+    seed(&bounded, &[(b"b", b"2")]).await;
+    seed(&bounded, &[(b"c", b"3")]).await;
+    assert_eq!(bounded.history().len(), 2);
 
     // Fingerprints delimit keys and values unambiguously.
     let left = mock();
@@ -590,7 +531,6 @@ async fn clear_range_budget_conflicts_and_union_normalization() {
             max_mutation_bytes: 2,
             mutation_key_overhead_bytes: 0,
         },
-        max_mutation_buffer: 1,
         ..Default::default()
     });
     seed(&budgeted, &[(b"a", b"")]).await;
@@ -623,11 +563,8 @@ async fn clear_range_budget_conflicts_and_union_normalization() {
         ErrorKind::RetryableAbort
     );
 
-    // Overlapping, adjacent, and out-of-order range clears normalize into one union entry.
-    let union_backend = MemoryBackend::with_test_config(TestConfig {
-        max_mutation_buffer: 1,
-        ..Default::default()
-    });
+    // Overlapping, adjacent, and out-of-order range clears normalize cleanly.
+    let union_backend = mock();
     for pair in [
         (b"b".as_slice(), b"1".as_slice()),
         (b"y".as_slice(), b"2".as_slice()),

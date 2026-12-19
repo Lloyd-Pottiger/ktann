@@ -416,10 +416,6 @@ impl Backend for FailingBackend {
         }
     }
 
-    async fn sync_commits(&self) -> crate::api::Result<()> {
-        Ok(())
-    }
-
     fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
         Ok(None)
     }

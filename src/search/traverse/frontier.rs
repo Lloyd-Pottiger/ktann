@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::cache::CachedBody;
+use crate::search::cache::InternalBody;
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::values::PartitionHeader;
@@ -299,12 +299,11 @@ impl Frontier {
         context: &VisitContext<'_>,
         tree: u32,
         header: &PartitionHeader,
-        body: &CachedBody,
+        flat: &InternalBody,
         remaining: u32,
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let child_level = child_level_of(header)?;
-        let flat = body.internal_body(*header, context.kernel.dimension())?;
         let n = flat.len();
         let cap = self
             .pending

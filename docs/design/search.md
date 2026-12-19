@@ -31,9 +31,9 @@ dimension-adaptive quantized codes `ĉ = t * g` of the trained `f32` centroid:
   `g_i = 2 u_i - 15 ∈ {-15, -13, ..., -1, +1, ..., +15}`. Quantization searches
   a deterministic 17-step RMS+`max_abs` clipping grid in `f64` to minimize
   reconstruction MSE with exact least-squares `scale = max(0, sum(v_i * g_i) / sum(g_i^2))`
-  and packs nibbles in SIMD-native block-128 / 64 / 32 / sequential-pair order
-  (low nibbles first half, high nibbles second half within each block; zero
-  upper padding nibble when `D` is odd). The all-zero vector encodes as all
+  and packs nibbles in SIMD-native block-128 + sequential-pair order
+  (low nibbles first half, high nibbles second half within each 128-dim block,
+  then sequential pairs; zero upper padding nibble when `D` is odd). The all-zero vector encodes as all
   zeros (`scale = +0.0`, `code_norm_squared = 0`, zero payload bytes).
 
 A routing vector `x` is quantized once to `i8` (`x̂ = s * a`), and routing ranks
@@ -339,15 +339,15 @@ into a single round trip:
   `PartitionCache::peek_leaf_batch` over the wave's leaf candidates (under
   `EffectiveLeaves`, only the first sub-batch, bounded by `BODY_PREFETCH_BATCH`
   and its credit ceiling): leaves with a cached body at any epoch read
-  `LeafCounter` only, while up to `BODY_PREFETCH_BATCH` (and `max_round_legs`)
-  leading cold leaves, whatever their size (their pages share the wave byte cap
-  below), add first-page `LeafCenter..LeafEntries` scan legs to the same
-  round trip as their `LeafCounter` reads. `LeafCounter` validation and
-  `prepare_visit` still execute first in exact deterministic frontier order so
-  fail-closed ordering and `SearchBudgetUsage` remain bit-identical to
-  serialized loading; stale resident misses and multi-page leaves finish through
-  the wave's lockstep rounds below. Roots, whose level is unknown before
-  reading, read the `(Header, LeafCounter)` pair in the same batch (reusing the
+  `LeafCounter` only, while up to `BODY_PREFETCH_BATCH`, `max_round_legs`, and
+  `max(1, C / full_leaf_est)` leading cold leaves add first-page
+  `LeafCenter..LeafEntries` scan legs to the same round trip as their
+  `LeafCounter` reads. `LeafCounter` validation and `prepare_visit` still
+  execute first in exact deterministic frontier order so fail-closed ordering
+  and `SearchBudgetUsage` remain bit-identical to serialized loading; stale
+  resident misses and multi-page leaves finish through the wave's lockstep
+  rounds below. Roots, whose level is unknown before reading, read the
+  `(Header, LeafCounter)` pair in the same batch (reusing the
   startup-prefetched root header on single-tree queries); entries proven
   internal read `Header` only.
 
@@ -357,10 +357,9 @@ completely state-blind and coalesces multi-tree roots into the ordinary
 metadata/body batching path while preserving deterministic visit order.
 
 Cache body misses load in waves of up to `BODY_PREFETCH_BATCH = 512` misses,
-admitted by count alone. A wave reads its complete bodies in lockstep
-`batch_scan_raw_validated` rounds across continuation pages under the wave byte
-cap `C = min(BODY_PREFETCH_MAX_BYTES = 64 MiB, working_byte_limit)`, which
-bounds bytes actually read and decoded rather than any estimate:
+admitted by count alone. A wave reads its complete bodies in request-order
+groups through lockstep `batch_scan_raw_validated` rounds under the wave byte
+cap `C = min(BODY_PREFETCH_MAX_BYTES = 64 MiB, working_byte_limit)`:
 
 - **Raw bytes per round.** A round, and a batch of speculative first pages,
   starts at most `max_round_legs = max(1, 2C / MIN_LEG_PAGE_BYTES)` legs
@@ -370,38 +369,24 @@ bounds bytes actually read and decoded rather than any estimate:
   items / 4 MiB), so a round reads at most `R = max(2C, 64 KiB)` plus one
   oversized first item per leg, and legs left unfinished get a larger share in
   the next round.
-- **Decoded bytes per wave.** Leaf and internal body builders report the bytes
-  they hold (by capacity) and fill (by length). They grow per page: a body read
-  in one page is allocated exactly, multi-page growth is geometric (so each
-  entry is copied O(1) times), and per-entry buffers never grow past the
-  snapshot Header's entry count, which never sizes an allocation by itself. The
-  wave loads its misses in request-order groups. A group is the longest
-  request-order prefix of the queued misses, at most `max_round_legs`, whose
-  projected decoded bytes fit `C`, always at least one. An internal body, cold
-  or `ChildDelta` catch-up, is projected at its bound from its Header child
-  count (exact but for worst-case dispersion storage). A leaf is projected at its filled bytes plus its remaining Header
-  entry count times its filled bytes per decoded entry (or the figure carried
-  from an earlier attempt, if larger), never below the bytes it holds; an
-  unread leaf without a carried figure counts nothing until its first page is
-  decoded. After the speculative pages are decoded and after every round, while
-  any leg is unfinished, the group is re-checked against these projections.
-  Legs past the longest fitting prefix are discarded, freeing their decoded
-  state, and re-queued ahead of the rest, without their speculative page but
-  with their figure, so their later group is sized without re-reading them. A
-  wave thus holds at most `max(C, one partition)` decoded bytes entering any
-  round and at most that plus one round's decoded growth `G` after it. `G` is
-  the decoded form of the round's raw pages (about their size for vector-only
-  entries; more for NULL numeric fields, whose one raw byte decodes to eight
-  plus a null bit, and a leaf's partial final FastScan block) plus the
-  geometric growth slack of the buffers it extends.
-
-Only a group's first leg is never discarded and every group completes it, so a
-discarded leg moves strictly forward in the queue and is read at most once
-more than the legs ahead of it in its wave. With entry sizes uniform within
-each leaf the carried figure is accurate and a leg is re-read at most once,
-wasting only the pages it read before the check; entries that grow along
-Record ID order can make a leaf's first pages underestimate it, and such a leg
-can be discarded again.
+- **Upfront group sizing and OOM safety valve.** Each group takes the longest
+  request-order prefix of queued misses, at most `max_round_legs`, whose
+  upfront byte estimate fits `C` (always at least one): internal bodies use
+  their exact Header count bound (`InternalBody::checked_bytes`), and leaves
+  use exact fixed decoded bytes (`LeafBody` + `LeafCenter` + `SignBlocks` +
+  `id_offsets` + fixed columns + nullable bitmaps) plus `16 B` per Record ID
+  and `64 B` per string column (`estimated_leaf_body_bytes`). Every builder
+  grows per page via `grow_within` (exact on one-page bodies, geometric on
+  multi-page bodies, bounded by the snapshot Header entry count). Because
+  groups are sized up front, common vector-only and numeric-filtered shapes
+  (including 512-leaf 3,072D waves) never hit a mid-flight discard cliff and
+  load with `1.0x` read amplification (two clean groups at 3,072D, one group
+  at 768D/1,536D and at the default 196-leaf beam). If extreme variable-length
+  string leaves exceed the 64 B/column estimate and leave legs unfinished after
+  a round, a lightweight raw-byte safety valve in `BodyDecoder`
+  (`raw_bytes_decoded`) re-checks the active group, discards trailing
+  unfinished legs, and re-queues them ahead of the rest carrying their measured
+  raw bytes per entry so multi-round string scans cannot OOM.
 
 Each group's completed bodies are validated against their snapshot Headers,
 batch-installed into `PartitionCache`, and visited, interleaved with the wave's
@@ -409,26 +394,8 @@ cache hits, strictly in staged order before the next group is read. Grouping
 changes only when bodies are read: visit order, budgets, results, and
 truncation are identical to an uncapped load and to a warm cache.
 
-The share's factor 2 lets a wave whose bodies total up to about `2C` complete in
-one round without a re-check, at the price of one round's decoded growth above
-`C`. Under the 64 MiB cap a full default-capacity (512-entry) leaf with Record
-IDs up to 64 bytes and no fields (about 107, 157, or 257 KB raw at 768, 1,536,
-or 3,072 dimensions) fits a leg's share at the default 196-leaf beam (about 669
-KiB) and even in a 512-leg wave (256 KiB), so such waves load in one round. A
-196-leg wave of them holds at most 48 MB decoded; a 512-leg 3,072-dimensional
-wave holds about 126 MB. That last shape sits about 2% under a cliff: leaves a
-few percent over the 512-leg share are all unfinished after round one with about
-`2C` held, so the re-check keeps the prefix fitting `C` (about half the legs)
-and discards the rest's first pages, and the wave takes four rounds and reads
-about 1.5 times its bodies.
-
-One search's transient body-loading bytes therefore peak at most at the sum of
-the speculative first pages not yet consumed by their waves (`R`), one round's
-raw pages (`R`), each plus one first item per leg, and the current wave's
-decoded bodies (`max(C, one partition) + G`): `2R + max(C, one partition) + G`.
-Under the defaults, for vector-only entries, that is about seven times the cap
-(448 MiB), and typically far less. These transient bytes are not charged to
-`routing_working_bytes`, which bounds retained traversal state (§8).
+Transient body-loading bytes are not charged to `routing_working_bytes`, which
+bounds retained traversal state (§8).
 
 CPU work scheduling (`CoopBudget` yielding) is governed by
 [Runtime ownership](runtime-operations.md#1-runtime-ownership).
@@ -537,67 +504,71 @@ deterministic selection.
 
 ## 8. Partition cache
 
-`Runtime` owns a byte-bounded `PartitionCache` split into independent typed
-2-bit Clock tiers sharing one global `capacity_bytes` budget (`Internal + Leaf
-+ Record + LeafCenter <= capacity_bytes`; zero disables all four tiers) —
-1-shard `Internal`, 16-shard cache-line-aligned `Leaf`, 16-shard `Record` gated
-by a lock-free two-generation Bloom doorkeeper, and 16-shard immutable
-`LeafCenter` (per-tier ceiling `(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`,
-evicted on index drop) that also falls back to resident `LeafBody` centers so
-foreground writes and split drains reuse immutable `LeafCenter`s without KV
-reads while staying strictly within `partition_cache_bytes`. Two more 16-shard
-Clock tiers hold tree directory metadata with their own budgets, which keep
-their minimum even when `capacity_bytes == 0` because without them every keyed
-operation pays an extra round trip; both are evicted on index drop:
+`Runtime` owns a byte-bounded `PartitionCache` split into three independent
+typed 16-shard cache-line-aligned 2-bit Clock tiers sharing one global
+`capacity_bytes` budget (`Internal + Leaf + Record <= capacity_bytes`; zero
+disables all three tiers and `LeafCenter`): 16-shard `Internal` storing
+`(level, Arc<InternalBody>)` directly, 16-shard `Leaf` storing `Arc<LeafBody>`
+directly (zero outer wrapper indirection), and 16-shard `Record` gated by a
+lock-free two-generation Bloom doorkeeper. Three metadata 16-shard Clock tiers
+use independent clamped budgets and are evicted on index drop:
 
+- **Leaf centers**: immutable per-leaf encoding centers
+  (`(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`, disabled
+  when `capacity_bytes == 0`), falling back to resident `LeafBody` centers so
+  foreground writes and split drains reuse immutable `LeafCenter`s without KV
+  reads or cross-tier eviction cascades.
 - **Root hints**: advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)`
-  (`(capacity_bytes / 16).clamp(1 MiB, 64 MiB)`; about 80 bytes plus the Tree
-  Key per entry, so the 64 MiB maximum keeps roughly 600K trees with 30-100
-  byte keys warm). See [§4](#4-tree-key-enumeration) for how they are used.
+  (`(capacity_bytes / 16).clamp(1 MiB, 64 MiB)`, keeping its minimum even when
+  `capacity_bytes == 0`; about 80 bytes plus the Tree Key per entry, so the
+  64 MiB maximum keeps roughly 600K trees with 30-100 byte keys warm). See
+  [§4](#4-tree-key-enumeration) for how they are used.
 - **Tree Key bindings**: exact `(LogicalIndexId, TreeId) -> TreeKey` copies of
-  immutable `TreeReverse` values (`(capacity_bytes / 64).clamp(64 KiB, 4 MiB)`),
-  used by maintenance to find a tree's root with one `TreeManifest` read. Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets and
-`swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
+  immutable `TreeReverse` values (`(capacity_bytes / 64).clamp(64 KiB, 4 MiB)`,
+  keeping its minimum even when `capacity_bytes == 0`), used by maintenance to
+  find a tree's root with one `TreeManifest` read.
+
+Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets
+and `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
-| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
-| `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8`/`u4` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)` and level-specific centroid format; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
+| `Leaf` | `"leaf"` | Columnar SoA `Arc<LeafBody>` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
+| `Internal` | `"internal"` | Shared `(level, Arc<InternalBody>)` (child keys, quantized `i8`/`u4` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)` and level-specific centroid format; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
 | `Record` | `"record"` | Validated `CachedRecord` (`Arc<[f32]>` canonical vector of `dim` floats plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
-`Record` -> `LeafCenter` -> `Leaf` -> `Internal` (`LeafCenter` stays within its
-per-tier ceiling, reclaims `Record` and cold `LeafCenter`s before touching
-`Leaf`, and never displaces `Internal`), reclaiming lower tiers
-directly via per-tier atomic byte counters so full-`Internal` installs evict
-inside the single `Internal` lock without scanning `Leaf`, `LeafCenter`, or
-`Record` shards, and single large `Internal` bodies fit up to full
-`capacity_bytes` without per-shard cap skew.
-`Record` entries use only residual capacity remaining after `Internal`, `Leaf`,
-and `LeafCenter`, bypass shard read locks when zero records are resident, and require a
-second doorkeeper touch once capacity is full so 1-hit rerank churn never
+`Record` -> `Leaf` -> `Internal` via one unified table-driven budget trim:
+installs pre-evict lower/eligible tiers to `capacity_bytes - batch_bytes`,
+insert fresh or upgraded slots at `frequency = 1`, and run one post-trim pass
+to enforce `capacity_bytes` globally across all 16 shards (allowing single
+large `Internal` bodies up to full `capacity_bytes` without per-shard cap
+skew). `Record` entries use only residual capacity remaining after `Internal`
+and `Leaf`, bypass shard read locks when zero records are resident, and require
+a second doorkeeper touch once capacity is full so 1-hit rerank churn never
 displaces leaves or triggers 16-shard write-lock storms. `peek_leaf_batch`
-peeks cached leaf bodies at any epoch without emitting lookup metrics (eagerly
-bumping resident 2-bit Clock frequencies) so cold-leaf pipelining skips
-speculative scans for resident leaves and `resolve_batch_with_peeked` reuses
-epoch-matching peeked leaf bodies directly after metadata loading without a
-second shard lookup (falling back to shard lookups on misses, epoch mismatches,
-and `Internal` bodies while emitting exact `ktann.cache.lookup` metrics). Lookups take only shard read locks with saturating
-2-bit atomic frequency counters (reporting older epochs lazily as `StaleMiss`
-without a write lock, while newer epochs remain `Miss` for historical
-snapshots). A `StaleMiss` on an internal body also returns that body for
-`ChildDelta` catch-up; a stale leaf body is never returned. Each visit records
-exactly one lookup. Batch APIs
-lock each touched shard once per batch, drop evicted payloads outside locks,
-and emit `ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent
-`Leaf` misses load independently; committed `InternalBody` misses (cold,
-delta-expired, or `ChildDelta` catch-up) coalesce per
-`(index, tree_id, partition, epoch)` via drop-safe singleflight when caching is
-enabled (`capacity_bytes > 0` and `cache.is_some()`), completing all owned
-leader flights before awaiting any follower (wait-for depth `<= 1`), transferring
-leadership cleanly if a leader is cancelled or dropped, and never caching or
-cross-propagating errors; items exceeding capacity are served without
-installation; corruption is never cached.
+peeks cached `(epoch, Arc<LeafBody>)` entries at any epoch without emitting
+lookup metrics (eagerly bumping resident 2-bit Clock frequencies) so cold-leaf
+pipelining skips speculative scans for resident leaves and
+`resolve_leaf_batch_with_peeked` reuses epoch-matching peeked leaf bodies
+directly after metadata loading without a second shard lookup (falling back to
+shard lookups only on misses and epoch mismatches, while
+`lookup_internal_batch` handles internal bodies and both emit exact
+`ktann.cache.lookup` metrics). Lookups take only shard read locks with
+saturating 2-bit atomic frequency counters (reporting older epochs lazily as
+`StaleMiss` without a write lock, while newer epochs remain `Miss` for
+historical snapshots). A `StaleMiss` on an internal body also returns that
+body for `ChildDelta` catch-up; a stale leaf body is never returned. Each visit
+records exactly one lookup. Batch APIs lock each touched shard once per batch,
+drop evicted payloads outside locks, and emit `ktann.cache.lookup` /
+`ktann.cache.install` outside locks. Concurrent `Leaf` misses load
+independently; committed `InternalBody` misses (cold, delta-expired, or
+`ChildDelta` catch-up) coalesce per `(index, tree_id, partition, epoch)` via
+drop-safe singleflight when caching is enabled (`capacity_bytes > 0` and
+`cache.is_some()`), completing all owned leader flights before awaiting any
+follower (wait-for depth `<= 1`), transferring leadership cleanly if a leader is
+cancelled or dropped, and never caching or cross-propagating errors; items
+exceeding capacity are served without installation; corruption is never cached.
 
 ### Internal bodies and `ChildDelta` catch-up
 
@@ -609,9 +580,8 @@ loading:
   Skips `ChildDelta` and `ChildEntry` reads
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 - **Warm `ChildDelta` catch-up (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW` (see [Storage](storage.md#61-manifests-and-serving-values)) and `2 * (snap_epoch - cached_epoch) <= header.entry_count()`)**:
-  The visit's single `PartitionCache` lookup (`resolve_batch_with_peeked` in
-  search, `lookup_batch` in maintenance) returns the cached
-  `Arc<InternalBody>` whenever its epoch is at or below the snapshot epoch. The
+  The visit's single `PartitionCache::lookup_internal_batch` lookup returns the
+  cached `CachedInternal` whenever its epoch is at or below the snapshot epoch. The
   reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)` (bounded by the
   wave cap up to `4 MiB` per page), verifies exact contiguous epochs
   fail-closed, replays into net `(added, removed)` canceling add-then-delete

@@ -21,7 +21,7 @@ use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::bulk_driver::{Engine, Faults, load};
+use crate::bulk_driver::load;
 use crate::common::{assert_verified, config, construction_options, record, runtime};
 
 pub(crate) const TEST_MAX_TXN_MUTATIONS: usize = 7;
@@ -44,8 +44,6 @@ pub(crate) async fn reservation<B: Backend>(
 pub(crate) struct Gate {
     pub(crate) remaining: AtomicUsize,
     pub(crate) commits: AtomicUsize,
-    /// Successful commits since the last completed `sync_commits` barrier.
-    pub(crate) unsynced: AtomicUsize,
     pub(crate) reached: Notify,
     pub(crate) release: Notify,
 }
@@ -95,13 +93,6 @@ impl Backend for Gated {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.memory.admission_budget()
-    }
-
-    async fn sync_commits(&self) -> ktann::api::Result<()> {
-        let unsynced = self.gate.unsynced.load(Ordering::SeqCst);
-        self.memory.sync_commits().await?;
-        self.gate.unsynced.fetch_sub(unsynced, Ordering::SeqCst);
-        Ok(())
     }
 
     fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
@@ -181,7 +172,6 @@ impl WriteTxn for GatedTxn<'_> {
         let result = self.inner.commit_with(start).await;
         if result.is_ok() {
             self.gate.commits.fetch_add(1, Ordering::SeqCst);
-            self.gate.unsynced.fetch_add(1, Ordering::SeqCst);
         }
         result
     }
@@ -245,47 +235,6 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             rt.shutdown().await.unwrap();
         }
     }
-}
-
-/// Every Build Unit makes the chunks it committed durable (`Backend::sync_commits`)
-/// before returning its receipt, since chunk commits may be acknowledged earlier.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_unit_syncs_its_commits_before_returning_a_receipt() {
-    let gate = Arc::new(Gate::default());
-    let rt = Runtime::new(
-        Gated {
-            memory: MemoryBackend::new(),
-            gate: gate.clone(),
-        },
-        RuntimeConfig::read_only(),
-    )
-    .unwrap();
-    let (job, records) = reservation(&rt, 73).await;
-    let options = BulkWorkerOptions::new()
-        .with_parallelism(1)
-        .unwrap()
-        .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
-        .unwrap();
-    let engine = Engine {
-        workers: vec![job.clone()],
-        records,
-        build_options: construction_options(),
-        options: vec![options],
-    };
-    let (prepared, grant, _initial_receipts) = engine.load(Faults::default()).await.unwrap();
-    // Re-run each unit alone (bumping `UnitAttempt` to 2) so the barrier observed after
-    // it returns covers exactly its own commits.
-    let mut receipts = Vec::with_capacity(prepared.map.units().len());
-    for unit in 0..prepared.map.units().len() as u32 {
-        let before = gate.commits.load(Ordering::SeqCst);
-        let out = engine.run_unit(&prepared, &grant, unit, 0).await.unwrap();
-        assert_eq!(out.receipt.attempt(), 2);
-        assert!(gate.commits.load(Ordering::SeqCst) > before, "unit {unit}");
-        assert_eq!(gate.unsynced.load(Ordering::SeqCst), 0, "unit {unit}");
-        receipts.push(out.receipt);
-    }
-    assert_verified(&job.publish(receipts).await.unwrap(), Some(73)).await;
-    rt.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

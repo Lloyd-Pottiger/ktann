@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api::{Error, ErrorKind, Result};
 use crate::observe::labels::{Operation, WriteAttemptOutcome};
 use crate::observe::metrics;
-use crate::storage::backend::{Backend, ReadOps, WriteTxn};
+use crate::storage::backend::{Backend, ReadOps, TxnPriority, WriteMode, WriteTxn};
 use crate::storage::values::IndexManifest;
 use crate::storage::{TransactionSize, WriteLogicalTxn};
 
@@ -58,6 +58,7 @@ pub(crate) enum StepControl<O> {
 pub(crate) async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
+    priority: TxnPriority,
     mut prefetch_keys: Vec<Bytes>,
 ) -> Result<WriteLogicalTxn<'m, B::WriteTxn<'b>>> {
     let manifest_key = handle_manifest.manifest_key();
@@ -69,7 +70,9 @@ pub(crate) async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
         prefetch_keys.remove(pos);
     }
 
-    let mut raw = backend.begin_write().await?;
+    let mut raw = backend
+        .begin_write_with(priority, WriteMode::Standard)
+        .await?;
     if prefetch_keys.is_empty() {
         let validated = match raw.get_for_update(manifest_key).await {
             Ok(bytes) => reads::validate_raw_active_manifest(bytes, handle_manifest),
@@ -163,6 +166,13 @@ impl<B: Backend> WriteControl<'_, B> {
             Self::Background(cancel) => *cancel,
         }
     }
+
+    fn priority(&self) -> TxnPriority {
+        match self {
+            Self::Foreground(_) => TxnPriority::Normal,
+            Self::Background(_) => TxnPriority::Background,
+        }
+    }
 }
 
 /// Result of one single manifest-validated write attempt executed by
@@ -214,10 +224,12 @@ async fn run_write_attempt_with_prefetch<'b, 'm, B: Backend, O>(
     ) -> StepFuture<'a, StepControl<O>>,
 ) -> Result<AttemptOutcome<O>> {
     control.checkpoint()?;
+    let priority = control.priority();
     let mut size = TransactionSize::default();
     let attempted = async {
         let mut txn =
-            open_validated_write_with_prefetch(backend, handle_manifest, prefetch_keys).await?;
+            open_validated_write_with_prefetch(backend, handle_manifest, priority, prefetch_keys)
+                .await?;
         let stepped = step(&mut txn).await;
         size = txn.size();
         match stepped {
@@ -665,10 +677,6 @@ pub(super) mod test_backend {
             }
         }
 
-        async fn sync_commits(&self) -> crate::api::Result<()> {
-            Ok(())
-        }
-
         fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
             Ok(None)
         }
@@ -712,9 +720,9 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, OperationOptions, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::keys::TreeKey;
+    use crate::storage::keys::{self, TreeKey};
     use crate::storage::tree_manifest;
-    use crate::storage::values::{IndexLifecycle, PersistentValue};
+    use crate::storage::values::IndexLifecycle;
 
     async fn setup_index() -> (MiniBackend, Runtime<MiniBackend>, IndexManifest) {
         let backend = MiniBackend::new();
@@ -750,19 +758,29 @@ mod tests {
         assert_eq!(backend.active_txns(), 0);
 
         // Happy path commits cleanly.
-        let txn = open_validated_write_with_prefetch(&backend, &manifest, Vec::new())
-            .await
-            .expect("active manifest validates");
+        let txn = open_validated_write_with_prefetch(
+            &backend,
+            &manifest,
+            TxnPriority::Normal,
+            Vec::new(),
+        )
+        .await
+        .expect("active manifest validates");
         txn.rollback().await;
         assert_eq!(backend.active_txns(), 0);
 
         // Backend GetForUpdate abort rolls back raw transaction without leaking.
         backend.push_get_for_update_fault(ErrorKind::RetryableAbort);
         assert_eq!(
-            open_validated_write_with_prefetch(&backend, &manifest, Vec::new())
-                .await
-                .expect_err("abort")
-                .kind(),
+            open_validated_write_with_prefetch(
+                &backend,
+                &manifest,
+                TxnPriority::Normal,
+                Vec::new(),
+            )
+            .await
+            .expect_err("abort")
+            .kind(),
             ErrorKind::RetryableAbort
         );
         assert_eq!(backend.active_txns(), 0);
@@ -775,19 +793,24 @@ mod tests {
             backend.admission_budget(),
         );
         let building = manifest.clone().with_lifecycle(IndexLifecycle::Building);
-        boot.put(
-            crate::storage::keys::LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(Box::new(building)),
+        boot.put_bytes(
+            keys::manifest_key(manifest.logical_index_id()),
+            building.encode().unwrap(),
         )
         .await
         .expect("put building");
         boot.commit().await.expect("commit building");
 
         assert_eq!(
-            open_validated_write_with_prefetch(&backend, &manifest, Vec::new())
-                .await
-                .expect_err("building")
-                .kind(),
+            open_validated_write_with_prefetch(
+                &backend,
+                &manifest,
+                TxnPriority::Normal,
+                Vec::new(),
+            )
+            .await
+            .expect_err("building")
+            .kind(),
             ErrorKind::IndexBuilding
         );
         assert_eq!(backend.active_txns(), 0);
@@ -841,12 +864,12 @@ mod tests {
                 Operation::Insert,
                 Some(manifest.logical_index_id()),
                 OperationOptions::default(),
-                move |mut ctx| async move {
+                async |ctx| {
                     let backend = ctx.backend();
                     // First call stages 0 mutations (simulating NoPopulatedPeer) -> must NOT consume Armed boundary.
                     let skipped = run_write_step(
                         backend.as_ref(),
-                        WriteControl::Foreground(&mut ctx),
+                        WriteControl::Foreground(ctx),
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,
@@ -864,7 +887,7 @@ mod tests {
                     // Second call mutates and commits cleanly through the still-Armed boundary.
                     let committed = run_write_step(
                         backend.as_ref(),
-                        WriteControl::Foreground(&mut ctx),
+                        WriteControl::Foreground(ctx),
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,

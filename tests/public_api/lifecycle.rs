@@ -8,7 +8,7 @@ use ktann::api::{
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys;
 use ktann::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, PersistentValue, ValueCodec, VectorRecord,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, VectorRecord,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
@@ -60,34 +60,30 @@ fn name(value: &str) -> IndexName {
 async fn read_manifest(backend: &MemoryBackend, name: &IndexName) -> Option<IndexManifest> {
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::bootstrap(raw);
-    let entry = txn
-        .get(keys::LogicalKey::IndexNameDirectory(name.clone()))
+    let entry_bytes = txn
+        .get_raw(Bytes::from(keys::name_directory_key(name)))
         .await
-        .expect("read name");
-    let Some(PersistentValue::IndexNameEntry(entry)) = entry else {
-        return None;
-    };
-    match txn
-        .get(keys::LogicalKey::Manifest(entry.logical_index_id()))
+        .expect("read name")?;
+    let entry = IndexNameEntry::decode(&entry_bytes).expect("decode name entry");
+    let manifest_bytes = txn
+        .get_raw(Bytes::from(keys::manifest_key(entry.logical_index_id())))
         .await
-        .expect("read manifest")
-    {
-        Some(PersistentValue::IndexManifest(manifest)) => Some(*manifest),
-        _ => None,
-    }
+        .expect("read manifest")?;
+    Some(IndexManifest::decode(&manifest_bytes).expect("decode manifest"))
 }
 
 async fn read_allocator(backend: &MemoryBackend) -> u64 {
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::bootstrap(raw);
     match txn
-        .get(keys::LogicalKey::IndexIdAllocator)
+        .get_raw(Bytes::from(keys::index_id_allocator_key()))
         .await
         .expect("read allocator")
     {
-        Some(PersistentValue::IndexIdAllocator(allocator)) => allocator.high_water(),
+        Some(bytes) => IndexIdAllocator::decode(&bytes)
+            .expect("decode allocator")
+            .high_water(),
         None => 0,
-        Some(_) => panic!("wrong allocator value family"),
     }
 }
 
@@ -96,9 +92,9 @@ async fn seed_allocator(backend: &MemoryBackend, high_water: u64) {
     let limits = backend.hard_limits();
     let budget = backend.admission_budget();
     let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
-    txn.put(
-        keys::LogicalKey::IndexIdAllocator,
-        PersistentValue::IndexIdAllocator(IndexIdAllocator::new(high_water)),
+    txn.put_bytes(
+        keys::index_id_allocator_key(),
+        IndexIdAllocator::new(high_water).encode(),
     )
     .await
     .expect("put allocator");
@@ -106,18 +102,14 @@ async fn seed_allocator(backend: &MemoryBackend, high_water: u64) {
 }
 
 async fn seed_index_owned_keys(backend: &MemoryBackend, manifest: &IndexManifest, count: usize) {
-    let codec = ValueCodec::for_index(manifest);
     for item in 0..count {
         let record_id = Bytes::copy_from_slice(format!("record-{item:03}").as_bytes());
-        let raw_key = Bytes::copy_from_slice(
-            &keys::record_key(manifest.logical_index_id(), &record_id).expect("record key"),
+        let raw_key = Bytes::from(
+            keys::record_key(manifest.logical_index_id(), &record_id).expect("record key"),
         );
-        let raw_value = Bytes::copy_from_slice(
-            &codec
-                .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-                    vec![1.0_f32, 2.0_f32],
-                    vec![Value::I64(item as i64)],
-                )))
+        let raw_value = Bytes::from(
+            VectorRecord::new(vec![1.0_f32, 2.0_f32], vec![Value::I64(item as i64)])
+                .encode(manifest)
                 .expect("encode record"),
         );
         let mut raw = backend.begin_write().await.expect("begin write");

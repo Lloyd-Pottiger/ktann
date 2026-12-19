@@ -6,7 +6,6 @@
 
 pub(crate) mod cache;
 pub(crate) mod candidates;
-pub(crate) mod footprint;
 pub(crate) mod numeric;
 pub(crate) mod plan;
 pub(crate) mod predicate;
@@ -19,6 +18,28 @@ pub(crate) mod traverse;
 pub(crate) mod test_support;
 
 use std::time::{Duration, Instant};
+
+use crate::api::{Error, ErrorKind, Result};
+
+/// Makes room in `vec` for `additional` more items, growing it at least
+/// geometrically but never past `limit` items unless those items need more.
+///
+/// A buffer filled over many pages is thus copied O(1) times per item, a
+/// buffer `limit` bounds (a Header entry count) never holds slack past it, and
+/// an empty buffer filled by one page is allocated exactly. Allocation failure
+/// is `LimitExceeded`.
+pub(crate) fn grow_within<T>(vec: &mut Vec<T>, additional: usize, limit: usize) -> Result<()> {
+    let needed = vec
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    if needed <= vec.capacity() {
+        return Ok(());
+    }
+    let target = vec.capacity().saturating_mul(2).min(limit).max(needed);
+    vec.try_reserve_exact(target - vec.len())
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))
+}
 
 /// Target wall-clock slice between cooperative async yields in CPU-bound loops.
 const COOP_YIELD_INTERVAL: Duration = Duration::from_micros(350);
@@ -139,7 +160,23 @@ impl CoopBudget {
 
 #[cfg(test)]
 mod tests {
-    use super::beam_width;
+    use super::{beam_width, grow_within};
+
+    #[test]
+    fn grow_within_is_exact_for_one_page_geometric_after_and_bounded_by_limit() {
+        let mut vec: Vec<u64> = Vec::new();
+        grow_within(&mut vec, 100, 1_000).unwrap();
+        assert_eq!(vec.capacity(), 100);
+        vec.resize(100, 0);
+        grow_within(&mut vec, 10, 1_000).unwrap();
+        assert_eq!(vec.capacity(), 200);
+        vec.resize(200, 0);
+        grow_within(&mut vec, 10, 250).unwrap();
+        assert_eq!(vec.capacity(), 250);
+        vec.resize(250, 0);
+        grow_within(&mut vec, 5, 250).unwrap();
+        assert_eq!(vec.capacity(), 255);
+    }
 
     #[test]
     fn fanout_aware_beam_width_scales_across_fanout_beam_and_depth() {

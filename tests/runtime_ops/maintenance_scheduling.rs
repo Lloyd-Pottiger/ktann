@@ -30,7 +30,7 @@ use ktann::maintenance::{fixup, merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits};
-use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, KeyRange, TreeKey};
 use ktann::storage::values::PartitionState;
 
 use crate::support::builders::raw_put;
@@ -187,15 +187,12 @@ async fn first_leaf_record_id(
         crate::support::builders::tree_id_of(backend, &manifest, &tree_key_for(bucket)).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-    let range = ktann::storage::LogicalRange::leaf_entries(&manifest, tree_id, partition)
-        .expect("leaf entries range");
-    let items = audit::scan_all(&mut txn, &range)
+    let range = keys::leaf_entry_range(manifest.logical_index_id(), tree_id, partition);
+    let items = audit::scan_all_raw(&mut txn, &range)
         .await
         .expect("scan leaf entries");
-    match items.first().expect("leaf has at least one entry").key() {
-        LogicalKey::LeafEntry { id, .. } => id.clone(),
-        other => panic!("expected LeafEntry key, got {other:?}"),
-    }
+    let (raw_key, _) = items.first().expect("leaf has at least one entry");
+    keys::parse_raw_leaf_entry_id(range.start(), raw_key).expect("leaf entry key")
 }
 
 /// Inserts one record through the public API and mirrors it into the model.
@@ -699,15 +696,13 @@ async fn leaf_record_ids(
         crate::support::builders::tree_id_of(backend, &manifest, &tree_key_for(bucket)).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-    let range = ktann::storage::LogicalRange::leaf_entries(&manifest, tree_id, partition)
-        .expect("leaf entries range");
-    audit::scan_all(&mut txn, &range)
+    let range = keys::leaf_entry_range(manifest.logical_index_id(), tree_id, partition);
+    audit::scan_all_raw(&mut txn, &range)
         .await
         .expect("scan leaf entries")
         .into_iter()
-        .map(|item| match item.key() {
-            LogicalKey::LeafEntry { id, .. } => id.clone(),
-            other => panic!("expected LeafEntry key, got {other:?}"),
+        .map(|(raw_key, _)| {
+            keys::parse_raw_leaf_entry_id(range.start(), &raw_key).expect("leaf entry key")
         })
         .collect()
 }
@@ -2415,10 +2410,6 @@ impl Backend for StaleCleanupHookBackend {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.inner.admission_budget()
-    }
-
-    async fn sync_commits(&self) -> ktann::api::Result<()> {
-        self.inner.sync_commits().await
     }
 
     fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {

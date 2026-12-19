@@ -17,15 +17,14 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
-use crate::storage::keys::{self, LogicalKey};
+use crate::storage::keys;
 use crate::storage::values::{
-    CHILD_DELTA_CHILD_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN, IndexManifest,
-    LEAF_COUNTER_ENCODED_LEN, MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN, PartitionHeader,
-    RECORD_LOCATION_ENCODED_LEN, ValueCodec,
+    CHILD_DELTA_CHILD_ENCODED_LEN, ChildEntry, EMPTY_CHILD_DELTA_ENCODED_LEN, IndexManifest,
+    LEAF_COUNTER_ENCODED_LEN, LeafEntry, MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN,
+    PartitionHeader, RECORD_LOCATION_ENCODED_LEN, VectorRecord,
 };
 use crate::storage::{
-    LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes,
-    topology,
+    MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes, topology,
 };
 
 /// Target physical mutation byte ceiling for one internal drain batch (`4 MiB`),
@@ -301,12 +300,12 @@ impl DrainChildBatch {
         prefix: &[u8],
         raw_key: &[u8],
         raw_value: &[u8],
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
     ) -> Result<()> {
         let child = keys::parse_raw_child_key(prefix, raw_key)?;
         let (scale, code_norm_squared, _) = match &mut self.codes {
-            DrainChildCodes::I8(codes) => codec.decode_child_entry_i8_into(raw_value, codes)?,
-            DrainChildCodes::U4(bytes) => codec.decode_child_entry_u4_into(raw_value, bytes)?,
+            DrainChildCodes::I8(codes) => ChildEntry::decode_i8_into(manifest, raw_value, codes)?,
+            DrainChildCodes::U4(bytes) => ChildEntry::decode_u4_into(manifest, raw_value, bytes)?,
         };
         self.children.push(child);
         self.scales.push(scale);
@@ -321,23 +320,10 @@ pub(super) fn parse_raw_leaf_id(
     prefix: &[u8],
     raw_key: Bytes,
     raw_value: &[u8],
-    codec: ValueCodec<'_>,
+    manifest: &IndexManifest,
 ) -> Result<Bytes> {
-    let id = extract_raw_leaf_id(prefix, raw_key)?;
-    codec.validate_leaf_entry(raw_value)?;
-    Ok(id)
-}
-
-/// Extracts one leaf Record ID from a raw scanned `LeafEntry` key under `prefix`
-/// without decoding its value yet.
-fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
-    if !raw_key.starts_with(prefix) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let id = raw_key.slice(prefix.len()..);
-    if id.is_empty() || id.len() > keys::MAX_RECORD_ID_BYTES {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
+    let id = keys::parse_raw_leaf_entry_id(prefix, &raw_key)?;
+    LeafEntry::validate(manifest, raw_value)?;
     Ok(id)
 }
 
@@ -356,12 +342,11 @@ pub(super) async fn for_each_leaf_routing_vector<'a, T: ReadOps>(
     let dim = manifest.config().dimension();
     let mut raw_scratch = vec![0.0_f32; dim];
     let mut routing_scratch = vec![0.0_f32; dim];
-    let codec = ValueCodec::for_index(manifest);
     let kernel = manifest.vector_kernel()?;
     let raw_records = txn.batch_get_raw_records(ids).await?;
     for (slot, maybe_raw) in raw_records.into_iter().enumerate() {
         let raw = maybe_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        codec.decode_vector_record_with(&raw, |raw_vec| {
+        VectorRecord::decode_with(manifest, &raw, |raw_vec| {
             decode_canonical_le_f32s_into(raw_vec, &mut raw_scratch)?;
             kernel
                 .preprocess_into(&raw_scratch, &mut routing_scratch)
@@ -392,27 +377,21 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     }
     let is_leaf = header.level() == 1;
     let cost = DrainCostModel::new(is_leaf, budget)?;
+    let index = manifest.logical_index_id();
     let (range, max_items) = if is_leaf {
         // Capping at `2 * max_leaf_partition_entries` drains a newly-split leaf
         // in one batch while keeping conflict blast radius bounded.
         let limit = (manifest.config().max_leaf_partition_entries() as usize)
             .saturating_mul(2)
             .min(header.entry_count() as usize);
-        (
-            LogicalRange::leaf_entries(manifest, tree_id, source)?,
-            limit,
-        )
+        (keys::leaf_entry_range(index, tree_id, source), limit)
     } else {
         let limit = MAX_INTERNAL_DRAIN_ITEMS.min(header.entry_count() as usize);
-        (
-            LogicalRange::child_entries(manifest, tree_id, source)?,
-            limit,
-        )
+        (keys::child_entry_range(index, tree_id, source), limit)
     };
-    let prefix = range.prefix();
-    let codec = ValueCodec::for_index(manifest);
+    let prefix = range.start();
     let dim = manifest.config().dimension();
-    let mut cursor = None;
+    let mut cursor: Option<Bytes> = None;
     let mut running = TxnCharge::default();
     let mut collected = 0_usize;
     let mut leaf_ids = Vec::new();
@@ -433,9 +412,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
             item_limit: max_items - collected,
             byte_limit: DRAIN_SCAN_PAGE_BYTES,
         };
-        let (items, next_cursor) = txn
-            .scan_raw_validated(&range, cursor.as_ref(), limits)
-            .await?;
+        let (items, next_cursor) = txn.scan_raw(&range, cursor.as_ref(), limits).await?;
         if items.is_empty() {
             if collected == 0 {
                 // Exact Header count disagrees with scanned entry set in one snapshot.
@@ -447,7 +424,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
             let raw_key_len = raw_key.len();
             let raw_val_len = raw_value.len();
             if is_leaf {
-                let id = extract_raw_leaf_id(prefix, raw_key)?;
+                let id = keys::parse_raw_leaf_entry_id(prefix, &raw_key)?;
                 let charge = cost.leaf_entry_charge(raw_key_len, raw_val_len, &id)?;
                 let next_count = collected + 1;
                 let fits = running
@@ -459,7 +436,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                     }
                     break 'scan;
                 }
-                codec.validate_leaf_entry(&raw_value)?;
+                LeafEntry::validate(manifest, &raw_value)?;
                 running = running
                     .checked_add(charge)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -477,7 +454,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                     }
                     break 'scan;
                 }
-                child_batch.push_raw(prefix, &raw_key, &raw_value, codec)?;
+                child_batch.push_raw(prefix, &raw_key, &raw_value, manifest)?;
                 running = running
                     .checked_add(charge)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -529,45 +506,28 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
                 keys.extend(topology::header_keys(index, tree_id, target));
             }
             for id in ids {
-                keys.push(LogicalKey::LeafEntry {
-                    index,
-                    tree_id,
-                    partition: source,
-                    id: id.clone(),
-                });
-                keys.push(LogicalKey::Location {
-                    index,
-                    id: id.clone(),
-                });
+                keys.push(Bytes::from(keys::leaf_entry_key(
+                    index, tree_id, source, id,
+                )?));
+                keys.push(Bytes::from(keys::location_key(index, id)?));
             }
             keys
         }
         WarmCandidates::Child(children) => {
             let mut keys = Vec::with_capacity(1 + targets.len() + children.len());
-            keys.push(LogicalKey::Header {
-                index,
-                tree_id,
-                partition: source,
-            });
+            keys.push(Bytes::from(keys::header_key(index, tree_id, source)));
             for target in targets {
-                keys.push(LogicalKey::Header {
-                    index,
-                    tree_id,
-                    partition: target,
-                });
+                keys.push(Bytes::from(keys::header_key(index, tree_id, target)));
             }
             for &child in children {
-                keys.push(LogicalKey::ChildEntry {
-                    index,
-                    tree_id,
-                    partition: source,
-                    child,
-                });
+                keys.push(Bytes::from(keys::child_entry_key(
+                    index, tree_id, source, child,
+                )));
             }
             keys
         }
     };
-    txn.batch_get_raw_plain(warm_keys).await.map(drop)
+    txn.batch_get_raw(warm_keys).await.map(drop)
 }
 
 #[cfg(test)]

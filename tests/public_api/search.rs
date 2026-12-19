@@ -18,12 +18,12 @@ use ktann::api::{
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::digest::MultisetDigest;
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexLifecycle, PartitionCentroid, PartitionHeader, PartitionTransition,
-    PersistentValue, RecordLocation, child_entry_digest,
+    ChildDelta, ChildEntry, IndexLifecycle, LeafEntry, PartitionCentroid, PartitionHeader,
+    PartitionTransition, RecordLocation, child_entry_digest,
 };
-use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
 use crate::support::builders::{header_entries, pk, tid, tree_id_of, tree_key};
@@ -395,7 +395,7 @@ async fn inconsistent_persistent_state_fails_closed() {
             pk(1),
             PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
         ) {
-            txn.put(entry_key, value)
+            txn.put_bytes(entry_key, value)
                 .await
                 .expect("write mismatched header");
         }
@@ -424,12 +424,9 @@ async fn inconsistent_persistent_state_fails_closed() {
             backend.hard_limits(),
             backend.admission_budget(),
         );
-        txn.put(
-            LogicalKey::Location {
-                index: iid,
-                id: Bytes::from_static(b"a"),
-            },
-            PersistentValue::RecordLocation(RecordLocation::new(tree_id_1, pk(99))),
+        txn.put_bytes(
+            keys::location_key(iid, &Bytes::from_static(b"a")).expect("location key"),
+            RecordLocation::new(tree_id_1, pk(99)).encode(),
         )
         .await
         .expect("write divergent location");
@@ -513,14 +510,14 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
 
     // Read the committed root Leaf Entries back: the RaBitQ encoding is
-    // internal, so the crafted state copies the decoded envelopes rather
+    // internal, so the crafted state copies the raw encoded envelopes rather
     // than re-encoding vectors.
     let mut entries = {
         let raw = backend.begin_read().await.expect("begin read");
         let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        let range = LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("leaf range");
-        let page = txn
-            .scan(
+        let range = keys::leaf_entry_range(iid, tree_id, pk(1));
+        let (items, next_cursor) = txn
+            .scan_raw(
                 &range,
                 None,
                 ScanLimits {
@@ -530,17 +527,12 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             )
             .await
             .expect("scan root leaf");
-        assert!(page.next_cursor().is_none(), "one page covers the root");
+        assert!(next_cursor.is_none(), "one page covers the root");
         let mut entries = std::collections::BTreeMap::new();
-        for item in page.into_items() {
-            let LogicalKey::LeafEntry { id, .. } = item.key() else {
-                panic!("a Leaf Entry range holds only Leaf Entries");
-            };
-            let id = id.clone();
-            let PersistentValue::LeafEntry(entry) = item.into_value() else {
-                panic!("a Leaf Entry range holds only Leaf Entries");
-            };
-            entries.insert(id, entry);
+        for (raw_key, raw_value) in items {
+            let id = keys::parse_raw_leaf_entry_id(range.start(), &raw_key)
+                .expect("a Leaf Entry range holds only Leaf Entries");
+            entries.insert(id, raw_value);
         }
         entries
     };
@@ -566,13 +558,12 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     };
     let edge = |child, c| {
         vec![(
-            LogicalKey::ChildEntry {
-                index: iid,
-                tree_id,
-                partition: pk(10),
-                child,
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![c])),
+            Bytes::from(keys::child_entry_key(iid, tree_id, pk(10), child)),
+            Bytes::from(
+                ChildEntry::new(vec![c])
+                    .encode(&manifest)
+                    .expect("encode child"),
+            ),
         )]
     };
     let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
@@ -583,14 +574,8 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
         .to_be_bytes();
     let writes = [
         vec![(
-            LogicalKey::TreeManifest {
-                index: iid,
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(
-                tree_id,
-                pk(10),
-            )),
+            Bytes::from(keys::tree_manifest_key(iid, &key)),
+            Bytes::from(ktann::storage::values::TreeManifest::new(tree_id, pk(10)).encode()),
         )],
         header_entries(
             iid,
@@ -621,56 +606,42 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
     ];
+    let mut mutations = txn.mutations();
     for (key, value) in writes.into_iter().flatten() {
-        txn.put(key, value).await.expect("write topology");
+        mutations.put_bytes(key, value).expect("write topology");
     }
     // The stray copy of "a" in pk=2: no delete at the root, no Location
     // update — the Record Location still names the root, as a torn
     // relocation would leave it.
     let id_a = Bytes::from_static(b"a");
     let entry_a = entries.remove(&id_a).expect("committed entry exists");
-    txn.put(
-        LogicalKey::LeafEntry {
-            index: iid,
-            tree_id,
-            partition: pk(2),
-            id: id_a.clone(),
-        },
-        PersistentValue::LeafEntry(entry_a),
-    )
-    .await
-    .expect("copy leaf entry");
+    mutations
+        .put_bytes(
+            keys::leaf_entry_key(iid, tree_id, pk(2), &id_a).expect("leaf entry key"),
+            entry_a,
+        )
+        .expect("copy leaf entry");
     // "c" drains cleanly: moved out of the root with its Location.
     let id_c = Bytes::from_static(b"c");
     let entry_c = entries.remove(&id_c).expect("committed entry exists");
-    txn.put(
-        LogicalKey::LeafEntry {
-            index: iid,
-            tree_id,
-            partition: pk(3),
-            id: id_c.clone(),
-        },
-        PersistentValue::LeafEntry(entry_c),
-    )
-    .await
-    .expect("move leaf entry");
-    txn.delete(LogicalKey::LeafEntry {
-        index: iid,
-        tree_id,
-        partition: pk(1),
-        id: id_c.clone(),
-    })
-    .await
-    .expect("remove source entry");
-    txn.put(
-        LogicalKey::Location {
-            index: iid,
-            id: id_c.clone(),
-        },
-        PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(3))),
-    )
-    .await
-    .expect("move record location");
+    mutations
+        .put_bytes(
+            keys::leaf_entry_key(iid, tree_id, pk(3), &id_c).expect("leaf entry key"),
+            entry_c,
+        )
+        .expect("move leaf entry");
+    mutations
+        .delete_bytes(keys::leaf_entry_key(iid, tree_id, pk(1), &id_c).expect("leaf entry key"))
+        .expect("remove source entry");
+    mutations
+        .put_bytes(
+            keys::location_key(iid, &id_c).expect("location key"),
+            RecordLocation::new(tree_id, pk(3)).encode(),
+        )
+        .expect("move record location");
+    txn.apply_final(mutations)
+        .await
+        .expect("apply crafted state");
     txn.commit().await.expect("commit crafted state");
 
     let error = index
@@ -752,11 +723,12 @@ async fn a_building_or_dropped_index_fails_closed_for_search() {
         let limits = backend.hard_limits();
         let budget = backend.admission_budget();
         let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
-        txn.put(
-            LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(Box::new(
-                manifest.with_lifecycle(IndexLifecycle::Building),
-            )),
+        txn.put_bytes(
+            keys::manifest_key(manifest.logical_index_id()),
+            manifest
+                .with_lifecycle(IndexLifecycle::Building)
+                .encode()
+                .expect("encode building manifest"),
         )
         .await
         .expect("put building manifest");
@@ -1422,9 +1394,9 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
     let tree_id = tree_id_of(&backend, &manifest, &tree_key(7)).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-    let range = LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("range");
-    let page = txn
-        .scan(
+    let range = keys::leaf_entry_range(manifest.logical_index_id(), tree_id, pk(1));
+    let (items, _) = txn
+        .scan_raw(
             &range,
             None,
             ScanLimits {
@@ -1434,11 +1406,9 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
         )
         .await
         .expect("scan");
-    assert_eq!(page.items().len(), 3);
-    for item in page.items() {
-        let PersistentValue::LeafEntry(entry) = item.value() else {
-            panic!("expected leaf entry");
-        };
+    assert_eq!(items.len(), 3);
+    for (_, raw_value) in &items {
+        let entry = LeafEntry::decode(&manifest, raw_value).expect("decode leaf entry");
         assert_eq!(
             entry.fields().len(),
             3,
@@ -1578,7 +1548,7 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
     assert_eq!(cold_ops.scan, 1);
     assert_eq!(cold_ops.get, 0);
 
-    // Warm search: zero LeafEntry scans and zero LogicalKey::Record batch_gets.
+    // Warm search: zero LeafEntry scans and zero VectorRecord batch_gets.
     // Only the single startup Manifest + Header batch_get remains.
     backend.reset_operation_counts();
     let warm = index.search(query()).await.expect("warm search");
@@ -1721,9 +1691,10 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     let mut entries = {
         let mut txn =
             ReadLogicalTxn::for_index(backend.begin_read().await.expect("read"), &manifest);
-        let page = txn
-            .scan(
-                &LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("range"),
+        let range = keys::leaf_entry_range(iid, tree_id, pk(1));
+        let (items, _) = txn
+            .scan_raw(
+                &range,
                 None,
                 ScanLimits {
                     item_limit: 16,
@@ -1732,7 +1703,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
             )
             .await
             .expect("scan");
-        page.into_items()
+        items
     };
 
     // Place root (pk(1)) into DrainingSplit with ReceivingSplit targets pk(2)
@@ -1744,78 +1715,52 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         backend.admission_budget(),
     );
     let root_center = write
-        .get(LogicalKey::LeafCenter {
-            index: iid,
-            tree_id,
-            partition: pk(1),
-        })
+        .get_raw(keys::leaf_center_key(iid, tree_id, pk(1)))
         .await
         .expect("read root center")
         .expect("root center exists");
     let mut mutations = write.mutations();
     for target in [pk(2), pk(3)] {
         mutations
-            .put(
-                LogicalKey::LeafCenter {
-                    index: iid,
-                    tree_id,
-                    partition: target,
-                },
+            .put_bytes(
+                keys::leaf_center_key(iid, tree_id, target),
                 root_center.clone(),
             )
             .expect("inherit center");
     }
-    let entry_c = entries.pop().expect("c");
-    let entry_b = entries.pop().expect("b");
+    let (_, entry_c) = entries.pop().expect("c");
+    let (_, entry_b) = entries.pop().expect("b");
     let _entry_a = entries.pop().expect("a");
     mutations
-        .delete(LogicalKey::LeafEntry {
-            index: iid,
-            tree_id,
-            partition: pk(1),
-            id: Bytes::from_static(b"b"),
-        })
+        .delete_bytes(
+            keys::leaf_entry_key(iid, tree_id, pk(1), &Bytes::from_static(b"b"))
+                .expect("leaf entry key"),
+        )
         .expect("delete b");
     mutations
-        .delete(LogicalKey::LeafEntry {
-            index: iid,
-            tree_id,
-            partition: pk(1),
-            id: Bytes::from_static(b"c"),
-        })
+        .delete_bytes(
+            keys::leaf_entry_key(iid, tree_id, pk(1), &Bytes::from_static(b"c"))
+                .expect("leaf entry key"),
+        )
         .expect("delete c");
     mutations
-        .put(
-            LogicalKey::LeafEntry {
-                index: iid,
-                tree_id,
-                partition: pk(2),
-                id: Bytes::from_static(b"b"),
-            },
-            entry_b.into_value(),
+        .put_bytes(
+            keys::leaf_entry_key(iid, tree_id, pk(2), &Bytes::from_static(b"b"))
+                .expect("leaf entry key"),
+            entry_b,
         )
         .expect("put b");
     mutations
-        .put(
-            LogicalKey::LeafEntry {
-                index: iid,
-                tree_id,
-                partition: pk(3),
-                id: Bytes::from_static(b"c"),
-            },
-            entry_c.into_value(),
+        .put_bytes(
+            keys::leaf_entry_key(iid, tree_id, pk(3), &Bytes::from_static(b"c"))
+                .expect("leaf entry key"),
+            entry_c,
         )
         .expect("put c");
     mutations
-        .put(
-            LogicalKey::TreeManifest {
-                index: iid,
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(
-                tree_id,
-                pk(10),
-            )),
+        .put_bytes(
+            keys::tree_manifest_key(iid, &key),
+            ktann::storage::values::TreeManifest::new(tree_id, pk(10)).encode(),
         )
         .expect("tree manifest");
     let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
@@ -1831,18 +1776,15 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
             .expect("root header"),
     ) {
-        mutations.put(entry_key, value).expect("root header");
+        mutations.put_bytes(entry_key, value).expect("root header");
     }
     for (child, c) in [(pk(1), 0.0), (pk(2), 1.0), (pk(3), 2.0)] {
         mutations
-            .put(
-                LogicalKey::ChildEntry {
-                    index: iid,
-                    tree_id,
-                    partition: pk(10),
-                    child,
-                },
-                PersistentValue::ChildEntry(ChildEntry::new(vec![c])),
+            .put_bytes(
+                keys::child_entry_key(iid, tree_id, pk(10), child),
+                ChildEntry::new(vec![c])
+                    .encode(&manifest)
+                    .expect("encode child"),
             )
             .expect("root edge");
     }
@@ -1862,7 +1804,9 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         )
         .expect("header"),
     ) {
-        mutations.put(entry_key, value).expect("source header");
+        mutations
+            .put_bytes(entry_key, value)
+            .expect("source header");
     }
     for target in [pk(2), pk(3)] {
         let header = PartitionHeader::new(
@@ -1874,10 +1818,10 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         )
         .expect("header");
         for (entry_key, value) in header_entries(iid, tree_id, target, header) {
-            mutations.put(entry_key, value).expect("target view");
+            mutations.put_bytes(entry_key, value).expect("target view");
         }
     }
-    write.apply(mutations).await.expect("apply");
+    write.apply_final(mutations).await.expect("apply");
     write.commit().await.expect("commit");
 
     // Warm leaf bodies and record vectors on the first search. Record vectors
@@ -2054,9 +1998,7 @@ async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_an
     //    the missing RootHeader in the same coalesced startup batch_get.
     let manifest = crate::support::read_manifest(&backend, iid).await;
     let building = manifest.with_lifecycle(IndexLifecycle::Building);
-    let building_bytes = ktann::storage::values::ValueCodec::bootstrap()
-        .encode(&PersistentValue::IndexManifest(Box::new(building)))
-        .expect("encode building");
+    let building_bytes = building.encode().expect("encode building");
     {
         let mut write = backend.begin_write().await.expect("write");
         write
@@ -2123,12 +2065,9 @@ async fn duplicate_tree_id_across_tree_manifests_fails_closed_in_search() {
         backend.hard_limits(),
         backend.admission_budget(),
     );
-    txn.put(
-        LogicalKey::TreeManifest {
-            index: iid,
-            tree_key: tk2,
-        },
-        PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(tid1, pk(1))),
+    txn.put_bytes(
+        keys::tree_manifest_key(iid, &tk2),
+        ktann::storage::values::TreeManifest::new(tid1, pk(1)).encode(),
     )
     .await
     .expect("overwrite manifest");
@@ -2342,7 +2281,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
 async fn multi_tree_coalesced_startup_fails_closed_on_manifest_before_directory_decode() {
     use ktann::storage::backend::WriteTxn;
     use ktann::storage::keys;
-    use ktann::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+    use ktann::storage::values::{IndexLifecycle, IndexManifest};
 
     let backend = shared_backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
@@ -2386,9 +2325,7 @@ async fn multi_tree_coalesced_startup_fails_closed_on_manifest_before_directory_
         .expect("corrupt tree manifest");
         let building =
             IndexManifest::new(IndexLifecycle::Building, index_id, cfg.clone(), [0; 32]).unwrap();
-        let encoded = ValueCodec::bootstrap()
-            .encode(&PersistentValue::IndexManifest(Box::new(building)))
-            .unwrap();
+        let encoded = building.encode().unwrap();
         raw.put(
             Bytes::from(keys::manifest_key(index_id)),
             Bytes::from(encoded),
@@ -2714,18 +2651,17 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
     {
         let mut read =
             ReadLogicalTxn::for_index(backend.begin_read().await.expect("read"), &manifest);
-        let Some(PersistentValue::ChildDelta(delta)) = read
-            .get(LogicalKey::ChildDelta {
-                index: writer.logical_index_id(),
-                tree_id: initial_tree,
-                partition: root,
-                epoch: 2,
-            })
+        let delta_bytes = read
+            .get_raw(keys::child_delta_key(
+                writer.logical_index_id(),
+                initial_tree,
+                root,
+                2,
+            ))
             .await
             .expect("child delta")
-        else {
-            panic!("missing persisted ChildDelta at epoch 2");
-        };
+            .expect("missing persisted ChildDelta at epoch 2");
+        let delta = ChildDelta::decode(&manifest, &delta_bytes).expect("decode child delta");
         assert!(delta.is_inline());
         assert_eq!(delta.added().len(), 2);
         assert_eq!(delta.removed(), &[far_leaf]);

@@ -18,16 +18,16 @@
 //!   only trigger conservative conflicts, never missed ones.
 //! - [`ConflictTracker::commit`] fast-aborts already-conflicting commits and
 //!   completes empty-write commits immediately without waiting on an in-flight
-//!   sync. Non-empty commits join an async leader-follower commit queue: while
-//!   one leader acquires a single blocking permit and executes one
-//!   `write_opt` outside the lock (synced unless every commit in the group
-//!   writes only sorted put runs), arriving commits await a `oneshot` without
-//!   consuming blocking permits or worker threads. The next leader validates
-//!   queued commits in order against both committed history and earlier
-//!   accepted commits in the same group (covering both point writes and range
-//!   clears), claims each admitted commit's [`StartGate`], and publishes one
-//!   merged native batch in exact validation order so RocksDB apply order
-//!   always equals conflict-validation order.
+//!   sync. Non-empty commits push onto `state.pending` and race their `oneshot`
+//!   receiver against a FIFO `tokio::sync::Mutex<()>` publisher baton under
+//!   `tokio::select! { biased; ... }`: while the single baton holder acquires
+//!   one blocking permit and executes one synced `write_opt` outside the lock,
+//!   followers await their `oneshot` without consuming blocking permits or
+//!   worker threads. The baton holder always leads `state.pending.front()`,
+//!   validating queued commits in order against committed history and earlier
+//!   accepted commits in the same group, claiming each admitted commit's
+//!   [`StartGate`], and publishing one merged native batch in exact validation
+//!   order so RocksDB apply order always equals conflict-validation order.
 //!
 //! Range evidence covers both cleared ranges and sorted put runs, whose
 //! individual keys are not retained: a protected key inside any such range
@@ -48,9 +48,7 @@ use ktann::storage::backend::{
     CommitStart, ConflictHistory, ranges_cover_any, ranges_overlap_any, sorted_ranges_contain,
 };
 use ktann::storage::keys::KeyRange;
-use tokio::sync::oneshot;
-
-use crate::backend::CommitOwnership;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, oneshot};
 
 /// Soft byte ceiling for one merged group-commit batch.
 ///
@@ -61,34 +59,18 @@ const MAX_GROUP_COMMIT_BYTES: usize = 16 << 20;
 /// Pre-publication cancellation gate invoked under the tracker lock right
 /// before a validated commit enters a native write batch.
 pub(crate) enum StartGate {
-    /// Production commit gate linearizing dropped commit futures and Runtime
-    /// cancellation against native publication.
-    Commit {
-        start: CommitStart,
-        ownership: CommitOwnership,
-    },
+    /// Production commit gate linearizing Runtime cancellation against native
+    /// publication.
+    Commit(CommitStart),
     /// Unit-test gate for deterministic cancellation tests.
     #[cfg(test)]
     Custom(Box<dyn FnOnce() -> Result<()> + Send>),
 }
 
 impl StartGate {
-    fn is_cancelled(&self) -> bool {
-        match self {
-            Self::Commit { ownership, .. } => ownership.is_cancelled(),
-            #[cfg(test)]
-            Self::Custom(_) => false,
-        }
-    }
-
     fn begin(self) -> Result<()> {
         match self {
-            Self::Commit { start, ownership } => {
-                if !ownership.try_start() {
-                    return Err(Error::new(ErrorKind::Cancelled));
-                }
-                start.begin()
-            }
+            Self::Commit(start) => start.begin(),
             #[cfg(test)]
             Self::Custom(gate) => gate(),
         }
@@ -114,28 +96,22 @@ pub(crate) struct CommitBatch<P> {
     pub(crate) total_bytes: usize,
 }
 
-/// Signal delivered to a queued commit waiter.
-enum WaiterWake {
-    /// A leader already validated and published (or rejected) this commit.
-    Done(Result<()>),
-    /// The previous leader finished; this waiter now leads the next group.
-    BecomeLeader,
-}
-
 /// Coordinates write snapshot registration, conflict validation, and async group commit.
 pub(crate) struct ConflictTracker<P> {
     state: Mutex<TrackerState<P>>,
+    publish_mutex: AsyncMutex<()>,
 }
 
 impl<P> Default for ConflictTracker<P> {
     fn default() -> Self {
         Self {
             state: Mutex::new(TrackerState::default()),
+            publish_mutex: AsyncMutex::new(()),
         }
     }
 }
 
-/// One non-empty commit waiting to be validated and published by a group leader.
+/// One non-empty commit waiting to be validated and published by the baton holder.
 struct PendingCommit<P> {
     id: u64,
     revision: u64,
@@ -147,32 +123,25 @@ struct PendingCommit<P> {
     charged_bytes: usize,
     payload: P,
     gate: StartGate,
-    wake: Option<oneshot::Sender<WaiterWake>>,
+    wake: oneshot::Sender<Result<()>>,
 }
 
-/// Conflict evidence and leader-follower commit queue for one adapter instance.
+/// Conflict evidence and commit queue for one adapter instance.
 struct TrackerState<P> {
     /// Evidence of published (or possibly published) groups, numbered by revision.
     history: ConflictHistory,
-    /// True while one leader owns native publication (acquiring permit, validating, or syncing).
-    publishing: bool,
     /// Monotonic waiter identifier for queued commits.
     next_waiter_id: u64,
     /// Non-empty commits awaiting the next group-commit batch.
     pending: VecDeque<PendingCommit<P>>,
-    /// Waiter identifier handed leadership via `WaiterWake::BecomeLeader` that has
-    /// not yet entered native publication.
-    designated_leader: Option<u64>,
 }
 
 impl<P> Default for TrackerState<P> {
     fn default() -> Self {
         Self {
             history: ConflictHistory::default(),
-            publishing: false,
             next_waiter_id: 0,
             pending: VecDeque::new(),
-            designated_leader: None,
         }
     }
 }
@@ -205,44 +174,51 @@ impl<P> Drop for WriterSnapshot<'_, P> {
     }
 }
 
-/// Ensures cancelling a commit future before native publication never strands
-/// leadership when that waiter was elected or actively acquiring a permit.
-struct WaiterDropGuard<'tracker, P> {
+/// Removes an unpopped commit from `state.pending` and releases its snapshot
+/// revision when the commit future is cancelled or dropped before a leader pops it.
+///
+/// Also holds the optional `baton` field so that on cancellation during
+/// `acquire_permit().await`, `Drop::drop` removes `my_id` from `state.pending`
+/// strictly BEFORE Rust drops the `baton` field and wakes the next waiter.
+struct QueueDropGuard<'tracker, P> {
     tracker: &'tracker ConflictTracker<P>,
     my_id: u64,
-    ownership: Option<CommitOwnership>,
-    is_leader: bool,
     disarmed: bool,
+    baton: Option<AsyncMutexGuard<'tracker, ()>>,
 }
 
-impl<P> Drop for WaiterDropGuard<'_, P> {
+impl<P> Drop for QueueDropGuard<'_, P> {
     fn drop(&mut self) {
         if self.disarmed {
             return;
-        }
-        if let Some(ownership) = &self.ownership {
-            ownership.cancel();
         }
         let mut state = self
             .tracker
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.is_leader || state.designated_leader == Some(self.my_id) {
-            if state.designated_leader == Some(self.my_id) {
-                state.designated_leader = None;
-            }
-            state.handoff_leadership();
+        if let Some(pos) = state
+            .pending
+            .iter()
+            .position(|entry| entry.id == self.my_id)
+        {
+            let removed = state.pending.remove(pos).expect("position exists");
+            state.release(removed.revision);
         }
     }
 }
 
 /// Ensures an unwinding panic inside `publish` still records conservative
-/// conflict evidence, wakes queued followers with `CommitOutcomeUnknown`, and
-/// hands off leadership instead of leaving the tracker wedged.
+/// conflict evidence and wakes queued followers with `CommitOutcomeUnknown`.
+///
+/// Owns `_baton` so the publisher mutex is always released strictly AFTER all
+/// follower `oneshot` results have been sent (both in [`finish`](Self::finish)
+/// and on unwind), guaranteeing woken followers see `rx` ready before `baton`
+/// under `tokio::select! { biased; ... }`.
 struct PublishGuard<'tracker, P> {
     tracker: &'tracker ConflictTracker<P>,
-    accepted: Vec<(u64, Option<oneshot::Sender<WaiterWake>>)>,
+    _baton: AsyncMutexGuard<'tracker, ()>,
+    accepted: Vec<(u64, Option<oneshot::Sender<Result<()>>>)>,
     written: Vec<Bytes>,
     ranges: Vec<KeyRange>,
     finished: bool,
@@ -260,33 +236,34 @@ impl<P> PublishGuard<'_, P> {
         self.settle(state, maybe_applied, || {
             clone_outcome_for_follower(&outcome)
         });
+        // `self._baton` drops here, strictly after all follower wakes were sent.
         outcome
     }
 
-    /// Records the group's evidence if it may have applied, releases every
-    /// accepted revision, hands off leadership, and then wakes the followers
-    /// with `follower_outcome` outside the lock.
+    /// Releases every accepted revision first (so `ConflictHistory::record`
+    /// short-circuits with zero HashMap churn when no older live writer
+    /// remains), records evidence if the group may have applied, drops the
+    /// state lock, and wakes all followers before `_baton` drops.
     fn settle(
         &mut self,
         mut state: MutexGuard<'_, TrackerState<P>>,
         maybe_applied: bool,
         follower_outcome: impl Fn() -> Result<()>,
     ) {
+        let mut wakes = Vec::with_capacity(self.accepted.len());
+        for (revision, wake) in std::mem::take(&mut self.accepted) {
+            state.release(revision);
+            wakes.extend(wake);
+        }
         if maybe_applied {
             state.record(
                 std::mem::take(&mut self.written),
                 std::mem::take(&mut self.ranges),
             );
         }
-        let mut wakes = Vec::with_capacity(self.accepted.len());
-        for (revision, wake) in std::mem::take(&mut self.accepted) {
-            state.release(revision);
-            wakes.extend(wake);
-        }
-        state.handoff_leadership();
         drop(state);
         for wake in wakes {
-            let _ = wake.send(WaiterWake::Done(follower_outcome()));
+            let _ = wake.send(follower_outcome());
         }
     }
 }
@@ -305,6 +282,15 @@ impl<P> Drop for PublishGuard<'_, P> {
             Err(Error::new(ErrorKind::CommitOutcomeUnknown))
         });
     }
+}
+
+/// Outcome of leading one batch from `state.pending.front()`.
+enum LeadOutcome {
+    /// The caller's own commit (`my_id`) was resolved by this batch.
+    Done(Result<()>),
+    /// The batch resolved earlier queued commits without reaching `my_id`;
+    /// caller loops back to `tokio::select!`.
+    LedOtherBatch,
 }
 
 /// Preserves the outcome kind for group-commit followers without requiring
@@ -346,13 +332,14 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
     /// Validates `protected` against commits after `writer`'s snapshot and
     /// publishes non-empty writes through an async leader-follower commit group.
     ///
-    /// `written` and `ranges` are the commit's conflict evidence: point keys,
-    /// and ranges (cleared or covering sorted put runs) whose every key counts
-    /// as written.
+    /// `written` and `ranges` are the commit's conflict evidence: logical point
+    /// keys, and logical ranges (cleared or covering sorted put/SST runs) whose
+    /// every key counts as written.
     ///
-    /// Only the active group leader invokes `acquire_permit` (to obtain one
-    /// blocking permit before entering synchronous publication); followers await
-    /// a `oneshot` without occupying blocking permits or worker threads.
+    /// Only the single publisher-baton holder invokes `acquire_permit` (to
+    /// obtain one blocking permit before entering synchronous publication);
+    /// followers await a `oneshot` without occupying blocking permits or worker
+    /// threads.
     #[expect(
         clippy::too_many_arguments,
         reason = "internal seam carrying transaction commit metadata and publication callbacks"
@@ -367,24 +354,14 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
         charged_bytes: usize,
         payload: P,
         gate: StartGate,
-        acquire_permit: impl FnOnce() -> Fut,
-        publish: impl FnOnce(Permit, CommitBatch<P>) -> Result<()>,
+        mut acquire_permit: impl FnMut() -> Fut,
+        mut publish: impl FnMut(Permit, CommitBatch<P>) -> Result<()>,
     ) -> Result<()>
     where
         Fut: Future<Output = Result<Permit>>,
     {
-        let ownership = match &gate {
-            StartGate::Commit { ownership, .. } => Some(ownership.clone()),
-            #[cfg(test)]
-            StartGate::Custom(_) => None,
-        };
-        let (my_id, mut rx, became_leader) = {
+        let (my_id, mut rx) = {
             let mut state = self.lock()?;
-            if gate.is_cancelled() {
-                state.release(writer.revision);
-                writer.disarm();
-                return Err(Error::new(ErrorKind::Cancelled));
-            }
             if state.has_conflict(writer.revision, &protected, &protected_ranges) {
                 state.release(writer.revision);
                 writer.disarm();
@@ -402,14 +379,7 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
                 .next_waiter_id
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let became_leader = !state.publishing;
-            let (wake, rx) = if became_leader {
-                state.publishing = true;
-                (None, None)
-            } else {
-                let (tx, rx) = oneshot::channel();
-                (Some(tx), Some(rx))
-            };
+            let (tx, rx) = oneshot::channel();
             // Transfer revision-release ownership to the queued entry.
             let revision = writer.revision;
             writer.disarm();
@@ -423,88 +393,147 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
                 charged_bytes,
                 payload,
                 gate,
-                wake,
+                wake: tx,
             });
-            (my_id, rx, became_leader)
+            (my_id, rx)
         };
 
-        let mut drop_guard = WaiterDropGuard {
+        let mut drop_guard = QueueDropGuard {
             tracker: self,
             my_id,
-            ownership,
-            is_leader: became_leader,
             disarmed: false,
+            baton: None,
         };
 
-        if let Some(receiver) = rx.take() {
-            match receiver.await {
-                Ok(WaiterWake::Done(result)) => {
+        loop {
+            let baton = tokio::select! {
+                biased;
+                result = &mut rx => {
+                    drop_guard.disarmed = true;
+                    return match result {
+                        Ok(outcome) => outcome,
+                        Err(_) => Err(Error::new(ErrorKind::Backend)),
+                    };
+                }
+                baton = self.publish_mutex.lock() => baton,
+            };
+            drop_guard.baton = Some(baton);
+
+            // Re-check `rx` in case a prior leader already resolved `my_id`
+            // while we were racing for the baton.
+            if let Ok(outcome) = rx.try_recv() {
+                drop_guard.disarmed = true;
+                drop(drop_guard.baton.take());
+                return outcome;
+            }
+
+            // Only the single baton holder acquires a blocking permit before
+            // validating and publishing the merged group synchronously.
+            let permit = acquire_permit().await?;
+            let baton = drop_guard
+                .baton
+                .take()
+                .expect("baton held across acquire_permit");
+            match self.lead_group(my_id, baton, permit, &mut publish)? {
+                LeadOutcome::Done(result) => {
                     drop_guard.disarmed = true;
                     return result;
                 }
-                Ok(WaiterWake::BecomeLeader) => {
-                    drop_guard.is_leader = true;
-                }
-                Err(_) => {
-                    drop_guard.disarmed = true;
-                    return Err(Error::new(ErrorKind::Backend));
-                }
+                LeadOutcome::LedOtherBatch => {}
             }
         }
-
-        // Only the single group leader acquires a blocking permit before
-        // validating and publishing the merged group synchronously.
-        let permit = acquire_permit().await?;
-        self.lead_group(my_id, &mut drop_guard, permit, publish)
     }
 
-    /// Leads one group-commit batch starting with `leader_id` at the head of
-    /// `state.pending`, publishing synchronously outside the tracker lock.
+    /// Leads one group-commit batch starting at `state.pending.front()`,
+    /// publishing synchronously outside the tracker lock.
+    ///
+    /// Never assumes `state.pending.front().id == my_id`: if `my_id` lies
+    /// beyond a solo commit or `MAX_GROUP_COMMIT_BYTES`, publishes the head
+    /// batch, wakes its followers, releases `baton`, and returns
+    /// [`LeadOutcome::LedOtherBatch`] so the caller loops back to `select!`.
     fn lead_group<Permit>(
         &self,
-        leader_id: u64,
-        drop_guard: &mut WaiterDropGuard<'_, P>,
+        my_id: u64,
+        baton: AsyncMutexGuard<'_, ()>,
         permit: Permit,
-        publish: impl FnOnce(Permit, CommitBatch<P>) -> Result<()>,
-    ) -> Result<()> {
+        publish: &mut impl FnMut(Permit, CommitBatch<P>) -> Result<()>,
+    ) -> Result<LeadOutcome> {
         let mut state = self.lock()?;
-        if state.designated_leader == Some(leader_id) {
-            state.designated_leader = None;
-        }
-        let Some(first) = state.pending.pop_front() else {
-            state.handoff_leadership();
-            drop_guard.disarmed = true;
-            return Err(Error::new(ErrorKind::Backend));
+        let mut rejected: Vec<(oneshot::Sender<Result<()>>, Result<()>)> = Vec::new();
+        let mut my_rejected: Option<Result<()>> = None;
+
+        // Pop the first live, non-conflicting, uncancelled commit from the front.
+        let (
+            first_id,
+            first_revision,
+            first_written,
+            first_ranges,
+            first_charged_bytes,
+            first_payload,
+            first_wake,
+        ) = loop {
+            let Some(candidate) = state.pending.pop_front() else {
+                drop(state);
+                for (wake, error) in rejected {
+                    let _ = wake.send(error);
+                }
+                drop(baton);
+                return Ok(match my_rejected {
+                    Some(result) => LeadOutcome::Done(result),
+                    None => LeadOutcome::LedOtherBatch,
+                });
+            };
+            if candidate.wake.is_closed() {
+                state.release(candidate.revision);
+                continue;
+            }
+            if state.has_conflict(
+                candidate.revision,
+                &candidate.protected,
+                &candidate.protected_ranges,
+            ) {
+                state.release(candidate.revision);
+                if candidate.id == my_id {
+                    my_rejected = Some(Err(Error::new(ErrorKind::RetryableAbort)));
+                } else {
+                    rejected.push((candidate.wake, Err(Error::new(ErrorKind::RetryableAbort))));
+                }
+                continue;
+            }
+            let PendingCommit {
+                id,
+                revision,
+                written,
+                ranges,
+                charged_bytes,
+                payload,
+                gate,
+                wake,
+                ..
+            } = candidate;
+            if let Err(error) = gate.begin() {
+                state.release(revision);
+                if id == my_id {
+                    my_rejected = Some(Err(error));
+                } else {
+                    rejected.push((wake, Err(error)));
+                }
+                continue;
+            }
+            break (id, revision, written, ranges, charged_bytes, payload, wake);
         };
-        debug_assert_eq!(first.id, leader_id);
 
-        // If the leader itself now conflicts or was cancelled while waiting,
-        // hand leadership to the next waiter immediately instead of making the
-        // aborted caller wait for other transactions' sync.
-        if state.has_conflict(first.revision, &first.protected, &first.protected_ranges) {
-            state.release(first.revision);
-            state.handoff_leadership();
-            drop_guard.disarmed = true;
-            return Err(Error::new(ErrorKind::RetryableAbort));
-        }
-        if let Err(error) = first.gate.begin() {
-            state.release(first.revision);
-            state.handoff_leadership();
-            drop_guard.disarmed = true;
-            return Err(error);
-        }
-
-        let first_solo = first.payload.is_solo();
-        let mut accepted = vec![(first.revision, None)];
-        let mut payloads = vec![first.payload];
-        let mut total_bytes = first.charged_bytes;
-        let mut rejected: Vec<(oneshot::Sender<WaiterWake>, Result<()>)> = Vec::new();
-        let mut group_ranges = first.ranges;
+        let first_solo = first_payload.is_solo();
+        let mut my_in_batch = first_id == my_id;
+        let mut accepted = vec![(first_revision, (!my_in_batch).then_some(first_wake))];
+        let mut payloads = vec![first_payload];
+        let mut total_bytes = first_charged_bytes;
+        let mut group_ranges = first_ranges;
 
         let written: Vec<Bytes> = if first_solo || state.pending.is_empty() {
-            first.written
+            first_written
         } else {
-            let mut group_written: HashSet<Bytes> = first.written.into_iter().collect();
+            let mut group_written: HashSet<Bytes> = first_written.into_iter().collect();
             while let Some(front) = state.pending.front() {
                 if front.payload.is_solo()
                     || total_bytes.saturating_add(front.charged_bytes) > MAX_GROUP_COMMIT_BYTES
@@ -514,16 +543,8 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
                 let Some(candidate) = state.pending.pop_front() else {
                     break;
                 };
-                if candidate.gate.is_cancelled()
-                    || candidate
-                        .wake
-                        .as_ref()
-                        .is_some_and(oneshot::Sender::is_closed)
-                {
+                if candidate.wake.is_closed() {
                     state.release(candidate.revision);
-                    if let Some(wake) = candidate.wake {
-                        rejected.push((wake, Err(Error::new(ErrorKind::Cancelled))));
-                    }
                     continue;
                 }
                 if state.has_conflict_with_group(
@@ -534,31 +555,36 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
                     &group_ranges,
                 ) {
                     state.release(candidate.revision);
-                    if let Some(wake) = candidate.wake {
-                        rejected.push((wake, Err(Error::new(ErrorKind::RetryableAbort))));
+                    if candidate.id == my_id {
+                        my_rejected = Some(Err(Error::new(ErrorKind::RetryableAbort)));
+                    } else {
+                        rejected.push((candidate.wake, Err(Error::new(ErrorKind::RetryableAbort))));
                     }
                     continue;
                 }
                 if let Err(error) = candidate.gate.begin() {
                     state.release(candidate.revision);
-                    if let Some(wake) = candidate.wake {
-                        rejected.push((wake, Err(error)));
+                    if candidate.id == my_id {
+                        my_rejected = Some(Err(error));
+                    } else {
+                        rejected.push((candidate.wake, Err(error)));
                     }
                     continue;
                 }
                 total_bytes = total_bytes.saturating_add(candidate.charged_bytes);
                 group_written.extend(candidate.written);
                 group_ranges.extend(candidate.ranges);
-                accepted.push((candidate.revision, candidate.wake));
+                let is_mine = candidate.id == my_id;
+                my_in_batch |= is_mine;
+                accepted.push((candidate.revision, (!is_mine).then_some(candidate.wake)));
                 payloads.push(candidate.payload);
             }
             group_written.into_iter().collect()
         };
 
-        // Transfer leadership-handoff responsibility to `PublishGuard`.
-        drop_guard.disarmed = true;
         let guard = PublishGuard {
             tracker: self,
+            _baton: baton,
             accepted,
             written,
             ranges: group_ranges,
@@ -568,7 +594,7 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
 
         // Wake followers that already aborted or cancelled before native sync.
         for (wake, error) in rejected {
-            let _ = wake.send(WaiterWake::Done(error));
+            let _ = wake.send(error);
         }
 
         let outcome = publish(
@@ -578,7 +604,14 @@ impl<P: CommitGroupPolicy> ConflictTracker<P> {
                 total_bytes,
             },
         );
-        guard.finish(outcome)
+        let outcome = guard.finish(outcome);
+        if my_in_batch {
+            Ok(LeadOutcome::Done(outcome))
+        } else if let Some(error) = my_rejected {
+            Ok(LeadOutcome::Done(error))
+        } else {
+            Ok(LeadOutcome::LedOtherBatch)
+        }
     }
 }
 
@@ -611,33 +644,6 @@ impl<P> TrackerState<P> {
                     || group_written
                         .iter()
                         .any(|key| sorted_ranges_contain(protected_ranges, key))))
-    }
-
-    fn handoff_leadership(&mut self) {
-        while let Some(front) = self.pending.front_mut() {
-            let cancelled = front.gate.is_cancelled()
-                || front.wake.as_ref().is_some_and(oneshot::Sender::is_closed);
-            if cancelled {
-                let dropped = self.pending.pop_front().expect("front exists");
-                self.release(dropped.revision);
-                continue;
-            }
-            if let Some(wake) = front.wake.take() {
-                let next_id = front.id;
-                if wake.send(WaiterWake::BecomeLeader).is_ok() {
-                    self.designated_leader = Some(next_id);
-                    return;
-                }
-                let dropped = self.pending.pop_front().expect("front exists");
-                self.release(dropped.revision);
-                continue;
-            }
-            // Front had `wake == None`: it was the original leader whose future
-            // dropped before acquiring its permit; discard and release it.
-            let dropped = self.pending.pop_front().expect("front exists");
-            self.release(dropped.revision);
-        }
-        self.publishing = false;
     }
 
     fn release(&mut self, revision: u64) {
@@ -688,7 +694,7 @@ mod tests {
         protected: &BTreeSet<Bytes>,
         written: Vec<Bytes>,
         cleared: Vec<KeyRange>,
-        publish: impl FnOnce() -> Result<()>,
+        mut publish: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         writer
             .tracker
@@ -832,6 +838,7 @@ mod tests {
             let tracker = Arc::clone(&tracker);
             let published_groups = Arc::clone(&published_groups);
             let permits_acquired = Arc::clone(&permits_acquired);
+            let mut release_rx = Some(release_rx);
             tokio::spawn(async move {
                 let writer = begin(&tracker);
                 tracker
@@ -852,7 +859,7 @@ mod tests {
                             tokio::task::block_in_place(|| {
                                 published_groups.lock().unwrap().push(batch.payloads);
                                 entered_tx.send(()).unwrap();
-                                release_rx.recv().unwrap();
+                                release_rx.take().unwrap().recv().unwrap();
                                 Ok(())
                             })
                         },
@@ -871,14 +878,6 @@ mod tests {
         assert_eq!(concurrent_writer.revision, 0);
         drop(concurrent_writer);
 
-        // Queue seven commits behind the in-flight leader:
-        // - #1 writes `k1` and clears `[r/, r0)` (admitted)
-        // - #2 protects `k1` (conflicts with #1's point write in the same group)
-        // - #3 protects `r/x` (conflicts with #1's range clear in the same group)
-        // - #4 blind-writes `k1` and `k3` (admitted after #1, in order)
-        // - #5 is cancelled at its start gate (excluded from publish)
-        // - #6 range-protects `[k0, k2)` (conflicts with #1's point write `k1`)
-        // - #7 range-protects `[r/a, r/z)` (conflicts with #1's range clear `[r/, r0)`)
         struct QueuedSpec {
             id: u32,
             protected: &'static [&'static [u8]],
@@ -1031,12 +1030,11 @@ mod tests {
             ErrorKind::RetryableAbort
         );
 
-        // Only 2 permits acquired across 6 concurrent commits (one per batch leader).
+        // Only 2 permits acquired across 8 concurrent commits (one per batch leader).
         assert_eq!(permits_acquired.load(Ordering::SeqCst), 2);
         let groups = published_groups.lock().unwrap();
         assert_eq!(*groups, vec![vec![0], vec![1, 4]]);
         let state = tracker.lock().unwrap();
-        assert!(!state.publishing);
         assert!(state.pending.is_empty());
         assert!(state.history.is_idle());
     }
@@ -1049,6 +1047,8 @@ mod tests {
 
         let dropped_leader = {
             let tracker = Arc::clone(&tracker);
+            let mut entered_tx = Some(entered_tx);
+            let mut hold_rx = Some(hold_rx);
             tokio::spawn(async move {
                 let writer = begin(&tracker);
                 let _ = tracker
@@ -1061,10 +1061,18 @@ mod tests {
                         64,
                         1,
                         ok_gate(),
-                        || async move {
-                            let _ = entered_tx.send(());
-                            let _ = hold_rx.await;
-                            Ok(())
+                        move || {
+                            let entered_tx = entered_tx.take();
+                            let hold_rx = hold_rx.take();
+                            async move {
+                                if let Some(tx) = entered_tx {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = hold_rx {
+                                    let _ = rx.await;
+                                }
+                                Ok(())
+                            }
                         },
                         |_, _| Ok(()),
                     )
@@ -1112,7 +1120,44 @@ mod tests {
             .expect("follower commits");
 
         let state = tracker.lock().unwrap();
-        assert!(!state.publishing);
+        assert!(state.pending.is_empty());
+        assert!(state.history.is_idle());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_queued_follower_releases_conflict_history_without_leaking() {
+        let tracker = Arc::new(ConflictTracker::<u32>::default());
+        let baton = tracker.publish_mutex.lock().await;
+
+        let follower = {
+            let tracker = Arc::clone(&tracker);
+            tokio::spawn(async move {
+                let writer = begin(&tracker);
+                let _ = tracker
+                    .commit(
+                        writer,
+                        BTreeSet::new(),
+                        Vec::new(),
+                        key_vec(&[b"cancelled"]),
+                        vec![],
+                        64,
+                        1,
+                        ok_gate(),
+                        || async { Ok(()) },
+                        |_, _| Ok(()),
+                    )
+                    .await;
+            })
+        };
+        while tracker.lock().unwrap().pending.is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        follower.abort();
+        let _ = follower.await;
+        drop(baton);
+
+        let state = tracker.lock().unwrap();
         assert!(state.pending.is_empty());
         assert!(state.history.is_idle());
     }
@@ -1148,6 +1193,7 @@ mod tests {
         let leader = {
             let tracker = Arc::clone(&tracker);
             let groups = Arc::clone(&published_groups);
+            let mut release_rx = Some(release_rx);
             tokio::spawn(async move {
                 let writer = begin(&tracker);
                 tracker
@@ -1163,7 +1209,9 @@ mod tests {
                         || async { Ok(()) },
                         move |_, batch| {
                             entered_tx.send(()).unwrap();
-                            tokio::task::block_in_place(|| release_rx.recv().unwrap());
+                            tokio::task::block_in_place(|| {
+                                release_rx.take().unwrap().recv().unwrap();
+                            });
                             publish_fn(&groups, batch)
                         },
                     )
@@ -1222,5 +1270,69 @@ mod tests {
                 vec![TestPayload::Group(5)],
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn baton_holder_not_at_queue_front_leads_front_then_loops_for_own_commit() {
+        let tracker = Arc::new(ConflictTracker::<TestPayload>::default());
+        // Pre-populate `pending` with a Solo commit at the front (as if another
+        // task enqueued first before calling `publish_mutex.lock()`), then let
+        // a second task acquire the baton and run `commit`.
+        let first_writer = begin(&tracker);
+        let first_rev = first_writer.revision;
+        let (first_tx, first_rx) = oneshot::channel();
+        {
+            let mut state = tracker.lock().unwrap();
+            let id = state.next_waiter_id;
+            state.next_waiter_id += 1;
+            state.pending.push_back(PendingCommit {
+                id,
+                revision: first_rev,
+                protected: BTreeSet::new(),
+                protected_ranges: Vec::new(),
+                written: key_vec(&[b"solo"]),
+                ranges: Vec::new(),
+                charged_bytes: 64,
+                payload: TestPayload::Solo(1),
+                gate: ok_gate(),
+                wake: first_tx,
+            });
+        }
+        let mut first_writer = first_writer;
+        first_writer.disarm();
+
+        let published = Arc::new(Mutex::new(Vec::<Vec<TestPayload>>::new()));
+        let second_writer = begin(&tracker);
+        let published_ref = Arc::clone(&published);
+        tracker
+            .commit(
+                second_writer,
+                BTreeSet::new(),
+                Vec::new(),
+                key_vec(&[b"second"]),
+                vec![],
+                64,
+                TestPayload::Group(2),
+                ok_gate(),
+                || async { Ok(()) },
+                move |_, batch| {
+                    published_ref.lock().unwrap().push(batch.payloads);
+                    Ok(())
+                },
+            )
+            .await
+            .expect("second commit succeeds after leading solo front");
+
+        first_rx
+            .await
+            .expect("first receives wake")
+            .expect("first committed");
+        assert_eq!(
+            *published.lock().unwrap(),
+            vec![vec![TestPayload::Solo(1)], vec![TestPayload::Group(2)]]
+        );
+        let state = tracker.lock().unwrap();
+        assert!(state.pending.is_empty());
+        assert!(state.history.is_idle());
     }
 }

@@ -6,9 +6,9 @@ use ktann::api::{
     TreeId, Value,
 };
 use ktann::storage::backend::{Backend, WriteTxn};
-use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey, VerifyKey};
 use ktann::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, PersistentValue,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, LeafCounter,
     StoredHeader,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, topology, tree_manifest};
@@ -43,43 +43,37 @@ impl LeafMove {
 ///
 /// Hand-built topologies seed leaf structure through `StoredHeader`; this
 /// keeps their exact count consistent with the entries they also seed.
-pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) {
+pub fn complete_leaf_counters(entries: &mut Vec<(Bytes, Bytes)>) {
     use std::collections::BTreeMap;
     let mut leaves = BTreeMap::new();
     let mut counters = std::collections::BTreeSet::new();
     let mut counts: BTreeMap<_, u64> = BTreeMap::new();
     for (key, value) in entries.iter() {
-        match (key, value) {
-            (
-                LogicalKey::Header {
-                    index,
-                    tree_id,
-                    partition,
-                },
-                PersistentValue::PartitionHeader(StoredHeader::Leaf(_)),
-            ) => {
-                leaves.insert((*index, *tree_id, *partition), ());
+        let Ok(decoded_key) = keys::decode_for_verify(&[], key) else {
+            continue;
+        };
+        match decoded_key {
+            VerifyKey::Header {
+                index,
+                tree_id,
+                partition,
+            } if matches!(StoredHeader::decode(value), Ok(StoredHeader::Leaf(_))) => {
+                leaves.insert((index, tree_id, partition), ());
             }
-            (
-                LogicalKey::LeafCounter {
-                    index,
-                    tree_id,
-                    partition,
-                },
-                _,
-            ) => {
-                counters.insert((*index, *tree_id, *partition));
+            VerifyKey::LeafCounter {
+                index,
+                tree_id,
+                partition,
+            } => {
+                counters.insert((index, tree_id, partition));
             }
-            (
-                LogicalKey::LeafEntry {
-                    index,
-                    tree_id,
-                    partition,
-                    ..
-                },
-                _,
-            ) => {
-                *counts.entry((*index, *tree_id, *partition)).or_default() += 1;
+            VerifyKey::LeafEntry {
+                index,
+                tree_id,
+                partition,
+                ..
+            } => {
+                *counts.entry((index, tree_id, partition)).or_default() += 1;
             }
             _ => {}
         }
@@ -91,12 +85,8 @@ pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) 
         let count = counts.get(&leaf).copied().unwrap_or(0);
         let (index, tree_id, partition) = leaf;
         entries.push((
-            LogicalKey::LeafCounter {
-                index,
-                tree_id,
-                partition,
-            },
-            PersistentValue::LeafCounter(ktann::storage::values::LeafCounter::new(count, 0)),
+            Bytes::from(keys::leaf_counter_key(index, tree_id, partition)),
+            Bytes::from(LeafCounter::new(count, 0).encode()),
         ));
     }
 }
@@ -104,24 +94,20 @@ pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) 
 /// Puts one fixture entry; putting an internal `Header` also deletes the
 /// partition's `LeafCounter`, so a fixture can deepen a leaf into an internal
 /// partition.
-pub async fn put_seed<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    key: LogicalKey,
-    value: PersistentValue,
-) {
-    if let (
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        },
-        PersistentValue::PartitionHeader(StoredHeader::Internal(_)),
-    ) = (&key, &value)
+pub async fn put_seed<T: WriteTxn>(txn: &mut WriteLogicalTxn<'_, T>, key: Bytes, value: Bytes) {
+    if let Ok(VerifyKey::Header {
+        index,
+        tree_id,
+        partition,
+    }) = keys::decode_for_verify(&[], &key)
+        && matches!(StoredHeader::decode(&value), Ok(StoredHeader::Internal(_)))
     {
-        let [_, counter_key] = topology::header_keys(*index, *tree_id, *partition);
-        txn.delete(counter_key).await.expect("delete leaf counter");
+        let [_, counter_key] = topology::header_keys(index, tree_id, partition);
+        txn.delete_bytes(counter_key)
+            .await
+            .expect("delete leaf counter");
     }
-    txn.put(key, value).await.expect("put fixture entry");
+    txn.put_bytes(key, value).await.expect("put fixture entry");
 }
 
 /// A nonzero Logical Index ID for fixtures.
@@ -219,16 +205,16 @@ pub async fn read_txn<'b, 'm, B: Backend>(
 /// `Runtime::create_index`.
 pub async fn seed_key_allocator(backend: &MemoryBackend, manifest: &IndexManifest) {
     let mut txn = write_txn(backend, manifest).await;
-    let key = LogicalKey::KeyAllocator(manifest.logical_index_id());
+    let key = Bytes::from(keys::key_allocator_key(manifest.logical_index_id()));
     if txn
-        .get(key.clone())
+        .get_raw(key.clone())
         .await
         .expect("read allocator")
         .is_none()
     {
-        txn.put(
+        txn.put_bytes(
             key,
-            PersistentValue::KeyAllocator(KeyAllocator::new(1).expect("initial allocator")),
+            Bytes::from(KeyAllocator::new(1).expect("initial allocator").encode()),
         )
         .await
         .expect("put allocator");
@@ -274,27 +260,29 @@ pub async fn seed_named_index(
         IndexManifest::new(lifecycle, logical_index_id, config, [3; 32]).expect("valid manifest");
     for (key, value) in [
         (
-            LogicalKey::IndexIdAllocator,
-            PersistentValue::IndexIdAllocator(IndexIdAllocator::new(logical_index_id.get())),
+            Bytes::from(keys::index_id_allocator_key()),
+            Bytes::from(IndexIdAllocator::new(logical_index_id.get()).encode()),
         ),
         (
-            LogicalKey::IndexNameDirectory(name.clone()),
-            PersistentValue::IndexNameEntry(IndexNameEntry::new(logical_index_id)),
+            Bytes::from(keys::name_directory_key(name)),
+            Bytes::from(IndexNameEntry::new(logical_index_id).encode()),
         ),
         (
-            LogicalKey::Manifest(logical_index_id),
-            PersistentValue::IndexManifest(Box::new(manifest.clone())),
+            Bytes::from(keys::manifest_key(logical_index_id)),
+            Bytes::from(manifest.encode().expect("encode manifest")),
         ),
         (
-            LogicalKey::KeyAllocator(logical_index_id),
-            PersistentValue::KeyAllocator(KeyAllocator::new(1).expect("initial allocator")),
+            Bytes::from(keys::key_allocator_key(logical_index_id)),
+            Bytes::from(KeyAllocator::new(1).expect("initial allocator").encode()),
         ),
     ] {
         let raw = backend.begin_write().await.expect("begin write");
         let limits = backend.hard_limits();
         let budget = backend.admission_budget();
         let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
-        txn.put(key, value).await.expect("put lifecycle value");
+        txn.put_bytes(key, value)
+            .await
+            .expect("put lifecycle value");
         txn.commit().await.expect("commit lifecycle value");
     }
     manifest

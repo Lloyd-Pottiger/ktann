@@ -1,23 +1,19 @@
-//! Contiguous Structure-of-Arrays internal partition projections and decoded
-//! [`CachedBody`] wrappers shared by [`super::PartitionCache`] and lockstep
-//! body loaders.
+//! Contiguous Structure-of-Arrays internal partition projections shared by
+//! [`super::PartitionCache`] and lockstep body loaders.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::footprint::{Footprint, grow_within};
+use crate::search::grow_within;
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::parse_raw_child_key;
-#[cfg(test)]
-use crate::storage::values::ChildEntry;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, PartitionHeader, ValueCodec, child_code_digest, child_entry_digest_from_raw,
+    CHILD_DELTA_WINDOW, ChildEntry, IndexManifest, PartitionHeader, child_code_digest,
+    child_entry_digest_from_raw,
 };
-
-use super::leaf::LeafBody;
 
 /// Contiguous packed centroid codes owned by an [`InternalBody`], matching the
 /// partition's canonical [`CentroidFormat`].
@@ -100,13 +96,6 @@ impl SoaCodes {
         }
     }
 
-    fn footprint(&self) -> Footprint {
-        match self {
-            Self::I8(codes) => Footprint::of(codes),
-            Self::U4(packed) => Footprint::of(packed),
-        }
-    }
-
     fn push(&mut self, code: CodeRef<'_>) -> Result<()> {
         match (self, code.data) {
             (Self::I8(dst), CodeData::I8(src)) => {
@@ -123,12 +112,12 @@ impl SoaCodes {
 
     fn decode_child_entry(
         &mut self,
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
         raw_value: &[u8],
     ) -> Result<(f32, u32, f64)> {
         match self {
-            Self::I8(codes) => codec.decode_child_entry_i8_into(raw_value, codes),
-            Self::U4(packed) => codec.decode_child_entry_u4_into(raw_value, packed),
+            Self::I8(codes) => ChildEntry::decode_i8_into(manifest, raw_value, codes),
+            Self::U4(packed) => ChildEntry::decode_u4_into(manifest, raw_value, packed),
         }
     }
 
@@ -583,17 +572,6 @@ impl InternalBodyBuilder {
         self.buffers.keys.len()
     }
 
-    /// The bytes this builder holds and fills.
-    pub(crate) fn footprint(&self) -> Footprint {
-        let buffers = &self.buffers;
-        Footprint::fixed(size_of::<InternalBody>())
-            + Footprint::of(&buffers.keys)
-            + buffers.codes.footprint()
-            + Footprint::of(&buffers.scales)
-            + Footprint::of(&buffers.code_norms)
-            + Footprint::of(&buffers.dispersions)
-    }
-
     /// Decodes one raw page of Child Entries.
     ///
     /// Buffers grow for the page's entries ([`grow_within`]): a single-page
@@ -603,7 +581,7 @@ impl InternalBodyBuilder {
     pub(crate) fn push_raw_page(
         &mut self,
         prefix: &[u8],
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
         expected_count: usize,
         items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
@@ -629,7 +607,7 @@ impl InternalBodyBuilder {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             let (scale, code_norm, dispersion) =
-                buffers.codes.decode_child_entry(codec, &raw_value)?;
+                buffers.codes.decode_child_entry(manifest, &raw_value)?;
             self.digest_sum += child_entry_digest_from_raw(child, &raw_value);
             push_lazy_dispersion(&mut buffers.dispersions, buffers.keys.len(), dispersion);
             buffers.keys.push(child);
@@ -652,93 +630,54 @@ impl InternalBodyBuilder {
     }
 }
 
-/// The decoded search body of one partition.
-pub(crate) enum BodyEntries {
-    /// Validated compact Structure-of-Arrays Leaf Partition body.
-    Leaf { body: LeafBody },
-    /// Shared contiguous SoA Child Entries of an internal partition at `level`.
-    Internal { level: u32, body: Arc<InternalBody> },
+/// Returns whether `(level, body)` matches `header`'s live internal membership
+/// (`level`, `entry_count`, `child_digest`).
+#[inline]
+#[must_use]
+pub(super) fn internal_matches_header(
+    level: u32,
+    body: &InternalBody,
+    header: PartitionHeader,
+) -> bool {
+    level == header.level()
+        && body.len() == header.entry_count() as usize
+        && body.child_digest() == header.child_digest()
 }
 
-/// One immutable decoded partition body with its validation epoch.
-///
-/// Handles are shared behind `Arc`; entries are never mutated or pinned in
-/// place.
-pub(crate) struct CachedBody {
-    epoch: u64,
-    bytes: u64,
-    entries: BodyEntries,
+/// Validates that `(level, body)` matches `header` and `dimension` (including
+/// level centroid format), failing closed with `Corruption` on mismatch.
+pub(super) fn validate_internal_body(
+    level: u32,
+    body: &InternalBody,
+    header: PartitionHeader,
+    dimension: usize,
+) -> Result<&InternalBody> {
+    if internal_matches_header(level, body, header)
+        && body.dimension() == dimension
+        && body.format() == CentroidFormat::for_child_level(dimension, header.level())
+    {
+        Ok(body)
+    } else {
+        Err(Error::new(ErrorKind::Corruption))
+    }
 }
 
-impl CachedBody {
-    /// Validation `Header.cache_epoch` of this cached body.
-    #[must_use]
-    pub(crate) const fn epoch(&self) -> u64 {
-        self.epoch
-    }
+/// One cached internal partition body returned from `PartitionCache` alongside
+/// its validated `(epoch, level)` metadata (zero outer `Arc` indirection).
+#[derive(Clone)]
+pub(crate) struct CachedInternal {
+    pub(crate) epoch: u64,
+    pub(crate) level: u32,
+    pub(crate) body: Arc<InternalBody>,
+}
 
-    /// Accounted decoded byte footprint of this body (excluding the cache slot
-    /// envelope).
-    #[must_use]
-    pub(super) const fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    /// Wraps a complete, count- and digest-validated committed SoA internal body.
-    pub(crate) fn from_internal_body(
-        epoch: u64,
-        level: u32,
-        body: impl Into<Arc<InternalBody>>,
-    ) -> Self {
-        let body: Arc<InternalBody> = body.into();
-        let bytes = (size_of::<Self>() as u64).saturating_add(body.heap_bytes() as u64);
-        Self {
-            epoch,
-            bytes,
-            entries: BodyEntries::Internal { level, body },
-        }
-    }
-
-    /// Wraps a complete, count-validated compact SoA leaf body.
-    pub(crate) fn from_leaf_body(epoch: u64, body: LeafBody) -> Self {
-        let bytes = (size_of::<Self>() as u64).saturating_add(body.heap_bytes());
-        Self {
-            epoch,
-            bytes,
-            entries: BodyEntries::Leaf { body },
-        }
-    }
-
-    /// Returns the decoded body entries.
-    #[must_use]
-    pub(crate) const fn entries(&self) -> &BodyEntries {
-        &self.entries
-    }
-
-    /// Returns the internal tree level when this entry holds an internal body.
-    #[must_use]
-    pub(crate) fn internal_level(&self) -> Option<u32> {
-        match &self.entries {
-            BodyEntries::Internal { level, .. } => Some(*level),
-            BodyEntries::Leaf { .. } => None,
-        }
-    }
-
+impl CachedInternal {
     /// Returns whether this cached internal body exactly matches `header`'s
     /// live membership (`level`, `cache_epoch`, `entry_count`, `child_digest`).
     #[must_use]
-    pub(crate) fn matches_internal_header(&self, header: PartitionHeader) -> bool {
-        if self.epoch != header.cache_epoch() {
-            return false;
-        }
-        match &self.entries {
-            BodyEntries::Internal { level, body } => {
-                *level == header.level()
-                    && body.len() == header.entry_count() as usize
-                    && body.child_digest() == header.child_digest()
-            }
-            BodyEntries::Leaf { .. } => false,
-        }
+    pub(crate) fn matches_header(&self, header: PartitionHeader) -> bool {
+        self.epoch == header.cache_epoch()
+            && internal_matches_header(self.level, &self.body, header)
     }
 
     /// Returns whether this cached internal body can catch up to `header` via
@@ -747,57 +686,27 @@ impl CachedBody {
     /// transfer more entries than a 1-RTT full body scan, and at the same tree
     /// level).
     #[must_use]
-    pub(crate) fn can_catch_up_internal(&self, header: PartitionHeader) -> bool {
+    pub(crate) fn can_catch_up(&self, header: PartitionHeader) -> bool {
         let Some(delta_epochs) = header.cache_epoch().checked_sub(self.epoch) else {
             return false;
         };
         delta_epochs > 0
             && delta_epochs <= CHILD_DELTA_WINDOW
             && delta_epochs.saturating_mul(2) <= u64::from(header.entry_count())
-            && self.internal_level() == Some(header.level())
-    }
-
-    fn validated_internal_arc(
-        &self,
-        header: PartitionHeader,
-        dimension: usize,
-    ) -> Result<&Arc<InternalBody>> {
-        if !self.matches_internal_header(header) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        match &self.entries {
-            BodyEntries::Internal { body, .. }
-                if body.dimension() == dimension
-                    && body.format()
-                        == CentroidFormat::for_child_level(dimension, header.level()) =>
-            {
-                Ok(body)
-            }
-            BodyEntries::Internal { .. } | BodyEntries::Leaf { .. } => {
-                Err(Error::new(ErrorKind::Corruption))
-            }
-        }
+            && self.level == header.level()
     }
 
     /// Returns the validated contiguous `Arc<InternalBody>` matching `header`
     /// and `dimension`, failing closed with `Corruption` on mismatch.
-    pub(crate) fn internal_body_arc(
+    pub(crate) fn validated_arc(
         &self,
         header: PartitionHeader,
         dimension: usize,
     ) -> Result<Arc<InternalBody>> {
-        self.validated_internal_arc(header, dimension)
-            .map(Arc::clone)
-    }
-
-    /// Returns the validated contiguous [`InternalBody`] matching `header` and
-    /// `dimension`, failing closed with `Corruption` on mismatch.
-    pub(crate) fn internal_body(
-        &self,
-        header: PartitionHeader,
-        dimension: usize,
-    ) -> Result<&InternalBody> {
-        self.validated_internal_arc(header, dimension)
-            .map(Arc::as_ref)
+        if self.epoch != header.cache_epoch() {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        validate_internal_body(self.level, &self.body, header, dimension)?;
+        Ok(Arc::clone(&self.body))
     }
 }

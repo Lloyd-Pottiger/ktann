@@ -22,16 +22,23 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   lifecycle phase and active-operation count into one `AtomicUsize` (avoiding a
   global lifecycle mutex), permitting up to the configured running limit and
   equal waiter limit before rejecting excess callers with `LimitExceeded`.
-- **In-flight commit guards & zero-clone inline reads**: Non-blocking reads
-  borrow `InlineAdmission` and `IndexManifest` directly on the caller's task
-  (`get`, `batch_get`, `open_index`, `open_bulk_build`, and
-  `BulkBuildJob::status` borrow `&B` via lock-free-path `try_read()` without
-  cloning `Arc<B>` or `Arc<RuntimeInner>`; `search` and `verify` borrow
-  `&OperationContext<B>` and promote `InlineAdmission` lazily through a
-  stack-resident `OnceLock` only when blocking offload actually occurs).
-  Mutations and offloaded blocking operations hold `Arc<OwnedAdmission>`, which
-  registers before commit starts and stays alive through backend commit
-  completion even if the caller drops its future.
+- **Inline foreground execution & lazy CPU-offload promotion**: Every
+  foreground operation executes inline on the caller's task with a
+  stack-resident `InlineAdmission` guard (no per-write `tokio::spawn`):
+  - non-blocking point reads (`get`, `batch_get`, `open_index`,
+    `open_bulk_build`, and `BulkBuildJob::status`) borrow `&B` via
+    lock-free-path `try_read()` without cloning `Arc<B>` or `Arc<RuntimeInner>`;
+  - context-bearing reads (`search`, `verify`) and foreground mutations borrow
+    `OperationContext<B>` inline and promote `InlineAdmission` lazily through a
+    stack-resident `OnceLock` into `Arc<OwnedAdmission>` only when blocking CPU
+    offload actually occurs;
+  - foreground mutations enforce `OperationOptions` cancellation tokens and
+    deadlines inline via `tokio::select!` behind a `CommitCancellation` boundary
+    (allocated only when a token or deadline is configured) so pre-commit
+    cancellation abandons uncommitted work while an already-started commit
+    returns its true outcome. Dropping a caller's future drops the operation
+    inline and releases its admission guard (retaining admission only until any
+    promoted blocking CPU task exits).
 - **Cooperative executor yielding (`CoopBudget`)**: Ordinary searches poll
   `Instant::now()` every `65,536` work units and yield at `350 µs` or
   `1,000,000` work units (plus explicit yields across synchronous multi-page
@@ -47,7 +54,8 @@ Shutdown is idempotent:
 
 1. atomically stop new foreground and maintenance admission;
 2. cancel queued work that has not begun;
-3. wait for admitted foreground operations and detached commit completions;
+3. wait for admitted foreground operations (and any promoted offloaded blocking
+   CPU tasks) to complete or drop;
 4. stop maintenance workers;
 5. await the backend native-resource shutdown hook, then release resources.
 

@@ -173,6 +173,10 @@ impl ConflictHistory {
 
     /// Records one (possibly) published commit at a fresh revision after
     /// every registered writer's snapshot. A commit without writes records nothing.
+    ///
+    /// Callers should release accepted writer(s) before calling `record`: when
+    /// no older live writer remains, `record` advances the revision and returns
+    /// immediately without touching `modified` or `commits`.
     pub fn record(&mut self, keys: Vec<Bytes>, ranges: Vec<KeyRange>) {
         if keys.is_empty() && ranges.is_empty() {
             return;
@@ -180,6 +184,14 @@ impl ConflictHistory {
         self.revision += 1;
         if !ranges.is_empty() {
             self.latest_range_revision = self.revision;
+        }
+        if self
+            .writers
+            .keys()
+            .next()
+            .is_none_or(|&oldest| self.revision <= oldest)
+        {
+            return;
         }
         for key in &keys {
             self.modified.insert(key.clone(), self.revision);
@@ -418,5 +430,17 @@ mod tests {
         assert!(sorted_ranges_contain(&ranges, b"d"));
         assert!(!sorted_ranges_contain(&ranges, b"e"));
         assert!(!sorted_ranges_contain(&ranges, b"zz"));
+    }
+
+    #[test]
+    fn record_short_circuits_when_no_older_live_writer_exists() {
+        let mut history = ConflictHistory::default();
+        let solo = history.register();
+        history.release(solo);
+        history.record(vec![Bytes::from_static(b"a")], vec![range(b"r0", b"r9")]);
+        assert_eq!(history.revision(), 1);
+        assert!(history.is_idle());
+        assert_eq!(history.modified.capacity(), 0);
+        assert_eq!(history.commits.capacity(), 0);
     }
 }

@@ -3,11 +3,11 @@
 use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, TreeId, Value};
 use ktann::storage::backend::{Backend, WriteTxn as _};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
-    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
+    PartitionTransition, RecordLocation, VectorRecord, validate_maintenance_hint,
 };
 use ktann::storage::{MutationBuilder, RecordGroupRead, WriteLogicalTxn};
 
@@ -74,14 +74,13 @@ async fn seed_grown_root(
         }
     }
     for (partition, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
-        txn.put(
-            LogicalKey::ChildEntry {
-                index: id(7),
-                tree_id,
-                partition: pk(1),
-                child: partition,
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
+        txn.put_bytes(
+            Bytes::from(keys::child_entry_key(id(7), tree_id, pk(1), partition)),
+            Bytes::from(
+                ChildEntry::new(vec![centroid])
+                    .encode(manifest)
+                    .expect("encode child"),
+            ),
         )
         .await
         .expect("child edge");
@@ -132,12 +131,10 @@ fn encode_write(
     payload: Option<&OpaquePayload>,
     entry: &LeafEntry,
 ) -> (Bytes, Option<Bytes>, Bytes) {
-    let codec = ValueCodec::for_index(manifest);
-    let encode = |value: PersistentValue| Bytes::from(codec.encode(&value).expect("encode"));
     (
-        encode(PersistentValue::VectorRecord(record.clone())),
-        payload.map(|p| encode(PersistentValue::OpaquePayload(p.clone()))),
-        encode(PersistentValue::LeafEntry(entry.clone())),
+        Bytes::from(record.encode(manifest).expect("encode record")),
+        payload.map(|p| Bytes::from(p.encode().expect("encode payload"))),
+        Bytes::from(entry.encode(manifest).expect("encode entry")),
     )
 }
 
@@ -207,12 +204,14 @@ async fn replace_one<T: ktann::storage::backend::WriteTxn>(
     entry: &LeafEntry,
 ) -> ktann::api::Result<()> {
     let stored = txn
-        .get(LogicalKey::Location {
-            index: manifest.logical_index_id(),
-            id: id.clone(),
-        })
-        .await?;
-    assert_eq!(stored, Some(PersistentValue::RecordLocation(*expected)));
+        .get_raw(Bytes::from(keys::location_key(
+            manifest.logical_index_id(),
+            id,
+        )?))
+        .await?
+        .map(|raw| RecordLocation::decode(manifest, &raw))
+        .transpose()?;
+    assert_eq!(stored, Some(*expected));
     let replaced =
         upsert_with_payload(txn, manifest, deferred, id, record, payload, target, entry).await?;
     assert!(replaced, "an existing record is replaced");
@@ -261,7 +260,7 @@ async fn insert_committed(
     )
     .await
     .expect("insert");
-    txn.apply(deferred).await.expect("apply deferred");
+    txn.apply_final(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit insert");
 }
 
@@ -272,21 +271,20 @@ async fn read_entry_at(
     location: &RecordLocation,
     record_id: &Bytes,
 ) -> Option<LeafEntry> {
-    match read_txn(backend, manifest)
+    read_txn(backend, manifest)
         .await
-        .get(LogicalKey::LeafEntry {
-            index: manifest.logical_index_id(),
-            tree_id: location.tree_id(),
-            partition: location.leaf(),
-            id: record_id.clone(),
-        })
+        .get_raw(Bytes::from(
+            keys::leaf_entry_key(
+                manifest.logical_index_id(),
+                location.tree_id(),
+                location.leaf(),
+                record_id,
+            )
+            .expect("leaf entry key"),
+        ))
         .await
         .expect("read entry")
-    {
-        Some(PersistentValue::LeafEntry(entry)) => Some(entry),
-        None => None,
-        other => panic!("wrong entry kind: {other:?}"),
-    }
+        .map(|raw| LeafEntry::decode(manifest, &raw).expect("decode leaf entry"))
 }
 
 async fn read_group(
@@ -323,13 +321,13 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark(
         &entry(5),
     )
     .await;
-    let hint = LogicalKey::MaintenanceHint {
-        index: manifest.logical_index_id(),
-        tree_id: tid,
-        partition: pk(1),
-    };
+    let hint = Bytes::from(keys::maintenance_hint_key(
+        manifest.logical_index_id(),
+        tid,
+        pk(1),
+    ));
     let mut clear = write_txn(&backend, &manifest).await;
-    clear.delete(hint.clone()).await.expect("clear hint");
+    clear.delete_bytes(hint.clone()).await.expect("clear hint");
     clear.commit().await.expect("commit clear");
 
     // A payload-carrying replacement updates the entry and swaps the payload.
@@ -349,7 +347,7 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark(
         )
         .await
         .expect("replace");
-        txn.apply(deferred).await.expect("apply deferred");
+        txn.apply_final(deferred).await.expect("apply deferred");
         txn.commit().await.expect("commit replace");
     }
 
@@ -385,7 +383,7 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark(
         )
         .await
         .expect("replace");
-        txn.apply(deferred).await.expect("apply deferred");
+        txn.apply_final(deferred).await.expect("apply deferred");
         txn.commit().await.expect("commit replace");
     }
 
@@ -399,7 +397,7 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark(
         PartitionHeader::new(1, 1, 3, None, PartitionTransition::Ready).expect("header")
     );
     let mut read = read_txn(&backend, &manifest).await;
-    assert_eq!(read.get(hint).await.expect("read hint"), None);
+    assert_eq!(read.get_raw(hint).await.expect("read hint"), None);
 }
 
 #[tokio::test]
@@ -437,7 +435,7 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     )
     .await
     .expect("move");
-    txn.apply(deferred).await.expect("apply deferred");
+    txn.apply_final(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit move");
 
     assert_eq!(
@@ -502,7 +500,7 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     )
     .await
     .expect("cross-tree move");
-    txn.apply(deferred).await.expect("apply deferred");
+    txn.apply_final(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit move");
 
     assert_eq!(
@@ -563,7 +561,7 @@ async fn delete_uses_the_stored_location_not_routing() {
             .expect("delete"),
         Some(stored)
     );
-    txn.apply(deferred).await.expect("apply deferred");
+    txn.apply_final(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit delete");
 
     assert_eq!(
@@ -642,7 +640,7 @@ async fn concurrent_monotonic_field_inserts_into_same_leaf_commit_without_confli
     }
 
     for (mut txn, deferred) in txns {
-        txn.apply(deferred).await.expect("apply deferred");
+        txn.apply_final(deferred).await.expect("apply deferred");
         txn.commit()
             .await
             .expect("monotonic insert into same leaf must not conflict");
@@ -688,13 +686,13 @@ async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
         &entry(1),
     )
     .await;
-    let hint = LogicalKey::MaintenanceHint {
-        index: manifest.logical_index_id(),
-        tree_id: tid,
-        partition: pk(1),
-    };
+    let hint = Bytes::from(keys::maintenance_hint_key(
+        manifest.logical_index_id(),
+        tid,
+        pk(1),
+    ));
     let mut clear = write_txn(&backend, &manifest).await;
-    clear.delete(hint.clone()).await.expect("clear hint");
+    clear.delete_bytes(hint.clone()).await.expect("clear hint");
     clear.commit().await.expect("commit clear");
 
     // Each snapshot sees one entry, so each sees two after its own insert:
@@ -720,8 +718,8 @@ async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
         .await
         .expect("insert");
     }
-    first.apply(first_deferred).await.expect("apply");
-    second.apply(second_deferred).await.expect("apply");
+    first.apply_final(first_deferred).await.expect("apply");
+    second.apply_final(second_deferred).await.expect("apply");
     first.commit().await.expect("first commits");
     second
         .commit()
@@ -733,10 +731,12 @@ async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
         PartitionHeader::new(1, 3, 3, None, PartitionTransition::Ready).expect("header")
     );
     let mut read = read_txn(&backend, &manifest).await;
-    assert_eq!(
-        read.get(hint).await.expect("read hint"),
-        Some(PersistentValue::MaintenanceHint)
-    );
+    let raw_hint = read
+        .get_raw(hint)
+        .await
+        .expect("read hint")
+        .expect("hint must exist");
+    validate_maintenance_hint(&raw_hint).expect("valid maintenance hint");
 }
 
 #[tokio::test]
@@ -874,7 +874,7 @@ async fn membership_reads_only_the_record_location() {
     .await
     .expect("upsert absent");
     assert!(!replaced);
-    txn.apply(deferred).await.expect("apply deferred");
+    txn.apply_final(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit upserts");
     let group = read_group(&backend, &manifest, rid(1), false)
         .await
@@ -1025,9 +1025,9 @@ async fn operations_on_one_record_conflict_on_its_location() {
             .stage(&mut b, &manifest, &mut b_deferred, tid)
             .await
             .expect("stage second");
-        a.apply(a_deferred).await.expect("apply first");
+        a.apply_final(a_deferred).await.expect("apply first");
         a.commit().await.expect("first commits");
-        b.apply(b_deferred).await.expect("apply second");
+        b.apply_final(b_deferred).await.expect("apply second");
         let error = b
             .commit()
             .await
@@ -1065,7 +1065,7 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
         )
         .expect("header"),
     ) {
-        txn.put(entry_key, value)
+        txn.put_bytes(entry_key, value)
             .await
             .expect("put draining header");
     }

@@ -11,10 +11,9 @@ use ktann::storage::backend::{
     Backend, CommitStart, Mutation as BackendMutation, ReadOps, ReadTxn, ScanLimits, ScanPage,
     WriteTxn,
 };
-use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, KeyRange, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue, StoredHeader,
-    TreeManifest,
+    ChildEntry, IndexManifest, PartitionHeader, PartitionTransition, StoredHeader, TreeManifest,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
 
@@ -25,24 +24,15 @@ use crate::support::builders::{
 };
 use crate::support::topology_probe::header_of;
 
-fn header_key_at(tree_id: TreeId, partition: PartitionKey) -> LogicalKey {
-    LogicalKey::Header {
-        index: id(7),
-        tree_id,
-        partition,
-    }
+fn header_key_at(tree_id: TreeId, partition: PartitionKey) -> Bytes {
+    Bytes::from(keys::header_key(id(7), tree_id, partition))
 }
 
-fn edge_key_at(tree_id: TreeId, parent: PartitionKey, child: PartitionKey) -> LogicalKey {
-    LogicalKey::ChildEntry {
-        index: id(7),
-        tree_id,
-        partition: parent,
-        child,
-    }
+fn edge_key_at(tree_id: TreeId, parent: PartitionKey, child: PartitionKey) -> Bytes {
+    Bytes::from(keys::child_entry_key(id(7), tree_id, parent, child))
 }
 
-fn header(partition: PartitionKey, level: u32, count: u32) -> PersistentValue {
+fn header(partition: PartitionKey, level: u32, count: u32) -> Bytes {
     header_with(partition, level, count, PartitionTransition::Ready)
 }
 
@@ -51,15 +41,23 @@ fn header_with(
     level: u32,
     count: u32,
     transition: PartitionTransition,
-) -> PersistentValue {
+) -> Bytes {
     let parent_hint = (partition != pk(1)).then_some(pk(1));
-    PersistentValue::PartitionHeader(StoredHeader::from(
-        PartitionHeader::new(level, count, 0, parent_hint, transition).expect("header"),
-    ))
+    Bytes::from(
+        StoredHeader::from(
+            PartitionHeader::new(level, count, 0, parent_hint, transition).expect("header"),
+        )
+        .encode()
+        .expect("encode header"),
+    )
 }
 
-fn edge(centroid: f32) -> PersistentValue {
-    PersistentValue::ChildEntry(ChildEntry::new(vec![centroid]))
+fn edge(centroid: f32) -> Bytes {
+    Bytes::from(
+        ChildEntry::new(vec![centroid])
+            .encode(&manifest())
+            .expect("encode child"),
+    )
 }
 
 /// Commits one hand-built topology. Tests install grown shapes directly; the
@@ -68,9 +66,9 @@ fn edge(centroid: f32) -> PersistentValue {
 async fn write_topology(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    mut values: Vec<(LogicalKey, PersistentValue)>,
+    mut values: Vec<(Bytes, Bytes)>,
 ) {
-    crate::support::topology_probe::populate_internal_digests(&mut values);
+    crate::support::topology_probe::populate_internal_digests(manifest, &mut values);
     complete_leaf_counters(&mut values);
     let mut txn = write_txn(backend, manifest).await;
     for (key, value) in values {
@@ -112,10 +110,10 @@ async fn move_edge_under_new_parent(
     tid: TreeId,
 ) {
     let mut txn = write_txn(backend, manifest).await;
-    txn.delete(edge_key_at(tid, pk(1), pk(2)))
+    txn.delete_bytes(edge_key_at(tid, pk(1), pk(2)))
         .await
         .expect("delete moved edge");
-    txn.delete(edge_key_at(tid, pk(1), pk(3)))
+    txn.delete_bytes(edge_key_at(tid, pk(1), pk(3)))
         .await
         .expect("delete sibling edge");
     let mut entries = vec![
@@ -131,7 +129,7 @@ async fn move_edge_under_new_parent(
         (edge_key_at(tid, pk(6), pk(3)), edge(10.0)),
         (edge_key_at(tid, pk(6), pk(7)), edge(12.0)),
     ];
-    crate::support::topology_probe::populate_internal_digests(&mut entries);
+    crate::support::topology_probe::populate_internal_digests(manifest, &mut entries);
     complete_leaf_counters(&mut entries);
     for (key, value) in entries {
         put_seed(&mut txn, key, value).await;
@@ -564,12 +562,14 @@ async fn a_concurrent_leaf_header_change_conflicts() {
     // (Membership changes only add to its Leaf Counter and never conflict.)
     let mut concurrent = write_txn(&backend, &manifest).await;
     concurrent
-        .put(
+        .put_bytes(
             header_key_at(tid, pk(2)),
-            PersistentValue::PartitionHeader(StoredHeader::from(
+            StoredHeader::from(
                 PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready)
                     .expect("header"),
-            )),
+            )
+            .encode()
+            .expect("encode header"),
         )
         .await
         .expect("put header");
@@ -744,9 +744,7 @@ async fn a_merging_root_is_corruption() {
     }
     // The root cannot enter DrainingSplit or ReceivingSplit (or carry an
     // unassigned PartitionTransition wire tag). Inject raw bytes to reach decode/routing.
-    let mut encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&header_with(pk(1), 1, 0, PartitionTransition::Ready))
-        .expect("encode root");
+    let mut encoded = header_with(pk(1), 1, 0, PartitionTransition::Ready).to_vec();
     encoded[13] = 3;
     let tid = tree_id_of(&backend, &manifest, &key).await;
     let mut raw = backend.begin_write().await.expect("begin write");
@@ -791,12 +789,8 @@ impl<T> RecordingTxn<T> {
     }
 }
 
-fn decoded_keys(log: &KeyLog) -> Vec<LogicalKey> {
-    log.lock()
-        .expect("read log lock")
-        .iter()
-        .map(|raw| keys::decode_key(&[DataType::I64], raw).expect("canonical key"))
-        .collect()
+fn logged_keys(log: &KeyLog) -> Vec<Bytes> {
+    log.lock().expect("read log lock").clone()
 }
 
 impl<T: ReadOps> ReadOps for RecordingTxn<T> {
@@ -928,7 +922,7 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
         .expect("route")
         .expect("tree exists");
     assert_eq!(route.leaf(), pk(5));
-    let read_keys = decoded_keys(&read_log);
+    let read_keys = logged_keys(&read_log);
     assert!(read_keys.contains(&header_key_at(tid, pk(1))));
     assert!(read_keys.contains(&header_key_at(tid, pk(2))));
     assert!(read_keys.contains(&header_key_at(tid, pk(5))));
@@ -948,14 +942,14 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
         .expect("write route");
     assert_eq!(route.leaf(), pk(5));
     wtxn.rollback().await;
-    let write_keys = decoded_keys(&write_log);
+    let write_keys = logged_keys(&write_log);
     for partition in [pk(1), pk(2), pk(3), pk(4), pk(5), pk(6), pk(7)] {
         assert!(
             write_keys.contains(&header_key_at(tid, partition)),
-            "expected Header read for {partition:?} in {write_keys:?}"
+            "expected Header read for {partition:?}"
         );
     }
-    let locked = decoded_keys(&write_locks);
+    let locked = logged_keys(&write_locks);
     assert_eq!(locked, vec![header_key_at(tid, pk(5))]);
 }
 
@@ -999,18 +993,16 @@ async fn a_receiving_split_root_is_corruption() {
 
     // The root is the one searchable entry point: it is never a split target.
     // Inject via raw bytes because typed encode_for_key rejects illegal root states.
-    let encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&header_with(
-            pk(1),
-            1,
-            0,
-            PartitionTransition::ReceivingSplit { source: pk(9) },
-        ))
-        .expect("encode receiving root");
+    let encoded = header_with(
+        pk(1),
+        1,
+        0,
+        PartitionTransition::ReceivingSplit { source: pk(9) },
+    );
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
         Bytes::from(keys::header_key(manifest.logical_index_id(), tid, pk(1))),
-        Bytes::from(encoded),
+        encoded,
     )
     .await
     .expect("put receiving root");
@@ -1132,11 +1124,11 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
     // Raise the allocator high-water mark to the end of the keyspace.
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        txn.put(
-            LogicalKey::KeyAllocator(id(7)),
-            PersistentValue::KeyAllocator(
-                ktann::storage::values::KeyAllocator::new(u64::MAX).expect("allocator"),
-            ),
+        txn.put_bytes(
+            keys::key_allocator_key(id(7)),
+            ktann::storage::values::KeyAllocator::new(u64::MAX)
+                .expect("allocator")
+                .encode(),
         )
         .await
         .expect("raise high water");
@@ -1175,36 +1167,41 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     let index = id(7);
     let mut values = vec![
         (
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tid, pk(10))),
+            Bytes::from(keys::tree_manifest_key(index, &key)),
+            Bytes::from(TreeManifest::new(tid, pk(10)).encode()),
         ),
         (
             header_key_at(tid, pk(10)),
-            PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
-                PartitionHeader::new(3, 3, 1, None, PartitionTransition::Ready).unwrap(),
-            )),
+            Bytes::from(
+                StoredHeader::from(
+                    PartitionHeader::new(3, 3, 1, None, PartitionTransition::Ready).unwrap(),
+                )
+                .encode()
+                .unwrap(),
+            ),
         ),
         (edge_key_at(tid, pk(10), pk(1)), edge(0.0)),
         (edge_key_at(tid, pk(10), pk(8)), edge(0.0)),
         (edge_key_at(tid, pk(10), pk(9)), edge(10.0)),
         (
             header_key_at(tid, pk(1)),
-            PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
-                PartitionHeader::new(
-                    2,
-                    3,
-                    1,
-                    Some(pk(10)),
-                    PartitionTransition::DrainingSplit {
-                        left: pk(8),
-                        right: pk(9),
-                    },
+            Bytes::from(
+                StoredHeader::from(
+                    PartitionHeader::new(
+                        2,
+                        3,
+                        1,
+                        Some(pk(10)),
+                        PartitionTransition::DrainingSplit {
+                            left: pk(8),
+                            right: pk(9),
+                        },
+                    )
+                    .unwrap(),
                 )
+                .encode()
                 .unwrap(),
-            )),
+            ),
         ),
         (
             header_key_at(tid, pk(8)),
@@ -1249,23 +1246,21 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
         ));
     }
     values.push((
-        LogicalKey::LeafCenter {
-            index,
-            tree_id: tid,
-            partition: pk(4),
-        },
-        PersistentValue::LeafCenter(
-            ktann::storage::values::LeafCenterValue::quantize(&[0.1]).unwrap(),
+        Bytes::from(keys::leaf_center_key(index, tid, pk(4))),
+        Bytes::from(
+            ktann::storage::values::LeafCenterValue::quantize(&[0.1])
+                .unwrap()
+                .encode(&manifest)
+                .unwrap(),
         ),
     ));
     values.push((
-        LogicalKey::LeafCenter {
-            index,
-            tree_id: tid,
-            partition: pk(5),
-        },
-        PersistentValue::LeafCenter(
-            ktann::storage::values::LeafCenterValue::quantize(&[9.9]).unwrap(),
+        Bytes::from(keys::leaf_center_key(index, tid, pk(5))),
+        Bytes::from(
+            ktann::storage::values::LeafCenterValue::quantize(&[9.9])
+                .unwrap()
+                .encode(&manifest)
+                .unwrap(),
         ),
     ));
     // The draining root's remaining edges, plus the moved pair.
@@ -1294,7 +1289,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
         .expect("write route through edge-separated families");
     assert_eq!(route.leaf(), pk(4));
     assert_eq!(
-        decoded_keys(&write_locks),
+        logged_keys(&write_locks),
         vec![header_key_at(tid, pk(4))],
         "SourceSlot redirect must lock only Header(target), never Header(source)"
     );
@@ -1303,9 +1298,9 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     // transaction is open: both must commit cleanly with zero conflict!
     let mut drain_txn = write_txn(&backend, &manifest).await;
     drain_txn
-        .put(
+        .put_bytes(
             header_key_at(tid, pk(3)),
-            PersistentValue::PartitionHeader(StoredHeader::from(
+            StoredHeader::from(
                 PartitionHeader::new(
                     1,
                     1,
@@ -1317,7 +1312,9 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
                     },
                 )
                 .expect("updated draining header"),
-            )),
+            )
+            .encode()
+            .expect("encode header"),
         )
         .await
         .expect("update source header");

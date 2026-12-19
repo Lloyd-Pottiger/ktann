@@ -51,3 +51,41 @@ async fn dropped_and_rolled_back_writers_release_conflict_history() {
     second.rollback().await;
     assert!(backend.lock().unwrap().conflicts.is_idle());
 }
+
+#[test]
+fn clear_range_split_preserves_exclusive_end_and_removes_inclusive_start() {
+    let mut map: OrdMap<Bytes, Bytes> = [
+        (Bytes::from_static(b"a"), Bytes::from_static(b"1")),
+        (Bytes::from_static(b"b"), Bytes::from_static(b"2")),
+        (Bytes::from_static(b"c"), Bytes::from_static(b"3")),
+        (Bytes::from_static(b"d"), Bytes::from_static(b"4")),
+        (Bytes::from_static(b"e"), Bytes::from_static(b"5")),
+    ]
+    .into_iter()
+    .collect();
+
+    clear_range_from_map(&mut map, &KeyRange::new(b"b".to_vec(), b"d".to_vec()));
+    let remaining: Vec<(&[u8], &[u8])> =
+        map.iter().map(|(k, v)| (k.as_ref(), v.as_ref())).collect();
+    assert_eq!(
+        remaining,
+        vec![
+            (&b"a"[..], &b"1"[..]),
+            (&b"d"[..], &b"4"[..]),
+            (&b"e"[..], &b"5"[..]),
+        ]
+    );
+
+    // Clearing a range matching no keys leaves all keys intact.
+    clear_range_from_map(&mut map, &KeyRange::new(b"b".to_vec(), b"d".to_vec()));
+    assert_eq!(map.len(), 3);
+
+    // Clearing a single exact key [d, d\0) removes `d` and keeps `e`.
+    clear_range_from_map(&mut map, &KeyRange::new(b"d".to_vec(), b"d\0".to_vec()));
+    let remaining: Vec<(&[u8], &[u8])> =
+        map.iter().map(|(k, v)| (k.as_ref(), v.as_ref())).collect();
+    assert_eq!(
+        remaining,
+        vec![(&b"a"[..], &b"1"[..]), (&b"e"[..], &b"5"[..])]
+    );
+}

@@ -386,7 +386,7 @@ fn quantize_u4_nibble(component: f32, step: f64) -> u8 {
 }
 
 /// Quantizes `vector` at `step` and packs nibbles `u_i ∈ 0..=15` directly into
-/// canonical SIMD-native block-128 / 64 / 32 / sequential-pair bytes
+/// canonical SIMD-native block-128 + sequential-pair bytes
 /// (`dim.div_ceil(2)` bytes total, zero upper padding nibble on odd `dim`).
 fn pack_u4_quantized(vector: &[f32], step: f64, out: &mut Vec<u8>) {
     let dim = vector.len();
@@ -399,22 +399,6 @@ fn pack_u4_quantized(vector: &[f32], step: f64, out: &mut Vec<u8>) {
         }
         d += 128;
     }
-    if d + 64 <= dim {
-        for j in 0..32 {
-            let lo = quantize_u4_nibble(vector[d + j], step);
-            let hi = quantize_u4_nibble(vector[d + 32 + j], step);
-            out.push(lo | (hi << 4));
-        }
-        d += 64;
-    }
-    if d + 32 <= dim {
-        for j in 0..16 {
-            let lo = quantize_u4_nibble(vector[d + j], step);
-            let hi = quantize_u4_nibble(vector[d + 16 + j], step);
-            out.push(lo | (hi << 4));
-        }
-        d += 32;
-    }
     while d + 2 <= dim {
         let lo = quantize_u4_nibble(vector[d], step);
         let hi = quantize_u4_nibble(vector[d + 1], step);
@@ -426,8 +410,48 @@ fn pack_u4_quantized(vector: &[f32], step: f64, out: &mut Vec<u8>) {
     }
 }
 
+/// Visits every `(offset, nibble)` in the trailing `< 128`-dimension
+/// sequential-pair tail of a canonical `U4` code.
+#[inline(always)]
+pub(super) fn for_each_u4_tail_nibble(packed: &[u8], rem: usize, mut visit: impl FnMut(usize, u8)) {
+    let mut d = 0_usize;
+    let mut b = 0_usize;
+    while d + 2 <= rem {
+        let byte = packed[b];
+        visit(d, byte & 0x0f);
+        visit(d + 1, byte >> 4);
+        d += 2;
+        b += 1;
+    }
+    if d < rem {
+        visit(d, packed[b] & 0x0f);
+    }
+}
+
+/// Visits every `(coordinate, nibble)` of a canonical block-128 +
+/// sequential-pair `U4` code (`packed.len() == dimension.div_ceil(2)`).
+#[inline(always)]
+pub(super) fn for_each_u4_nibble(
+    packed: &[u8],
+    dimension: usize,
+    mut visit: impl FnMut(usize, u8),
+) {
+    let mut d = 0_usize;
+    let mut b = 0_usize;
+    while d + 128 <= dimension {
+        for j in 0..64 {
+            let byte = packed[b + j];
+            visit(d + j, byte & 0x0f);
+            visit(d + 64 + j, byte >> 4);
+        }
+        d += 128;
+        b += 64;
+    }
+    for_each_u4_tail_nibble(&packed[b..], dimension - d, |off, u| visit(d + off, u));
+}
+
 /// Unpacks one nibble `u_i ∈ 0..=15` at logical coordinate `i < dimension` from
-/// canonical block-128 / 64 / 32 / sequential-pair packed bytes.
+/// canonical block-128 + sequential-pair packed bytes.
 #[cfg(test)]
 #[inline]
 pub(super) fn unpack_u4_nibble(packed: &[u8], dimension: usize, i: usize) -> u8 {
@@ -439,28 +463,8 @@ pub(super) fn unpack_u4_nibble(packed: &[u8], dimension: usize, i: usize) -> u8 
         let byte = packed[block * 64 + (rem & 63)];
         return if rem < 64 { byte & 0x0f } else { byte >> 4 };
     }
-    let mut d = full_128;
-    let mut b = (full_128 / 128) * 64;
-    if d + 64 <= dimension {
-        if i < d + 64 {
-            let rem = i - d;
-            let byte = packed[b + (rem & 31)];
-            return if rem < 32 { byte & 0x0f } else { byte >> 4 };
-        }
-        d += 64;
-        b += 32;
-    }
-    if d + 32 <= dimension {
-        if i < d + 32 {
-            let rem = i - d;
-            let byte = packed[b + (rem & 15)];
-            return if rem < 16 { byte & 0x0f } else { byte >> 4 };
-        }
-        d += 32;
-        b += 16;
-    }
-    let rem = i - d;
-    let byte = packed[b + (rem / 2)];
+    let rem = i - full_128;
+    let byte = packed[full_128 / 2 + (rem / 2)];
     if rem & 1 == 0 { byte & 0x0f } else { byte >> 4 }
 }
 
@@ -468,61 +472,12 @@ pub(super) fn unpack_u4_nibble(packed: &[u8], dimension: usize, i: usize) -> u8 
 /// `g_i = 2 * u_i - 15 ∈ {-15, -13, ..., +15}` into `out` in logical coordinate
 /// order `0..out.len()`, returning the exact `sum(g_i)`.
 pub(super) fn unpack_u4_to_i8(packed: &[u8], out: &mut [i8]) -> i32 {
-    let dimension = out.len();
     let mut sum = 0_i32;
-    let mut d = 0_usize;
-    let mut b = 0_usize;
-    while d + 128 <= dimension {
-        for j in 0..64 {
-            let byte = packed[b + j];
-            let lo = 2 * i32::from(byte & 0x0f) - 15;
-            let hi = 2 * i32::from(byte >> 4) - 15;
-            out[d + j] = lo as i8;
-            out[d + 64 + j] = hi as i8;
-            sum += lo + hi;
-        }
-        d += 128;
-        b += 64;
-    }
-    if d + 64 <= dimension {
-        for j in 0..32 {
-            let byte = packed[b + j];
-            let lo = 2 * i32::from(byte & 0x0f) - 15;
-            let hi = 2 * i32::from(byte >> 4) - 15;
-            out[d + j] = lo as i8;
-            out[d + 32 + j] = hi as i8;
-            sum += lo + hi;
-        }
-        d += 64;
-        b += 32;
-    }
-    if d + 32 <= dimension {
-        for j in 0..16 {
-            let byte = packed[b + j];
-            let lo = 2 * i32::from(byte & 0x0f) - 15;
-            let hi = 2 * i32::from(byte >> 4) - 15;
-            out[d + j] = lo as i8;
-            out[d + 16 + j] = hi as i8;
-            sum += lo + hi;
-        }
-        d += 32;
-        b += 16;
-    }
-    while d + 2 <= dimension {
-        let byte = packed[b];
-        let lo = 2 * i32::from(byte & 0x0f) - 15;
-        let hi = 2 * i32::from(byte >> 4) - 15;
-        out[d] = lo as i8;
-        out[d + 1] = hi as i8;
-        sum += lo + hi;
-        d += 2;
-        b += 1;
-    }
-    if d < dimension {
-        let lo = 2 * i32::from(packed[b] & 0x0f) - 15;
-        out[d] = lo as i8;
-        sum += lo;
-    }
+    for_each_u4_nibble(packed, out.len(), |coord, u| {
+        let g = 2 * i32::from(u) - 15;
+        out[coord] = g as i8;
+        sum += g;
+    });
     sum
 }
 
@@ -546,46 +501,9 @@ pub(super) fn dequantize_u4_into(
     for (u, slot) in lut.iter_mut().enumerate() {
         *slot = (scale * f64::from(2 * (u as i32) - 15)) as f32;
     }
-
-    let mut d = 0_usize;
-    let mut b = 0_usize;
-    while d + 128 <= dimension {
-        for j in 0..64 {
-            let byte = packed[b + j];
-            dst[d + j] = lut[usize::from(byte & 0x0f)];
-            dst[d + 64 + j] = lut[usize::from(byte >> 4)];
-        }
-        d += 128;
-        b += 64;
-    }
-    if d + 64 <= dimension {
-        for j in 0..32 {
-            let byte = packed[b + j];
-            dst[d + j] = lut[usize::from(byte & 0x0f)];
-            dst[d + 32 + j] = lut[usize::from(byte >> 4)];
-        }
-        d += 64;
-        b += 32;
-    }
-    if d + 32 <= dimension {
-        for j in 0..16 {
-            let byte = packed[b + j];
-            dst[d + j] = lut[usize::from(byte & 0x0f)];
-            dst[d + 16 + j] = lut[usize::from(byte >> 4)];
-        }
-        d += 32;
-        b += 16;
-    }
-    while d + 2 <= dimension {
-        let byte = packed[b];
-        dst[d] = lut[usize::from(byte & 0x0f)];
-        dst[d + 1] = lut[usize::from(byte >> 4)];
-        d += 2;
-        b += 1;
-    }
-    if d < dimension {
-        dst[d] = lut[usize::from(packed[b] & 0x0f)];
-    }
+    for_each_u4_nibble(packed, dimension, |coord, u| {
+        dst[coord] = lut[usize::from(u)];
+    });
 }
 
 /// Validates a persistent `U4` centroid payload and appends its canonical

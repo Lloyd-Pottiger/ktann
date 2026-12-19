@@ -636,45 +636,51 @@ impl Driver {
                 .map(|(tree_key, partition, _)| (tree_key, partition))
                 .collect();
 
+        let index_id = manifest.logical_index_id();
+        let tk_types: Vec<_> = manifest
+            .config()
+            .tree_key_fields()
+            .iter()
+            .map(|fid| manifest.config().fields()[usize::from(fid.0)].data_type())
+            .collect();
         let raw = ktann::storage::backend::Backend::begin_read(&self.backend)
             .await
             .expect("begin read for hints");
         let mut txn = ktann::storage::ReadLogicalTxn::for_index(raw, &manifest);
-        let id_to_key: std::collections::HashMap<ktann::api::TreeId, TreeKey> = audit::scan_all(
-            &mut txn,
-            &ktann::storage::LogicalRange::tree_manifests(&manifest),
-        )
-        .await
-        .unwrap_or_else(|failure| panic!("step {n}: scan tree manifests: {failure}"))
-        .into_iter()
-        .map(|item| match (item.key(), item.value()) {
-            (
-                ktann::storage::keys::LogicalKey::TreeManifest { tree_key, .. },
-                ktann::storage::values::PersistentValue::TreeManifest(tree),
-            ) => (tree.tree_id(), tree_key.clone()),
-            other => panic!("step {n}: unexpected tree manifest item: {other:?}"),
-        })
-        .collect();
-        let range = ktann::storage::LogicalRange::maintenance_hints(&manifest);
-        let items = audit::scan_all(&mut txn, &range)
+        let id_to_key: std::collections::HashMap<ktann::api::TreeId, TreeKey> =
+            audit::scan_all_raw(
+                &mut txn,
+                &ktann::storage::keys::tree_manifest_range(index_id),
+            )
+            .await
+            .unwrap_or_else(|failure| panic!("step {n}: scan tree manifests: {failure}"))
+            .into_iter()
+            .map(|(raw_key, raw_value)| {
+                let tree_key =
+                    ktann::storage::keys::parse_tree_manifest_key(index_id, &tk_types, &raw_key)
+                        .unwrap_or_else(|e| panic!("step {n}: tree manifest key: {e:?}"));
+                let tree = ktann::storage::values::TreeManifest::decode(&manifest, &raw_value)
+                    .unwrap_or_else(|e| panic!("step {n}: tree manifest value: {e:?}"));
+                (tree.tree_id(), tree_key)
+            })
+            .collect();
+        let range = ktann::storage::keys::maintenance_hint_range(index_id);
+        let items = audit::scan_all_raw(&mut txn, &range)
             .await
             .unwrap_or_else(|failure| panic!("step {n}: scan maintenance hints: {failure}"));
         let actual: BTreeSet<(TreeKey, PartitionKey)> = items
             .into_iter()
-            .map(|item| match (item.key(), item.value()) {
-                (
-                    ktann::storage::keys::LogicalKey::MaintenanceHint {
-                        tree_id, partition, ..
-                    },
-                    ktann::storage::values::PersistentValue::MaintenanceHint,
-                ) => {
-                    let tree_key = id_to_key
-                        .get(tree_id)
-                        .unwrap_or_else(|| panic!("step {n}: hint references unknown {tree_id:?}"))
-                        .clone();
-                    (tree_key, *partition)
-                }
-                other => panic!("step {n}: unexpected maintenance hint item: {other:?}"),
+            .map(|(raw_key, raw_value)| {
+                let (tree_id, partition) =
+                    ktann::storage::keys::parse_maintenance_hint_key(index_id, &raw_key)
+                        .unwrap_or_else(|e| panic!("step {n}: maintenance hint key: {e:?}"));
+                ktann::storage::values::validate_maintenance_hint(&raw_value)
+                    .unwrap_or_else(|e| panic!("step {n}: maintenance hint value: {e:?}"));
+                let tree_key = id_to_key
+                    .get(&tree_id)
+                    .unwrap_or_else(|| panic!("step {n}: hint references unknown {tree_id:?}"))
+                    .clone();
+                (tree_key, partition)
             })
             .collect();
         assert!(

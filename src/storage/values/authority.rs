@@ -8,9 +8,12 @@ use crate::search::rabitq::{self, CentroidCode, CentroidFormat, CodeRef};
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 
-use super::ValueKind;
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
+use super::{
+    TAG_CHILD_DELTA, TAG_KEY_ALLOCATOR, TAG_LEAF_COUNTER, TAG_PARTITION_HEADER, TAG_TREE_MANIFEST,
+    TAG_TREE_REVERSE,
+};
 
 /// The maximum encoded length of any level-1 (leaf) Partition Header
 /// (`DrainingSplit` carries two 8-byte target Partition Keys:
@@ -135,19 +138,26 @@ impl TreeManifest {
         self.root
     }
 
+    /// Encodes this Tree Manifest into its canonical 17-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_TREE_MANIFEST);
+        encoder.u64(self.tree_id.get());
+        encoder.u64(self.root.get());
+        encoder.into_bytes()
+    }
+
     /// Decodes a canonical framed `TreeManifest` value directly from raw KV
     /// bytes and validates that a zero-Tree-Key index carries `TreeId::INITIAL`.
-    pub(crate) fn decode_raw_for_index(
-        manifest: &IndexManifest,
-        bytes: bytes::Bytes,
-    ) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::TreeManifest, bytes)?;
-        let tree_manifest = decode_tree_manifest(&mut decoder)?;
+    pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_TREE_MANIFEST, bytes.as_ref())?;
+        let tree_id = decoder.tree_id()?;
+        let root = decoder.partition_key()?;
         decoder.finish()?;
-        if !manifest.allows_tree_id(tree_manifest.tree_id) {
+        if !manifest.allows_tree_id(tree_id) {
             return Err(Error::corruption());
         }
-        Ok(tree_manifest)
+        Ok(Self::new(tree_id, root))
     }
 }
 
@@ -186,6 +196,31 @@ impl TreeReverse {
     #[must_use]
     pub fn into_tree_key(self) -> TreeKey {
         self.tree_key
+    }
+
+    /// Encodes this Tree Reverse binding into canonical framed wire bytes after
+    /// validating its Tree Key against `manifest`.
+    pub fn encode(&self, manifest: &IndexManifest) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_TREE_REVERSE);
+        let (types, type_count) = manifest.tree_key_types();
+        self.tree_key
+            .validate(&types[..type_count])
+            .map_err(|_| Error::invalid_argument())?;
+        encoder.sized_bytes(self.tree_key.as_bytes(), MAX_TREE_KEY_BYTES)?;
+        encoder.finish()
+    }
+
+    /// Decodes a canonical framed `TreeReverse` binding for `manifest`.
+    pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_TREE_REVERSE, bytes.as_ref())?;
+        let slice = decoder.sized_slice(MAX_TREE_KEY_BYTES)?;
+        // Copy out of the decoder buffer so cached `TreeKey` bindings never pin
+        // a larger backend batch or scan slab.
+        let detached = bytes::Bytes::copy_from_slice(slice);
+        decoder.finish()?;
+        let (types, type_count) = manifest.tree_key_types();
+        let tree_key = TreeKey::from_encoded(&types[..type_count], detached)?;
+        Ok(Self::new(tree_key))
     }
 }
 
@@ -228,6 +263,22 @@ impl KeyAllocator {
     #[must_use]
     pub const fn high_water(self) -> u64 {
         self.high_water.get()
+    }
+
+    /// Encodes this Key Allocator into its canonical 9-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_KEY_ALLOCATOR);
+        encoder.u64(self.high_water.get());
+        encoder.into_bytes()
+    }
+
+    /// Decodes a canonical framed `KeyAllocator` from raw wire bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_KEY_ALLOCATOR, bytes.as_ref())?;
+        let value = Self::new(decoder.u64()?).map_err(|_| Error::corruption())?;
+        decoder.finish()?;
+        Ok(value)
     }
 }
 
@@ -589,10 +640,16 @@ impl StoredHeader {
         }
     }
 
-    /// Decodes a canonical framed `Header` value directly from raw KV bytes
-    /// without constructing `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::PartitionHeader, bytes)?;
+    /// Encodes this stored header into canonical framed wire bytes.
+    pub fn encode(self) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_PARTITION_HEADER);
+        encode_partition_header(&mut encoder, self)?;
+        encoder.finish()
+    }
+
+    /// Decodes a canonical framed `Header` value directly from raw KV bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_PARTITION_HEADER, bytes.as_ref())?;
         let header = decode_partition_header(&mut decoder)?;
         decoder.finish()?;
         Ok(header)
@@ -600,11 +657,8 @@ impl StoredHeader {
 
     /// Decodes a canonical framed `Header` value and validates its
     /// key-vs-header invariants against `partition`.
-    pub(crate) fn decode_raw_for_partition(
-        partition: PartitionKey,
-        bytes: bytes::Bytes,
-    ) -> Result<Self> {
-        let header = Self::decode_raw(bytes)?;
+    pub fn decode_for_partition(partition: PartitionKey, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let header = Self::decode(bytes)?;
         header.validate_for_partition(partition)?;
         Ok(header)
     }
@@ -697,12 +751,22 @@ impl LeafCounter {
         self.cache_epoch
     }
 
+    /// Encodes this Leaf Counter into its canonical 17-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_LEAF_COUNTER);
+        encoder.bytes(&self.entry_count.to_le_bytes());
+        encoder.bytes(&self.cache_epoch.to_le_bytes());
+        encoder.into_bytes()
+    }
+
     /// Decodes a canonical framed Leaf Counter from raw KV bytes.
-    pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::LeafCounter, bytes)?;
-        let counter = decode_leaf_counter(&mut decoder)?;
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_LEAF_COUNTER, bytes.as_ref())?;
+        let entry_count = u64::from_le_bytes(decoder.array::<8>()?);
+        let cache_epoch = u64::from_le_bytes(decoder.array::<8>()?);
         decoder.finish()?;
-        Ok(counter)
+        Ok(Self::new(entry_count, cache_epoch))
     }
 
     /// Returns the membership view of a leaf reached through its parent's
@@ -1134,10 +1198,16 @@ impl ChildDelta {
         }
     }
 
-    /// Decodes a canonical framed `ChildDelta` directly from raw KV bytes
-    /// without constructing `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) fn decode_raw(bytes: &[u8], manifest: &IndexManifest) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::ChildDelta, bytes)?;
+    /// Encodes this Child Delta into canonical framed wire bytes for `manifest`.
+    pub fn encode(&self, manifest: &IndexManifest) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_CHILD_DELTA);
+        encode_child_delta(&mut encoder, manifest, self)?;
+        encoder.finish()
+    }
+
+    /// Decodes a canonical framed `ChildDelta` directly from raw KV bytes.
+    pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_CHILD_DELTA, bytes.as_ref())?;
         let delta = decode_child_delta(&mut decoder, manifest)?;
         decoder.finish()?;
         Ok(delta)
@@ -1307,52 +1377,7 @@ fn decode_partition_key_list<B: AsRef<[u8]>>(
     Ok(keys.into_boxed_slice())
 }
 
-pub(super) fn encode_tree_manifest(encoder: &mut Encoder, manifest: TreeManifest) {
-    encoder.u64(manifest.tree_id.get());
-    encoder.u64(manifest.root.get());
-}
-
-pub(super) fn decode_tree_manifest(decoder: &mut Decoder) -> Result<TreeManifest> {
-    let tree_id = decoder.tree_id()?;
-    let root = decoder.partition_key()?;
-    Ok(TreeManifest::new(tree_id, root))
-}
-
-pub(super) fn encode_tree_reverse(
-    encoder: &mut Encoder,
-    manifest: &IndexManifest,
-    reverse: &TreeReverse,
-) -> Result<()> {
-    let (types, type_count) = manifest.tree_key_types();
-    reverse
-        .tree_key()
-        .validate(&types[..type_count])
-        .map_err(|_| Error::invalid_argument())?;
-    encoder.sized_bytes(reverse.tree_key().as_bytes(), MAX_TREE_KEY_BYTES)
-}
-
-pub(super) fn decode_tree_reverse(
-    decoder: &mut Decoder,
-    manifest: &IndexManifest,
-) -> Result<TreeReverse> {
-    let bytes = decoder.sized_bytes(MAX_TREE_KEY_BYTES)?;
-    // Copy out of the decoder buffer so cached `TreeKey` bindings never pin a
-    // larger backend batch or scan slab.
-    let detached = bytes::Bytes::copy_from_slice(&bytes);
-    let (types, type_count) = manifest.tree_key_types();
-    let tree_key = TreeKey::from_encoded(&types[..type_count], detached)?;
-    Ok(TreeReverse::new(tree_key))
-}
-
-pub(super) fn encode_key_allocator(encoder: &mut Encoder, allocator: KeyAllocator) {
-    encoder.u64(allocator.high_water.get());
-}
-
-pub(super) fn decode_key_allocator(decoder: &mut Decoder) -> Result<KeyAllocator> {
-    KeyAllocator::new(decoder.u64()?).map_err(|_| Error::corruption())
-}
-
-pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeader) -> Result<()> {
+fn encode_partition_header(encoder: &mut Encoder, header: StoredHeader) -> Result<()> {
     let transition = header.transition();
     validate_transition(transition)?;
     if let StoredHeader::Internal(internal) = header
@@ -1379,7 +1404,7 @@ pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeade
     Ok(())
 }
 
-pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHeader> {
+fn decode_partition_header<B: AsRef<[u8]>>(decoder: &mut Decoder<B>) -> Result<StoredHeader> {
     let level = decoder.u32()?;
     let raw_parent_hint = decoder.u64()?;
     let parent_hint = if raw_parent_hint == 0 {
@@ -1420,18 +1445,6 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
             .map_err(|_| Error::corruption())
         }
     }
-}
-
-/// Encodes a Leaf Counter little-endian so commutative adds update it in place.
-pub(super) fn encode_leaf_counter(encoder: &mut Encoder, counter: LeafCounter) {
-    encoder.bytes(&counter.entry_count.to_le_bytes());
-    encoder.bytes(&counter.cache_epoch.to_le_bytes());
-}
-
-pub(super) fn decode_leaf_counter(decoder: &mut Decoder) -> Result<LeafCounter> {
-    let entry_count = u64::from_le_bytes(decoder.array::<8>()?);
-    let cache_epoch = u64::from_le_bytes(decoder.array::<8>()?);
-    Ok(LeafCounter::new(entry_count, cache_epoch))
 }
 
 pub(super) fn encode_partition_centroid(

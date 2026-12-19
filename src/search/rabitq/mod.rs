@@ -32,9 +32,7 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
-pub(crate) use centroid::{
-    CentroidDot, CentroidQuery, CentroidQueryBuf, CodeData, CodeRef, I8CodeRef,
-};
+pub(crate) use centroid::{CentroidDot, CentroidQuery, CodeData, CodeRef, I8CodeRef};
 pub(crate) use codec::CentroidFormat;
 #[cfg(test)]
 pub(crate) use codec::FOUR_BIT_CENTROID_MIN_DIMENSION;
@@ -77,6 +75,7 @@ impl ValidatedRaBitQ {
 
     /// Validates an owned persistent payload for `dimension` and wraps it as
     /// canonically valid for trusted re-encoding.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn validate_bytes(encoded: Bytes, dimension: usize) -> Result<Self> {
         sign::validate(&encoded, dimension)?;
         let dimension = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;

@@ -16,7 +16,7 @@ use crate::api::{ErrorKind, PartitionKey, TreeId};
 use crate::maintenance::fixup::{self as maintenance_fixup, StepStatus};
 use crate::observe::labels::{FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
-use crate::storage::backend::Backend;
+use crate::storage::backend::{Backend, TxnPriority};
 use crate::storage::keys;
 use crate::storage::maintenance_hints::{self, StaleHint};
 use crate::storage::values::IndexManifest;
@@ -392,12 +392,18 @@ async fn clear_stale_chunk<B: Backend>(
             prefetch.push(keys::header_key(index, tree_id, partition).into());
             prefetch.push(keys::leaf_counter_key(index, tree_id, partition).into());
         }
-        let mut txn =
-            match writes::open_validated_write_with_prefetch(backend, manifest, prefetch).await {
-                Ok(txn) => txn,
-                Err(error) if error.kind() == ErrorKind::IndexNotFound => return false,
-                Err(_) => return true,
-            };
+        let mut txn = match writes::open_validated_write_with_prefetch(
+            backend,
+            manifest,
+            TxnPriority::Background,
+            prefetch,
+        )
+        .await
+        {
+            Ok(txn) => txn,
+            Err(error) if error.kind() == ErrorKind::IndexNotFound => return false,
+            Err(_) => return true,
+        };
         let staged = match maintenance_hints::delete_stale_batch(
             &mut txn,
             &batch,

@@ -2,7 +2,7 @@
 //!
 //! An actionable partition — an oversized `Ready` partition, an undersized
 //! non-root `Ready` partition, a single-child internal root, or a
-//! `DrainingSplit` source — carries a zero-value [`LogicalKey::MaintenanceHint`]
+//! `DrainingSplit` source — carries a zero-value `MaintenanceHint` key
 //! under the owning Logical Index's hash-sharded hint prefix (`0x08`). Topology
 //! transactions update hints
 //! atomically with the Header transitions they commit. Writers never see a
@@ -21,16 +21,18 @@
 //! back into an actionable state aborts the cleanup instead of losing the new
 //! hint.
 
-use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, TreeId};
+use bytes::Bytes;
+
+use crate::api::{Error, IndexConfig, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::observe::labels::FixupKind;
 use crate::storage::backend::{ReadOps, ScanPage, WriteTxn};
-use crate::storage::keys::{self, KeyRange, LogicalKey};
+use crate::storage::keys::{self, KeyRange};
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PersistentValue, ValueCodec,
+    IndexManifest, MAINTENANCE_HINT_VALUE, PartitionHeader, PartitionState,
+    validate_maintenance_hint,
 };
 use crate::storage::{
-    LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology,
-    validate_raw_scan_page,
+    MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology, validate_raw_scan_page,
 };
 
 /// Classifies one committed Header into its actionable Structure Maintenance
@@ -84,20 +86,6 @@ pub(crate) fn crossed_actionable(
     !is_actionable(config, before) && is_actionable(config, after)
 }
 
-/// Builds the typed maintenance-hint key for one partition.
-#[must_use]
-pub(crate) fn hint_key(
-    index: LogicalIndexId,
-    tree_id: TreeId,
-    partition: PartitionKey,
-) -> LogicalKey {
-    LogicalKey::MaintenanceHint {
-        index,
-        tree_id,
-        partition,
-    }
-}
-
 /// Stages an idempotent persistent hint put into `mutations`.
 pub(crate) fn stage_put(
     mutations: &mut MutationBuilder<'_>,
@@ -105,9 +93,9 @@ pub(crate) fn stage_put(
     tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<()> {
-    mutations.put(
-        hint_key(index, tree_id, partition),
-        PersistentValue::MaintenanceHint,
+    mutations.put_bytes(
+        keys::maintenance_hint_key(index, tree_id, partition),
+        MAINTENANCE_HINT_VALUE,
     )
 }
 
@@ -118,7 +106,7 @@ pub(crate) fn stage_delete(
     tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<()> {
-    mutations.delete(hint_key(index, tree_id, partition))
+    mutations.delete_bytes(keys::maintenance_hint_key(index, tree_id, partition))
 }
 
 /// Stages a persistent hint put for a newly created partition when its initial
@@ -175,55 +163,39 @@ pub(crate) fn stage_transition(
 pub(crate) fn decode_raw_present(
     manifest: &IndexManifest,
     tree_id: TreeId,
-    partition: PartitionKey,
-    raw: Option<bytes::Bytes>,
+    raw: Option<Bytes>,
 ) -> Result<bool> {
     let Some(raw) = raw else {
         return Ok(false);
     };
-    let key = hint_key(manifest.logical_index_id(), tree_id, partition);
-    match crate::storage::values::ValueCodec::for_index(manifest).decode(&key, raw)? {
-        PersistentValue::MaintenanceHint => Ok(true),
-        _ => Err(Error::new(ErrorKind::Corruption)),
+    if !manifest.allows_tree_id(tree_id) {
+        return Err(Error::corruption());
     }
+    validate_maintenance_hint(&raw)?;
+    Ok(true)
 }
 
 /// One decoded page of persistent `MaintenanceHint` identities and its
-/// optional continuation cursor.
-pub(crate) type HintScanPage = (Vec<(TreeId, PartitionKey)>, Option<LogicalScanCursor>);
+/// optional `next_start` continuation.
+pub(crate) type HintScanPage = (Vec<(TreeId, PartitionKey)>, Option<Bytes>);
 
 /// Decodes one validated raw scan page of persistent `MaintenanceHint` keys
-/// within `range`.
-///
-/// Used by the randomized 2-phase wraparound ring scan over `u16` hash
-/// buckets after coalescing Manifest validation with the scan leg via
-/// `batch_get_and_scan`. Any unexpected key or noncanonical value fails closed
-/// with [`ErrorKind::Corruption`].
+/// within `raw_range`.
 pub(crate) fn decode_raw_hint_page(
     manifest: &IndexManifest,
-    range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
 ) -> Result<HintScanPage> {
-    let (raw_items, next_cursor) = validate_raw_scan_page(range, raw_range, raw_page)?;
-    let codec = ValueCodec::for_index(manifest);
+    let (raw_items, next_cursor) = validate_raw_scan_page(raw_range, raw_page)?;
+    let index = manifest.logical_index_id();
     let mut hints = Vec::with_capacity(raw_items.len());
     for (key_bytes, value_bytes) in raw_items {
-        let key = keys::decode_key(&[], &key_bytes)?;
-        let value = codec.decode(&key, value_bytes)?;
-        match (key, value) {
-            (
-                LogicalKey::MaintenanceHint {
-                    index,
-                    tree_id,
-                    partition,
-                },
-                PersistentValue::MaintenanceHint,
-            ) if index == manifest.logical_index_id() => {
-                hints.push((tree_id, partition));
-            }
-            _ => return Err(Error::new(ErrorKind::Corruption)),
+        let (tree_id, partition) = keys::parse_maintenance_hint_key(index, &key_bytes)?;
+        if !manifest.allows_tree_id(tree_id) {
+            return Err(Error::corruption());
         }
+        validate_maintenance_hint(&value_bytes)?;
+        hints.push((tree_id, partition));
     }
     Ok((hints, next_cursor))
 }
@@ -370,7 +342,7 @@ pub(crate) async fn delete_stale_batch<T: WriteTxn>(
         }
         stage_delete(&mut mutations, index, tree_id, partition)?;
     }
-    txn.protect(&protect_keys)?;
+    txn.protect(protect_keys)?;
     txn.apply_final(mutations).await?;
     Ok(StaleDeleteBatch {
         staged: eligible,
@@ -520,16 +492,13 @@ mod tests {
             mutation_key_overhead_bytes: 0,
         };
         let tree = tid(1);
-        let codec = ValueCodec::for_index(&manifest);
 
         let seed =
             |raw: &mut RecordingWriteTxn, partition: PartitionKey, hdr: Option<PartitionHeader>| {
                 raw.insert(keys::maintenance_hint_key(id(1), tree, partition), []);
                 if let Some(hdr) = hdr {
                     for (k, v) in topology::header_entries(id(1), tree, partition, hdr) {
-                        let ek = keys::encode_key(&k).unwrap();
-                        let ev = codec.encode(&v).unwrap();
-                        raw.insert(ek, ev);
+                        raw.insert(k, v);
                     }
                 }
             };

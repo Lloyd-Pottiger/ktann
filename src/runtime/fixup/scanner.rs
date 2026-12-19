@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{
@@ -27,9 +28,9 @@ use crate::api::{
 use crate::observe::labels::{FixupExecution, FixupKind};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
-use crate::storage::maintenance_hints::HintedPartitions;
+use crate::storage::keys::{self, KeyRange};
+use crate::storage::maintenance_hints::{self, HintedPartitions};
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
-use crate::storage::{LogicalRange, LogicalScanCursor, maintenance_hints};
 
 use super::super::lifecycle::{backoff_interval, full_jitter, half_jitter, next_jitter_word};
 use super::super::{RuntimeInner, reads};
@@ -106,22 +107,30 @@ impl ScanNeed {
 struct RingScanState {
     start_bucket: u16,
     wrapped: bool,
-    cursor: Option<LogicalScanCursor>,
+    cursor: Option<Bytes>,
     saw_any_hint: bool,
 }
 
 impl RingScanState {
-    fn range(&self, manifest: &IndexManifest) -> LogicalRange {
+    fn range(&self, manifest: &IndexManifest) -> KeyRange {
         if self.wrapped {
-            LogicalRange::maintenance_hints_bucket_range(manifest, 0, Some(self.start_bucket))
+            keys::maintenance_hint_bucket_range(
+                manifest.logical_index_id(),
+                0,
+                Some(self.start_bucket),
+            )
         } else {
-            LogicalRange::maintenance_hints_bucket_range(manifest, self.start_bucket, None)
+            keys::maintenance_hint_bucket_range(
+                manifest.logical_index_id(),
+                self.start_bucket,
+                None,
+            )
         }
     }
 
     /// Advances the ring cursor after a scanned page; returns `false` once the
     /// full 65,536-bucket ring is complete.
-    fn advance(&mut self, next_cursor: Option<LogicalScanCursor>, saw_hint: bool) -> bool {
+    fn advance(&mut self, next_cursor: Option<Bytes>, saw_hint: bool) -> bool {
         self.saw_any_hint |= saw_hint;
         if let Some(cursor) = next_cursor {
             self.cursor = Some(cursor);
@@ -1667,7 +1676,7 @@ mod tests {
     #[test]
     fn wraparound_ring_scan_partitions_all_65536_buckets_without_gaps_or_overlap() {
         let m = manifest(7);
-        let full = LogicalRange::maintenance_hints(&m);
+        let full = keys::maintenance_hint_range(m.logical_index_id());
         for start_bucket in [0_u16, 1, 12_345, u16::MAX] {
             let mut ring = RingScanState {
                 start_bucket,
@@ -1677,17 +1686,14 @@ mod tests {
             };
             let r1 = ring.range(&m);
             if start_bucket == 0 {
-                assert_eq!(
-                    (r1.raw().start(), r1.raw().end()),
-                    (full.raw().start(), full.raw().end())
-                );
+                assert_eq!((r1.start(), r1.end()), (full.start(), full.end()));
                 assert!(!ring.advance(None, false));
             } else {
                 assert!(ring.advance(None, false));
                 let r2 = ring.range(&m);
-                assert_eq!(r2.raw().start(), full.raw().start());
-                assert_eq!(r2.raw().end(), r1.raw().start());
-                assert_eq!(r1.raw().end(), full.raw().end());
+                assert_eq!(r2.start(), full.start());
+                assert_eq!(r2.end(), r1.start());
+                assert_eq!(r1.end(), full.end());
                 assert!(!ring.advance(None, false));
             }
         }

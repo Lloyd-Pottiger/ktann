@@ -62,6 +62,26 @@ accepted conservative defaults of 10,000 mutations, 9,000,000 bytes of physical 
 bytes, and 4 MiB per scan page. Native affected-data accounting remains the
 final authority and maps an oversized transaction to `TransactionTooLarge`.
 
+## Configuration and transaction options
+
+Use `FoundationDbBackend::with_config(database, namespace, config)` to customize
+`FoundationDbConfig`:
+
+- `FoundationDbConfig::with_use_grv_cache(bool)` (default `false`): enables
+  FoundationDB's client-side GRV cache (`TransactionOption::UseGrvCache`) on
+  read transactions. Leaving this disabled preserves strict read-after-write
+  consistency across transactions; enabling it reduces GRV proxy load at the
+  cost of serving read snapshots up to 5 seconds stale relative to concurrent
+  commits.
+
+The adapter also applies transaction hints automatically:
+- `TxnPriority::Background` (Bulk Build and Structure Maintenance) sets
+  `TransactionOption::PriorityBatch` so background work does not starve
+  foreground operations under Ratekeeper pressure.
+- `WriteMode::BlindBulk` (Bulk Build `put_sorted_run` chunks) sets
+  `TransactionOption::ReadYourWritesDisable` to avoid client-side write-map
+  bookkeeping on write-only batches.
+
 ## Local integration test
 
 1. Install a FoundationDB 7.3 client and a local single-node server from the

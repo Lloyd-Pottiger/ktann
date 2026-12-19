@@ -1331,17 +1331,17 @@ async fn sorted_bulk_runs_do_not_abort_writers_of_other_indexes() {
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 }
 
-/// A commit whose writes are all sorted runs skips its WAL sync; any other
-/// write, and [`Backend::sync_commits`], syncs the WAL.
+/// Every non-empty commit — including sorted-run-only commits — syncs the WAL
+/// before returning `Ok`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_sorted_run_commits_defer_their_wal_sync() {
+async fn sorted_run_and_point_commits_sync_the_wal() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let mut options = Options::default();
     options.create_if_missing(true);
     options.enable_statistics();
     let backend = RocksDbBackend::new(
         open_database_with(directory.path(), &options),
-        BackendNamespace::new("ktann-deferred-wal-sync").expect("namespace"),
+        BackendNamespace::new("ktann-wal-sync").expect("namespace"),
     );
     let synced = || options.get_ticker_count(Ticker::WalFileSynced);
 
@@ -1354,11 +1354,8 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
         .await
         .expect("stage run");
     bulk.commit().await.expect("commit run");
-    assert_eq!(synced(), before, "a sorted-run-only commit defers its sync");
-
-    backend.sync_commits().await.expect("sync commits");
-    let after_barrier = synced();
-    assert!(after_barrier > before, "the barrier syncs the WAL");
+    let after_run = synced();
+    assert!(after_run > before, "a sorted-run commit syncs the WAL");
 
     let mut mixed = backend.begin_write().await.expect("begin mixed");
     mixed
@@ -1367,36 +1364,8 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
         .expect("stage run");
     mixed.put(key(b"c"), key(b"1")).await.expect("stage put");
     mixed.commit().await.expect("commit mixed");
-    let mut last = synced();
-    assert!(last > after_barrier, "any other write syncs its commit");
-
-    // A point write whose key lies inside a run's range is still a point
-    // write: its commit syncs even though the range covers its conflict evidence.
-    for point in ["put", "delete", "add"] {
-        let mut txn = backend
-            .begin_write()
-            .await
-            .expect("begin run + point write");
-        txn.put_sorted_run(&[(key(b"d/1"), key(b"1")), (key(b"d/3"), key(b"3"))])
-            .await
-            .expect("stage run");
-        match point {
-            "put" => txn.put(key(b"d/2"), key(b"2")).await,
-            "delete" => txn.delete(key(b"d/2")).await,
-            _ => {
-                txn.batch_mutate(vec![Mutation::Add {
-                    key: key(b"d/2"),
-                    operand: Bytes::copy_from_slice(&1_u64.to_le_bytes()),
-                }])
-                .await
-            }
-        }
-        .expect("stage point write inside the run");
-        txn.commit().await.expect("commit run + point write");
-        let now = synced();
-        assert!(now > last, "a run plus a {point} inside its range syncs");
-        last = now;
-    }
+    let after_mixed = synced();
+    assert!(after_mixed > after_run, "a mixed commit syncs the WAL");
 }
 
 /// Staged SST bulk runs bypass the WAL and memtable, land directly in the

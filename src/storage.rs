@@ -49,39 +49,42 @@ pub mod keys {
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub use super::logical_keys::{
-        LOGICAL_INDEX_ID_BYTES, LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES,
-        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TREE_ID_BYTES, TreeKey, build_state_key,
-        child_delta_key, child_entry_key, decode_key, header_key, index_id_allocator_key,
+        LOGICAL_INDEX_ID_BYTES, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES,
+        PARTITION_KEY_BYTES, TREE_ID_BYTES, TreeKey, VerifyKey, build_state_key, child_delta_key,
+        child_entry_key, child_entry_range, decode_for_verify, header_key, index_id_allocator_key,
         index_range, key_allocator_key, leaf_center_key, leaf_counter_key, leaf_counter_range,
-        leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
-        maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
-        partition_range, payload_key, record_key, tree_manifest_key, tree_manifest_range,
-        tree_reverse_key, unit_attempt_key,
+        leaf_entry_key, leaf_entry_range, location_key, maintenance_hint_bucket,
+        maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
+        name_directory_key, parse_maintenance_hint_key, parse_raw_child_delta_key,
+        parse_raw_child_key, parse_raw_leaf_entry_id, parse_tree_manifest_key,
+        parse_tree_reverse_key, parse_unit_attempt_key, partition_range, payload_key, record_key,
+        tree_manifest_key, tree_manifest_range, tree_reverse_key, unit_attempt_key,
     };
 
     #[cfg(not(feature = "test-support"))]
     pub(crate) use super::logical_keys::{
-        LogicalKey, MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, decode_key, header_key,
-        index_id_allocator_key, index_range, key_allocator_key, leaf_counter_key,
-        leaf_counter_range, leaf_entry_key, location_key, maintenance_hint_bucket_range,
-        maintenance_hint_key, manifest_key, partition_range, payload_key, record_key,
-        tree_manifest_key, tree_manifest_range, tree_reverse_key,
+        MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, VerifyKey, build_state_key,
+        child_delta_key, child_entry_key, child_entry_range, decode_for_verify, header_key,
+        index_id_allocator_key, index_range, key_allocator_key, leaf_center_key, leaf_counter_key,
+        leaf_counter_range, leaf_entry_key, leaf_entry_range, location_key,
+        maintenance_hint_bucket_range, maintenance_hint_key, manifest_key, name_directory_key,
+        parse_maintenance_hint_key, parse_raw_child_delta_key, parse_raw_child_key,
+        parse_raw_leaf_entry_id, parse_tree_manifest_key, parse_tree_reverse_key,
+        parse_unit_attempt_key, partition_range, payload_key, record_key, tree_manifest_key,
+        tree_manifest_range, tree_reverse_key, unit_attempt_key,
     };
 
     #[cfg(all(not(feature = "test-support"), test))]
     pub(crate) use super::logical_keys::{
-        child_delta_key, child_entry_key, decode_escaped_terminated, leaf_center_key,
-        maintenance_hint_bucket, maintenance_hint_range, push_escaped_terminated,
-        scan_escaped_terminated,
+        decode_escaped_terminated, maintenance_hint_bucket, maintenance_hint_range,
+        push_escaped_terminated, scan_escaped_terminated,
     };
 
     pub(crate) use super::logical_keys::{
         LEAF_COUNTER_KEY_LEN, MANIFEST_KEY_LEN, PARTITION_CHILD_KEY_LEN,
         PARTITION_METADATA_KEY_LEN, PartitionMetaKey, PartitionMetaKind, TREE_REVERSE_KEY_LEN,
-        child_delta_epoch_range, child_delta_prefix, child_entry_range, encode_key,
-        encode_partition_meta_keys_slab, encode_record_group_keys_slab, encode_record_keys,
-        key_reaches_partition, leaf_body_range, leaf_counter_pk_slice_range, leaf_counter_precedes,
-        leaf_entry_range, location_key_len, parse_raw_child_delta_key, parse_raw_child_key,
+        child_delta_epoch_range, child_delta_prefix, key_reaches_partition, leaf_body_range,
+        leaf_counter_pk_slice_range, leaf_counter_precedes, location_key_len,
         partition_pk_slice_range, partition_slice_ranges, record_group_slice, serving_data_range,
         successor, tree_id_leaf_counter_range, tree_id_partition_range, tree_id_reverse_range,
         tree_key_hash, tree_leaf_counter_range, tree_manifest_excluded_ranges,
@@ -93,20 +96,18 @@ pub mod keys {
 
 pub use backend::TransactionSize;
 pub(crate) use keys::{PartitionMetaKey, PartitionMetaKind};
+pub(crate) use operations::{
+    LogicalReader, MAX_TXN_AFFECTED_BYTES, decode_record_groups, encode_record_group_keys,
+    mutation_affected_bytes, validate_raw_scan_page,
+};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use operations::{
-    LogicalRange, LogicalScanCursor, LogicalScanItem, LogicalScanPage, MutationBuilder,
-    ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn,
+    MutationBuilder, RawScanPage, ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn,
 };
 #[cfg(not(feature = "test-support"))]
 pub(crate) use operations::{
-    LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, RecordGroupRead,
-    WriteLogicalTxn,
-};
-pub(crate) use operations::{
-    LogicalReader, MAX_TXN_AFFECTED_BYTES, RawScanPage, decode_record_groups,
-    encode_record_group_keys, mutation_affected_bytes, validate_raw_scan_page,
+    MutationBuilder, RawScanPage, ReadLogicalTxn, RecordGroupRead, WriteLogicalTxn,
 };
 
 /// Shared format of index storage and bulk artifacts emitted and accepted by this build.

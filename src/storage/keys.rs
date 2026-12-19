@@ -92,17 +92,14 @@ const SUB_LEAF_ENTRY: u8 = 0x02;
 const SUB_CHILD_ENTRY: u8 = 0x03;
 const SUB_CHILD_DELTA: u8 = 0x04;
 
-/// A fully decoded logical key.
+/// A decoded index-scoped key used strictly by offline verification and
+/// full-index audit walks over heterogeneous keyspaces.
 ///
-/// `Debug` redacts the Index Name, Record ID, and Tree Key components while
-/// retaining the safe Logical Index ID and Partition Key identifiers.
+/// `Debug` redacts Record ID and Tree Key components while retaining safe
+/// Logical Index ID, Tree ID, and Partition Key identifiers.
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
-pub enum LogicalKey {
-    /// The Logical Index ID allocator high-water mark.
-    IndexIdAllocator,
-    /// An Index Name directory entry mapping to its Logical Index ID.
-    IndexNameDirectory(IndexName),
+pub enum VerifyKey {
     /// The Index Manifest of one Logical Index.
     Manifest(LogicalIndexId),
     /// Bulk Build claimed epoch, `map_epoch`, Shard Map binding, unit count, and `total_items`.
@@ -153,8 +150,7 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
-    /// A leaf's commutative exact entry count and cache epoch, in the dense
-    /// `LeafCounter` family outside the partition body.
+    /// A leaf's commutative exact entry count and cache epoch.
     LeafCounter {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
@@ -163,7 +159,7 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
-    /// A leaf's immutable encoding center, present iff the partition is a leaf.
+    /// A leaf's immutable encoding center.
     LeafCenter {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
@@ -223,11 +219,10 @@ pub enum LogicalKey {
     },
 }
 
-impl LogicalKey {
-    /// Returns the owning Logical Index ID for an index-scoped key.
-    pub(crate) const fn index(&self) -> Option<LogicalIndexId> {
+impl VerifyKey {
+    /// Returns the owning Logical Index ID.
+    pub(crate) const fn index(&self) -> LogicalIndexId {
         match self {
-            Self::IndexIdAllocator | Self::IndexNameDirectory(_) => None,
             Self::Manifest(index)
             | Self::BuildState(index)
             | Self::KeyAllocator(index)
@@ -243,15 +238,7 @@ impl LogicalKey {
             | Self::ChildEntry { index, .. }
             | Self::ChildDelta { index, .. }
             | Self::MaintenanceHint { index, .. }
-            | Self::UnitAttempt { index, .. } => Some(*index),
-        }
-    }
-
-    /// Returns the embedded Tree Key for a `TreeManifest` key.
-    pub(crate) const fn tree_key(&self) -> Option<&TreeKey> {
-        match self {
-            Self::TreeManifest { tree_key, .. } => Some(tree_key),
-            _ => None,
+            | Self::UnitAttempt { index, .. } => *index,
         }
     }
 
@@ -266,9 +253,7 @@ impl LogicalKey {
             | Self::ChildEntry { tree_id, .. }
             | Self::ChildDelta { tree_id, .. }
             | Self::MaintenanceHint { tree_id, .. } => Some(*tree_id),
-            Self::IndexIdAllocator
-            | Self::IndexNameDirectory(_)
-            | Self::Manifest(_)
+            Self::Manifest(_)
             | Self::BuildState(_)
             | Self::KeyAllocator(_)
             | Self::Record { .. }
@@ -280,11 +265,9 @@ impl LogicalKey {
     }
 }
 
-impl fmt::Debug for LogicalKey {
+impl fmt::Debug for VerifyKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::IndexIdAllocator => formatter.write_str("IndexIdAllocator"),
-            Self::IndexNameDirectory(_) => formatter.write_str("IndexNameDirectory([REDACTED])"),
             Self::Manifest(index) => formatter.debug_tuple("Manifest").field(index).finish(),
             Self::BuildState(index) => formatter.debug_tuple("BuildState").field(index).finish(),
             Self::KeyAllocator(index) => {
@@ -511,10 +494,61 @@ fn decode_partition_key_id(bytes: &[u8]) -> Result<PartitionKey> {
     PartitionKey::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| Error::corruption())
 }
 
-/// Decodes a terminal Index Name.
-fn decode_name(bytes: &[u8]) -> Result<IndexName> {
-    let name = std::str::from_utf8(bytes).map_err(|_| Error::corruption())?;
-    IndexName::new(name).map_err(|_| Error::corruption())
+/// Returns `true` when `key` begins with the exact `[SCOPE_INDEX][index]` prefix.
+pub(super) fn is_index_key(index: LogicalIndexId, key: &[u8]) -> bool {
+    key.len() > INDEX_PREFIX_BYTES
+        && key[0] == SCOPE_INDEX
+        && key[1..INDEX_PREFIX_BYTES] == index.get().to_be_bytes()
+}
+
+/// Returns `true` when `key` is a valid bootstrap-scope key (namespace scope or
+/// index-scoped `Manifest`, `BuildState`, `KeyAllocator`, or `UnitAttempt`).
+pub(super) fn is_bootstrap_key(key: &[u8]) -> bool {
+    match key.first() {
+        Some(&SCOPE_NAMESPACE) => match key.get(1) {
+            Some(&NS_INDEX_ID_ALLOCATOR) => key.len() == 2,
+            Some(&NS_INDEX_NAME_DIRECTORY) => key.len() > 2,
+            _ => false,
+        },
+        Some(&SCOPE_INDEX) => matches!(
+            key.get(INDEX_PREFIX_BYTES),
+            Some(&(KIND_MANIFEST | KIND_BUILD_STATE | KIND_KEY_ALLOCATOR | KIND_UNIT_ATTEMPT))
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `key` is an `IndexNameDirectory` key (`0x00 / 0x01 / ...`).
+pub(super) fn is_name_directory_key(key: &[u8]) -> bool {
+    key.len() > 2 && key[0] == SCOPE_NAMESPACE && key[1] == NS_INDEX_NAME_DIRECTORY
+}
+
+/// Returns `true` when every key in `[range.start(), range.end())` falls inside
+/// `index_range(index)`.
+pub(super) fn range_in_index(index: LogicalIndexId, range: &KeyRange) -> bool {
+    let bounds = index_range(index);
+    range.start() >= bounds.start() && range.end() <= bounds.end()
+}
+
+/// Extracts the embedded `TreeId` from a tree-scoped index key, if present.
+pub(super) fn key_tree_id(key: &[u8]) -> Option<TreeId> {
+    if key.first() != Some(&SCOPE_INDEX) {
+        return None;
+    }
+    let kind = *key.get(INDEX_PREFIX_BYTES)?;
+    let offset = match kind {
+        KIND_LEAF_COUNTER | KIND_TREE_REVERSE | KIND_PARTITION => INDEX_PREFIX_BYTES + 1,
+        KIND_MAINTENANCE_HINT => INDEX_PREFIX_BYTES + 1 + 2,
+        _ => return None,
+    };
+    let slice = key.get(offset..offset + TREE_ID_BYTES)?;
+    TreeId::new(u64::from_be_bytes(slice.try_into().ok()?)).ok()
+}
+
+/// Returns the encoded `TreeKey` suffix of a `TreeManifest` key, if `key` is one.
+pub(super) fn key_tree_manifest_bytes(key: &[u8]) -> Option<&[u8]> {
+    (key.first() == Some(&SCOPE_INDEX) && key.get(INDEX_PREFIX_BYTES) == Some(&KIND_TREE_MANIFEST))
+        .then(|| &key[INDEX_PREFIX_BYTES + 1..])
 }
 
 const INDEX_PREFIX_BYTES: usize = 1 + LOGICAL_INDEX_ID_BYTES;
@@ -945,17 +979,85 @@ pub(crate) fn encode_partition_meta_keys_slab(
 }
 
 /// Validates one raw `ChildEntry` key against its `SUB_CHILD_ENTRY` prefix and
-/// returns the child [`PartitionKey`] without allocating a [`LogicalKey`].
-pub(crate) fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
+/// returns the child [`PartitionKey`].
+pub fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
     let suffix = raw_key.strip_prefix(prefix).ok_or_else(Error::corruption)?;
     let bytes: [u8; 8] = suffix.try_into().map_err(|_| Error::corruption())?;
     PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| Error::corruption())
 }
 
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
-/// returns the nonzero big-endian `u64` epoch without allocating a [`LogicalKey`].
-pub(crate) fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
+/// returns the nonzero big-endian `u64` epoch.
+pub fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
     child_delta_epoch(raw_key.strip_prefix(prefix).ok_or_else(Error::corruption)?)
+}
+
+/// Validates one raw `LeafEntry` key against its `SUB_LEAF_ENTRY` prefix and
+/// returns the zero-copy terminal Record ID.
+pub fn parse_raw_leaf_entry_id(prefix: &[u8], raw_key: &Bytes) -> Result<Bytes> {
+    if !raw_key.starts_with(prefix) {
+        return Err(Error::corruption());
+    }
+    slice_terminal_record_id(raw_key, prefix.len())
+}
+
+/// Validates one raw `TreeManifest` key for `index` and returns its zero-copy
+/// canonical [`TreeKey`].
+pub fn parse_tree_manifest_key(
+    index: LogicalIndexId,
+    types: &[DataType],
+    raw_key: &Bytes,
+) -> Result<TreeKey> {
+    if !is_index_key(index, raw_key) || raw_key[INDEX_PREFIX_BYTES] != KIND_TREE_MANIFEST {
+        return Err(Error::corruption());
+    }
+    TreeKey::from_encoded(types, raw_key.slice(INDEX_PREFIX_BYTES + 1..))
+}
+
+/// Validates one raw `TreeReverse` key for `index` and returns its [`TreeId`].
+pub fn parse_tree_reverse_key(index: LogicalIndexId, raw_key: &[u8]) -> Result<TreeId> {
+    if !is_index_key(index, raw_key)
+        || raw_key[INDEX_PREFIX_BYTES] != KIND_TREE_REVERSE
+        || raw_key.len() != TREE_REVERSE_KEY_LEN
+    {
+        return Err(Error::corruption());
+    }
+    decode_tree_id(&raw_key[INDEX_PREFIX_BYTES + 1..])
+}
+
+/// Validates one raw `MaintenanceHint` key for `index`, enforcing hash-bucket
+/// agreement, and returns `(TreeId, PartitionKey)`.
+pub fn parse_maintenance_hint_key(
+    index: LogicalIndexId,
+    raw_key: &[u8],
+) -> Result<(TreeId, PartitionKey)> {
+    if !is_index_key(index, raw_key)
+        || raw_key[INDEX_PREFIX_BYTES] != KIND_MAINTENANCE_HINT
+        || raw_key.len() != MAINTENANCE_HINT_KEY_LEN
+    {
+        return Err(Error::corruption());
+    }
+    let tail = &raw_key[INDEX_PREFIX_BYTES + 1..];
+    let bucket = u16::from_be_bytes(take_array::<2>(tail)?);
+    let tree_id = decode_tree_id(&tail[2..])?;
+    let partition = decode_partition_key_id(&tail[2 + TREE_ID_BYTES..])?;
+    if bucket != maintenance_hint_bucket(tree_id, partition) {
+        return Err(Error::corruption());
+    }
+    Ok((tree_id, partition))
+}
+
+/// Validates one raw `UnitAttempt` key for `index` and returns its `unit` ID.
+pub fn parse_unit_attempt_key(index: LogicalIndexId, raw_key: &[u8]) -> Result<u32> {
+    if !is_index_key(index, raw_key)
+        || raw_key[INDEX_PREFIX_BYTES] != KIND_UNIT_ATTEMPT
+        || raw_key.len() != UNIT_ATTEMPT_KEY_LEN
+    {
+        return Err(Error::corruption());
+    }
+    Ok(u32::from_be_bytes(take_array::<4>(
+        &raw_key[INDEX_PREFIX_BYTES + 1..],
+    )?))
 }
 
 /// Decodes a `ChildDelta` key terminal: exactly one nonzero big-endian `u64` epoch.
@@ -1056,8 +1158,8 @@ pub(crate) fn child_delta_epoch_range(
     Some(KeyRange::new(start, end))
 }
 
-/// Computes the deterministic `u16` hash-sharding bucket for a
-/// [`LogicalKey::MaintenanceHint`] (`xxh3_64(tree_id_be || partition_be) as u16`).
+/// Computes the deterministic `u16` hash-sharding bucket for a `MaintenanceHint`
+/// key (`xxh3_64(tree_id_be || partition_be) as u16`).
 #[must_use]
 pub fn maintenance_hint_bucket(tree_id: TreeId, partition: PartitionKey) -> u16 {
     let mut buf = [0_u8; TREE_ID_BYTES + PARTITION_KEY_BYTES];
@@ -1093,94 +1195,23 @@ pub(crate) fn location_key_len(id: &[u8]) -> usize {
     INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1
 }
 
-/// Encodes one typed Logical Key to canonical bytes.
-pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
-    match key {
-        LogicalKey::IndexIdAllocator => Ok(index_id_allocator_key()),
-        LogicalKey::IndexNameDirectory(name) => Ok(name_directory_key(name)),
-        LogicalKey::Manifest(index) => Ok(manifest_key(*index)),
-        LogicalKey::BuildState(index) => Ok(build_state_key(*index)),
-        LogicalKey::KeyAllocator(index) => Ok(key_allocator_key(*index)),
-        LogicalKey::Record { index, id } => record_key(*index, id),
-        LogicalKey::Location { index, id } => location_key(*index, id),
-        LogicalKey::Payload { index, id } => payload_key(*index, id),
-        LogicalKey::TreeManifest { index, tree_key } => Ok(tree_manifest_key(*index, tree_key)),
-        LogicalKey::TreeReverse { index, tree_id } => Ok(tree_reverse_key(*index, *tree_id)),
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        } => Ok(header_key(*index, *tree_id, *partition)),
-        LogicalKey::LeafCounter {
-            index,
-            tree_id,
-            partition,
-        } => Ok(leaf_counter_key(*index, *tree_id, *partition)),
-        LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition,
-        } => Ok(leaf_center_key(*index, *tree_id, *partition)),
-        LogicalKey::LeafEntry {
-            index,
-            tree_id,
-            partition,
-            id,
-        } => leaf_entry_key(*index, *tree_id, *partition, id),
-        LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition,
-            child,
-        } => Ok(child_entry_key(*index, *tree_id, *partition, *child)),
-        LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition,
-            epoch,
-        } => {
-            if *epoch == 0 {
-                return Err(Error::invalid_argument());
-            }
-            Ok(child_delta_key(*index, *tree_id, *partition, *epoch))
-        }
-        LogicalKey::MaintenanceHint {
-            index,
-            tree_id,
-            partition,
-        } => Ok(maintenance_hint_key(*index, *tree_id, *partition)),
-        LogicalKey::UnitAttempt { index, unit } => Ok(unit_attempt_key(*index, *unit)),
-    }
-}
-
-/// Decodes a complete logical key.
+/// Decodes one complete index-scoped logical key for offline verification and
+/// heterogeneous keyspace audits.
 ///
 /// `types` is the ordered Tree Key field types required to validate
-/// [`LogicalKey::TreeManifest`] keys; all other index keys use fixed-offset
+/// [`VerifyKey::TreeManifest`] keys; all other index keys use fixed-offset
 /// numeric identifiers (`TreeId` and `PartitionKey`). Decoding is zero-copy:
 /// decoded Tree Key and Record ID components share `key`'s allocation.
-pub fn decode_key(types: &[DataType], key: &Bytes) -> Result<LogicalKey> {
+pub fn decode_for_verify(types: &[DataType], key: &Bytes) -> Result<VerifyKey> {
     let scope = *key.first().ok_or_else(Error::corruption)?;
-    match scope {
-        SCOPE_NAMESPACE => decode_namespace_key(&key[1..]),
-        SCOPE_INDEX => decode_index_key(types, key, 1),
-        _ => Err(Error::corruption()),
+    if scope != SCOPE_INDEX {
+        return Err(Error::corruption());
     }
-}
-
-/// Decodes a namespace-scope key body.
-fn decode_namespace_key(body: &[u8]) -> Result<LogicalKey> {
-    match body.first() {
-        Some(&NS_INDEX_ID_ALLOCATOR) if body.len() == 1 => Ok(LogicalKey::IndexIdAllocator),
-        Some(&NS_INDEX_NAME_DIRECTORY) => {
-            Ok(LogicalKey::IndexNameDirectory(decode_name(&body[1..])?))
-        }
-        _ => Err(Error::corruption()),
-    }
+    decode_index_key(types, key, 1)
 }
 
 /// Decodes an index-scope key body starting at `offset` in `key`.
-fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<LogicalKey> {
+fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<VerifyKey> {
     let body = &key[offset..];
     let index = LogicalIndexId::new(u64::from_be_bytes(take_array::<8>(body)?))
         .map_err(|_| Error::corruption())?;
@@ -1191,14 +1222,12 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
 
     match kind {
         KIND_BUILD_STATE if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
-            Ok(LogicalKey::BuildState(index))
+            Ok(VerifyKey::BuildState(index))
         }
         KIND_KEY_ALLOCATOR if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
-            Ok(LogicalKey::KeyAllocator(index))
+            Ok(VerifyKey::KeyAllocator(index))
         }
-        KIND_MANIFEST if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
-            Ok(LogicalKey::Manifest(index))
-        }
+        KIND_MANIFEST if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => Ok(VerifyKey::Manifest(index)),
         KIND_RECORD_GROUP => decode_record_group(index, key, rest),
         KIND_LEAF_COUNTER => {
             let tail = &key[rest..];
@@ -1207,13 +1236,13 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
             }
             let tree_id = decode_tree_id(tail)?;
             let partition = decode_partition_key_id(&tail[TREE_ID_BYTES..])?;
-            Ok(LogicalKey::LeafCounter {
+            Ok(VerifyKey::LeafCounter {
                 index,
                 tree_id,
                 partition,
             })
         }
-        KIND_TREE_MANIFEST => Ok(LogicalKey::TreeManifest {
+        KIND_TREE_MANIFEST => Ok(VerifyKey::TreeManifest {
             index,
             tree_key: TreeKey::from_encoded(types, key.slice(rest..))?,
         }),
@@ -1223,7 +1252,7 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
                 return Err(Error::corruption());
             }
             let tree_id = decode_tree_id(tail)?;
-            Ok(LogicalKey::TreeReverse { index, tree_id })
+            Ok(VerifyKey::TreeReverse { index, tree_id })
         }
         KIND_PARTITION => decode_partition_key(index, key, rest),
         KIND_MAINTENANCE_HINT => decode_maintenance_hint_key(index, key, rest),
@@ -1233,13 +1262,13 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
                 return Err(Error::corruption());
             }
             let unit = u32::from_be_bytes(take_array::<4>(tail)?);
-            Ok(LogicalKey::UnitAttempt { index, unit })
+            Ok(VerifyKey::UnitAttempt { index, unit })
         }
         _ => Err(Error::corruption()),
     }
 }
 
-fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<LogicalKey> {
+fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<VerifyKey> {
     let body = key.get(offset..).ok_or_else(Error::corruption)?;
     let scan = scan_escaped_terminated(body, MAX_RECORD_ID_BYTES)?;
     let id = if scan.escaped {
@@ -1253,16 +1282,16 @@ fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Res
         return Err(Error::corruption());
     }
     match key.get(offset + scan.consumed..) {
-        Some([RECORD_VALUE]) => Ok(LogicalKey::Record { index, id }),
-        Some([RECORD_LOCATION]) => Ok(LogicalKey::Location { index, id }),
-        Some([RECORD_PAYLOAD]) => Ok(LogicalKey::Payload { index, id }),
+        Some([RECORD_VALUE]) => Ok(VerifyKey::Record { index, id }),
+        Some([RECORD_LOCATION]) => Ok(VerifyKey::Location { index, id }),
+        Some([RECORD_PAYLOAD]) => Ok(VerifyKey::Payload { index, id }),
         _ => Err(Error::corruption()),
     }
 }
 
 /// Decodes the remainder of a partition-scoped key body starting at `offset`
 /// in `key`.
-fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<LogicalKey> {
+fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<VerifyKey> {
     let tail = &key[offset..];
     let tree_id = decode_tree_id(tail)?;
     let after_tree = tail.get(TREE_ID_BYTES..).ok_or_else(Error::corruption)?;
@@ -1274,17 +1303,17 @@ fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Re
     let terminal = key.get(terminal_offset..).ok_or_else(Error::corruption)?;
 
     match subkind {
-        SUB_HEADER if terminal.is_empty() => Ok(LogicalKey::Header {
+        SUB_HEADER if terminal.is_empty() => Ok(VerifyKey::Header {
             index,
             tree_id,
             partition,
         }),
-        SUB_LEAF_CENTER if terminal.is_empty() => Ok(LogicalKey::LeafCenter {
+        SUB_LEAF_CENTER if terminal.is_empty() => Ok(VerifyKey::LeafCenter {
             index,
             tree_id,
             partition,
         }),
-        SUB_LEAF_ENTRY => Ok(LogicalKey::LeafEntry {
+        SUB_LEAF_ENTRY => Ok(VerifyKey::LeafEntry {
             index,
             tree_id,
             partition,
@@ -1295,14 +1324,14 @@ fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Re
                 return Err(Error::corruption());
             }
             let child = decode_partition_key_id(terminal)?;
-            Ok(LogicalKey::ChildEntry {
+            Ok(VerifyKey::ChildEntry {
                 index,
                 tree_id,
                 partition,
                 child,
             })
         }
-        SUB_CHILD_DELTA => Ok(LogicalKey::ChildDelta {
+        SUB_CHILD_DELTA => Ok(VerifyKey::ChildDelta {
             index,
             tree_id,
             partition,
@@ -1319,7 +1348,7 @@ fn decode_maintenance_hint_key(
     index: LogicalIndexId,
     key: &Bytes,
     offset: usize,
-) -> Result<LogicalKey> {
+) -> Result<VerifyKey> {
     let tail = key.get(offset..).ok_or_else(Error::corruption)?;
     if tail.len() != 2 + TREE_ID_BYTES + PARTITION_KEY_BYTES {
         return Err(Error::corruption());
@@ -1330,7 +1359,7 @@ fn decode_maintenance_hint_key(
     if bucket != maintenance_hint_bucket(tree_id, partition) {
         return Err(Error::corruption());
     }
-    Ok(LogicalKey::MaintenanceHint {
+    Ok(VerifyKey::MaintenanceHint {
         index,
         tree_id,
         partition,
@@ -1696,7 +1725,8 @@ fn partition_subkind_range(
 }
 
 /// The contiguous range of every Leaf Entry in one partition.
-pub(crate) fn leaf_entry_range(
+#[must_use]
+pub fn leaf_entry_range(
     index: LogicalIndexId,
     tree_id: TreeId,
     partition: PartitionKey,
@@ -1717,7 +1747,8 @@ pub(crate) fn leaf_body_range(
 }
 
 /// The contiguous range of every Child Entry in one partition.
-pub(crate) fn child_entry_range(
+#[must_use]
+pub fn child_entry_range(
     index: LogicalIndexId,
     tree_id: TreeId,
     partition: PartitionKey,

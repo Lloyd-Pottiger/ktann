@@ -28,10 +28,10 @@ use crate::runtime::{RetryPolicy, Runtime};
 use crate::runtime::{reads, writes};
 use crate::search::rabitq::{CentroidQuery, LeafCenter};
 use crate::storage::backend::{Backend, ReadOps, WriteTxn};
-use crate::storage::keys::LogicalKey;
+use crate::storage::keys;
 use crate::storage::topology::Fence;
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionTransition, expect_leaf_center,
+    IndexManifest, LeafCenterValue, PartitionHeader, PartitionTransition,
 };
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
 
@@ -528,21 +528,16 @@ async fn load_split_leaf_centers<T: ReadOps>(
     if !missing.is_empty() {
         let keys = missing
             .iter()
-            .map(|&partition| LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition,
-            })
+            .map(|&partition| Bytes::from(keys::leaf_center_key(index, tree_id, partition)))
             .collect();
-        let values = read.batch_get(keys).await?;
+        let values = read.batch_get_raw(keys).await?;
         if values.len() != missing.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
         let mut to_install = Vec::with_capacity(missing.len());
         for (partition, raw) in missing.into_iter().zip(values) {
-            let center = expect_leaf_center(raw)?
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .into_center();
+            let raw = raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let center = LeafCenterValue::decode(manifest, &raw)?.into_center();
             let center = Arc::new(center);
             to_install.push((tree_id, partition, Arc::clone(&center)));
             if partition == left {

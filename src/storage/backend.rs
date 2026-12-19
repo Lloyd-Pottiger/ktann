@@ -242,6 +242,36 @@ impl CommitCancellation {
     }
 }
 
+/// Scheduling priority hint for a backend transaction.
+///
+/// Distributed backends such as FoundationDB map [`Background`](Self::Background)
+/// to lower-priority cluster traffic (`PriorityBatch`) so Bulk Build and
+/// asynchronous Structure Maintenance do not starve foreground reads and
+/// mutations under cluster load.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TxnPriority {
+    /// Foreground user-facing operations (the default).
+    #[default]
+    Normal,
+    /// Background Bulk Build and Structure Maintenance operations.
+    Background,
+}
+
+/// Write staging mode hint for a write transaction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WriteMode {
+    /// Standard read-your-writes transaction (the default).
+    #[default]
+    Standard,
+    /// Write-only bulk emission after initial fence reads.
+    ///
+    /// Callers must not read keys written by the same transaction after staging
+    /// mutations. Distributed backends such as FoundationDB map this to
+    /// `ReadYourWritesDisable` to avoid client-side write-map bookkeeping, and
+    /// RocksDB skips `BTreeMap` staging for `put_sorted_run` chunks.
+    BlindBulk,
+}
+
 /// Explicit bounds on one forward scan page.
 ///
 /// Both limits must be non-zero; [`ReadOps::scan`] rejects a zero limit before
@@ -264,12 +294,29 @@ impl ScanLimits {
     }
 }
 
+/// One item pending materialization from a [`ScanPageBuilder`]'s byte slab.
+enum SlabEntry {
+    /// Both key and value bytes live consecutively in the page slab.
+    KeyAndValue(usize, usize),
+    /// Only the key bytes live in the page slab; the value is already owned.
+    KeyOnly(usize, Bytes),
+    /// Owned item appended after slab entries, preserving caller order.
+    Owned(ScanItem),
+}
+
 /// Accumulates one adapter scan page, counting logical key and value bytes.
+///
 /// The adapter supplies ordered items and retains control of range iteration.
+/// Borrowed slices pushed via [`try_push_slice`](Self::try_push_slice) or
+/// [`try_push_key_slice_from`](Self::try_push_key_slice_from) are packed into
+/// one contiguous [`BytesMut`] slab per page and split zero-copy on finish,
+/// avoiding per-item heap allocations while enforcing the scan limits once.
 pub struct ScanPageBuilder {
     limits: ScanLimits,
     bytes: usize,
     items: Vec<ScanItem>,
+    slab: BytesMut,
+    pending: Vec<SlabEntry>,
 }
 
 impl ScanPageBuilder {
@@ -280,50 +327,136 @@ impl ScanPageBuilder {
             limits,
             bytes: 0,
             items: Vec::new(),
+            slab: BytesMut::new(),
+            pending: Vec::new(),
         })
     }
 
-    /// Pre-reserves space for `additional` items when an adapter already knows
-    /// how many items it is about to transfer from a packed page slab.
+    /// Pre-reserves space for `additional` items.
     pub fn reserve(&mut self, additional: usize) {
         self.items.reserve(additional);
+    }
+
+    /// Total logical key plus value bytes admitted into this page so far.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Checks item and byte limits for an incoming item and advances `bytes`
+    /// when admitted. An oversized first item is admitted so scans always advance.
+    fn admit(&mut self, key_len: usize, value_len: usize) -> Result<bool> {
+        let count = self.items.len() + self.pending.len();
+        if count >= self.limits.item_limit {
+            return Ok(false);
+        }
+        let bytes = self
+            .bytes
+            .checked_add(key_len)
+            .and_then(|n| n.checked_add(value_len))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        if count > 0 && bytes > self.limits.byte_limit {
+            return Ok(false);
+        }
+        self.bytes = bytes;
+        Ok(true)
     }
 
     /// Returns false when this item proves another page is needed. An oversized
     /// first item is admitted so the scan always advances. Borrowed bytes are
     /// copied only after admission, and owned [`Bytes`] can transfer directly.
     pub fn try_push(&mut self, mut key: impl Buf, mut value: impl Buf) -> Result<bool> {
-        if self.items.len() >= self.limits.item_limit {
-            return Ok(false);
-        }
         let key_len = key.remaining();
         let value_len = value.remaining();
-        let bytes = self
-            .bytes
-            .checked_add(key_len)
-            .and_then(|n| n.checked_add(value_len))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        if !self.items.is_empty() && bytes > self.limits.byte_limit {
+        if !self.admit(key_len, value_len)? {
             return Ok(false);
         }
-        self.bytes = bytes;
-        self.items.push(ScanItem {
+        let item = ScanItem {
             key: key.copy_to_bytes(key_len),
             value: value.copy_to_bytes(value_len),
-        });
+        };
+        if self.pending.is_empty() {
+            self.items.push(item);
+        } else {
+            self.pending.push(SlabEntry::Owned(item));
+        }
         Ok(true)
+    }
+
+    /// Admits one borrowed `(key, value)` pair and packs both slices into this
+    /// page's contiguous byte slab, returning `false` when the page limits
+    /// leave the item for the next page.
+    pub fn try_push_slice(&mut self, key: &[u8], value: &[u8]) -> Result<bool> {
+        if !self.admit(key.len(), value.len())? {
+            return Ok(false);
+        }
+        self.slab.reserve(key.len() + value.len());
+        self.slab.extend_from_slice(key);
+        self.slab.extend_from_slice(value);
+        self.pending
+            .push(SlabEntry::KeyAndValue(key.len(), value.len()));
+        Ok(true)
+    }
+
+    /// Admits one item whose borrowed key slice is packed into this page's
+    /// contiguous key slab while its value transfers zero-copy from `item`.
+    ///
+    /// Copies the key into the slab before invoking `into_value`, so `key` may
+    /// borrow directly from `item` and `into_value` may then consume `item`
+    /// without copying value bytes. `into_value` is not called when `key` fails
+    /// or when the page limits reject the item.
+    pub fn try_push_key_slice_from<T>(
+        &mut self,
+        item: T,
+        key: impl FnOnce(&T) -> Result<&[u8]>,
+        value_len: impl FnOnce(&T) -> usize,
+        into_value: impl FnOnce(T) -> Bytes,
+    ) -> Result<bool> {
+        let key_len = {
+            let key_bytes = key(&item)?;
+            let vlen = value_len(&item);
+            if !self.admit(key_bytes.len(), vlen)? {
+                return Ok(false);
+            }
+            self.slab.reserve(key_bytes.len());
+            self.slab.extend_from_slice(key_bytes);
+            key_bytes.len()
+        };
+        let value = into_value(item);
+        self.pending.push(SlabEntry::KeyOnly(key_len, value));
+        Ok(true)
+    }
+
+    fn materialize(mut self) -> Vec<ScanItem> {
+        if !self.pending.is_empty() {
+            let mut frozen = self.slab.freeze();
+            self.items.reserve(self.pending.len());
+            for entry in self.pending {
+                let item = match entry {
+                    SlabEntry::KeyAndValue(key_len, value_len) => ScanItem {
+                        key: frozen.split_to(key_len),
+                        value: frozen.split_to(value_len),
+                    },
+                    SlabEntry::KeyOnly(key_len, value) => ScanItem {
+                        key: frozen.split_to(key_len),
+                        value,
+                    },
+                    SlabEntry::Owned(item) => item,
+                };
+                self.items.push(item);
+            }
+        }
+        self.items
     }
 
     /// Finishes a nonempty page after lookahead finds another item. The
     /// continuation must fit the backend's logical key-length limit.
     pub fn continued(self, max_key_bytes: usize) -> Result<ScanPage> {
-        let last = self
-            .items
-            .last()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+        let items = self.materialize();
+        let last = items.last().ok_or_else(|| Error::new(ErrorKind::Backend))?;
         let next_start = Bytes::from(scan_successor(last.key(), max_key_bytes));
         Ok(ScanPage {
-            items: self.items,
+            items,
             next_start: Some(next_start),
         })
     }
@@ -331,7 +464,7 @@ impl ScanPageBuilder {
     /// Finishes a page after the adapter exhausts its range.
     pub fn terminal(self) -> ScanPage {
         ScanPage {
-            items: self.items,
+            items: self.materialize(),
             next_start: None,
         }
     }
@@ -902,10 +1035,6 @@ pub trait WriteTxn: ReadOps {
     /// concurrent transaction protects, such as Bulk Build emission into a
     /// hidden index. Keys that are not strictly ascending fail with
     /// `ErrorKind::InvalidArgument`.
-    ///
-    /// A transaction whose only writes are sorted runs may also return `Ok`
-    /// from commit before its writes are durable; they become durable by the
-    /// time a later [`Backend::sync_commits`] returns.
     fn put_sorted_run(
         &mut self,
         kvs: &[(Bytes, Bytes)],
@@ -1017,17 +1146,6 @@ pub trait Backend: Send + Sync + 'static {
         async {}
     }
 
-    /// Makes every commit that returned `Ok` before this call durable.
-    ///
-    /// Only commits whose writes are all [sorted runs](WriteTxn::put_sorted_run)
-    /// may be acknowledged before they are durable; adapters that make every
-    /// commit durable before acknowledging it return `Ok` immediately.
-    ///
-    /// This method deliberately has no default: a wrapping backend must forward
-    /// it to the wrapped backend, or Bulk Build receipts would outlive data a
-    /// crash can still lose.
-    fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_;
-
     /// Opens a staged bulk-run writer when the backend supports out-of-band
     /// sorted-file ingestion (for example RocksDB SST ingestion), or returns
     /// `Ok(None)` to emit through [`WriteTxn::put_sorted_run`] chunks.
@@ -1039,8 +1157,34 @@ pub trait Backend: Send + Sync + 'static {
     /// Opens a read transaction over the current consistent snapshot.
     fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_;
 
+    /// Opens a read transaction with a scheduling [`TxnPriority`] hint.
+    ///
+    /// Defaults to [`begin_read`](Self::begin_read) for adapters without
+    /// priority differentiation.
+    fn begin_read_with(
+        &self,
+        priority: TxnPriority,
+    ) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {
+        let _ = priority;
+        self.begin_read()
+    }
+
     /// Opens a write transaction over the current consistent snapshot.
     fn begin_write(&self) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_;
+
+    /// Opens a write transaction with scheduling [`TxnPriority`] and staging
+    /// [`WriteMode`] hints.
+    ///
+    /// Defaults to [`begin_write`](Self::begin_write) for adapters that treat
+    /// all write transactions identically.
+    fn begin_write_with(
+        &self,
+        priority: TxnPriority,
+        mode: WriteMode,
+    ) -> impl Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
+        let _ = (priority, mode);
+        self.begin_write()
+    }
 }
 
 /// Result of validating and budgeting a strictly ascending sorted put run.
@@ -1486,6 +1630,64 @@ mod tests {
         })
         .unwrap();
         assert_eq!(page.continued(1024).unwrap_err().kind(), ErrorKind::Backend);
+    }
+
+    #[test]
+    fn slab_backed_scan_page_builder_packs_slices_and_enforces_limits() {
+        let mut builder = ScanPageBuilder::new(ScanLimits {
+            item_limit: 3,
+            byte_limit: 10,
+        })
+        .unwrap();
+        assert!(builder.try_push_slice(b"k1", b"val1").unwrap());
+        assert_eq!(builder.bytes(), 6);
+        assert!(
+            builder
+                .try_push_key_slice_from(
+                    (b"k2".as_slice(), Bytes::from_static(b"v2")),
+                    |&(key, _)| Ok(key),
+                    |(_, val)| val.len(),
+                    |(_, val)| val,
+                )
+                .unwrap()
+        );
+        assert_eq!(builder.bytes(), 10);
+        // Next item exceeds byte_limit (10) -> rejected without running `into_value`.
+        let mut called = false;
+        assert!(
+            !builder
+                .try_push_key_slice_from(
+                    (b"k3".as_slice(), Bytes::from_static(b"x")),
+                    |&(key, _)| Ok(key),
+                    |(_, val)| val.len(),
+                    |(_, val)| {
+                        called = true;
+                        val
+                    },
+                )
+                .unwrap()
+        );
+        assert!(!called);
+        let page = builder.continued(1024).unwrap();
+        assert_eq!(
+            page.iter_slices().collect::<Vec<_>>(),
+            vec![(&b"k1"[..], &b"val1"[..]), (&b"k2"[..], &b"v2"[..])]
+        );
+        assert_eq!(page.next_start().map(Bytes::as_ref), Some(&b"k2\x00"[..]));
+
+        // Oversized first slice is admitted so scans always advance.
+        let mut oversized = ScanPageBuilder::new(ScanLimits {
+            item_limit: 2,
+            byte_limit: 2,
+        })
+        .unwrap();
+        assert!(oversized.try_push_slice(b"long-key", b"long-val").unwrap());
+        assert!(!oversized.try_push_slice(b"z", b"1").unwrap());
+        let page = oversized.terminal();
+        assert_eq!(
+            page.iter_slices().collect::<Vec<_>>(),
+            vec![(&b"long-key"[..], &b"long-val"[..])]
+        );
     }
 
     #[test]

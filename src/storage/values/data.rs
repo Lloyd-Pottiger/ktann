@@ -13,7 +13,10 @@ pub(super) fn encode_vector(encoder: &mut Encoder, dimension: usize, vector: &[f
     encoder.f32s_le(vector)
 }
 
-pub(super) fn decode_vector(decoder: &mut Decoder, dimension: usize) -> Result<Box<[f32]>> {
+pub(super) fn decode_vector<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    dimension: usize,
+) -> Result<Box<[f32]>> {
     decoder.canonical_f32s(dimension)
 }
 
@@ -35,7 +38,10 @@ pub(super) fn encode_fields(
 
 /// Decodes schema-directed typed fields governed by `schema` without a count
 /// prefix (reads 0 bytes when `schema` is empty).
-pub(super) fn decode_fields(decoder: &mut Decoder, schema: &[FieldSchema]) -> Result<Box<[Value]>> {
+pub(super) fn decode_fields<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    schema: &[FieldSchema],
+) -> Result<Box<[Value]>> {
     if schema.is_empty() {
         return Ok(Box::default());
     }
@@ -187,7 +193,11 @@ pub(super) fn decode_field_scalar<'a, B: AsRef<[u8]>>(
     }
 }
 
-fn decode_typed_value(decoder: &mut Decoder, data_type: DataType, nullable: bool) -> Result<Value> {
+fn decode_typed_value<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    data_type: DataType,
+    nullable: bool,
+) -> Result<Value> {
     Ok(decode_field_scalar(decoder, data_type, nullable)?
         .map_or(Value::Null, TypedScalarRef::to_value))
 }

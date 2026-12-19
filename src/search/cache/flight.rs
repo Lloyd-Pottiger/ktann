@@ -3,7 +3,7 @@
 //!
 //! Coalesces concurrent cold, delta-expired, and `ChildDelta` catch-up misses
 //! for the exact same internal partition and snapshot epoch so one leader loads
-//! from storage while concurrent readers await the shared `Arc<CachedBody>`.
+//! from storage while concurrent readers await the shared `(u32, Arc<InternalBody>)`.
 //!
 //! Safety and isolation invariants:
 //! - Never applied to `Leaf` scans, disabled caches (`capacity_bytes == 0`),
@@ -24,8 +24,10 @@ use tokio::sync::watch;
 
 use crate::api::{LogicalIndexId, PartitionKey, TreeId};
 
-use super::internal::CachedBody;
-use super::store::CacheKey;
+use super::internal::InternalBody;
+
+/// Shared `(level, Arc<InternalBody>)` published by one internal singleflight.
+pub(super) type FlightValue = (u32, Arc<InternalBody>);
 
 /// Identity of one in-flight committed `InternalBody` load.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -39,11 +41,16 @@ pub(super) struct FlightKey {
 impl FlightKey {
     /// Creates the singleflight key for one internal body load at `epoch`.
     #[inline]
-    pub(super) const fn new(key: CacheKey, epoch: u64) -> Self {
+    pub(super) const fn new(
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+        epoch: u64,
+    ) -> Self {
         Self {
-            index: key.index(),
-            tree_id: key.tree_id(),
-            partition: key.partition(),
+            index,
+            tree_id,
+            partition,
             epoch,
         }
     }
@@ -61,7 +68,7 @@ pub(super) enum Claim<'a> {
 ///
 /// The mutex is held only for O(1) map operations and never across `.await`.
 pub(super) struct InternalSingleflight {
-    active: Mutex<HashMap<FlightKey, watch::Sender<Option<Arc<CachedBody>>>>>,
+    active: Mutex<HashMap<FlightKey, watch::Sender<Option<FlightValue>>>>,
 }
 
 impl InternalSingleflight {
@@ -101,7 +108,7 @@ impl InternalSingleflight {
         }
     }
 
-    fn remove(&self, key: &FlightKey) -> Option<watch::Sender<Option<Arc<CachedBody>>>> {
+    fn remove(&self, key: &FlightKey) -> Option<watch::Sender<Option<FlightValue>>> {
         self.active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -139,12 +146,12 @@ impl FlightLeader<'_> {
     /// Callers should install `body` into `PartitionCache` before calling this
     /// so any subsequent reader that misses the flight map observes the cached
     /// entry immediately.
-    pub(super) fn complete(mut self, body: Arc<CachedBody>) {
+    pub(super) fn complete(mut self, value: FlightValue) {
         self.finished = true;
         if let Some(tx) = self.flights.remove(&self.key)
             && tx.receiver_count() > 0
         {
-            tx.send_replace(Some(body));
+            tx.send_replace(Some(value));
         }
     }
 }
@@ -161,17 +168,17 @@ impl Drop for FlightLeader<'_> {
 
 /// Follower handle subscribed to an in-flight `InternalBody` load.
 pub(super) struct FlightFollower {
-    rx: watch::Receiver<Option<Arc<CachedBody>>>,
+    rx: watch::Receiver<Option<FlightValue>>,
 }
 
 impl FlightFollower {
-    /// Awaits the leader's validated `InternalBody`, or returns `None` if the
-    /// leader dropped, was cancelled, or failed before publishing.
-    pub(super) async fn wait(mut self) -> Option<Arc<CachedBody>> {
+    /// Awaits the leader's validated `(level, Arc<InternalBody>)`, or returns
+    /// `None` if the leader dropped, was cancelled, or failed before publishing.
+    pub(super) async fn wait(mut self) -> Option<FlightValue> {
         self.rx
             .wait_for(Option::is_some)
             .await
             .ok()
-            .and_then(|state| state.as_ref().map(Arc::clone))
+            .and_then(|state| state.clone())
     }
 }

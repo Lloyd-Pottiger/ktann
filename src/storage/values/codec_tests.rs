@@ -1,17 +1,17 @@
 //! Canonical persistent-value codec contract tests.
 
 use crate::api::{
-    DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
-    PartitionKey, TreeId, Value,
+    DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, TreeId, Value,
 };
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::TreeKey;
 use crate::storage::test_support::{id, pk, tid};
 use crate::storage::values::{
     BuildState, CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry,
     EMPTY_CHILD_DELTA_ENCODED_LEN, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
-    KeyAllocator, LeafCenterValue, LeafCounter, LeafCounterDelta, LeafEntry, MAX_VALUE_BYTES,
-    OpaquePayload, PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue,
-    RecordLocation, StoredHeader, TreeManifest, TreeReverse, UnitAttempt, ValueCodec, VectorRecord,
+    KeyAllocator, LeafCenterValue, LeafCounter, LeafCounterDelta, LeafEntry,
+    MAINTENANCE_HINT_VALUE, MAX_VALUE_BYTES, OpaquePayload, PartitionCentroid, PartitionHeader,
+    PartitionTransition, RecordLocation, StoredHeader, TreeManifest, TreeReverse, UnitAttempt,
+    VectorRecord, validate_maintenance_hint,
 };
 use bytes::Bytes;
 
@@ -55,115 +55,35 @@ fn rich_manifest() -> IndexManifest {
     IndexManifest::new(IndexLifecycle::Building, id(7), config, seed).expect("valid manifest")
 }
 
-fn index_codec(manifest: &IndexManifest) -> ValueCodec<'_> {
-    ValueCodec::for_index(manifest)
-}
-
-fn decode(
-    codec: ValueCodec<'_>,
-    key: &LogicalKey,
-    bytes: &[u8],
-) -> crate::api::Result<PersistentValue> {
-    codec.decode(key, Bytes::copy_from_slice(bytes))
-}
-
-fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
-    let tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
-    let tree_id = TreeId::INITIAL;
-    match value {
-        PersistentValue::IndexIdAllocator(_) => LogicalKey::IndexIdAllocator,
-        PersistentValue::IndexNameEntry(_) => {
-            LogicalKey::IndexNameDirectory(IndexName::new("index").expect("valid Index Name"))
-        }
-        PersistentValue::IndexManifest(value) => LogicalKey::Manifest(value.logical_index_id()),
-        PersistentValue::BuildState(_) => LogicalKey::BuildState(index),
-        PersistentValue::UnitAttempt(_) => LogicalKey::UnitAttempt { index, unit: 0 },
-        PersistentValue::TreeManifest(_) => LogicalKey::TreeManifest { index, tree_key },
-        PersistentValue::TreeReverse(_) => LogicalKey::TreeReverse { index, tree_id },
-        PersistentValue::VectorRecord(_) => LogicalKey::Record {
-            index,
-            id: Bytes::from_static(b"r"),
-        },
-        PersistentValue::OpaquePayload(_) => LogicalKey::Payload {
-            index,
-            id: Bytes::from_static(b"r"),
-        },
-        PersistentValue::RecordLocation(_) => LogicalKey::Location {
-            index,
-            id: Bytes::from_static(b"r"),
-        },
-        PersistentValue::PartitionHeader(header) => LogicalKey::Header {
-            index,
-            tree_id,
-            partition: if header.parent_hint().is_none() {
-                pk(1)
-            } else {
-                pk(2)
-            },
-        },
-        PersistentValue::LeafCounter(_) => LogicalKey::LeafCounter {
-            index,
-            tree_id,
-            partition: pk(2),
-        },
-        PersistentValue::KeyAllocator(_) => LogicalKey::KeyAllocator(index),
-        PersistentValue::ChildEntry(_) => LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition: pk(1),
-            child: pk(2),
-        },
-        PersistentValue::ChildDelta(_) => LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition: pk(1),
-            epoch: 1,
-        },
-        PersistentValue::LeafCenter(_) => LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition: pk(1),
-        },
-        PersistentValue::LeafEntry(_) => LogicalKey::LeafEntry {
-            index,
-            tree_id,
-            partition: pk(1),
-            id: Bytes::from_static(b"r"),
-        },
-        PersistentValue::MaintenanceHint => LogicalKey::MaintenanceHint {
-            index,
-            tree_id,
-            partition: pk(1),
-        },
-    }
-}
-
-fn decode_value(
-    codec: ValueCodec<'_>,
-    index: LogicalIndexId,
-    value: &PersistentValue,
-    bytes: &[u8],
-) -> crate::api::Result<PersistentValue> {
-    decode(codec, &key_for_value(index, value), bytes)
-}
-
-fn round_trip(codec: ValueCodec<'_>, index: LogicalIndexId, value: &PersistentValue) {
-    let bytes = codec.encode(value).expect("encode");
-    let key = key_for_value(index, value);
-    assert_eq!(decode(codec, &key, &bytes).expect("decode"), *value);
-}
-
-fn assert_corrupt(result: crate::api::Result<PersistentValue>) {
+fn assert_corrupt<T: std::fmt::Debug>(result: crate::api::Result<T>) {
     assert_eq!(
         result.expect_err("must fail closed").kind(),
         ErrorKind::Corruption
     );
 }
 
+fn assert_malformed_framing<T: std::fmt::Debug>(
+    bytes: Vec<u8>,
+    decode: impl Fn(&[u8]) -> crate::api::Result<T>,
+) {
+    for cut in 0..bytes.len() {
+        assert_corrupt(decode(&bytes[..cut]));
+    }
+    for tag in 0..=u8::MAX {
+        if tag != bytes[0] {
+            let mut wrong_tag = bytes.clone();
+            wrong_tag[0] = tag;
+            assert_corrupt(decode(&wrong_tag));
+        }
+    }
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert_corrupt(decode(&trailing));
+}
+
 #[test]
 fn leaf_entry_codec_rejects_noncanonical_nested_rabitq() {
     let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
 
     // A NaN factor and a set padding bit are noncanonical sign codes, rejected
     // on encode as InvalidArgument and on decode as Corruption.
@@ -173,42 +93,32 @@ fn leaf_entry_codec_rejects_noncanonical_nested_rabitq() {
     padding_bit_p0[27] = 0x80;
     let mut padding_bit_p1 = ZERO_CODE;
     padding_bit_p1[35] = 0x80;
-    let valid = PersistentValue::LeafEntry(LeafEntry::new(
-        Vec::<Value>::new(),
-        Bytes::from_static(&ZERO_CODE),
-    ));
+    let valid = LeafEntry::new(Vec::<Value>::new(), Bytes::from_static(&ZERO_CODE));
     for malformed_code in [nan_factor, padding_bit_p0, padding_bit_p1] {
-        let malformed = PersistentValue::LeafEntry(LeafEntry::new(
-            Vec::<Value>::new(),
-            Bytes::copy_from_slice(&malformed_code),
-        ));
+        let malformed =
+            LeafEntry::new(Vec::<Value>::new(), Bytes::copy_from_slice(&malformed_code));
         assert_eq!(
-            codec
-                .encode(&malformed)
+            malformed
+                .encode(&manifest)
                 .expect_err("encode must reject a noncanonical code")
                 .kind(),
             ErrorKind::InvalidArgument
         );
-        let mut bytes = codec.encode(&valid).expect("encode valid Leaf Entry");
+        let mut bytes = valid.encode(&manifest).expect("encode valid Leaf Entry");
         let payload_start = bytes.len() - ZERO_CODE.len();
         bytes[payload_start..].copy_from_slice(&malformed_code);
-        assert_corrupt(decode_value(codec, id(1), &valid, &bytes));
+        assert_corrupt(LeafEntry::decode(&manifest, &bytes));
     }
 }
 
 #[test]
 fn namespace_and_manifest_golden_bytes() {
-    let codec = ValueCodec::bootstrap();
     assert_eq!(
-        codec
-            .encode(&PersistentValue::IndexIdAllocator(IndexIdAllocator::new(0)))
-            .expect("encode"),
+        IndexIdAllocator::new(0).encode(),
         b"\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     );
     assert_eq!(
-        codec
-            .encode(&PersistentValue::IndexNameEntry(IndexNameEntry::new(id(1))))
-            .expect("encode"),
+        IndexNameEntry::new(id(1)).encode(),
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01"
     );
 
@@ -223,10 +133,10 @@ fn namespace_and_manifest_golden_bytes() {
     expected.extend_from_slice(&8_u32.to_be_bytes());
     expected.extend_from_slice(&128_u32.to_be_bytes());
     expected.extend_from_slice(&[0; 32]);
-    let manifest_value = PersistentValue::IndexManifest(Box::new(minimal_manifest()));
-    assert_eq!(codec.encode(&manifest_value).expect("encode"), expected);
+    let manifest_value = minimal_manifest();
+    assert_eq!(manifest_value.encode().unwrap(), expected);
     assert_eq!(
-        decode_value(codec, id(1), &manifest_value, &expected).expect("decode manifest"),
+        IndexManifest::decode_for_id(id(1), &expected).expect("decode manifest"),
         manifest_value,
     );
 }
@@ -234,81 +144,57 @@ fn namespace_and_manifest_golden_bytes() {
 #[test]
 fn index_value_family_golden_bytes() {
     let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
     let empty_tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
 
     // TreeManifest: 1B tag + 8B Tree ID + 8B authoritative root Partition Key.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                TreeId::INITIAL,
-                pk(1_024)
-            )))
-            .expect("encode"),
+        TreeManifest::new(TreeId::INITIAL, pk(1_024)).encode(),
         b"\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04\x00"
     );
     // TreeReverse: 1B tag (0x0f) + 4B length + canonical Tree Key bytes.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::TreeReverse(TreeReverse::new(
-                empty_tree_key
-            )))
+        TreeReverse::new(empty_tree_key)
+            .encode(&manifest)
             .expect("encode"),
         b"\x0f\x00\x00\x00\x00"
     );
     // KeyAllocator: 1B tag (0x0e) + 8B index-wide high-water mark.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::KeyAllocator(
-                KeyAllocator::new(65_537).expect("nonzero")
-            ))
-            .expect("encode"),
+        KeyAllocator::new(65_537).expect("nonzero").encode(),
         b"\x0e\x00\x00\x00\x00\x00\x01\x00\x01"
     );
     // VectorRecord: no embedded Record ID, no u32 dimension prefix, no u16 field count.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-                vec![1.5_f32],
-                Vec::<Value>::new()
-            )))
+        VectorRecord::new(vec![1.5_f32], Vec::<Value>::new())
+            .encode(&manifest)
             .expect("encode"),
         b"\x04\x00\x00\xc0\x3f"
     );
     assert_eq!(
-        codec
-            .encode(&PersistentValue::OpaquePayload(
-                OpaquePayload::new(Bytes::from_static(b"abc")).expect("valid payload")
-            ))
+        OpaquePayload::new(Bytes::from_static(b"abc"))
+            .expect("valid payload")
+            .encode()
             .expect("encode"),
         b"\x05\x00\x00\x00\x03abc"
     );
     // RecordLocation: 1B tag (0x06) + 8B Tree ID + 8B Leaf Partition Key.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::RecordLocation(RecordLocation::new(
-                TreeId::INITIAL,
-                pk(2)
-            )))
-            .expect("encode"),
+        RecordLocation::new(TreeId::INITIAL, pk(2)).encode(),
         b"\x06\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02"
     );
     // Leaf PartitionHeader: tag 0x07 + level + parent_hint(0=root) + state(0=Ready);
     // its count and epoch persist in its Leaf Counter.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
-                PartitionHeader::new(1, 3, 4, None, PartitionTransition::Ready)
-                    .expect("valid Header")
-            )))
-            .expect("encode"),
+        StoredHeader::from(
+            PartitionHeader::new(1, 3, 4, None, PartitionTransition::Ready).expect("valid Header")
+        )
+        .encode()
+        .unwrap(),
         b"\x07\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     );
     // LeafCounter: tag 0x0d + little-endian count + little-endian epoch.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::LeafCounter(LeafCounter::new(3, 4)))
-            .expect("encode"),
+        LeafCounter::new(3, 4).encode(),
         b"\x0d\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00"
     );
     // PartitionHeader DrainingSplit with inline targets and advisory parent_hint.
@@ -319,53 +205,43 @@ fn index_value_family_golden_bytes() {
     draining.extend_from_slice(&3_u64.to_be_bytes()); // left
     draining.extend_from_slice(&4_u64.to_be_bytes()); // right
     assert_eq!(
-        codec
-            .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
-                PartitionHeader::new(
-                    1,
-                    5,
-                    7,
-                    Some(pk(1)),
-                    PartitionTransition::DrainingSplit {
-                        left: pk(3),
-                        right: pk(4),
-                    },
-                )
-                .expect("valid DrainingSplit Header")
-            )))
-            .expect("encode"),
+        StoredHeader::from(
+            PartitionHeader::new(
+                1,
+                5,
+                7,
+                Some(pk(1)),
+                PartitionTransition::DrainingSplit {
+                    left: pk(3),
+                    right: pk(4),
+                },
+            )
+            .expect("valid DrainingSplit Header")
+        )
+        .encode()
+        .unwrap(),
         draining
     );
     // ChildEntry: `i8` centroid code (LE `f32` scale, LE `u32` exact squared
     // code norm, codes) + BE f64 dispersion; no child PK, no dimension prefix.
     assert_eq!(
-        codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::new([2.0_f32])))
+        ChildEntry::new([2.0_f32])
+            .encode(&manifest)
             .expect("encode"),
         b"\x08\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
     );
     // Unassigned value tag 0x11 is rejected fail-closed.
-    assert_corrupt(codec.decode(
-        &LogicalKey::ChildEntry {
-            index: id(1),
-            tree_id: TreeId::INITIAL,
-            partition: pk(1),
-            child: pk(2),
-        },
-        Bytes::from_static(
-            b"\x11\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00",
-        ),
+    assert_corrupt(ChildEntry::decode(
+        &manifest,
+        b"\x11\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00",
     ));
 
-    // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 28B RaBitQ sign code at dim=1.
+    // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 36B RaBitQ sign code at dim=1.
     let mut leaf = vec![0x09];
     leaf.extend_from_slice(&ZERO_CODE);
     assert_eq!(
-        codec
-            .encode(&PersistentValue::LeafEntry(LeafEntry::new(
-                Vec::<Value>::new(),
-                Bytes::from_static(&ZERO_CODE),
-            )))
+        LeafEntry::new(Vec::<Value>::new(), Bytes::from_static(&ZERO_CODE))
+            .encode(&manifest)
             .expect("encode"),
         leaf
     );
@@ -384,131 +260,156 @@ fn index_value_family_golden_bytes() {
         [0; 32],
     )
     .expect("valid manifest");
-    let tk_codec = index_codec(&tk_only);
-    let tk_leaf = PersistentValue::LeafEntry(LeafEntry::new(
-        Vec::<Value>::new(),
-        Bytes::from_static(&ZERO_CODE),
-    ));
-    assert_eq!(
-        tk_codec.encode(&tk_leaf).expect("encode tk-only leaf"),
-        leaf
-    );
-    round_trip(tk_codec, id(2), &tk_leaf);
+    let tk_leaf = LeafEntry::new(Vec::<Value>::new(), Bytes::from_static(&ZERO_CODE));
+    let tk_bytes = tk_leaf.encode(&tk_only).expect("encode tk-only leaf");
+    assert_eq!(tk_bytes, leaf);
+    assert_eq!(LeafEntry::decode(&tk_only, &tk_bytes).unwrap(), tk_leaf);
 }
 
 #[test]
 fn every_value_family_round_trips() {
-    let bootstrap = ValueCodec::bootstrap();
     let manifest = rich_manifest();
-    round_trip(
-        bootstrap,
-        id(1),
-        &PersistentValue::IndexIdAllocator(IndexIdAllocator::new(u64::MAX)),
-    );
-    round_trip(
-        bootstrap,
-        id(1),
-        &PersistentValue::IndexNameEntry(IndexNameEntry::new(id(u64::MAX))),
-    );
-    round_trip(
-        bootstrap,
-        id(1),
-        &PersistentValue::IndexManifest(Box::new(manifest.clone())),
+    let alloc = IndexIdAllocator::new(u64::MAX);
+    assert_eq!(IndexIdAllocator::decode(alloc.encode()).unwrap(), alloc);
+
+    let name = IndexNameEntry::new(id(u64::MAX));
+    assert_eq!(IndexNameEntry::decode(name.encode()).unwrap(), name);
+
+    assert_eq!(
+        IndexManifest::decode_for_id(manifest.logical_index_id(), manifest.encode().unwrap())
+            .unwrap(),
+        manifest
     );
 
-    let codec = index_codec(&manifest);
     let tree_key = TreeKey::encode(
         &[DataType::String],
         &[Value::string("tenant-a").expect("valid String")],
     )
     .expect("valid Tree Key");
-    let values = [
-        PersistentValue::TreeManifest(TreeManifest::new(tid(42), pk(1_024))),
-        PersistentValue::TreeReverse(TreeReverse::new(tree_key)),
-        PersistentValue::VectorRecord(VectorRecord::new(
-            vec![1.0_f32, -2.0],
-            vec![
-                Value::string("tenant-a").expect("valid String"),
-                Value::f64(1.5).expect("finite"),
-            ],
-        )),
-        PersistentValue::OpaquePayload(
-            OpaquePayload::new(Bytes::new()).expect("valid empty payload"),
-        ),
-        PersistentValue::RecordLocation(RecordLocation::new(tid(42), pk(9))),
-        PersistentValue::PartitionHeader(StoredHeader::from(
-            PartitionHeader::new(
-                2,
-                u32::MAX,
-                u64::MAX,
-                Some(pk(1)),
-                PartitionTransition::DrainingSplit {
-                    left: pk(10),
-                    right: pk(11),
-                },
-            )
-            .expect("valid Header"),
-        )),
-        PersistentValue::LeafCounter(LeafCounter::new(7, 11)),
-        PersistentValue::KeyAllocator(KeyAllocator::new(65_537).expect("nonzero")),
-        PersistentValue::ChildEntry(ChildEntry::new(vec![0.25_f32, -0.25])),
-        PersistentValue::LeafEntry(LeafEntry::new(
-            vec![Value::Null],
-            Bytes::from_static(&ZERO_CODE),
-        )),
-    ];
-    for value in &values {
-        round_trip(codec, id(7), value);
-    }
-}
 
-fn assert_malformed_framing(codec: ValueCodec<'_>, index: LogicalIndexId, value: &PersistentValue) {
-    let bytes = codec.encode(value).expect("encode corpus value");
-    for cut in 0..bytes.len() {
-        assert_corrupt(decode_value(codec, index, value, &bytes[..cut]));
-    }
-    for tag in 0..=u8::MAX {
-        if tag != bytes[0] {
-            let mut wrong_tag = bytes.clone();
-            wrong_tag[0] = tag;
-            assert_corrupt(decode_value(codec, index, value, &wrong_tag));
-        }
-    }
-    let mut trailing = bytes;
-    trailing.push(0);
-    assert_corrupt(decode_value(codec, index, value, &trailing));
+    let tm = TreeManifest::new(tid(42), pk(1_024));
+    assert_eq!(TreeManifest::decode(&manifest, tm.encode()).unwrap(), tm);
+
+    let tr = TreeReverse::new(tree_key);
+    assert_eq!(
+        TreeReverse::decode(&manifest, tr.encode(&manifest).unwrap()).unwrap(),
+        tr
+    );
+
+    let rec = VectorRecord::new(
+        vec![1.0_f32, -2.0],
+        vec![
+            Value::string("tenant-a").expect("valid String"),
+            Value::f64(1.5).expect("finite"),
+        ],
+    );
+    assert_eq!(
+        VectorRecord::decode(&manifest, rec.encode(&manifest).unwrap()).unwrap(),
+        rec
+    );
+
+    let payload = OpaquePayload::new(Bytes::new()).expect("valid empty payload");
+    assert_eq!(
+        OpaquePayload::decode(payload.encode().unwrap()).unwrap(),
+        payload
+    );
+
+    let loc = RecordLocation::new(tid(42), pk(9));
+    assert_eq!(
+        RecordLocation::decode(&manifest, loc.encode()).unwrap(),
+        loc
+    );
+
+    let hdr = StoredHeader::from(
+        PartitionHeader::new(
+            2,
+            u32::MAX,
+            u64::MAX,
+            Some(pk(1)),
+            PartitionTransition::DrainingSplit {
+                left: pk(10),
+                right: pk(11),
+            },
+        )
+        .expect("valid Header"),
+    );
+    assert_eq!(
+        StoredHeader::decode_for_partition(pk(2), hdr.encode().unwrap()).unwrap(),
+        hdr
+    );
+
+    let ctr = LeafCounter::new(7, 11);
+    assert_eq!(LeafCounter::decode(ctr.encode()).unwrap(), ctr);
+
+    let ka = KeyAllocator::new(65_537).expect("nonzero");
+    assert_eq!(KeyAllocator::decode(ka.encode()).unwrap(), ka);
+
+    let ce = ChildEntry::new(vec![0.25_f32, -0.25]);
+    assert_eq!(
+        ChildEntry::decode(&manifest, ce.encode(&manifest).unwrap()).unwrap(),
+        ce
+    );
+
+    let le = LeafEntry::new(vec![Value::Null], Bytes::from_static(&ZERO_CODE));
+    assert_eq!(
+        LeafEntry::decode(&manifest, le.encode(&manifest).unwrap()).unwrap(),
+        le
+    );
 }
 
 #[test]
 fn every_value_family_rejects_malformed_framing() {
-    let bootstrap = ValueCodec::bootstrap();
     let manifest = minimal_manifest();
-    for value in [
-        PersistentValue::IndexIdAllocator(IndexIdAllocator::new(1)),
-        PersistentValue::IndexNameEntry(IndexNameEntry::new(id(1))),
-        PersistentValue::IndexManifest(Box::new(manifest.clone())),
-        PersistentValue::BuildState(Box::new(BuildState::reserved())),
-        PersistentValue::KeyAllocator(KeyAllocator::INITIAL),
-        PersistentValue::UnitAttempt(UnitAttempt::FIRST),
-    ] {
-        assert_malformed_framing(bootstrap, id(1), &value);
-    }
+    assert_malformed_framing(IndexIdAllocator::new(1).encode(), |b| {
+        IndexIdAllocator::decode(b)
+    });
+    assert_malformed_framing(IndexNameEntry::new(id(1)).encode(), |b| {
+        IndexNameEntry::decode(b)
+    });
+    assert_malformed_framing(manifest.encode().unwrap(), |b| {
+        IndexManifest::decode_for_id(id(1), b)
+    });
+    assert_malformed_framing(BuildState::reserved().encode().unwrap(), |b| {
+        BuildState::decode(b)
+    });
+    assert_malformed_framing(KeyAllocator::INITIAL.encode(), |b| KeyAllocator::decode(b));
+    assert_malformed_framing(UnitAttempt::FIRST.encode(), |b| UnitAttempt::decode(b));
 
-    let codec = index_codec(&manifest);
-    let values = [
-        PersistentValue::TreeManifest(TreeManifest::new(TreeId::INITIAL, pk(2))),
-        PersistentValue::TreeReverse(TreeReverse::new(
-            TreeKey::encode(&[], &[]).expect("empty Tree Key"),
-        )),
-        PersistentValue::VectorRecord(VectorRecord::new(vec![1.0_f32], Vec::<Value>::new())),
-        PersistentValue::OpaquePayload(
-            OpaquePayload::new(Bytes::from_static(b"x")).expect("valid payload"),
-        ),
-        PersistentValue::RecordLocation(RecordLocation::new(TreeId::INITIAL, pk(1))),
-        PersistentValue::PartitionHeader(StoredHeader::from(
+    assert_malformed_framing(TreeManifest::new(TreeId::INITIAL, pk(2)).encode(), |b| {
+        TreeManifest::decode(&manifest, b)
+    });
+    assert_malformed_framing(
+        TreeReverse::new(TreeKey::encode(&[], &[]).expect("empty Tree Key"))
+            .encode(&manifest)
+            .unwrap(),
+        |b| TreeReverse::decode(&manifest, b),
+    );
+    assert_malformed_framing(
+        VectorRecord::new(vec![1.0_f32], Vec::<Value>::new())
+            .encode(&manifest)
+            .unwrap(),
+        |b| VectorRecord::decode(&manifest, b),
+    );
+    assert_malformed_framing(
+        OpaquePayload::new(Bytes::from_static(b"x"))
+            .expect("valid payload")
+            .encode()
+            .unwrap(),
+        |b| OpaquePayload::decode(b),
+    );
+    assert_malformed_framing(RecordLocation::new(TreeId::INITIAL, pk(1)).encode(), |b| {
+        RecordLocation::decode(&manifest, b)
+    });
+    assert_malformed_framing(
+        StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("valid Header"),
-        )),
-        PersistentValue::PartitionHeader(StoredHeader::from(
+        )
+        .encode()
+        .unwrap(),
+        |b| StoredHeader::decode_for_partition(pk(1), b),
+    );
+    assert_malformed_framing(
+        StoredHeader::from(
             PartitionHeader::new(
                 1,
                 2,
@@ -517,8 +418,13 @@ fn every_value_family_rejects_malformed_framing() {
                 PartitionTransition::ReceivingSplit { source: pk(4) },
             )
             .expect("valid ReceivingSplit Header"),
-        )),
-        PersistentValue::PartitionHeader(StoredHeader::from(
+        )
+        .encode()
+        .unwrap(),
+        |b| StoredHeader::decode_for_partition(pk(2), b),
+    );
+    assert_malformed_framing(
+        StoredHeader::from(
             PartitionHeader::new(
                 1,
                 2,
@@ -530,34 +436,50 @@ fn every_value_family_rejects_malformed_framing() {
                 },
             )
             .expect("valid DrainingSplit Header"),
-        )),
-        PersistentValue::LeafCounter(LeafCounter::new(0, 0)),
-        PersistentValue::KeyAllocator(KeyAllocator::new(2).expect("nonzero")),
-        PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32])),
-        PersistentValue::ChildDelta(ChildDelta::new(vec![pk(2)], Vec::new()).expect("delta")),
-        PersistentValue::LeafCenter(LeafCenterValue::new(
+        )
+        .encode()
+        .unwrap(),
+        |b| StoredHeader::decode_for_partition(pk(2), b),
+    );
+    assert_malformed_framing(LeafCounter::new(0, 0).encode(), |b| LeafCounter::decode(b));
+    assert_malformed_framing(KeyAllocator::new(2).expect("nonzero").encode(), |b| {
+        KeyAllocator::decode(b)
+    });
+    assert_malformed_framing(
+        ChildEntry::new(vec![0.0_f32]).encode(&manifest).unwrap(),
+        |b| ChildEntry::decode(&manifest, b),
+    );
+    assert_malformed_framing(
+        ChildDelta::new(vec![pk(2)], Vec::new())
+            .expect("delta")
+            .encode(&manifest)
+            .unwrap(),
+        |b| ChildDelta::decode(&manifest, b),
+    );
+    assert_malformed_framing(
+        LeafCenterValue::new(
             crate::search::rabitq::LeafCenter::quantize(&[0.0_f32]).expect("center"),
-        )),
-        PersistentValue::LeafEntry(LeafEntry::new(
-            Vec::<Value>::new(),
-            Bytes::from_static(&ZERO_CODE),
-        )),
-    ];
-    for value in &values {
-        assert_malformed_framing(codec, id(1), value);
-    }
+        )
+        .encode(&manifest)
+        .unwrap(),
+        |b| LeafCenterValue::decode(&manifest, b),
+    );
+    assert_malformed_framing(
+        LeafEntry::new(Vec::<Value>::new(), Bytes::from_static(&ZERO_CODE))
+            .encode(&manifest)
+            .unwrap(),
+        |b| LeafEntry::decode(&manifest, b),
+    );
 }
 
 #[test]
 fn unsupported_manifest_formats_fail_closed() {
-    let bootstrap = ValueCodec::bootstrap();
-    let value = PersistentValue::IndexManifest(Box::new(minimal_manifest()));
-    let key = key_for_value(id(1), &value);
+    let manifest = minimal_manifest();
     for format in [0_u16, 2, 3, 4, u16::MAX] {
-        let mut bytes = bootstrap.encode(&value).expect("encode Manifest");
+        let mut bytes = manifest.encode().unwrap();
         bytes[1..3].copy_from_slice(&format.to_be_bytes());
         assert_eq!(
-            decode(bootstrap, &key, &bytes)
+            IndexManifest::decode_for_id(id(1), &bytes)
                 .expect_err("unsupported persistent format")
                 .kind(),
             ErrorKind::UnsupportedFormat
@@ -568,100 +490,42 @@ fn unsupported_manifest_formats_fail_closed() {
 #[test]
 fn key_identity_and_parent_hint_invariants_fail_closed() {
     let manifest = minimal_manifest();
-    let bootstrap = ValueCodec::bootstrap();
-    let manifest_value = PersistentValue::IndexManifest(Box::new(manifest.clone()));
-    let bytes = bootstrap.encode(&manifest_value).expect("encode Manifest");
-    assert_corrupt(decode(bootstrap, &LogicalKey::Manifest(id(2)), &bytes));
-
-    let codec = index_codec(&manifest);
-    let tree_id = TreeId::INITIAL;
+    let bytes = manifest.encode().unwrap();
+    assert_corrupt(IndexManifest::decode_for_id(id(2), &bytes));
 
     // Any PartitionKey may be a Ready root (parent_hint == None); non-root headers must not
     // reference themselves, and roots (parent_hint == None) must always be Ready.
-    let non_root_at_pk1 = PersistentValue::PartitionHeader(StoredHeader::from(
+    let non_root_at_pk1 = StoredHeader::from(
         PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Ready)
             .expect("valid Header"),
-    ));
-    let non_root_bytes = codec.encode(&non_root_at_pk1).expect("encode header");
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::Header {
-            index: id(1),
-            tree_id,
-            partition: pk(1),
-        },
-        &non_root_bytes,
-    ));
+    );
+    let non_root_bytes = non_root_at_pk1.encode().unwrap();
+    assert_corrupt(StoredHeader::decode_for_partition(pk(1), &non_root_bytes));
 
-    let root_header = PersistentValue::PartitionHeader(StoredHeader::from(
+    let root_header = StoredHeader::from(
         PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("valid Header"),
-    ));
-    let root_bytes = codec.encode(&root_header).expect("encode root header");
+    );
+    let root_bytes = root_header.encode().unwrap();
     assert_eq!(
-        decode(
-            codec,
-            &LogicalKey::Header {
-                index: id(1),
-                tree_id,
-                partition: pk(2),
-            },
-            &root_bytes,
-        )
-        .expect("any PartitionKey may be a Ready root"),
+        StoredHeader::decode_for_partition(pk(2), &root_bytes)
+            .expect("any PartitionKey may be a Ready root"),
         root_header
     );
 
     // Zero-Tree-Key indexes reject any non-INITIAL TreeId fail-closed.
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::Header {
-            index: id(1),
-            tree_id: tid(2),
-            partition: pk(2),
-        },
-        &root_bytes,
-    ));
-    let non_initial_tm = codec
-        .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-            tid(2),
-            pk(1),
-        )))
-        .expect("encode");
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::TreeManifest {
-            index: id(1),
-            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
-        },
-        &non_initial_tm,
-    ));
-    let non_initial_loc = codec
-        .encode(&PersistentValue::RecordLocation(RecordLocation::new(
-            tid(2),
-            pk(1),
-        )))
-        .expect("encode");
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::Location {
-            index: id(1),
-            id: Bytes::from_static(b"r"),
-        },
-        &non_initial_loc,
-    ));
+    assert!(!manifest.allows_tree_id(tid(2)));
+    let non_initial_tm = TreeManifest::new(tid(2), pk(1)).encode();
+    assert_corrupt(TreeManifest::decode(&manifest, &non_initial_tm));
+    let non_initial_loc = RecordLocation::new(tid(2), pk(1)).encode();
+    assert_corrupt(RecordLocation::decode(&manifest, &non_initial_loc));
 
-    let self_parent = PersistentValue::PartitionHeader(StoredHeader::from(
+    let self_parent = StoredHeader::from(
         PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready)
             .expect("valid Header"),
-    ));
-    let self_parent_bytes = codec.encode(&self_parent).expect("encode self parent");
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::Header {
-            index: id(1),
-            tree_id,
-            partition: pk(2),
-        },
+    );
+    let self_parent_bytes = self_parent.encode().unwrap();
+    assert_corrupt(StoredHeader::decode_for_partition(
+        pk(2),
         &self_parent_bytes,
     ));
 
@@ -711,63 +575,38 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
             },
         ),
     ] {
-        let header = PersistentValue::PartitionHeader(StoredHeader::from(
+        let header = StoredHeader::from(
             PartitionHeader::new(1, 0, 0, parent_hint, transition).expect("valid Header"),
-        ));
-        let bytes = codec.encode(&header).expect("encode illegal transition");
-        assert_corrupt(decode(
-            codec,
-            &LogicalKey::Header {
-                index: id(1),
-                tree_id,
-                partition,
-            },
-            &bytes,
-        ));
+        );
+        let bytes = header.encode().unwrap();
+        assert_corrupt(StoredHeader::decode_for_partition(partition, &bytes));
     }
 }
 
 #[test]
-fn index_codec_rejects_keys_owned_by_another_logical_index() {
-    let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
-    let value = PersistentValue::TreeManifest(TreeManifest::new(TreeId::INITIAL, pk(2)));
-    let bytes = codec.encode(&value).expect("encode Tree Manifest");
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::TreeManifest {
-            index: id(2),
-            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
-        },
-        &bytes,
-    ));
-}
-
-#[test]
 fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
-    let codec = ValueCodec::bootstrap();
-    let value = PersistentValue::IndexManifest(Box::new(minimal_manifest()));
+    let manifest = minimal_manifest();
 
-    let mut bytes = codec.encode(&value).expect("encode");
+    let mut bytes = manifest.encode().unwrap();
     bytes[3] = 0xff;
-    assert_corrupt(decode_value(codec, id(1), &value, &bytes));
+    assert_corrupt(IndexManifest::decode_for_id(id(1), &bytes));
 
-    let mut bytes = codec.encode(&value).expect("encode");
+    let mut bytes = manifest.encode().unwrap();
     bytes[4..12].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &value, &bytes));
+    assert_corrupt(IndexManifest::decode_for_id(id(1), &bytes));
 
-    let mut bytes = codec.encode(&value).expect("encode");
+    let mut bytes = manifest.encode().unwrap();
     bytes[12..16].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &value, &bytes));
+    assert_corrupt(IndexManifest::decode_for_id(id(1), &bytes));
 
-    let mut bytes = codec.encode(&value).expect("encode");
+    let mut bytes = manifest.encode().unwrap();
     bytes[16] = 0xff;
-    assert_corrupt(decode_value(codec, id(1), &value, &bytes));
+    assert_corrupt(IndexManifest::decode_for_id(id(1), &bytes));
 
     // Tampering with the stored nullable discriminant (0 = false, 1 = true)
     // fails closed.
-    let rich = PersistentValue::IndexManifest(Box::new(rich_manifest()));
-    let bytes = codec.encode(&rich).expect("encode rich Manifest");
+    let rich = rich_manifest();
+    let bytes = rich.encode().unwrap();
     let score_offset = bytes
         .windows(b"score".len())
         .position(|window| window == b"score")
@@ -775,78 +614,72 @@ fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
     let mut bad_nullable = bytes;
     // After "score" (5B): data_type (1B), nullable (1B).
     bad_nullable[score_offset + 5 + 1] = 2;
-    assert_corrupt(decode_value(codec, id(7), &rich, &bad_nullable));
+    assert_corrupt(IndexManifest::decode_for_id(id(7), &bad_nullable));
 }
 
 #[test]
 fn dimensional_count_identity_and_size_invariants_fail_closed() {
     let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
 
-    let name = PersistentValue::IndexNameEntry(IndexNameEntry::new(id(1)));
-    let mut bytes = ValueCodec::bootstrap().encode(&name).expect("encode");
+    let mut bytes = IndexNameEntry::new(id(1)).encode();
     bytes[1..9].fill(0);
-    assert_corrupt(decode_value(ValueCodec::bootstrap(), id(1), &name, &bytes));
+    assert_corrupt(IndexNameEntry::decode(&bytes));
 
     // TreeManifest is 17 bytes (1B tag + 8B nonzero Tree ID + 8B nonzero root Partition Key).
-    let tree = PersistentValue::TreeManifest(TreeManifest::new(TreeId::INITIAL, pk(2)));
-    let bytes = codec.encode(&tree).expect("encode");
+    let bytes = TreeManifest::new(TreeId::INITIAL, pk(2)).encode();
     assert_eq!(bytes.len(), 17);
     let mut zero_tid = bytes.clone();
     zero_tid[1..9].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &tree, &zero_tid));
+    assert_corrupt(TreeManifest::decode(&manifest, &zero_tid));
     let mut zero_root = bytes.clone();
     zero_root[9..17].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &tree, &zero_root));
+    assert_corrupt(TreeManifest::decode(&manifest, &zero_root));
     // Oversized payload must fail closed.
     let mut oversized_tree = bytes;
     oversized_tree.extend_from_slice(&2_u64.to_be_bytes());
-    assert_corrupt(decode_value(codec, id(1), &tree, &oversized_tree));
+    assert_corrupt(TreeManifest::decode(&manifest, &oversized_tree));
 
     // VectorRecord: no embedded Record ID, no u32 dimension prefix, no u16 field count;
     // LE f32 component starts directly at byte 1..5.
-    let vector =
-        PersistentValue::VectorRecord(VectorRecord::new(vec![0.0_f32], Vec::<Value>::new()));
-    let mut extra_component = codec.encode(&vector).expect("encode");
+    let vector = VectorRecord::new(vec![0.0_f32], Vec::<Value>::new());
+    let mut extra_component = vector.encode(&manifest).expect("encode");
     extra_component.splice(1..1, 0.0_f32.to_le_bytes());
-    assert_corrupt(decode_value(codec, id(1), &vector, &extra_component));
+    assert_corrupt(VectorRecord::decode(&manifest, &extra_component));
     for invalid in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -0.0] {
-        let mut bytes = codec.encode(&vector).expect("encode");
+        let mut bytes = vector.encode(&manifest).expect("encode");
         bytes[1..5].copy_from_slice(&invalid.to_bits().to_le_bytes());
-        assert_corrupt(decode_value(codec, id(1), &vector, &bytes));
+        assert_corrupt(VectorRecord::decode(&manifest, &bytes));
     }
 
-    let payload =
-        PersistentValue::OpaquePayload(OpaquePayload::new(Bytes::new()).expect("valid payload"));
-    let mut bytes = codec.encode(&payload).expect("encode");
+    let payload = OpaquePayload::new(Bytes::new()).expect("valid payload");
+    let mut bytes = payload.encode().expect("encode");
     bytes[1..5].copy_from_slice(&((64 * 1_024 + 1) as u32).to_be_bytes());
-    assert_corrupt(decode_value(codec, id(1), &payload, &bytes));
+    assert_corrupt(OpaquePayload::decode(&bytes));
 
-    let location = PersistentValue::RecordLocation(RecordLocation::new(TreeId::INITIAL, pk(1)));
-    let bytes = codec.encode(&location).expect("encode");
+    let bytes = RecordLocation::new(TreeId::INITIAL, pk(1)).encode();
     assert_eq!(bytes.len(), 17);
     let mut zero_loc_tid = bytes.clone();
     zero_loc_tid[1..9].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &location, &zero_loc_tid));
+    assert_corrupt(RecordLocation::decode(&manifest, &zero_loc_tid));
     let mut zero_loc_pk = bytes;
     zero_loc_pk[9..17].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &location, &zero_loc_pk));
+    assert_corrupt(RecordLocation::decode(&manifest, &zero_loc_pk));
 
-    let header = PersistentValue::PartitionHeader(StoredHeader::from(
+    let header = StoredHeader::from(
         PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("valid Header"),
-    ));
-    let mut bytes = codec.encode(&header).expect("encode");
+    );
+    let mut bytes = header.encode().unwrap();
     bytes[1..5].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &header, &bytes));
+    assert_corrupt(StoredHeader::decode_for_partition(pk(1), &bytes));
     // Unknown/removed PartitionHeader state tags (3=removed Merging, 4=unknown) fail closed.
     for tag in [3_u8, 4] {
-        let mut bad_state = codec.encode(&header).expect("encode");
+        let mut bad_state = header.encode().unwrap();
         bad_state[13] = tag;
-        assert_corrupt(decode_value(codec, id(1), &header, &bad_state));
+        assert_corrupt(StoredHeader::decode_for_partition(pk(1), &bad_state));
     }
 
     // DrainingSplit with left == right must fail closed.
-    let draining = PersistentValue::PartitionHeader(StoredHeader::from(
+    let draining = StoredHeader::from(
         PartitionHeader::new(
             1,
             0,
@@ -858,33 +691,29 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
             },
         )
         .expect("valid DrainingSplit"),
-    ));
-    let mut same_targets = codec.encode(&draining).expect("encode");
+    );
+    let mut same_targets = draining.encode().unwrap();
     let left = same_targets[14..22].to_vec();
     same_targets[22..30].copy_from_slice(&left);
-    assert_corrupt(decode_value(codec, id(1), &draining, &same_targets));
+    assert_corrupt(StoredHeader::decode_for_partition(pk(2), &same_targets));
 
     // ChildEntry: no dimension prefix; the code's LE `f32` scale is at bytes
     // 1..5 and must be finite and non-negative.
-    let child = PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32]));
-    let mut bytes = codec.encode(&child).expect("encode");
+    let child = ChildEntry::new(vec![0.0_f32]);
+    let mut bytes = child.encode(&manifest).expect("encode");
     bytes[1..5].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
-    assert_corrupt(decode_value(codec, id(1), &child, &bytes));
+    assert_corrupt(ChildEntry::decode(&manifest, &bytes));
     bytes[1..5].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
-    assert_corrupt(decode_value(codec, id(1), &child, &bytes));
+    assert_corrupt(ChildEntry::decode(&manifest, &bytes));
     // KeyAllocator (tag 0x0e) rejects zero high-water mark fail-closed.
-    assert_corrupt(codec.decode(
-        &LogicalKey::KeyAllocator(id(1)),
-        Bytes::from_static(b"\x0e\x00\x00\x00\x00\x00\x00\x00\x00"),
+    assert_corrupt(KeyAllocator::decode(
+        b"\x0e\x00\x00\x00\x00\x00\x00\x00\x00",
     ));
 
-    let leaf = PersistentValue::LeafEntry(LeafEntry::new(
-        Vec::<Value>::new(),
-        Bytes::from_static(&ZERO_CODE),
-    ));
-    let mut bytes = codec.encode(&leaf).expect("encode");
+    let leaf = LeafEntry::new(Vec::<Value>::new(), Bytes::from_static(&ZERO_CODE));
+    let mut bytes = leaf.encode(&manifest).expect("encode");
     bytes.pop();
-    assert_corrupt(decode_value(codec, id(1), &leaf, &bytes));
+    assert_corrupt(LeafEntry::decode(&manifest, &bytes));
 }
 
 #[test]
@@ -908,35 +737,30 @@ fn centroid_codes_round_trip_and_reject_noncanonical_bytes() {
             [0; 32],
         )
         .expect("valid manifest");
-        let codec = index_codec(&manifest);
         let components: Vec<_> = (0..dimension)
             .map(|index| finite[(index * 7 + dimension) % finite.len()])
             .collect();
         let centroid = PartitionCentroid::new(&components).expect("finite components");
-        let value = PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone()));
-        let bytes = codec.encode(&value).expect("encode");
+        let value = ChildEntry::from_centroid(centroid.clone());
+        let bytes = value.encode(&manifest).expect("encode");
         // Tag, `8 + dimension` code bytes, and the `f64` dispersion.
         assert_eq!(bytes.len(), 1 + 8 + dimension + 8);
-        let PersistentValue::ChildEntry(decoded) =
-            decode_value(codec, id(1), &value, &bytes).expect("decode canonical code")
-        else {
-            panic!("expected child entry");
-        };
+        let decoded = ChildEntry::decode(&manifest, &bytes).expect("decode canonical code");
         assert!(*decoded.model() == centroid);
 
         // Negative zero scale, a forbidden `-128` code, and a code that no
         // longer matches the stored squared norm all fail closed.
         let mut negative_scale = bytes.clone();
         negative_scale[1..5].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
-        assert_corrupt(decode_value(codec, id(1), &value, &negative_scale));
+        assert_corrupt(ChildEntry::decode(&manifest, &negative_scale));
         for component in [0, dimension / 2, dimension - 1] {
             let offset = 1 + 8 + component;
             let mut forbidden = bytes.clone();
             forbidden[offset] = 0x80;
-            assert_corrupt(decode_value(codec, id(1), &value, &forbidden));
+            assert_corrupt(ChildEntry::decode(&manifest, &forbidden));
             let mut wrong_norm = bytes.clone();
             wrong_norm[offset] = if wrong_norm[offset] == 1 { 2 } else { 1 };
-            assert_corrupt(decode_value(codec, id(1), &value, &wrong_norm));
+            assert_corrupt(ChildEntry::decode(&manifest, &wrong_norm));
         }
     }
 }
@@ -944,65 +768,49 @@ fn centroid_codes_round_trip_and_reject_noncanonical_bytes() {
 #[test]
 fn schema_invariants_fail_closed() {
     let manifest = rich_manifest();
-    let codec = index_codec(&manifest);
 
-    let record = PersistentValue::VectorRecord(VectorRecord::new(
+    let record = VectorRecord::new(
         vec![1.0_f32, 2.0],
         vec![
             Value::string("tenant-a").expect("valid String"),
             Value::f64(1.0).expect("finite"),
         ],
-    ));
-    let mut bytes = codec.encode(&record).expect("encode");
+    );
+    let mut bytes = record.encode(&manifest).expect("encode");
     // Layout: tag (1B) + two LE f32 components (8B) = 9 bytes before first typed field tag.
     bytes[9] = 0xff;
-    assert_corrupt(decode_value(codec, id(7), &record, &bytes));
+    assert_corrupt(VectorRecord::decode(&manifest, &bytes));
 }
 
 #[test]
 fn reopened_manifest_reproduces_identical_index_value_bytes() {
     let manifest = rich_manifest();
-    let bootstrap = ValueCodec::bootstrap();
-    let manifest_bytes = bootstrap
-        .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
-        .expect("encode Manifest");
-    let manifest_key = LogicalKey::Manifest(manifest.logical_index_id());
-    let PersistentValue::IndexManifest(reopened) =
-        decode(bootstrap, &manifest_key, &manifest_bytes).expect("decode Manifest")
-    else {
-        panic!("expected Index Manifest")
-    };
-    assert_eq!(*reopened, manifest);
-    let value = PersistentValue::LeafEntry(LeafEntry::new(
+    let manifest_bytes = manifest.encode().unwrap();
+    let reopened = IndexManifest::decode_for_id(manifest.logical_index_id(), &manifest_bytes)
+        .expect("decode Manifest");
+    assert_eq!(reopened, manifest);
+    let value = LeafEntry::new(
         vec![Value::f64(2.5).expect("finite")],
         Bytes::from_static(&ZERO_CODE),
-    ));
+    );
     assert_eq!(
-        ValueCodec::for_index(&manifest)
-            .encode(&value)
-            .expect("encode in first process"),
-        ValueCodec::for_index(&reopened)
-            .encode(&value)
-            .expect("encode after reopen")
+        value.encode(&manifest).expect("encode in first process"),
+        value.encode(&reopened).expect("encode after reopen")
     );
 }
 
 #[test]
 fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
-    let codec = ValueCodec::bootstrap();
     let building = minimal_manifest().with_lifecycle(IndexLifecycle::Building);
-    let bytes = codec
-        .encode(&PersistentValue::IndexManifest(Box::new(building.clone())))
-        .unwrap();
+    let bytes = building.encode().unwrap();
     assert_eq!(&bytes[..4], &[2, 0, 1, 1]);
     assert_eq!(
-        decode(codec, &LogicalKey::Manifest(id(1)), &bytes).unwrap(),
-        PersistentValue::IndexManifest(Box::new(building))
+        IndexManifest::decode_for_id(id(1), &bytes).unwrap(),
+        building
     );
 
-    let value = PersistentValue::BuildState(Box::new(BuildState::reserved()));
-    let key = LogicalKey::BuildState(id(1));
-    let bytes = codec.encode(&value).unwrap();
+    let value = BuildState::reserved();
+    let bytes = value.encode().unwrap();
     let mut expected = vec![0x0b];
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&0_u64.to_be_bytes()); // map_epoch = 0 (reserved)
@@ -1010,19 +818,17 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
     expected.extend_from_slice(&0_u64.to_be_bytes()); // total_items = 0
     assert_eq!(bytes.as_slice(), expected.as_slice());
-    assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
+    assert_eq!(BuildState::decode(&bytes).unwrap(), value);
     // Reserved state (epoch = 0) keeps zero map_epoch, Shard Map digest, unit count, and total_items.
     for offset in [1 + 8 + 7, 1 + 16, 1 + 48 + 3, 1 + 52 + 7] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
-        assert_corrupt(decode(codec, &key, &reserved_claimed));
+        assert_corrupt(BuildState::decode(&reserved_claimed));
     }
 }
 
 #[test]
 fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
-    let codec = ValueCodec::bootstrap();
-    let skey = LogicalKey::BuildState(id(1));
     let mut s_golden = vec![0x0b];
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&3_u64.to_be_bytes()); // epoch
@@ -1034,59 +840,47 @@ fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
     s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
     let total_items_offset = s_golden.len();
     s_golden.extend_from_slice(&1_000_u64.to_be_bytes()); // total_items
-    let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
-    assert_eq!(codec.encode(&svalue).unwrap(), s_golden);
+    let svalue = BuildState::decode(&s_golden).unwrap();
+    assert_eq!(svalue.encode().unwrap(), s_golden);
     // Claimed empty build (`units == 0 && total_items == 0`) is valid.
     let mut empty_claimed = s_golden.clone();
     empty_claimed[units_offset..units_offset + 4].fill(0);
     empty_claimed[total_items_offset..total_items_offset + 8].fill(0);
-    let empty_val = codec
-        .decode(&skey, Bytes::from(empty_claimed.clone()))
-        .unwrap();
-    assert_eq!(codec.encode(&empty_val).unwrap(), empty_claimed);
+    let empty_val = BuildState::decode(&empty_claimed).unwrap();
+    assert_eq!(empty_val.encode().unwrap(), empty_claimed);
     let mut zero_epoch_claimed = s_golden.clone();
     zero_epoch_claimed[epoch_offset..epoch_offset + 8].fill(0);
-    assert_corrupt(codec.decode(&skey, Bytes::from(zero_epoch_claimed)));
+    assert_corrupt(BuildState::decode(&zero_epoch_claimed));
     let mut zero_map_epoch = s_golden.clone();
     zero_map_epoch[map_epoch_offset..map_epoch_offset + 8].fill(0);
-    assert_corrupt(codec.decode(&skey, Bytes::from(zero_map_epoch)));
+    assert_corrupt(BuildState::decode(&zero_map_epoch));
     let mut inverted_map_epoch = s_golden.clone();
     inverted_map_epoch[map_epoch_offset..map_epoch_offset + 8]
         .copy_from_slice(&4_u64.to_be_bytes());
-    assert_corrupt(codec.decode(&skey, Bytes::from(inverted_map_epoch)));
+    assert_corrupt(BuildState::decode(&inverted_map_epoch));
     let mut zero_plan_claimed = s_golden.clone();
     zero_plan_claimed[plan_offset..plan_offset + 32].fill(0);
-    assert_corrupt(codec.decode(&skey, Bytes::from(zero_plan_claimed)));
+    assert_corrupt(BuildState::decode(&zero_plan_claimed));
     // Non-empty build with fewer than 2 units (`0` or `1`) or empty build with nonzero units fails closed.
     for bad_units in [0_u32, 1_u32] {
         let mut bad = s_golden.clone();
         bad[units_offset..units_offset + 4].copy_from_slice(&bad_units.to_be_bytes());
-        assert_corrupt(codec.decode(&skey, Bytes::from(bad)));
+        assert_corrupt(BuildState::decode(&bad));
     }
     let mut empty_with_units = s_golden;
     empty_with_units[total_items_offset..total_items_offset + 8].fill(0);
-    assert_corrupt(codec.decode(&skey, Bytes::from(empty_with_units)));
+    assert_corrupt(BuildState::decode(&empty_with_units));
 
     // UnitAttempt: tag 0x10 + 8B nonzero attempt counter.
-    let ukey = LogicalKey::UnitAttempt {
-        index: id(1),
-        unit: 5,
-    };
-    let uval = PersistentValue::UnitAttempt(UnitAttempt::new(7).unwrap());
+    let uval = UnitAttempt::new(7).unwrap();
     let u_golden = b"\x10\x00\x00\x00\x00\x00\x00\x00\x07";
-    assert_eq!(codec.encode(&uval).unwrap(), u_golden);
-    assert_eq!(
-        codec.decode(&ukey, Bytes::from_static(u_golden)).unwrap(),
-        uval
-    );
+    assert_eq!(uval.encode(), u_golden);
+    assert_eq!(UnitAttempt::decode(u_golden).unwrap(), uval);
     assert_eq!(
         UnitAttempt::new(0).unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
-    assert_corrupt(codec.decode(
-        &ukey,
-        Bytes::from_static(b"\x10\x00\x00\x00\x00\x00\x00\x00\x00"),
-    ));
+    assert_corrupt(UnitAttempt::decode(b"\x10\x00\x00\x00\x00\x00\x00\x00\x00"));
 }
 
 #[test]
@@ -1099,74 +893,52 @@ fn internal_header_golden_bounds_and_unassigned_tags_fail_closed() {
         PartitionHeader::new_internal(2, 0, 5, Some(pk(1)), PartitionTransition::Ready, [1; 16],)
             .is_err()
     );
-    let index_manifest = minimal_manifest();
-    let index_codec = ValueCodec::for_index(&index_manifest);
-    let header_key = LogicalKey::Header {
-        index: index_manifest.logical_index_id(),
-        tree_id: TreeId::INITIAL,
-        partition: pk(2),
-    };
-    let encoded_hdr = index_codec
-        .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
-            valid_internal,
-        )))
-        .unwrap();
+    let encoded_hdr = StoredHeader::from(valid_internal).encode().unwrap();
     // Layout: [0x07][level:4][parent_hint:8][state:1][count:4][cache_epoch:8][digest:16] = 42 bytes
     assert_eq!(encoded_hdr.len(), 42);
     assert_eq!(
-        index_codec
-            .decode(&header_key, Bytes::from(encoded_hdr.clone()))
-            .unwrap(),
-        PersistentValue::PartitionHeader(StoredHeader::Internal(valid_internal))
+        StoredHeader::decode_for_partition(pk(2), &encoded_hdr).unwrap(),
+        StoredHeader::Internal(valid_internal)
     );
     // Tampering entry_count to 0 with non-zero digest fails closed.
     let mut bad_empty = encoded_hdr;
     bad_empty[14..18].copy_from_slice(&0_u32.to_be_bytes());
-    assert_corrupt(index_codec.decode(&header_key, Bytes::from(bad_empty.clone())));
-    assert_corrupt(
-        StoredHeader::decode_raw(Bytes::from(bad_empty)).map(PersistentValue::PartitionHeader),
-    );
+    assert_corrupt(StoredHeader::decode_for_partition(pk(2), &bad_empty));
+    assert_corrupt(StoredHeader::decode(&bad_empty));
     // Unassigned value tags (0x12, 0x13) fail closed on decode.
     for unassigned_tag in [0x12_u8, 0x13_u8] {
-        assert_corrupt(
-            index_codec.decode(&header_key, Bytes::from(vec![unassigned_tag, 0, 0, 0, 0])),
-        );
+        assert_corrupt(StoredHeader::decode_for_partition(
+            pk(2),
+            [unassigned_tag, 0, 0, 0, 0],
+        ));
     }
 }
 
 #[test]
 fn routing_dispersion_roundtrips_and_rejects_noncanonical_values() {
     let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
     for sigma in [0.0, 0.5, 1.0] {
         let model = PartitionCentroid::with_dispersion(&[0.0], sigma).unwrap();
-        let value = PersistentValue::ChildEntry(ChildEntry::from_centroid(model));
-        {
-            let encoded = codec.encode(&value).unwrap();
-            assert_eq!(
-                &encoded[encoded.len() - 8..],
-                &sigma.to_bits().to_be_bytes()
-            );
-            assert_eq!(decode_value(codec, id(1), &value, &encoded).unwrap(), value);
-            for bits in [
-                (-0.0_f64).to_bits(),
-                (-0.1_f64).to_bits(),
-                1.1_f64.to_bits(),
-                f64::NAN.to_bits(),
-                f64::INFINITY.to_bits(),
-            ] {
-                let mut bad = encoded.to_vec();
-                let start = bad.len() - 8;
-                bad[start..].copy_from_slice(&bits.to_be_bytes());
-                assert_corrupt(decode_value(codec, id(1), &value, &bad));
-            }
-            assert_corrupt(decode_value(
-                codec,
-                id(1),
-                &value,
-                &encoded[..encoded.len() - 1],
-            ));
+        let value = ChildEntry::from_centroid(model);
+        let encoded = value.encode(&manifest).unwrap();
+        assert_eq!(
+            &encoded[encoded.len() - 8..],
+            &sigma.to_bits().to_be_bytes()
+        );
+        assert_eq!(ChildEntry::decode(&manifest, &encoded).unwrap(), value);
+        for bits in [
+            (-0.0_f64).to_bits(),
+            (-0.1_f64).to_bits(),
+            1.1_f64.to_bits(),
+            f64::NAN.to_bits(),
+            f64::INFINITY.to_bits(),
+        ] {
+            let mut bad = encoded.to_vec();
+            let start = bad.len() - 8;
+            bad[start..].copy_from_slice(&bits.to_be_bytes());
+            assert_corrupt(ChildEntry::decode(&manifest, &bad));
         }
+        assert_corrupt(ChildEntry::decode(&manifest, &encoded[..encoded.len() - 1]));
     }
     for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
         assert!(PartitionCentroid::with_dispersion(&[0.0], bad).is_err());
@@ -1175,9 +947,6 @@ fn routing_dispersion_roundtrips_and_rejects_noncanonical_values() {
 
 #[test]
 fn leaf_counter_commutative_deltas_match_checked_arithmetic() {
-    let manifest = rich_manifest();
-    let codec = index_codec(&manifest);
-
     // A delta's add operand applied to the encoded counter equals the
     // checked counter arithmetic, including a decrement that borrows nothing
     // from the epoch.
@@ -1199,12 +968,10 @@ fn leaf_counter_commutative_deltas_match_checked_arithmetic() {
             LeafCounterDelta::membership(0, 0, 1),
         ),
     ] {
-        let encoded = codec
-            .encode(&PersistentValue::LeafCounter(start))
-            .expect("encode");
+        let encoded = start.encode();
         let summed = crate::storage::backend::add_le(Some(&encoded), &delta.operand());
         assert_eq!(
-            LeafCounter::decode_raw(summed).expect("canonical sum"),
+            LeafCounter::decode(summed).expect("canonical sum"),
             start.apply(delta).expect("checked delta")
         );
     }
@@ -1212,52 +979,16 @@ fn leaf_counter_commutative_deltas_match_checked_arithmetic() {
 
 #[test]
 fn maintenance_hint_value_is_empty_and_rejects_non_empty_bytes() {
-    let manifest = minimal_manifest();
-    let codec = index_codec(&manifest);
-    let tree_id = TreeId::INITIAL;
-    let key = LogicalKey::MaintenanceHint {
-        index: id(1),
-        tree_id,
-        partition: pk(1),
-    };
-
-    let encoded = codec
-        .encode(&PersistentValue::MaintenanceHint)
-        .expect("encode maintenance hint");
-    assert!(encoded.is_empty(), "MaintenanceHint must encode as 0 bytes");
-    assert_eq!(
-        decode(codec, &key, &encoded).expect("decode empty hint"),
-        PersistentValue::MaintenanceHint
+    assert!(
+        MAINTENANCE_HINT_VALUE.is_empty(),
+        "MaintenanceHint must encode as 0 bytes"
     );
-
-    // Bootstrap codec rejects index-scoped MaintenanceHint on encode and decode.
-    let bootstrap = ValueCodec::bootstrap();
-    assert_eq!(
-        bootstrap
-            .encode(&PersistentValue::MaintenanceHint)
-            .expect_err("bootstrap encode must fail")
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-    assert_eq!(
-        decode(bootstrap, &key, b"")
-            .expect_err("bootstrap decode must fail")
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
+    validate_maintenance_hint(MAINTENANCE_HINT_VALUE).expect("decode empty hint");
 
     // Any non-empty payload fails closed as Corruption.
     for malformed in [b"\x00".as_slice(), b"\x01", b"\x15", b"hint"] {
-        assert_corrupt(decode(codec, &key, malformed));
+        assert_corrupt(validate_maintenance_hint(malformed));
     }
-
-    // Wrong LogicalIndexId fails closed as Corruption.
-    let wrong_index = LogicalKey::MaintenanceHint {
-        index: id(2),
-        tree_id,
-        partition: pk(1),
-    };
-    assert_corrupt(decode(codec, &wrong_index, b""));
 }
 
 /// Pins the persisted `PartitionHeader::child_digest` element hash, and checks that the
@@ -1277,14 +1008,11 @@ fn child_entry_digest_golden_and_raw_payload_path_agree() {
         [0; 32],
     )
     .expect("valid manifest");
-    let codec = index_codec(&manifest);
     for dispersion in [0.0, 0.25] {
         let model =
             PartitionCentroid::with_dispersion(&[1.0, 2.0], dispersion).expect("valid centroid");
-        let raw = codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-                model.clone(),
-            )))
+        let raw = ChildEntry::from_centroid(model.clone())
+            .encode(&manifest)
             .expect("encodes");
         assert_eq!(
             crate::storage::values::child_entry_digest_from_raw(pk(2), &raw),
@@ -1307,21 +1035,12 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         [0; 32],
     )
     .expect("valid manifest");
-    let codec = index_codec(&manifest);
-    let key = LogicalKey::ChildDelta {
-        index: id(1),
-        tree_id: TreeId::INITIAL,
-        partition: pk(1),
-        epoch: 5,
-    };
 
     // Key-only ChildDelta golden: tag 0x0c, mode 0x00, added=[pk(10)], removed=[pk(2)].
     let key_only = ChildDelta::new(vec![pk(10)], vec![pk(2)]).expect("key-only delta");
     assert!(!key_only.is_inline());
     assert!(key_only.added_centroids().is_none());
-    let encoded_key_only = codec
-        .encode(&PersistentValue::ChildDelta(key_only.clone()))
-        .expect("encode key-only delta");
+    let encoded_key_only = key_only.encode(&manifest).expect("encode key-only delta");
     let expected_key_only: [u8; 26] = [
         0x0c, // TAG_CHILD_DELTA
         0x00, // mode = KeyOnly
@@ -1332,11 +1051,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     ];
     assert_eq!(encoded_key_only, expected_key_only);
     assert_eq!(
-        decode(codec, &key, &encoded_key_only).expect("decode key-only"),
-        PersistentValue::ChildDelta(key_only.clone())
-    );
-    assert_eq!(
-        ChildDelta::decode_raw(&encoded_key_only, &manifest).expect("decode_raw key-only"),
+        ChildDelta::decode(&manifest, &encoded_key_only).expect("decode key-only"),
         key_only
     );
 
@@ -1360,9 +1075,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     assert!(debug.contains("inline: true"), "got {debug}");
     assert!(!debug.contains("0.25"), "centroid leaked in debug: {debug}");
 
-    let encoded_inline = codec
-        .encode(&PersistentValue::ChildDelta(inline.clone()))
-        .expect("encode inline delta");
+    let encoded_inline = inline.encode(&manifest).expect("encode inline delta");
     assert_eq!(
         Some(encoded_inline.len()),
         ChildDelta::inline_encoded_len(2, 1, 2, crate::search::rabitq::CentroidFormat::I8)
@@ -1370,15 +1083,11 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     assert_eq!(encoded_inline[0], 0x0c);
     assert_eq!(encoded_inline[1], 0x01);
     // Inline centroid bytes match standalone ChildEntry body bytes (after 0x08 tag).
-    let raw_c1 = codec
-        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-            c1.clone(),
-        )))
+    let raw_c1 = ChildEntry::from_centroid(c1.clone())
+        .encode(&manifest)
         .expect("c1 entry");
-    let raw_c2 = codec
-        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-            c2.clone(),
-        )))
+    let raw_c2 = ChildEntry::from_centroid(c2.clone())
+        .encode(&manifest)
         .expect("c2 entry");
     let mut expected_inline = Vec::new();
     expected_inline.extend_from_slice(&[0x0c, 0x01, 0, 0, 0, 2]);
@@ -1390,11 +1099,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     expected_inline.extend_from_slice(&2_u64.to_be_bytes());
     assert_eq!(encoded_inline, expected_inline);
     assert_eq!(
-        decode(codec, &key, &encoded_inline).expect("decode inline"),
-        PersistentValue::ChildDelta(inline.clone())
-    );
-    assert_eq!(
-        ChildDelta::decode_raw(&encoded_inline, &manifest).expect("decode_raw inline"),
+        ChildDelta::decode(&manifest, &encoded_inline).expect("decode inline"),
         inline
     );
 
@@ -1418,8 +1123,8 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     // Encoding a 1D inline delta under a 2D manifest rejects with InvalidArgument.
     let delta_1d = ChildDelta::new_inline(vec![(pk(10), c_1d)], Vec::new()).expect("1d delta");
     assert_eq!(
-        codec
-            .encode(&PersistentValue::ChildDelta(delta_1d))
+        delta_1d
+            .encode(&manifest)
             .expect_err("dimension mismatch on encode")
             .kind(),
         ErrorKind::InvalidArgument
@@ -1430,45 +1135,38 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
     for mode in [0x02, 0x03] {
         let mut bad_mode = encoded_key_only.clone();
         bad_mode[1] = mode;
-        assert_corrupt(decode(codec, &key, &bad_mode));
+        assert_corrupt(ChildDelta::decode(&manifest, &bad_mode));
     }
 
     // Noncanonical mode 0x01 with added_len == 0 fails closed.
     let empty_inline_wire: [u8; 18] = [0x0c, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
-    assert_corrupt(decode(codec, &key, &empty_inline_wire));
-    assert_eq!(
-        ChildDelta::decode_raw(&empty_inline_wire, &manifest)
-            .expect_err("empty inline raw decode fails closed")
-            .kind(),
-        ErrorKind::Corruption
-    );
+    assert_corrupt(ChildDelta::decode(&manifest, empty_inline_wire));
 
     // Forged huge added_len fails closed without attempting huge allocation.
     let forged_count: [u8; 10] = [0x0c, 0x01, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
-    assert_corrupt(decode(codec, &key, &forged_count));
+    assert_corrupt(ChildDelta::decode(&manifest, forged_count));
 
     // Truncated inline payload and trailing byte fail closed.
-    assert_corrupt(decode(
-        codec,
-        &key,
+    assert_corrupt(ChildDelta::decode(
+        &manifest,
         &encoded_inline[..encoded_inline.len() - 1],
     ));
     let mut trailing = encoded_inline.clone();
     trailing.push(0);
-    assert_corrupt(decode(codec, &key, &trailing));
+    assert_corrupt(ChildDelta::decode(&manifest, &trailing));
 
     // Noncanonical -0.0 dispersion inside inline centroid fails closed.
     let mut neg_zero = encoded_inline.clone();
     let disp_offset = 6 + 8 + (raw_c1.len() - 1) - 8;
     neg_zero[disp_offset..disp_offset + 8].copy_from_slice(&(-0.0_f64).to_bits().to_be_bytes());
-    assert_corrupt(decode(codec, &key, &neg_zero));
+    assert_corrupt(ChildDelta::decode(&manifest, &neg_zero));
 
     // Unsorted added keys in inline payload fail closed.
     let mut swapped_keys = encoded_inline.clone();
     swapped_keys[6..14].copy_from_slice(&11_u64.to_be_bytes());
     let second_key_offset = 6 + 8 + (raw_c1.len() - 1);
     swapped_keys[second_key_offset..second_key_offset + 8].copy_from_slice(&10_u64.to_be_bytes());
-    assert_corrupt(decode(codec, &key, &swapped_keys));
+    assert_corrupt(ChildDelta::decode(&manifest, &swapped_keys));
 }
 
 #[test]
@@ -1598,7 +1296,6 @@ fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
 
     for dim in [257_usize, 768] {
         let manifest = test_manifest(1, IndexConfig::new(dim, Metric::Cosine).unwrap(), [1; 32]);
-        let codec = ValueCodec::for_index(&manifest);
         let vec_a: Vec<f32> = (0..dim).map(|i| ((i % 29) as f32 - 14.0) / 20.0).collect();
         let vec_b: Vec<f32> = (0..dim).map(|i| ((i % 19) as f32 - 9.0) / 15.0).collect();
 
@@ -1609,49 +1306,31 @@ fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
         assert_eq!(i8_a.format(), CentroidFormat::I8);
 
         // ChildEntry roundtrips unambiguously by length for both U4 and I8.
-        let child_key = LogicalKey::ChildEntry {
-            index: id(1),
-            tree_id: TreeId::INITIAL,
-            partition: pk(1),
-            child: pk(2),
-        };
-        let raw_u4 = codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-                u4_a.clone(),
-            )))
+        let raw_u4 = ChildEntry::from_centroid(u4_a.clone())
+            .encode(&manifest)
             .expect("encode u4 child");
-        let raw_i8 = codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-                i8_a.clone(),
-            )))
+        let raw_i8 = ChildEntry::from_centroid(i8_a.clone())
+            .encode(&manifest)
             .expect("encode i8 child");
         assert_eq!(raw_u4.len(), 1 + 8 + dim.div_ceil(2) + 8);
         assert_eq!(raw_i8.len(), 1 + 8 + dim + 8);
         assert_eq!(
-            decode(codec, &child_key, &raw_u4).expect("decode u4 child"),
-            PersistentValue::ChildEntry(ChildEntry::from_centroid(u4_a.clone()))
+            ChildEntry::decode(&manifest, &raw_u4).expect("decode u4 child"),
+            ChildEntry::from_centroid(u4_a.clone())
         );
         assert_eq!(
-            decode(codec, &child_key, &raw_i8).expect("decode i8 child"),
-            PersistentValue::ChildEntry(ChildEntry::from_centroid(i8_a.clone()))
+            ChildEntry::decode(&manifest, &raw_i8).expect("decode i8 child"),
+            ChildEntry::from_centroid(i8_a.clone())
         );
 
         // ChildDelta inline mode 0x02 roundtrips U4 and rejects mixed I8/U4 formats.
-        let delta_key = LogicalKey::ChildDelta {
-            index: id(1),
-            tree_id: TreeId::INITIAL,
-            partition: pk(1),
-            epoch: 2,
-        };
         let u4_delta = ChildDelta::new_inline(
             vec![(pk(10), u4_a.clone()), (pk(11), u4_b.clone())],
             vec![pk(2)],
         )
         .expect("u4 delta");
         assert_eq!(u4_delta.added_format(), Some(CentroidFormat::U4));
-        let encoded = codec
-            .encode(&PersistentValue::ChildDelta(u4_delta.clone()))
-            .expect("encode u4 delta");
+        let encoded = u4_delta.encode(&manifest).expect("encode u4 delta");
         assert_eq!(encoded[0], 0x0c);
         assert_eq!(encoded[1], 0x02);
         assert_eq!(
@@ -1659,11 +1338,7 @@ fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
             ChildDelta::inline_encoded_len(2, 1, dim, CentroidFormat::U4)
         );
         assert_eq!(
-            decode(codec, &delta_key, &encoded).expect("decode u4 delta"),
-            PersistentValue::ChildDelta(u4_delta.clone())
-        );
-        assert_eq!(
-            ChildDelta::decode_raw(&encoded, &manifest).expect("decode_raw u4 delta"),
+            ChildDelta::decode(&manifest, &encoded).expect("decode u4 delta"),
             u4_delta
         );
 
@@ -1678,15 +1353,8 @@ fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
 
     // At D = 256 (threshold boundary), U4 ChildDelta mode 0x02 fails closed as Corruption.
     let manifest_256 = test_manifest(1, IndexConfig::new(256, Metric::L2).unwrap(), [1; 32]);
-    let codec_256 = ValueCodec::for_index(&manifest_256);
-    let delta_key_256 = LogicalKey::ChildDelta {
-        index: id(1),
-        tree_id: TreeId::INITIAL,
-        partition: pk(1),
-        epoch: 2,
-    };
     let wire_u4_256: [u8; 18] = [0x0c, 0x02, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
-    assert_corrupt(decode(codec_256, &delta_key_256, &wire_u4_256));
+    assert_corrupt(ChildDelta::decode(&manifest_256, wire_u4_256));
 
     // At 768D, U4 inline ChildDelta fits roughly 2x more children under CHILD_DELTA_INLINE_MAX_BYTES.
     let i8_entry = ChildDelta::inline_encoded_len(1, 0, 768, CentroidFormat::I8).unwrap()

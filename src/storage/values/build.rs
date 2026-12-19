@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use crate::api::{Error, ErrorKind, Result};
 
 use super::wire::{Decoder, Encoder};
+use super::{TAG_BUILD_STATE, TAG_UNIT_ATTEMPT};
 
 /// Authoritative index-scoped state of one `Building` Logical Index.
 ///
@@ -64,6 +65,21 @@ impl BuildState {
         }
         Ok(())
     }
+
+    /// Encodes this Bulk Build state into its canonical framed wire bytes.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_BUILD_STATE);
+        encode(&mut encoder, self)?;
+        encoder.finish()
+    }
+
+    /// Decodes a canonical framed `BuildState` from raw wire bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_BUILD_STATE, bytes.as_ref())?;
+        let value = decode(&mut decoder)?;
+        decoder.finish()?;
+        Ok(value)
+    }
 }
 
 impl fmt::Debug for BuildState {
@@ -87,7 +103,7 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
+pub(super) fn decode<B: AsRef<[u8]>>(decoder: &mut Decoder<B>) -> Result<BuildState> {
     let epoch = decoder.u64()?;
     let map_epoch = decoder.u64()?;
     let shard_map = decoder.array()?;
@@ -137,14 +153,22 @@ impl UnitAttempt {
     pub const fn get(self) -> u64 {
         self.0.get()
     }
-}
 
-pub(super) fn encode_unit_attempt(encoder: &mut Encoder, attempt: UnitAttempt) {
-    encoder.u64(attempt.get());
-}
+    /// Encodes this attempt counter into its canonical 9-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_UNIT_ATTEMPT);
+        encoder.u64(self.get());
+        encoder.into_bytes()
+    }
 
-pub(super) fn decode_unit_attempt(decoder: &mut Decoder) -> Result<UnitAttempt> {
-    NonZeroU64::new(decoder.u64()?)
-        .map(UnitAttempt)
-        .ok_or_else(Error::corruption)
+    /// Decodes a canonical framed `UnitAttempt` from raw wire bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_UNIT_ATTEMPT, bytes.as_ref())?;
+        let attempt = NonZeroU64::new(decoder.u64()?)
+            .map(Self)
+            .ok_or_else(Error::corruption)?;
+        decoder.finish()?;
+        Ok(attempt)
+    }
 }

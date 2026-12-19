@@ -1,14 +1,14 @@
 # KTANN RocksDB adapter
 
 This crate maps KTANN's backend-neutral transactional KV interface onto plain
-`rocksdb::DB`. It uses explicit immutable snapshots, an in-memory
+`rocksdb::DB`. It uses explicit immutable snapshots, an in-memory logical-key
 read-your-writes overlay, adapter-validated protected-key conflicts (including
 range clears), adds folded into plain puts at group commit, atomic
 `WriteBatch::delete_range_cf` range clears, WAL-backed writes, and async
-leader-follower group commits that sync the WAL unless every commit in the
-group writes only sorted put runs.
+leader-follower group commits that sync the WAL on every commit.
 Both read and write transactions own their native snapshot directly. Point reads
-served from the memtable or block cache run inline; reads that need storage IO,
+and empty-overlay range scans served from the memtable or block cache run
+inline in bounded cooperative chunks; reads that need storage IO, write-overlay
 scans, and group commits acquire a short-lived blocking permit only across each
 synchronous native call, without pinning a permit or worker thread across
 `.await` points.
@@ -105,13 +105,12 @@ sorted put run and ingested `BulkRun`) and publishes validated mutations
 through an async leader-follower group commit with WAL enabled (or a solo
 conflict-validated `ingest_bulk_run` commit for staged external SSTs), merging
 queued commits into one ordered `WriteBatch` per WAL write while keeping
-transaction opens and queued followers off the sync path. The write syncs the
-WAL (`sync=true`) unless every commit in the group staged only sorted put runs
-(see below). A commit aborts with `RetryableAbort` only when another commit
-wrote, cleared, or ingested a key overlapping a protected key or protected
-range after its snapshot; blind writes and adds never conflict, matching
-FoundationDB. Every write to the adapter's Backend Namespace must therefore go
-through one `RocksDbBackend` instance.
+transaction opens and queued followers off the sync path. The write always syncs
+the WAL (`sync=true`). A commit aborts with `RetryableAbort` only when another
+commit wrote, cleared, or ingested a key overlapping a protected key or
+protected range after its snapshot; blind writes and adds never conflict,
+matching FoundationDB. Every write to the adapter's Backend Namespace must
+therefore go through one `RocksDbBackend` instance.
 
 The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is
@@ -125,51 +124,44 @@ RocksDB rejects `WriteBatch::delete_range_cf` with `NotSupported` whenever a
 row cache is enabled, which breaks `WriteTxn::clear_range`. Use RocksDB's block
 cache alongside KTANN's `RuntimeConfig::partition_cache_bytes` instead.
 
-The adapter keeps WAL enabled and sets `sync=true` for every transaction
-except one that staged nothing but sorted put runs (inline Bulk Build chunks),
-which is acknowledged after its unsynced WAL write; any put, delete, add, or
-clear makes the commit synced, even inside a run's range. `Backend::sync_commits`
-syncs the WAL (`DB::flush_wal(true)`) before a Bulk Build unit returns its
-receipt, so `open_database` forces `allow_mmap_writes` off (RocksDB cannot sync
-a memory-mapped WAL that way). Larger Bulk Build families promote to external
-SST files (`Backend::begin_bulk_run` / `WriteTxn::ingest_bulk_run`), staged
-under `<db_path>/.ktann-sst-staging/` at `64 MiB` target size and ingested as
-solo conflict-validated commits (`move_files`, `snapshot_consistency`,
-`allow_global_seqno`, `allow_blocking_flush`), bypassing the WAL and memtable
-while staying crash-durable (`SstFileWriter::finish` syncs each SST and
-ingestion syncs the DB directory and `MANIFEST`). The adapter
-uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
-mutation bytes, and 4 MiB per scan page. Transactional `clear_range` is
-supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
-write as puts and deletes.
+The adapter keeps WAL enabled and sets `sync=true` for every `WriteBatch`
+commit (including inline `put_sorted_run` chunks, which group-commit their WAL
+syncs and skip `BTreeMap` staging under `WriteMode::BlindBulk`). Larger Bulk
+Build families promote to external SST files (`Backend::begin_bulk_run` /
+`WriteTxn::ingest_bulk_run`), staged under `<db_path>/.ktann-sst-staging/` at
+`64 MiB` target size and ingested as solo conflict-validated commits
+(`move_files`, `snapshot_consistency`, `allow_global_seqno`,
+`allow_blocking_flush`), bypassing the WAL and memtable while staying
+crash-durable (`SstFileWriter::finish` syncs each SST and ingestion syncs the DB
+directory and `MANIFEST`). The adapter uses conservative defaults of 10,000
+mutations, 9,000,000 bytes of physical mutation bytes, and 4 MiB per scan page.
+Transactional `clear_range` is supported natively via
+`WriteBatch::delete_range_cf` in the same synced WAL write as puts and deletes.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
-runtimes are supported. Point reads (`get`, `batch_get`, and
-the point half of a `batch_get_and_scan` whose ranges are all empty or that
-runs in a write transaction with staged writes, where points and scans are read
-separately) up to 1,024 keys first run inline on the async worker at RocksDB's
-memory-only `ReadTier::BlockCache` (per-key `Get`s for tiny batches, and a
-1-key cold cutoff plus sorted `DBRawIterator` chunks of at most 256 keys with
-cooperative yields between chunks for larger batches): such reads are served
-from the memtable or block cache and never issue storage IO, so they need no
-permit or worker hand-off. Batched `MultiGet` is not used for this probe
-because it does not honor that tier (it still reads uncached first data
-blocks). The probe stops at the first key it cannot serve; unresolved keys (or
-a whole batch exceeding 1,024 keys) are read from the same snapshot under a
-blocking permit, so results are unchanged. The batch-size cap and fallback
-read sizes are specified in the
-[storage design](../docs/design/storage.md#33-rocksdb). With
+runtimes are supported. Point reads (`get`, `batch_get`) up to 1,024 keys and
+empty-overlay scans (`scan`, `batch_scan`, and `batch_get_and_scan`) first run
+inline on the async worker at RocksDB's memory-only `ReadTier::BlockCache` in
+bounded cooperative chunks (yielding between chunks of `<= 256` point keys or
+`<= 16` ranges / `<= 64 KiB` of scan data): such reads are served from the
+memtable or block cache and never issue storage IO, so they need no permit or
+worker hand-off. Batched `MultiGet` is not used for this probe because it does
+not honor that tier (it still reads uncached first data blocks). The probe stops
+at the first key or range it cannot serve; unresolved misses (or a whole point
+batch exceeding 1,024 keys) are read from the same snapshot under one blocking
+permit, so results are unchanged. The batch-size cap and fallback read sizes are
+specified in the [storage design](../docs/design/storage.md#33-rocksdb). With
 `allow_mmap_reads`, a probe of a memory-mapped SST may still page-fault, so
 leave mmap reads off when async workers must not block on storage.
 `RocksDbConfig::blocking_resource_limit` bounds concurrent in-flight native
-RocksDB calls that may block on storage (those point-read fallbacks, scans,
-`sync_commits` WAL syncs, and active group-commit leaders) and defaults to the
-host's available parallelism. Each such call executes under a bounded blocking
-permit via `tokio::task::block_in_place` on multi-threaded runtimes (or inline
-on `current_thread` runtimes), releasing the permit immediately when the call
-returns. Queued group-commit followers await an async `oneshot` without
-holding a blocking permit or worker thread, so concurrent reads are not starved
-during WAL syncs.
+RocksDB calls that may block on storage (those read/scan fallbacks,
+write-overlay scans, SST ingestions, and active group-commit leaders) and
+defaults to the host's available parallelism. Each such call executes under a
+bounded blocking permit via `tokio::task::block_in_place` on multi-threaded
+runtimes (or inline on `current_thread` runtimes), releasing the permit
+immediately when the call returns. Queued group-commit followers await an async
+`oneshot` without holding a blocking permit or worker thread, so concurrent
+reads are not starved during WAL syncs.
 
 Cancelling a write transaction before commit begins drops its snapshot and
 staged overlay without writing. Dropping a commit future while waiting in the

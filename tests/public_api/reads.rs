@@ -15,8 +15,7 @@ use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{Backend, HardLimits, WriteTxn};
 use ktann::storage::keys;
 use ktann::storage::values::{
-    IndexLifecycle, IndexManifest, OpaquePayload, PersistentValue, RecordLocation, ValueCodec,
-    VectorRecord,
+    IndexLifecycle, IndexManifest, OpaquePayload, RecordLocation, VectorRecord,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -81,40 +80,37 @@ async fn seed_record(
     let budget = backend.admission_budget();
     let mut txn = WriteLogicalTxn::for_index(raw, manifest, limits, budget);
     let id = Bytes::copy_from_slice(id);
-    txn.put(
-        keys::LogicalKey::Record {
-            index: manifest.logical_index_id(),
-            id: id.clone(),
-        },
-        PersistentValue::VectorRecord(VectorRecord::new(vector, vec![Value::I64(bucket)])),
-    )
-    .await
-    .expect("put record");
-    txn.put(
-        keys::LogicalKey::Location {
-            index: manifest.logical_index_id(),
-            id: id.clone(),
-        },
-        PersistentValue::RecordLocation(RecordLocation::new(
-            ktann::api::TreeId::new(1).expect("valid tree id"),
-            PartitionKey::new(1).expect("valid partition key"),
-        )),
-    )
-    .await
-    .expect("put location");
-    if let Some(payload) = payload {
-        txn.put(
-            keys::LogicalKey::Payload {
-                index: manifest.logical_index_id(),
-                id: id.clone(),
-            },
-            PersistentValue::OpaquePayload(
-                OpaquePayload::new(Bytes::copy_from_slice(payload)).expect("valid payload"),
-            ),
+    let mut batch = txn.mutations();
+    batch
+        .put_bytes(
+            keys::record_key(manifest.logical_index_id(), &id).expect("record key"),
+            VectorRecord::new(vector, vec![Value::I64(bucket)])
+                .encode(manifest)
+                .expect("encode record"),
         )
-        .await
-        .expect("put payload");
+        .expect("stage record");
+    batch
+        .put_bytes(
+            keys::location_key(manifest.logical_index_id(), &id).expect("location key"),
+            RecordLocation::new(
+                ktann::api::TreeId::new(1).expect("valid tree id"),
+                PartitionKey::new(1).expect("valid partition key"),
+            )
+            .encode(),
+        )
+        .expect("stage location");
+    if let Some(payload) = payload {
+        batch
+            .put_bytes(
+                keys::payload_key(manifest.logical_index_id(), &id).expect("payload key"),
+                OpaquePayload::new(Bytes::copy_from_slice(payload))
+                    .expect("valid payload")
+                    .encode()
+                    .expect("encode payload"),
+            )
+            .expect("stage payload");
     }
+    txn.apply_final(batch).await.expect("put record");
     txn.commit().await.expect("commit record");
 }
 
@@ -123,9 +119,9 @@ async fn put_manifest(backend: &MemoryBackend, manifest: IndexManifest) {
     let limits = backend.hard_limits();
     let budget = backend.admission_budget();
     let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
-    txn.put(
-        keys::LogicalKey::Manifest(manifest.logical_index_id()),
-        PersistentValue::IndexManifest(Box::new(manifest)),
+    txn.put_bytes(
+        keys::manifest_key(manifest.logical_index_id()),
+        manifest.encode().expect("encode manifest"),
     )
     .await
     .expect("put manifest");
@@ -246,27 +242,26 @@ async fn reads_use_one_consistent_backend_snapshot() {
         shared.admission_budget(),
     );
     let id = Bytes::from_static(b"pending");
-    txn.put(
-        keys::LogicalKey::Record {
-            index: manifest.logical_index_id(),
-            id: id.clone(),
-        },
-        PersistentValue::VectorRecord(VectorRecord::new(vec![7.0_f32, 8.0], vec![Value::I64(7)])),
-    )
-    .await
-    .expect("put pending record");
-    txn.put(
-        keys::LogicalKey::Location {
-            index: manifest.logical_index_id(),
-            id: id.clone(),
-        },
-        PersistentValue::RecordLocation(RecordLocation::new(
-            ktann::api::TreeId::new(1).expect("valid tree id"),
-            PartitionKey::new(1).expect("valid partition key"),
-        )),
-    )
-    .await
-    .expect("put pending location");
+    let mut batch = txn.mutations();
+    batch
+        .put_bytes(
+            keys::record_key(manifest.logical_index_id(), &id).expect("record key"),
+            VectorRecord::new(vec![7.0_f32, 8.0], vec![Value::I64(7)])
+                .encode(&manifest)
+                .expect("encode pending record"),
+        )
+        .expect("stage pending record");
+    batch
+        .put_bytes(
+            keys::location_key(manifest.logical_index_id(), &id).expect("location key"),
+            RecordLocation::new(
+                ktann::api::TreeId::new(1).expect("valid tree id"),
+                PartitionKey::new(1).expect("valid partition key"),
+            )
+            .encode(),
+        )
+        .expect("stage pending location");
+    txn.apply_final(batch).await.expect("put pending record");
 
     assert!(
         index
@@ -366,9 +361,7 @@ async fn unsupported_manifest_format_fails_reads_closed() {
     let index = runtime.open_index("docs").await.expect("open index");
 
     // Rewrite the Manifest bytes with an unsupported persistent format version.
-    let mut bytes = ValueCodec::bootstrap()
-        .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
-        .expect("encode manifest");
+    let mut bytes = manifest.encode().expect("encode manifest");
     bytes[1..3].copy_from_slice(&u16::MAX.to_be_bytes());
     raw_put(
         &shared,
@@ -474,15 +467,17 @@ async fn partial_record_groups_are_corruption() {
         shared.hard_limits(),
         shared.admission_budget(),
     );
-    txn.put(
-        keys::LogicalKey::Location {
-            index: manifest.logical_index_id(),
-            id: Bytes::from_static(b"location-only"),
-        },
-        PersistentValue::RecordLocation(RecordLocation::new(
+    txn.put_bytes(
+        keys::location_key(
+            manifest.logical_index_id(),
+            &Bytes::from_static(b"location-only"),
+        )
+        .expect("location key"),
+        RecordLocation::new(
             ktann::api::TreeId::new(1).expect("valid tree id"),
             PartitionKey::new(1).expect("valid partition key"),
-        )),
+        )
+        .encode(),
     )
     .await
     .expect("put location");
@@ -501,14 +496,16 @@ async fn partial_record_groups_are_corruption() {
         shared.hard_limits(),
         shared.admission_budget(),
     );
-    txn.put(
-        keys::LogicalKey::Payload {
-            index: manifest.logical_index_id(),
-            id: Bytes::from_static(b"payload-only"),
-        },
-        PersistentValue::OpaquePayload(
-            OpaquePayload::new(Bytes::from_static(b"p")).expect("payload"),
-        ),
+    txn.put_bytes(
+        keys::payload_key(
+            manifest.logical_index_id(),
+            &Bytes::from_static(b"payload-only"),
+        )
+        .expect("payload key"),
+        OpaquePayload::new(Bytes::from_static(b"p"))
+            .expect("payload")
+            .encode()
+            .expect("encode payload"),
     )
     .await
     .expect("put payload");
@@ -540,11 +537,8 @@ async fn malformed_record_value_trailing_bytes_is_corruption() {
     let index = runtime.open_index("docs").await.expect("open index");
 
     // Trailing bytes on a VectorRecord value fail closed as Corruption.
-    let mut value = ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-            vec![1.0_f32, 2.0],
-            vec![Value::I64(1)],
-        )))
+    let mut value = VectorRecord::new(vec![1.0_f32, 2.0], vec![Value::I64(1)])
+        .encode(&manifest)
         .expect("encode record");
     value.push(0xFF);
     raw_put(
@@ -1391,9 +1385,7 @@ async fn get_and_batch_get_coalesce_manifest_into_one_rtt_and_fail_closed_first(
             IndexManifest::new(IndexLifecycle::Building, index_id, flat_config(), [0; 32])
                 .expect("building manifest");
         let manifest_key = keys::manifest_key(index_id);
-        let encoded_building = ValueCodec::bootstrap()
-            .encode(&PersistentValue::IndexManifest(Box::new(building)))
-            .expect("encode building");
+        let encoded_building = building.encode().expect("encode building");
         raw.put(Bytes::from(manifest_key), Bytes::from(encoded_building))
             .await
             .expect("put building");

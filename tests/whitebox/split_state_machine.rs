@@ -14,11 +14,11 @@ use ktann::maintenance::split::{self, Advance};
 use ktann::maintenance::training::train_split_centroids;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey, VerifyKey};
 use ktann::storage::topology::{Fence, ReservedSplitKeys};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid, PartitionState,
-    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
+    PartitionTransition, RecordLocation, VectorRecord,
 };
 use ktann::storage::{MutationBuilder, WriteLogicalTxn, membership, topology, tree_manifest};
 
@@ -128,9 +128,8 @@ async fn insert_one_record<T: WriteTxn>(
     target: RecordLocation,
     entry: &LeafEntry,
 ) -> ktann::api::Result<()> {
-    let codec = ValueCodec::for_index(manifest);
-    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
-    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
+    let encoded_record = Bytes::from(record.encode(manifest)?);
+    let encoded_entry = Bytes::from(entry.encode(manifest)?);
     let mut leaves = membership::LeafAccumulator::new();
     membership::insert_prepared_record(
         txn,
@@ -228,12 +227,17 @@ async fn seed_completable_non_root_split(
                     PartitionTransition::ReceivingSplit { source: pk(2) },
                 ),
                 vec![(
-                    LogicalKey::LeafCenter {
-                        index: manifest.logical_index_id(),
+                    Bytes::from(keys::leaf_center_key(
+                        manifest.logical_index_id(),
                         tree_id,
-                        partition: target,
-                    },
-                    PersistentValue::LeafCenter(LeafCenterValue::quantize(&[1.0]).expect("center")),
+                        target,
+                    )),
+                    Bytes::from(
+                        LeafCenterValue::quantize(&[1.0])
+                            .expect("center")
+                            .encode(manifest)
+                            .expect("encode center"),
+                    ),
                 )],
             ],
         )
@@ -1119,11 +1123,16 @@ async fn completion_hints_a_promoted_target_whose_mark_a_concurrent_cleanup_dele
             PartitionTransition::ReceivingSplit { source: pk(2) },
         )
         .into_iter()
-        .filter(|(key, _)| matches!(key, LogicalKey::LeafCounter { .. }))
+        .filter(|(key, _)| {
+            matches!(
+                keys::decode_for_verify(&[], key),
+                Ok(VerifyKey::LeafCounter { .. })
+            )
+        })
         .collect();
     put_entries(&mut concurrent, [grown_counter]).await;
     concurrent
-        .delete(k.hint_key(pk(4)))
+        .delete_bytes(k.hint_key(pk(4)))
         .await
         .expect("delete hint");
     concurrent.commit().await.expect("concurrent writes commit");
@@ -1151,7 +1160,7 @@ async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
 
     // Missing edge: remove the source's only incoming Child Entry.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.delete(k.edge_key(pk(1), pk(2)))
+    txn.delete_bytes(k.edge_key(pk(1), pk(2)))
         .await
         .expect("delete edge");
     txn.commit().await.expect("commit");
@@ -1184,10 +1193,10 @@ async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
     )
     .await;
     // The source's original level-2 parent edges are replaced by the depth-3 shape.
-    txn.delete(k.edge_key(pk(1), pk(2)))
+    txn.delete_bytes(k.edge_key(pk(1), pk(2)))
         .await
         .expect("delete level-2 edge");
-    txn.delete(k.edge_key(pk(1), pk(3)))
+    txn.delete_bytes(k.edge_key(pk(1), pk(3)))
         .await
         .expect("delete level-2 sibling edge");
     txn.commit().await.expect("commit depth-3 shape");
@@ -1544,7 +1553,7 @@ async fn exposure_validates_the_source_before_reporting_targets() {
     // A missing source view means the source was retired -> SourceAdvanced.
     let mut txn = write_txn(&backend, &manifest).await;
     for key in topology::header_keys(manifest.logical_index_id(), tree_id, pk(1)) {
-        txn.delete(key).await.expect("delete view");
+        txn.delete_bytes(key).await.expect("delete view");
     }
     txn.commit().await.expect("commit");
     assert_eq!(
@@ -1606,12 +1615,9 @@ async fn leaf_relocation_conflicts_with_a_concurrent_location_update() {
         .expect("relocate");
     let mut concurrent = write_txn(&backend, &manifest).await;
     concurrent
-        .put(
-            LogicalKey::Location {
-                index: manifest.logical_index_id(),
-                id: rid(3),
-            },
-            PersistentValue::RecordLocation(RecordLocation::new(tree_id, right_pk)),
+        .put_bytes(
+            keys::location_key(manifest.logical_index_id(), &rid(3)).expect("location key"),
+            RecordLocation::new(tree_id, right_pk).encode(),
         )
         .await
         .expect("update location");
@@ -1695,17 +1701,14 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     // Read a sample vector before opening the drain transaction.
     let sample_vec = {
         let mut read = read_txn(&backend, &manifest).await;
-        let record = match read
-            .get(LogicalKey::Record {
-                index: manifest.logical_index_id(),
-                id: rid(0),
-            })
+        let raw = read
+            .get_raw(Bytes::from(
+                keys::record_key(manifest.logical_index_id(), &rid(0)).expect("record key"),
+            ))
             .await
             .expect("get record")
-        {
-            Some(PersistentValue::VectorRecord(record)) => record,
-            other => panic!("expected vector record, got {other:?}"),
-        };
+            .expect("record exists");
+        let record = VectorRecord::decode(&manifest, &raw).expect("decode record");
         record.vector().to_vec()
     };
 
@@ -1745,7 +1748,10 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
         )
         .await
         .expect("stage foreground insert");
-        fg_txn.apply(deferred).await.expect("apply foreground");
+        fg_txn
+            .apply_final(deferred)
+            .await
+            .expect("apply foreground");
         fg_txn.commit().await.expect("foreground insert commits");
     }
 
@@ -1956,7 +1962,7 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
         for (child, entry, _) in &moved_children {
             puts.push(vec![(
                 k.edge_key(source, *child),
-                PersistentValue::ChildEntry(entry.clone()),
+                Bytes::from(entry.encode(&manifest).expect("encode child")),
             )]);
         }
         put_entries(&mut txn, puts).await;
@@ -2020,19 +2026,17 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
                             partition: PartitionKey,
                             epoch: u64| async move {
         let mut txn = read_txn(&backend, &manifest).await;
-        match txn
-            .get(LogicalKey::ChildDelta {
-                index: manifest.logical_index_id(),
+        let raw = txn
+            .get_raw(Bytes::from(keys::child_delta_key(
+                manifest.logical_index_id(),
                 tree_id,
                 partition,
                 epoch,
-            })
+            )))
             .await
             .expect("read child delta")
-        {
-            Some(PersistentValue::ChildDelta(delta)) => delta,
-            other => panic!("expected ChildDelta at epoch {epoch}, got {other:?}"),
-        }
+            .unwrap_or_else(|| panic!("expected ChildDelta at epoch {epoch}"));
+        ChildDelta::decode(&manifest, &raw).expect("decode child delta")
     };
 
     let has_hint = |backend: MemoryBackend,
@@ -2040,11 +2044,11 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
                     tree_id: TreeId,
                     partition: PartitionKey| async move {
         let mut txn = read_txn(&backend, &manifest).await;
-        txn.get(LogicalKey::MaintenanceHint {
-            index: manifest.logical_index_id(),
+        txn.get_raw(Bytes::from(keys::maintenance_hint_key(
+            manifest.logical_index_id(),
             tree_id,
             partition,
-        })
+        )))
         .await
         .expect("read hint")
         .is_some()
@@ -2868,7 +2872,12 @@ async fn stale_hint_leaf_split_resolves_its_parent_through_candidates() {
         .expect("header"),
     )
     .into_iter()
-    .filter(|(key, _)| matches!(key, LogicalKey::Header { .. }))
+    .filter(|(key, _)| {
+        matches!(
+            keys::decode_for_verify(&[], key),
+            Ok(VerifyKey::Header { .. })
+        )
+    })
     .collect();
     put_entries(&mut txn, [header_only]).await;
     txn.commit().await.expect("commit stale hint");

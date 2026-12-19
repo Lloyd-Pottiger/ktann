@@ -5,7 +5,11 @@ logical key/value codecs, and typed atomic storage operations.
 
 ## 1. Backend contract
 
-`Backend` uses GAT transaction types and stable RPITIT futures. A `ReadTxn`
+`Backend` uses GAT transaction types and stable RPITIT futures.
+`begin_read_with` and `begin_write_with` accept lightweight transaction hints
+(`TxnPriority::{Normal, Background}` for background Ratekeeper isolation and
+`WriteMode::{Standard, BlindBulk}` for write-only bulk chunks), with
+`begin_read` / `begin_write` as normal-priority defaults. A `ReadTxn`
 offers snapshot `get`, same-order `batch_get`, bounded forward `scan`,
 same-order multi-range `batch_scan` — one independently paginated page per range
 from one backend interaction — and pipelined `batch_get_and_scan`, which issues
@@ -37,21 +41,18 @@ them, whose emitted families contain no key another transaction protects. A
 transaction calling `ingest_bulk_run` must mix no other mutations or subsequent
 reads (protected reads prior to staging are valid), and the staged run is
 reusable after a definite `RetryableAbort` but single-use once an ingestion
-succeeds or returns `CommitOutcomeUnknown`. A commit whose writes are all
-sorted runs may also be acknowledged before it is durable;
-`Backend::sync_commits` makes every acknowledged commit durable, and each Bulk
-Build unit calls it before returning its receipt.
+succeeds or returns `CommitOutcomeUnknown`. Every durable backend makes each
+commit durable before returning `Ok` from `commit`.
 
 Every adapter provides:
 
 - one consistent read snapshot and atomic multi-key writes;
-- read-your-writes behavior, including adds;
+- read-your-writes behavior, including adds (except `WriteMode::BlindBulk`
+  transactions after staging mutations);
 - protected keys and protected key ranges as the only source of conflicts;
 - ordered, half-open forward scans with explicit item/byte bounds;
 - hard limits and conservative admission budgets;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
-- `sync_commits`, a durability barrier for early-acknowledged sorted-run
-  commits (a no-op where every commit is durable when acknowledged);
 - error classes `RetryableAbort`, `CommitOutcomeUnknown`, `LimitExceeded`,
   `Unsupported`, `Corruption`, and `Other`.
 
@@ -100,12 +101,16 @@ FoundationDB (`ktann-foundationdb`) reads at the snapshot, maps `protect` and
 `protect_range` to native read-conflict ranges, maps `put_sorted_run` to one
 covering write-conflict range `[first, keyAfter(last))` via
 `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE` and `add_conflict_range`, maps `Add` to
-the native `ADD` atomic operation, and supports transactional range clear.
+the native `ADD` atomic operation, maps `TxnPriority::Background` to
+`PriorityBatch`, and supports transactional range clear.
 `ReadTxn` disables native read-your-writes bookkeeping (preserving its pinned
-snapshot) and may coalesce two adjacent equal-length keys (notably
-`Record`/`Location`) into one bounded range request; `WriteTxn` retains
-read-your-writes. Snapshot expiry (`1007 transaction_too_old`, 5s native window)
-surfaces directly as `Backend` rather than `RetryableAbort`; native
+snapshot), may opt into `TransactionOption::UseGrvCache` via
+`FoundationDbConfig` (default `false`; up to 5s snapshot staleness when
+enabled), and may coalesce up to three adjacent equal-length keys (notably
+`Record`/`Location`/`Payload`) into one bounded range request; `WriteTxn`
+retains read-your-writes for `WriteMode::Standard` and disables it for
+`WriteMode::BlindBulk`. Snapshot expiry (`1007 transaction_too_old`, 5s native
+window) surfaces directly as `Backend` rather than `RetryableAbort`; native
 affected-data accounting maps oversized transactions to `TransactionTooLarge`.
 Physical key format and adapter limits live in the
 [FoundationDB adapter guide](../../ktann-foundationdb/README.md).
@@ -114,20 +119,23 @@ Physical key format and adapter limits live in the
 
 RocksDB (`ktann-rocksdb`) wraps plain `rocksdb::DB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true` except for sorted-run-only commits (synced by `sync_commits` via
-`DB::flush_wal(true)`), and native transactional `clear_range` via
-`WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
-native snapshot without pinning a worker thread or blocking permit across
-`.await`. Point reads of at most `1,024` keys first probe inline at
-`ReadTier::BlockCache` (`< 8` keys via per-key `Get`; `8..=1,024` via a 1-key
-cold cutoff plus sorted `DBRawIterator` chunks of `<= 256` keys yielding
-between chunks, stopping at the first storage-IO miss); unresolved keys (or
-larger batches) fall back under a short-lived `BlockingPermit` (`get` for one
-key, else `MultiGet` chunks of `<= 1,024` keys). `WriteTxn` stages mutations in
-an in-memory read-your-writes overlay, validates protected keys and ranges
-against a bounded in-process conflict history, and publishes via async
-leader-follower group commit folding adds into plain puts. `begin_bulk_run`
-streams sorted KVs into `64 MiB` external SSTs under
+`sync=true` on every `WriteBatch` commit, and native transactional `clear_range`
+via `WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an
+immutable native snapshot without pinning a worker thread or blocking permit
+across `.await`. Point reads of at most `1,024` keys and empty-overlay range
+scans (`scan`, `batch_scan`, and `batch_get_and_scan`) first probe inline at
+`ReadTier::BlockCache` in bounded cooperative chunks (`<= 256` point keys or
+`<= 16` ranges / `<= 64 KiB` of scan bytes, yielding between chunks and stopping
+at the first storage-IO miss); unresolved misses (or larger point batches and
+write-overlay scans) fall back under a single short-lived `BlockingPermit`
+(`get` for one key, else `MultiGet` chunks of `<= 1,024` keys, and one raw
+iterator for remaining ranges). `WriteTxn` stages logical-key mutations in an
+in-memory read-your-writes overlay (or flat blind-run slices under
+`WriteMode::BlindBulk`), validates logical protected keys and ranges against a
+bounded in-process conflict history, and publishes via async leader-follower
+group commit coordinated by a FIFO `tokio::sync::Mutex` baton, prepending the
+physical prefix via a reusable scratch buffer and folding adds into plain puts.
+`begin_bulk_run` streams sorted KVs into `64 MiB` external SSTs under
 `<db_path>/.ktann-sst-staging/` for solo conflict-validated `ingest_bulk_run`
 commits. `Runtime::shutdown` awaits `BlockingPool::wait_for_idle`. Full database
 options, physical prefix, and operational constraints live in the
@@ -217,10 +225,10 @@ returns `UnsupportedFormat`.
 Every stored value in [`src/storage/values.rs`](../../src/storage/values.rs)
 begins with a one-byte type tag followed by its payload, except
 `MaintenanceHint`, which encodes canonically as the tagless 0-byte empty slice
-`b""` (any non-empty payload is `Corruption`). Large `PersistentValue` variants
-(`BuildState`, `IndexManifest`) are heap-boxed (`Box<...>`) to keep
-the stack enum compact. Wrong key/value pairings and malformed or noncanonical
-encodings return `Corruption`.
+`b""` (any non-empty payload is `Corruption`). Each persistent value struct
+exposes direct typed `encode`/`decode` methods (taking `&IndexManifest` where
+the schema fixes dimension or field layout). Wrong type tags and malformed or
+noncanonical encodings return `Corruption`.
 
 | Tag | Value type | Key layout highlights |
 | --- | --- | --- |
@@ -239,7 +247,7 @@ encodings return `Corruption`.
 | `0x0c` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added `i8`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`; `0x02` inline-added `u4`, rejected at `dim <= 256`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + ceil(dim / 2)] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; inline format must match parent level) |
 | `0x0d` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x0e` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
-| `0x0f` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` `TreeKeySchema`; immutable once installed) |
+| `0x0f` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` Tree Key field types; immutable once installed) |
 | `0x10` | `UnitAttempt` | `u64 BE` nonzero monotonic attempt counter (`>= 1`, 9B total with tag) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
 
@@ -401,17 +409,27 @@ Canonical codecs live in
 
 ## 7. Typed atomic operations
 
-Only this module may compose raw logical keys. [`LogicalRange`](../../src/storage/operations.rs)
-binds the Logical Index ID and `TreeKeySchema` (for serving scans) or bootstrap
-scope so algorithm modules cannot scan outside authorized bounds. It exposes
-typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
+Only this module may compose raw logical keys via per-family builders in
+[`src/storage/keys.rs`](../../src/storage/keys.rs) (with `VerifyKey` and
+`decode_for_verify` scoped to offline verification).
+[`ReadLogicalTxn`](../../src/storage/operations.rs) and
+[`WriteLogicalTxn`](../../src/storage/operations.rs) bind either a single
+supported `IndexManifest` or the bootstrap scope and validate every raw key
+and [`KeyRange`](../../src/storage/backend.rs) at the transaction boundary so
+algorithm modules cannot read, scan, or mutate outside authorized bounds. All
+reads and scans flow through the four raw primitives (`get_raw`,
+`batch_get_raw`, `scan_raw`, `batch_get_and_scan_raw`) paired with each value
+type's direct `decode` method, and all writes flow through a
+[`MutationBuilder`](../../src/storage/operations.rs) (`put_bytes`, `add_bytes`,
+`delete_bytes`, `clear_range`) committed via terminal `apply_final()`. On top
+of those primitives, the storage module exposes typed domain operations for:
 
 - validating/opening manifests (including zero-allocation `expected_active_manifest_bytes`
   `memcmp` on hot reads) and tree directory pages;
 - reserving persistent IDs;
 - reading records, locations, single-key headers, and entries (including
   raw slab batched reads `batch_get_and_scan_raw` / `batch_get_raw_records`
-  and validated multi-range scans `batch_scan_raw_validated`);
+  and validated multi-range scans `batch_scan_raw`);
 - atomically changing record membership with commutative `LeafCounter` adds and
   their `MaintenanceHint` marks;
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and
