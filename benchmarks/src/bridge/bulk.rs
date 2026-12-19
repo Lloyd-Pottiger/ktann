@@ -668,22 +668,22 @@ fn completion_report(
     stages: BulkBuildReport,
     elapsed: Duration,
 ) -> serde_json::Map<String, JsonValue> {
-    let publish_seconds = stages.publish().as_secs_f64();
+    let publish_seconds = stages.publish.as_secs_f64();
     let report = json!({
-        "in_memory_mode": stages.in_memory_mode(),
-        "records": stages.records(),
-        "trees": stages.trees(),
-        "partitions": stages.partitions(),
-        "entries": stages.entries(),
-        "scratch_written_bytes": stages.scratch_written_bytes(),
-        "peak_scratch_bytes": stages.peak_scratch_bytes(),
-        "plan_seconds": stages.plan().as_secs_f64(),
-        "ingest_seconds": stages.ingest().as_secs_f64(),
-        "construct_seconds": stages.construct().as_secs_f64(),
-        "emit_seconds": stages.emit().as_secs_f64(),
+        "in_memory_mode": stages.in_memory_mode,
+        "records": stages.records,
+        "trees": stages.trees,
+        "partitions": stages.partitions,
+        "entries": stages.entries,
+        "scratch_written_bytes": stages.scratch_written_bytes,
+        "peak_scratch_bytes": stages.peak_scratch_bytes,
+        "plan_seconds": stages.plan.as_secs_f64(),
+        "ingest_seconds": stages.ingest.as_secs_f64(),
+        "construct_seconds": stages.construct.as_secs_f64(),
+        "emit_seconds": stages.emit.as_secs_f64(),
         "prepare_load_seconds": (elapsed.as_secs_f64() - publish_seconds).max(0.0),
         "publish_seconds": publish_seconds,
-        "rotation_seed": stages.rotation_seed(),
+        "rotation_seed": stages.rotation_seed,
     });
     report
         .as_object()

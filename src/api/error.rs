@@ -14,8 +14,6 @@ pub enum ErrorKind {
     IndexBuilding,
     /// A newer invocation took over this Bulk Build load task.
     BulkBuildSuperseded,
-    /// Publication was requested before any Build Unit epoch was claimed.
-    BulkBuildBusy,
     /// Caller input or caller-derived arithmetic is invalid.
     InvalidArgument,
     /// The requested Index Name already has a conflicting Logical Index.
@@ -59,7 +57,6 @@ impl ErrorKind {
         match self {
             Self::IndexBuilding => "index is being built",
             Self::BulkBuildSuperseded => "bulk build worker was superseded",
-            Self::BulkBuildBusy => "bulk build is busy",
             Self::InvalidArgument => "invalid argument",
             Self::IndexAlreadyExists => "index already exists",
             Self::IndexNotFound => "index not found",

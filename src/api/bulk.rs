@@ -275,100 +275,33 @@ impl fmt::Debug for ShardOutput {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BulkBuildReport {
-    pub(crate) plan: Duration,
-    pub(crate) ingest: Duration,
-    pub(crate) construct: Duration,
-    pub(crate) emit: Duration,
-    pub(crate) publish: Duration,
-    pub(crate) records: u64,
-    pub(crate) trees: u64,
-    pub(crate) partitions: u64,
-    pub(crate) entries: u64,
-    pub(crate) scratch_written_bytes: u64,
-    pub(crate) peak_scratch_bytes: u64,
-    pub(crate) in_memory_mode: bool,
-    pub(crate) rotation_seed: [u8; 32],
-}
-
-impl BulkBuildReport {
     /// Coarse-shard and Record-ID-bucket planning duration.
-    #[must_use]
-    pub const fn plan(&self) -> Duration {
-        self.plan
-    }
-
+    pub plan: Duration,
     /// Parallel segment ingestion and coarse-shard scatter duration.
-    #[must_use]
-    pub const fn ingest(&self) -> Duration {
-        self.ingest
-    }
-
+    pub ingest: Duration,
     /// Leaf construction and intra-shard flat balanced Lloyd refinement duration.
-    #[must_use]
-    pub const fn construct(&self) -> Duration {
-        self.construct
-    }
-
+    pub construct: Duration,
     /// Global Record-ID verification, RaBitQ quantization, and serving Record, Location,
     /// Tree Manifest, and Partition emission duration.
-    #[must_use]
-    pub const fn emit(&self) -> Duration {
-        self.emit
-    }
-
+    pub emit: Duration,
     /// Atomic publication duration.
-    #[must_use]
-    pub const fn publish(&self) -> Duration {
-        self.publish
-    }
-
+    pub publish: Duration,
     /// Number of Vector Records built.
-    #[must_use]
-    pub const fn records(&self) -> u64 {
-        self.records
-    }
-
+    pub records: u64,
     /// Number of Tree Keys built.
-    #[must_use]
-    pub const fn trees(&self) -> u64 {
-        self.trees
-    }
-
+    pub trees: u64,
     /// Number of serving partitions built across all trees.
-    #[must_use]
-    pub const fn partitions(&self) -> u64 {
-        self.partitions
-    }
-
+    pub partitions: u64,
     /// Total serving key-value entries committed to the backend.
-    #[must_use]
-    pub const fn entries(&self) -> u64 {
-        self.entries
-    }
-
+    pub entries: u64,
     /// Total workspace scratch bytes written across the build.
-    #[must_use]
-    pub const fn scratch_written_bytes(&self) -> u64 {
-        self.scratch_written_bytes
-    }
-
+    pub scratch_written_bytes: u64,
     /// Peak simultaneous workspace scratch bytes held on disk.
-    #[must_use]
-    pub const fn peak_scratch_bytes(&self) -> u64 {
-        self.peak_scratch_bytes
-    }
-
+    pub peak_scratch_bytes: u64,
     /// Whether execution completed in the zero-disk in-memory fast path.
-    #[must_use]
-    pub const fn in_memory_mode(&self) -> bool {
-        self.in_memory_mode
-    }
-
+    pub in_memory_mode: bool,
     /// Persisted construction seed for reproducing the completed index.
-    #[must_use]
-    pub const fn rotation_seed(&self) -> &[u8; 32] {
-        &self.rotation_seed
-    }
+    pub rotation_seed: [u8; 32],
 }
 
 /// Resource bounds and optional local spill workspace for one Bulk Build worker.
@@ -902,8 +835,9 @@ impl<B: Backend> fmt::Debug for BulkBuildJob<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{PartitionKey, TreeId};
-    use crate::bulk::receipt::UnitTally;
+    use std::num::NonZeroU64;
+
+    use crate::bulk::receipt::{UnitRole, UnitTally};
     use crate::storage::digest::MultisetDigest;
 
     #[test]
@@ -914,15 +848,16 @@ mod tests {
             map_epoch: 1,
             shard_map: [7; 32],
         };
-        let receipt = UnitTally::HeavySlice {
-            tree_id: TreeId::INITIAL,
-            min_partition_key: PartitionKey::new(2).unwrap(),
-            max_partition_key: PartitionKey::new(2).unwrap(),
+        let receipt = UnitTally {
+            role: UnitRole::HeavySlice,
+            records: 0,
             leaf_entries: 1,
+            trees: 0,
+            partitions: 1,
             kvs: 1,
-            entry_digest: MultisetDigest::ZERO,
-            partition_digest: MultisetDigest::ZERO,
-            child_digest: MultisetDigest::ZERO,
+            max_key_id: NonZeroU64::new(2).unwrap(),
+            membership_delta: MultisetDigest::ZERO,
+            edge_delta: MultisetDigest::ZERO,
         }
         .into_receipt(grant, 0, crate::storage::values::UnitAttempt::FIRST);
         let out = ShardOutput {

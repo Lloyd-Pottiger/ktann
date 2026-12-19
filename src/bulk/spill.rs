@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -228,74 +228,55 @@ fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-#[derive(Default)]
-struct QuotaState {
-    committed: u64,
-    reserved: u64,
-    peak: u64,
-    written: u64,
-    files: HashMap<PathBuf, u64>,
-}
-
-impl QuotaState {
-    fn live_bytes(&self) -> Result<u64> {
-        self.committed
-            .checked_add(self.reserved)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-    }
-}
-
-/// Tracks simultaneous and cumulative spill-scratch bytes against `scratch_bytes`,
-/// reserving bytes before writing and updating live totals in `O(1)` on writes, appends,
-/// and removals.
+/// Tracks simultaneous and cumulative spill-scratch bytes against `scratch_bytes` using
+/// lock-free atomic counters, reserving bytes before writing and releasing actual file
+/// sizes on unlink.
 pub(crate) struct ScratchQuota {
     limit: u64,
-    state: Mutex<QuotaState>,
+    live: AtomicU64,
+    peak: AtomicU64,
+    written: AtomicU64,
 }
 
 impl ScratchQuota {
     fn new(limit: u64) -> Self {
         Self {
             limit,
-            state: Mutex::new(QuotaState::default()),
+            live: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            written: AtomicU64::new(0),
         }
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
-        lock_mutex(&self.state)
     }
 
     fn reserve_append(&self, additional_bytes: u64) -> Result<()> {
-        let mut st = self.lock_state();
-        let projected = st
-            .live_bytes()?
-            .checked_add(additional_bytes)
-            .filter(|&n| n <= self.limit)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        st.reserved = st
-            .reserved
-            .checked_add(additional_bytes)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        st.peak = st.peak.max(projected);
-        Ok(())
+        let mut cur = self.live.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = cur
+                .checked_add(additional_bytes)
+                .filter(|&n| n <= self.limit)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            match self.live.compare_exchange_weak(
+                cur,
+                next,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.peak.fetch_max(next, AtomicOrdering::Relaxed);
+                    return Ok(());
+                }
+                Err(observed) => cur = observed,
+            }
+        }
     }
 
-    fn finish_append(&self, path: &Path, additional_bytes: u64, ok: bool) {
-        let mut st = self.lock_state();
-        st.reserved = st.reserved.saturating_sub(additional_bytes);
-        if !ok {
-            return;
-        }
-        if let Some(entry) = st.files.get_mut(path) {
-            *entry = entry.saturating_add(additional_bytes);
+    fn finish_append(&self, additional_bytes: u64, ok: bool) {
+        if ok {
+            self.written
+                .fetch_add(additional_bytes, AtomicOrdering::Relaxed);
         } else {
-            st.files.insert(path.to_path_buf(), additional_bytes);
+            self.release_bytes(additional_bytes);
         }
-        st.committed = st.committed.saturating_add(additional_bytes);
-        if let Ok(live) = st.live_bytes() {
-            st.peak = st.peak.max(live);
-        }
-        st.written = st.written.saturating_add(additional_bytes);
     }
 
     fn write_bytes(&self, path: &Path, body: &[u8], check: &dyn Fn() -> Result<()>) -> Result<()> {
@@ -306,40 +287,47 @@ impl ScratchQuota {
         if res.is_err() {
             let _ = fs::remove_file(path);
         }
-        self.finish_append(path, len, res.is_ok());
+        self.finish_append(len, res.is_ok());
         res
     }
 
-    fn release_path(&self, path: &Path) {
-        let mut st = self.lock_state();
-        if let Some(prev) = st.files.remove(path) {
-            st.committed = st.committed.saturating_sub(prev);
-        }
+    fn release_bytes(&self, bytes: u64) {
+        let _ = self
+            .live
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Relaxed, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
     }
 
     fn peak(&self) -> u64 {
-        self.lock_state().peak
+        self.peak.load(AtomicOrdering::Relaxed)
     }
 
     fn written(&self) -> u64 {
-        self.lock_state().written
+        self.written.load(AtomicOrdering::Relaxed)
     }
 
     #[cfg(test)]
     fn live(&self) -> u64 {
-        self.lock_state().committed
+        self.live.load(AtomicOrdering::Relaxed)
     }
 }
 
-/// Removes `path` if it exists and releases its quota bytes.
+/// Removes `path` if it exists and releases its on-disk byte length from `quota`.
 fn remove_scratch_file(path: &Path, quota: &ScratchQuota) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    let size = match fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io_error(e)),
+    };
+    match fs::remove_file(path) {
+        Ok(()) => {
+            quota.release_bytes(size);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(e)),
     }
-    quota.release_path(path);
-    Ok(())
 }
 
 // ============================================================================
@@ -454,7 +442,7 @@ impl SpillFileWriter {
             let writer = self.writer.as_mut().ok_or_else(Error::corruption)?;
             write_frame(writer, partition, body)
         })();
-        quota.finish_append(&self.path, frame_bytes, write_res.is_ok());
+        quota.finish_append(frame_bytes, write_res.is_ok());
         write_res
     }
 
@@ -809,65 +797,126 @@ impl SpillBatch {
         Ok(())
     }
 
-    /// Indexes spilled record frames for `partition` by Record ID without loading record
-    /// bodies into memory and yields raw frames in ascending Record-ID order while unlinking
-    /// files on drop. A repeated Record ID is left to `EmitRecords`' lockstep
-    /// join against the bucket's strictly ascending locations.
+    /// Indexes spilled record frames for `partition` by Record ID and yields raw frames in
+    /// ascending Record-ID order while unlinking files on drop.
+    ///
+    /// When the bucket's total file bytes fit `slab_budget`, loads each file sequentially in
+    /// one read and yields zero-copy `Bytes::slice` views (zero random `pread`s); otherwise
+    /// scans offsets through a `BufReader` and serves sorted frames via `read_at_exact` so
+    /// oversized buckets (high-dimensional vectors or large payloads) never OOM.
     fn open_sorted_records(
         &self,
         partition: u32,
         quota: Arc<ScratchQuota>,
+        slab_budget: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<SortedSpillRecords> {
         let paths = self.files_for(partition)?.to_vec();
-        let mut reader = SortedSpillRecords {
-            paths: paths.clone(),
-            files: Vec::with_capacity(paths.len()),
-            entries: Vec::new(),
+        let mut total_bytes = 0_u64;
+        for path in &paths {
+            total_bytes = total_bytes.saturating_add(fs::metadata(path).map_err(io_error)?.len());
+        }
+        let use_slab = total_bytes <= slab_budget as u64;
+        let mut entries = Vec::new();
+        let backing = if use_slab {
+            let mut slabs = Vec::with_capacity(paths.len());
+            for (file_idx, path) in paths.iter().enumerate() {
+                check()?;
+                let mut tracked = TrackedReader::open(path, &self.fds)?;
+                let file_len = usize::try_from(tracked.file.metadata().map_err(io_error)?.len())
+                    .map_err(|_| Error::corruption())?;
+                let mut raw = vec![0_u8; file_len];
+                tracked.file.read_exact(&mut raw).map_err(io_error)?;
+                drop(tracked);
+                let slab = Bytes::from(raw);
+                let mut offset = 0_usize;
+                let mut seen = 0_u64;
+                while offset < slab.len() {
+                    if seen.is_multiple_of(64) {
+                        check()?;
+                    }
+                    seen += 1;
+                    let mut hdr = &slab[offset..];
+                    let Some((_part, body_len)) = read_frame_header(&mut hdr)? else {
+                        break;
+                    };
+                    let body_offset = offset
+                        .checked_add(FRAME_HEADER_BYTES)
+                        .ok_or_else(Error::corruption)?;
+                    let next_offset = body_offset
+                        .checked_add(body_len)
+                        .ok_or_else(Error::corruption)?;
+                    if next_offset > slab.len() {
+                        return Err(Error::corruption());
+                    }
+                    let mut body_cursor = &slab[body_offset..next_offset];
+                    let id = source::peek_record_id(&mut body_cursor)?;
+                    entries.push((id, file_idx, body_offset as u64, body_len));
+                    offset = next_offset;
+                }
+                slabs.push(slab);
+            }
+            SpillRecordBacking::Slabs(slabs)
+        } else {
+            let mut files = Vec::with_capacity(paths.len());
+            for (file_idx, path) in paths.iter().enumerate() {
+                check()?;
+                let tracked = TrackedReader::open(path, &self.fds)?;
+                let file_len = tracked.file.metadata().map_err(io_error)?.len();
+                let mut reader = BufReader::with_capacity(SPILL_READ_BUF_BYTES, &tracked.file);
+                let mut offset = 0_u64;
+                let mut seen = 0_u64;
+                while let Some((_part, body_len)) = read_frame_header(&mut reader)? {
+                    if seen.is_multiple_of(64) {
+                        check()?;
+                    }
+                    seen += 1;
+                    let body_offset = offset
+                        .checked_add(FRAME_HEADER_BYTES as u64)
+                        .ok_or_else(Error::corruption)?;
+                    let next_offset = body_offset
+                        .checked_add(body_len as u64)
+                        .ok_or_else(Error::corruption)?;
+                    if next_offset > file_len {
+                        return Err(Error::corruption());
+                    }
+                    let id = source::peek_record_id(&mut reader)?;
+                    let peeked = 2_usize
+                        .checked_add(id.len())
+                        .ok_or_else(Error::corruption)?;
+                    let skip = body_len.checked_sub(peeked).ok_or_else(Error::corruption)?;
+                    let skip_i64 = i64::try_from(skip).map_err(|_| Error::corruption())?;
+                    reader.seek_relative(skip_i64).map_err(io_error)?;
+                    entries.push((id, file_idx, body_offset, body_len));
+                    offset = next_offset;
+                }
+                files.push(tracked);
+            }
+            SpillRecordBacking::Files(files)
+        };
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(SortedSpillRecords {
+            paths,
+            backing,
+            entries,
             pos: 0,
             quota,
-        };
-        for (file_idx, path) in paths.iter().enumerate() {
-            check()?;
-            let mut tracked = TrackedReader::open(path, &self.fds)?;
-            let file_len = tracked.file.metadata().map_err(io_error)?.len();
-            let mut offset = 0_u64;
-            let mut seen = 0_u64;
-            while let Some((_part, body_len)) = read_frame_header(&mut tracked.file)? {
-                if seen.is_multiple_of(64) {
-                    check()?;
-                }
-                seen += 1;
-                let body_offset = offset
-                    .checked_add(FRAME_HEADER_BYTES as u64)
-                    .ok_or_else(Error::corruption)?;
-                let next_offset = body_offset
-                    .checked_add(body_len as u64)
-                    .ok_or_else(Error::corruption)?;
-                if next_offset > file_len {
-                    return Err(Error::corruption());
-                }
-                let id = source::peek_record_id(&mut tracked.file)?;
-                reader.entries.push((id, file_idx, body_offset, body_len));
-                tracked
-                    .file
-                    .seek(SeekFrom::Start(next_offset))
-                    .map_err(io_error)?;
-                offset = next_offset;
-            }
-            reader.files.push(tracked);
-        }
-        reader.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Ok(reader)
+        })
     }
 }
 
+enum SpillRecordBacking {
+    /// Adaptive sequential slab fast path: zero-copy slices in sorted ID order.
+    Slabs(Vec<Bytes>),
+    /// Oversized bucket fallback: keeps FDs open and reads sorted frames via `read_at_exact`.
+    Files(Vec<TrackedReader>),
+}
+
 /// Streams spilled record frames ([`source::encode_spill_frame`]) for one Record-ID bucket
-/// in ascending ID order with bounded memory (`O(batch)` body bytes) and unlinks the bucket's
-/// spill files on drop.
+/// in ascending ID order with bounded memory and unlinks the bucket's spill files on drop.
 pub(crate) struct SortedSpillRecords {
     paths: Vec<PathBuf>,
-    files: Vec<TrackedReader>,
+    backing: SpillRecordBacking,
     entries: Vec<(Bytes, usize, u64, usize)>,
     pos: usize,
     quota: Arc<ScratchQuota>,
@@ -880,16 +929,29 @@ impl SortedSpillRecords {
         let Some(&(_, file_idx, offset, len)) = self.entries.get(self.pos) else {
             return Ok(None);
         };
-        let mut buf = vec![0_u8; len];
-        read_at_exact(&self.files[file_idx].file, &mut buf, offset)?;
         self.pos += 1;
-        Ok(Some(Bytes::from(buf)))
+        match &self.backing {
+            SpillRecordBacking::Slabs(slabs) => {
+                let start = offset as usize;
+                Ok(Some(slabs[file_idx].slice(start..start + len)))
+            }
+            SpillRecordBacking::Files(files) => {
+                let mut buf = vec![0_u8; len];
+                read_at_exact(&files[file_idx].file, &mut buf, offset)?;
+                Ok(Some(Bytes::from(buf)))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_slab_backed(&self) -> bool {
+        matches!(self.backing, SpillRecordBacking::Slabs(_))
     }
 }
 
 impl Drop for SortedSpillRecords {
     fn drop(&mut self) {
-        self.files.clear();
+        self.backing = SpillRecordBacking::Slabs(Vec::new());
         for path in &self.paths {
             let _ = remove_scratch_file(path, &self.quota);
         }
@@ -1680,6 +1742,7 @@ impl RecordShuffleBatch {
         &self,
         store: &ShuffleStore,
         bucket: u32,
+        slab_budget: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<BucketRecords> {
         let backend = read_rwlock(&store.backend);
@@ -1698,6 +1761,7 @@ impl RecordShuffleBatch {
                 Ok(BucketRecords::Spilled(rec.open_sorted_records(
                     bucket,
                     Arc::clone(quota),
+                    slab_budget,
                     check,
                 )?))
             }
@@ -1860,48 +1924,53 @@ mod tests {
     fn sorted_spill_records_yield_ascending_ids_and_release_quota() {
         let ok = || Ok(());
         let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]);
-        let dir = tempfile::tempdir().unwrap();
-        let quota = Arc::new(ScratchQuota::new(4 * 1024 * 1024));
-        let shuffle = SpilledShuffle::new(
-            dir.path().to_path_buf(),
-            "rec",
-            4,
-            MAX_OPEN_FDS,
-            Arc::clone(&quota),
-        )
-        .unwrap();
+        // Exercise both the adaptive sequential slab fast path and the oversized `read_at_exact`
+        // fallback, confirming identical ascending IDs and full quota release.
+        for (slab_budget, expect_slab) in [(1024 * 1024_usize, true), (1_usize, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let quota = Arc::new(ScratchQuota::new(4 * 1024 * 1024));
+            let shuffle = SpilledShuffle::new(
+                dir.path().to_path_buf(),
+                "rec",
+                4,
+                MAX_OPEN_FDS,
+                Arc::clone(&quota),
+            )
+            .unwrap();
 
-        for id in [b"z".as_slice(), b"a", b"m"] {
-            let mut rec = Record::new(Bytes::copy_from_slice(id), vec![1.0, 2.0], vec![])
-                .unwrap()
-                .with_payload(Bytes::from_static(b"payload"))
-                .unwrap();
-            let parts = source::encode_serving_parts(&manifest, &mut rec).unwrap();
-            let frame = source::encode_spill_frame(&manifest, rec.id(), &parts).unwrap();
-            shuffle.append(1, &frame, &ok).unwrap();
-        }
-
-        let mut iter = shuffle.into_batches(None, &ok).unwrap();
-        let batch = iter.next_batch(&ok).unwrap().unwrap();
-        {
-            let mut sorted = batch
-                .open_sorted_records(1, Arc::clone(&quota), &ok)
-                .unwrap();
-            let mut ids = Vec::new();
-            while let Some(frame) = sorted.next_frame().unwrap() {
-                ids.push(source::decode_spill_frame(&manifest, frame).unwrap().0);
+            for id in [b"z".as_slice(), b"a", b"m"] {
+                let mut rec = Record::new(Bytes::copy_from_slice(id), vec![1.0, 2.0], vec![])
+                    .unwrap()
+                    .with_payload(Bytes::from_static(b"payload"))
+                    .unwrap();
+                let parts = source::encode_serving_parts(&manifest, &mut rec).unwrap();
+                let frame = source::encode_spill_frame(&manifest, rec.id(), &parts).unwrap();
+                shuffle.append(1, &frame, &ok).unwrap();
             }
-            assert_eq!(
-                ids,
-                vec![
-                    Bytes::from_static(b"a"),
-                    Bytes::from_static(b"m"),
-                    Bytes::from_static(b"z")
-                ]
-            );
+
+            let mut iter = shuffle.into_batches(None, &ok).unwrap();
+            let batch = iter.next_batch(&ok).unwrap().unwrap();
+            {
+                let mut sorted = batch
+                    .open_sorted_records(1, Arc::clone(&quota), slab_budget, &ok)
+                    .unwrap();
+                assert_eq!(sorted.is_slab_backed(), expect_slab);
+                let mut ids = Vec::new();
+                while let Some(frame) = sorted.next_frame().unwrap() {
+                    ids.push(source::decode_spill_frame(&manifest, frame).unwrap().0);
+                }
+                assert_eq!(
+                    ids,
+                    vec![
+                        Bytes::from_static(b"a"),
+                        Bytes::from_static(b"m"),
+                        Bytes::from_static(b"z")
+                    ]
+                );
+            }
+            assert_eq!(quota.live(), 0);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         }
-        assert_eq!(quota.live(), 0);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

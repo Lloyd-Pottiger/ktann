@@ -46,14 +46,14 @@ superseded worker can leave stray KVs behind.
    map switch); each unit claims a monotonic per-unit `UnitAttempt` fence,
    clears its disjoint slice on retry, and conflict-protects its manifest,
    build state, and unit attempt on every write.
-4. **Publish from O(1)-size opaque Unit Receipts.** Unit-local emitters verify
-   root binding and self-contained edge closure before returning role-tagged
-   receipts. Publication validates the complete receipt set in `O(units)` memory
-   against cross-unit conservation equations, range-protects and verifies exact
-   `UnitAttempt` agreement in the activation transaction, initializes
-   `KeyAllocator`, deletes build metadata, and flips `Building -> Active`
-   atomically. Receipts carry no MAC because any caller able to forge one can
-   already write the backend.
+4. **Publish from fixed-size opaque Unit Receipts.** Unit-local emitters verify
+   root binding and self-contained edge closure before returning flat fixed-size
+   role-tagged receipts. Publication validates the complete receipt set in one
+   `O(units)` pass against per-role counts and 128-bit membership/edge
+   conservation deltas, range-protects and verifies exact `UnitAttempt`
+   agreement in the activation transaction, initializes `KeyAllocator`, deletes
+   build metadata, and flips `Building -> Active` atomically. Receipts carry no
+   MAC because any caller able to forge one can already write the backend.
 5. **Run the single-machine build as a local driver over the same primitives.**
    `complete` passes typed values directly when resident while sharing stage
    code, unit planning, fencing, receipts, and publication verification with

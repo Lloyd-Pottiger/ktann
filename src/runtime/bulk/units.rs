@@ -21,7 +21,7 @@ use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
 use crate::bulk::WriterGrant;
-use crate::bulk::receipt::UnitTally;
+use crate::bulk::receipt::{UnitRole, UnitTally};
 use crate::bulk::sharded::{
     BucketLocations, BuiltShard, InternalNodePlan, ShardLeaf, ShardRows, ShardTreeOwnership,
     UpperTreeParams, build_shard_leaves_with_parallelism, encode_upper_tree_nodes, leaf_parent_map,
@@ -157,42 +157,6 @@ impl<B: Backend> StageEnv<B> {
         Ok((txn, current))
     }
 
-    /// Opens an index-bound write transaction that conflict-protects the writer fence
-    /// `(Manifest, BuildState)` plus `UnitAttempt(unit) == attempt`.
-    async fn begin_fenced_txn(
-        &self,
-        unit: u32,
-        attempt: UnitAttempt,
-        write_mode: WriteMode,
-    ) -> Result<WriteLogicalTxn<'_, B::WriteTxn<'_>>> {
-        let (txn, current) = self.open_unit_txn(unit, write_mode).await?;
-        if current != Some(attempt) {
-            return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-        }
-        Ok(txn)
-    }
-
-    /// Executes one write-transaction closure with bounded retries and explicit
-    /// [`UnknownCommit`] handling.
-    async fn retry_write<'a, T, F, Fut>(&'a self, unknown: UnknownCommit, prepare: F) -> Result<T>
-    where
-        F: Fn() -> Fut,
-        Fut: Future<Output = Result<(WriteLogicalTxn<'a, B::WriteTxn<'a>>, T)>>,
-    {
-        let prepare_ref = &prepare;
-        retry_write_loop(
-            BulkWriteCommit::<B>::Direct(&self.control),
-            Operation::RunBulkBuild,
-            self.retry,
-            unknown,
-            || async move {
-                let (txn, out) = prepare_ref().await?;
-                Ok((Some(txn), out))
-            },
-        )
-        .await
-    }
-
     /// Executes one write-transaction closure fenced on `(Manifest, BuildState, UnitAttempt)`
     /// with bounded retries and explicit [`UnknownCommit`] handling.
     async fn retry_fenced_write<'a, T, F, Fut>(
@@ -208,10 +172,20 @@ impl<B: Backend> StageEnv<B> {
         Fut: Future<Output = Result<(WriteLogicalTxn<'a, B::WriteTxn<'a>>, T)>>,
     {
         let body = &body;
-        self.retry_write(unknown, || async move {
-            let txn = self.begin_fenced_txn(unit, attempt, write_mode).await?;
-            body(txn).await
-        })
+        retry_write_loop(
+            BulkWriteCommit::<B>::Direct(&self.control),
+            Operation::RunBulkBuild,
+            self.retry,
+            unknown,
+            || async move {
+                let (txn, current) = self.open_unit_txn(unit, write_mode).await?;
+                if current != Some(attempt) {
+                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
+                }
+                let (txn, out) = body(txn).await?;
+                Ok((Some(txn), out))
+            },
+        )
         .await
     }
 
@@ -298,8 +272,12 @@ impl<B: Backend> StageEnv<B> {
 
         // Txn 1: verify fence, bump `UnitAttempt(unit)`, and pack as many clear ops as
         // fit `self.budget` when `attempt > 1`.
-        let (attempt, cleared) = self
-            .retry_write(UnknownCommit::Retry, || async {
+        let (attempt, cleared) = retry_write_loop(
+            BulkWriteCommit::<B>::Direct(&self.control),
+            Operation::RunBulkBuild,
+            self.retry,
+            UnknownCommit::Retry,
+            || async {
                 let (mut txn, current) = self.open_unit_txn(unit, WriteMode::Standard).await?;
                 let next = match current {
                     None => UnitAttempt::FIRST,
@@ -326,9 +304,10 @@ impl<B: Backend> StageEnv<B> {
                         idx += 1;
                     }
                 }
-                Ok((txn, (next, idx)))
-            })
-            .await?;
+                Ok((Some(txn), (next, idx)))
+            },
+        )
+        .await?;
 
         // Txns 2..M: finish any remaining clear ops (e.g. a Light shard with many
         // interior heavy keys or tight worker transaction limits), guarded by
@@ -1039,7 +1018,10 @@ impl UnitContext<'_> {
                     &mut flush,
                 )?;
                 let summary = emitter.finish(&mut flush)?;
-                (UnitTally::from_heavy_single_shard(summary)?, None)
+                (
+                    UnitTally::from_partitions(UnitRole::CompleteTrees, summary)?,
+                    None,
+                )
             }
             ShardRole::Light => {
                 let zero_tree_key = self.manifest.is_zero_tree_key();
@@ -1080,7 +1062,10 @@ impl UnitContext<'_> {
                     start = end;
                 }
                 let summary = emitter.finish(&mut flush)?;
-                (UnitTally::from_light_shard(summary)?, None)
+                (
+                    UnitTally::from_partitions(UnitRole::CompleteTrees, summary)?,
+                    None,
+                )
             }
             ShardRole::MultiShardHeavy { tree, three_level } => {
                 let (_, tree_id) = self.heavy_tree(tree)?;
@@ -1095,7 +1080,10 @@ impl UnitContext<'_> {
                     &mut flush,
                 )?;
                 let summary = emitter.finish(&mut flush)?;
-                (UnitTally::from_heavy_slice(summary)?, Some((tree, upper)))
+                (
+                    UnitTally::from_partitions(UnitRole::HeavySlice, summary)?,
+                    Some((tree, upper)),
+                )
             }
         };
 
@@ -1181,7 +1169,7 @@ impl UnitContext<'_> {
             &mut flush,
         )?;
         let summary = emitter.finish(&mut flush)?;
-        UnitTally::from_tree_top(summary)
+        UnitTally::from_partitions(UnitRole::TreeTop, summary)
     }
 }
 

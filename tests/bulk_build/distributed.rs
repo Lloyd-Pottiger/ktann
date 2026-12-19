@@ -939,7 +939,7 @@ async fn claim_locks_and_switches_total_items_and_supports_filtered_empty_build(
     );
     assert_eq!(
         job_b.publish(Vec::new()).await.unwrap_err().kind(),
-        ErrorKind::BulkBuildBusy
+        ErrorKind::InvalidArgument
     );
 
     // Filtered empty build on Job B: non-empty sample, scatter yields 0 rows -> canonical

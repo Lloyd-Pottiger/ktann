@@ -198,15 +198,15 @@ pub enum Predicate {
 field values are persisted in each `LeafEntry` for exact evaluation during leaf
 scans.
 
-Configuration, option, and getter-backed report structs (`IndexConfig`,
+Configuration, option, and getter-backed structs (`IndexConfig`,
 `RuntimeConfig`, `FieldSchema`, `OperationOptions`, `GetOptions`,
 `SearchOptions`, `VerifyOptions`, `BulkBuildOptions`, `BulkWorkerOptions`,
-`BulkBuildReport`, `SearchHit`) use private fields, `#[non_exhaustive]`,
+`SearchHit`) use private fields, `#[non_exhaustive]`,
 `Default` where meaningful, validated consuming `with_*` builders, and
 read-only getters. Data-bearing outcome and report structs (`SearchOutcome`,
 `SearchBudgetUsage`, `SearchBudgetExhaustion`, `VerifyReport`, `VerifyIssue`,
 `VerifyObjectCounts`, `VerifyPartitionStateCounts`, `VerifyTopologySummary`,
-`ShardOutput`) expose `pub` fields with `#[non_exhaustive]`, and opaque
+`BulkBuildReport`, `ShardOutput`) expose `pub` fields with `#[non_exhaustive]`, and opaque
 wire-codec summary/status types (`BulkBuildStatus`, `VerifyMode`,
 `VerifyIssueKind`, `VerifyShardRange`, `VerifyShardSummary`) are likewise
 `#[non_exhaustive]`. Public configuration types do not expose serde.
@@ -353,8 +353,7 @@ result wins.
 Errors are non-exhaustive and preserve a diagnostic source. Stable kinds are:
 
 - `InvalidArgument`, `IndexAlreadyExists`, `IndexNotFound`, `IndexBuilding`,
-  `RecordAlreadyExists`, and `UnsupportedFormat`;
-- `BulkBuildBusy` and `BulkBuildSuperseded`;
+  `BulkBuildSuperseded`, `RecordAlreadyExists`, and `UnsupportedFormat`;
 - `TransactionTooLarge`, `LimitExceeded`, `ContentionExhausted`,
   `RetryableAbort`, `CommitOutcomeUnknown`, and `IdExhausted`;
 - `DeadlineExceeded`, `Cancelled`, and `RuntimeClosed`;

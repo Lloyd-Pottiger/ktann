@@ -278,7 +278,6 @@ define_error_kind_labels! {
     IndexAlreadyExists => "index_already_exists",
     IndexBuilding => "index_building",
     BulkBuildSuperseded => "bulk_build_superseded",
-    BulkBuildBusy => "bulk_build_busy",
     IndexNotFound => "index_not_found",
     RecordAlreadyExists => "record_already_exists",
     UnsupportedFormat => "unsupported_format",

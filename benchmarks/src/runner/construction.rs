@@ -535,15 +535,15 @@ async fn prepare_bulk_index<B: Backend>(
     };
     let mut bulk = serde_json::json!({
         "capture_seconds": capture_seconds,
-        "plan_seconds": stages.plan().as_secs_f64(),
-        "ingest_seconds": stages.ingest().as_secs_f64(),
-        "construct_seconds": stages.construct().as_secs_f64(),
-        "emit_seconds": stages.emit().as_secs_f64(),
-        "publish_seconds": stages.publish().as_secs_f64(),
-        "in_memory_mode": stages.in_memory_mode(),
-        "scratch_written_bytes": stages.scratch_written_bytes(),
-        "peak_scratch_bytes": stages.peak_scratch_bytes(),
-        "rotation_seed": stages.rotation_seed(),
+        "plan_seconds": stages.plan.as_secs_f64(),
+        "ingest_seconds": stages.ingest.as_secs_f64(),
+        "construct_seconds": stages.construct.as_secs_f64(),
+        "emit_seconds": stages.emit.as_secs_f64(),
+        "publish_seconds": stages.publish.as_secs_f64(),
+        "in_memory_mode": stages.in_memory_mode,
+        "scratch_written_bytes": stages.scratch_written_bytes,
+        "peak_scratch_bytes": stages.peak_scratch_bytes,
+        "rotation_seed": stages.rotation_seed,
     });
     bulk.as_object_mut()
         .expect("bulk report object")
