@@ -24,35 +24,37 @@
 //!    assembles every tree's `PackedI8Centers`, reuses Stage 0a's `i8` super-centers for
 //!    `super_index` routing when sufficient, and returns a standard [`BuildPlan`].
 
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::{BulkBuildOptions, BulkWorkerOptions, Error, ErrorKind, Metric, Record, Result};
-use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::keys::{MAX_RECORD_ID_BYTES, TreeKey};
 use crate::storage::values::wire::{Decoder, Encoder};
 use crate::storage::values::{IndexManifest, source};
 
 use super::artifact::{
-    KIND_COARSE_PLAN, KIND_PLAN_BUCKET, build_frame, decode_frame_bytes, validated_frame_body,
+    BoundCache, KIND_COARSE_PLAN, KIND_PLAN_BUCKET, build_frame, decode_frame_bytes,
+    validated_frame_body,
 };
+use super::clustering::{SUPER_SAMPLES_PER_CENTER, train_centers_flat};
 use super::plan::{
-    HeavyCandidate, HeavyTreePlan, LightPool, MAX_TOTAL_SHARDS, PackedI8Centers, RouteScratch,
-    SAMPLE_SEED, SHARD_PLAN_SAMPLES_PER_SHARD, SUPER_INDEX_MIN_CENTERS, SUPER_SAMPLES_PER_CENTER,
-    SampleKey, ShardPlan, ShardSizing, allocate_light_pool, allocate_spans,
-    assign_nearest_i8_parallel, assign_super_children, build_super_index, compute_id_bounds,
-    dedup_i8_centers_with_spans, route_i8_centers_slice, spans_to_offsets,
-    train_and_finalize_heavy_tree, train_and_finalize_i8_spans, train_centers_flat,
+    HeavyTreePlan, LightPool, MAX_TOTAL_SHARDS, PackedI8Centers, RouteScratch, SAMPLE_SEED,
+    SHARD_PLAN_SAMPLES_PER_SHARD, SUPER_INDEX_MIN_CENTERS, SampleKey, ShardClamp, ShardPlan,
+    ShardSizing, assign_super_children, build_super_index, finish_light_pool, prepare_plan_layout,
+    quantize_count_and_allocate_spans, route_i8_center_one, spans_to_offsets,
+    train_and_finalize_i8_spans, train_ready_heavy_tree,
 };
-use super::spill::corrupt;
 use super::stage::{
-    BuildPlan, MAX_SCATTER_UNITS, decode_build_options, decode_heavy_tree_plan,
-    decode_sorted_bounds, encode_build_options, encode_heavy_tree_plan, encode_sorted_bounds,
-    read_i8_centers, read_tree_key, read_u32s, sha256, write_i8_centers, write_u32s,
+    BuildPlan, MAX_SCATTER_UNITS, decode_build_options, decode_heavy_tree_plan, decode_light_pool,
+    decode_sorted_bounds, encode_build_options, encode_heavy_tree_plan, encode_light_pool,
+    encode_sorted_bounds, read_i8_centers, read_optional_spans, read_tree_key, read_u32s, sha256,
+    write_i8_centers, write_optional_spans, write_u32s,
 };
+use super::{corrupt, invalid};
 
 /// Upper row cap for Stage 0a driver sampling (`65,536` rows ≈ `200 MiB` at `768D`).
 pub(crate) const STAGE0A_MAX_SAMPLE_ROWS: usize = 65_536;
@@ -64,15 +66,9 @@ const STAGE0A_MIN_SAMPLE_ROWS: usize = 256;
 pub(crate) const MAX_SUPER_BUCKETS: usize = 256;
 /// Maximum heavy-tree shard count handled by a single Stage 0b bucket (`k1 = 1`).
 const SINGLE_BUCKET_MAX_SHARDS: usize = 128;
-/// Records batched together when routing Stage 0b samples against Stage 0a `i8` super-centers.
-const ROUTE_SAMPLE_BATCH_ROWS: usize = 64;
 
 const TAG_READY_TREE: u8 = 0;
 const TAG_TWO_STAGE_TREE: u8 = 1;
-
-fn invalid() -> Error {
-    Error::invalid_argument()
-}
 
 /// Computes the deterministic Stage 0a driver sample cap bounded by both
 /// [`STAGE0A_TARGET_BYTES`] and `worker_memory_bytes / 2`.
@@ -176,7 +172,7 @@ pub struct CoarsePlan {
     target_sample_rows: u64,
     sample_threshold: u128,
     body_offset: usize,
-    bound: OnceLock<(IndexManifest, Arc<CoarsePlanData>)>,
+    bound: BoundCache<CoarsePlanData>,
 }
 
 impl CoarsePlan {
@@ -202,8 +198,17 @@ impl CoarsePlan {
         {
             return Err(invalid());
         }
+        if memory_bytes == 0
+            || (plan_buckets as usize) > MAX_TOTAL_SHARDS
+            || (plan_buckets == 0 && (target_sample_rows != 0 || sample_threshold != 0))
+            || (plan_buckets > 0 && (target_sample_rows == 0 || sample_threshold == 0))
+        {
+            return Err(corrupt());
+        }
         let index_id = manifest.logical_index_id().get();
+        let mut body_offset = 0_usize;
         let bytes = build_frame(KIND_COARSE_PLAN, |w| {
+            let body_start = w.len();
             w.u64(index_id);
             encode_build_options(w, options);
             w.u64(memory_bytes);
@@ -211,11 +216,23 @@ impl CoarsePlan {
             w.u32(plan_buckets);
             w.u64(target_sample_rows);
             w.bytes(&sample_threshold.to_be_bytes());
+            body_offset = w.len() - body_start;
             encode_coarse_plan_body(w, &data)
         })?;
-        let plan = Self::from_bytes(bytes)?;
-        let _ = plan.bound.set((manifest.clone(), Arc::new(data)));
-        Ok(plan)
+        let digest = sha256(&bytes);
+        Ok(Self {
+            bytes,
+            digest,
+            index_id,
+            options,
+            memory_bytes,
+            scatter_units,
+            plan_buckets,
+            target_sample_rows,
+            sample_threshold,
+            body_offset,
+            bound: BoundCache::primed(manifest, data),
+        })
     }
 
     /// Decodes a [`CoarsePlan`] produced by [`Self::to_bytes`].
@@ -257,7 +274,7 @@ impl CoarsePlan {
             target_sample_rows,
             sample_threshold,
             body_offset,
-            bound: OnceLock::new(),
+            bound: BoundCache::new(),
         })
     }
 
@@ -316,29 +333,18 @@ impl CoarsePlan {
 
     /// Validates that this coarse plan belongs to `manifest` and decodes its body once.
     pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<CoarsePlanData>> {
-        if self.index_id != manifest.logical_index_id().get() {
-            return Err(invalid());
-        }
-        if let Some((bound_manifest, data)) = self.bound.get() {
-            if !bound_manifest.has_same_immutable_identity(manifest) {
-                return Err(invalid());
-            }
-            return Ok(Arc::clone(data));
-        }
-        let body = validated_frame_body(&self.bytes);
-        let mut r = Decoder::unbounded(body.slice(self.body_offset..));
-        let data = Arc::new(decode_coarse_plan_body(
-            &mut r,
-            manifest,
-            self.scatter_units == 0,
-            self.plan_buckets,
-        )?);
-        r.finish()?;
-        let (bound_manifest, cached) = self.bound.get_or_init(|| (manifest.clone(), data));
-        if !bound_manifest.has_same_immutable_identity(manifest) {
-            return Err(invalid());
-        }
-        Ok(Arc::clone(cached))
+        self.bound.get_or_try_bind(self.index_id, manifest, || {
+            let body = validated_frame_body(&self.bytes);
+            let mut r = Decoder::unbounded(body.slice(self.body_offset..));
+            let data = decode_coarse_plan_body(
+                &mut r,
+                manifest,
+                self.scatter_units == 0,
+                self.plan_buckets,
+            )?;
+            r.finish()?;
+            Ok(data)
+        })
     }
 }
 
@@ -381,22 +387,24 @@ impl PlanBucket {
             return Err(corrupt());
         }
         let offsets = spans_to_offsets(spans, sub_k)?;
+        let mut body_offset = 0_usize;
         let bytes = build_frame(KIND_PLAN_BUCKET, |w| {
+            let body_start = w.len();
             w.bytes(&coarse_plan);
             w.u32(bucket);
             w.u32(sub_k);
+            body_offset = w.len() - body_start;
             write_i8_centers(w, centers)?;
-            if offsets.is_empty() {
-                w.bool(false);
-            } else {
-                w.bool(true);
-                for &span in spans {
-                    w.u32(span);
-                }
-            }
+            write_optional_spans(w, &offsets);
             Ok(())
         })?;
-        Self::from_bytes(bytes)
+        Ok(Self {
+            bytes,
+            coarse_plan,
+            bucket,
+            sub_k,
+            body_offset,
+        })
     }
 
     /// Decodes a [`PlanBucket`] produced by [`Self::to_bytes`].
@@ -454,29 +462,9 @@ impl PlanBucket {
             return Err(corrupt());
         }
         let mut r = Decoder::unbounded(&body[self.body_offset..]);
-        let sub_k_usize = expected_sub_k as usize;
-        let centers = read_i8_centers(&mut r, dim, 1, sub_k_usize)?;
-        let spans = if r.bool()? {
-            if centers.len() >= sub_k_usize || r.remaining() < centers.len().saturating_mul(4) {
-                return Err(corrupt());
-            }
-            let mut spans = Vec::new();
-            spans
-                .try_reserve_exact(centers.len())
-                .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-            for _ in 0..centers.len() {
-                spans.push(r.u32()?);
-            }
-            if spans_to_offsets(&spans, expected_sub_k)?.is_empty() {
-                return Err(corrupt());
-            }
-            spans
-        } else {
-            if centers.len() != sub_k_usize {
-                return Err(corrupt());
-            }
-            vec![1_u32; centers.len()]
-        };
+        let centers = read_i8_centers(&mut r, dim, 1, expected_sub_k as usize)?;
+        let spans = read_optional_spans(&mut r, centers.len(), expected_sub_k)?
+            .map_or_else(|| vec![1_u32; centers.len()], |(spans, _)| spans);
         r.finish()?;
         Ok((centers, spans))
     }
@@ -523,14 +511,7 @@ fn encode_coarse_plan_body(w: &mut Encoder, data: &CoarsePlanData) -> Result<()>
             }
         }
     }
-    match &data.light_pool {
-        None => w.bool(false),
-        Some(pool) => {
-            w.bool(true);
-            encode_sorted_bounds(w, pool.splitters())?;
-        }
-    }
-    Ok(())
+    encode_light_pool(w, data.light_pool.as_ref())
 }
 
 fn decode_coarse_plan_body(
@@ -628,22 +609,14 @@ fn decode_coarse_plan_body(
     if next_bucket != expected_buckets {
         return Err(corrupt());
     }
-    let light_pool = if r.bool()? {
-        let splitters = decode_sorted_bounds(r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
-        let pool = LightPool::new(next_shard, splitters)?;
-        if !pool.is_disjoint_from(heavy_trees.iter().map(|h| h.tree_key().as_bytes())) {
-            return Err(corrupt());
-        }
-        Some(pool)
-    } else {
-        None
-    };
-    let light_shards = light_pool.as_ref().map_or(0, LightPool::shard_count);
-    let total_shards = next_shard.checked_add(light_shards).ok_or_else(corrupt)?;
-    if (total_shards as usize) > MAX_TOTAL_SHARDS || empty != (total_shards == 0) {
-        return Err(corrupt());
-    }
-    LightPool::validate_for_manifest(light_pool.as_ref(), manifest, !heavy_trees.is_empty())?;
+    let (light_pool, total_shards) = decode_light_pool(
+        r,
+        manifest,
+        next_shard,
+        empty,
+        !heavy_trees.is_empty(),
+        heavy_trees.iter().map(|h| h.tree_key().as_bytes()),
+    )?;
     Ok(CoarsePlanData {
         id_bounds,
         heavy_trees,
@@ -661,9 +634,6 @@ fn write_plan_sample_row(w: &mut Encoder, id: &[u8], rot_vec: &[f32]) -> Result<
 // ============================================================================
 // Stage 0a / 0b / 0c Pure Algorithms
 // ============================================================================
-
-/// Sample rows grouped under one Tree Key during Stage 0a.
-type TreeSampleGroup = (TreeKey, Vec<(Bytes, Box<[f32]>)>);
 
 /// Stage 0a (driver): builds a compact [`CoarsePlan`] from a bounded sample.
 pub(crate) fn build_coarse_plan<I>(
@@ -693,7 +663,8 @@ where
     let stage0a_cap = stage0a_sample_cap(sizing);
 
     let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
-    let mut payloads: Vec<Option<(TreeKey, Box<[f32]>)>> = Vec::new();
+    let mut tree_keys: Vec<Option<TreeKey>> = Vec::new();
+    let mut vec_slab: Vec<f32> = Vec::new();
     let mut seen = 0_u64;
 
     for item in sample {
@@ -717,15 +688,22 @@ where
         };
 
         let tree_key = source::project_tree_key(manifest, record.fields())?;
-        let rot_vec = kernel.preprocess(record.vector())?;
         let id_owned = id.clone();
         let slot = if evict {
             let evicted = heap.pop().expect("non-empty heap").2;
-            payloads[evicted] = Some((tree_key, rot_vec));
+            kernel.preprocess_into(
+                record.vector(),
+                &mut vec_slab[evicted * dim..(evicted + 1) * dim],
+            )?;
+            tree_keys[evicted] = Some(tree_key);
             evicted
         } else {
-            payloads.push(Some((tree_key, rot_vec)));
-            payloads.len() - 1
+            let slot = tree_keys.len();
+            let vec_start = vec_slab.len();
+            vec_slab.resize(vec_start + dim, 0.0);
+            kernel.preprocess_into(record.vector(), &mut vec_slab[vec_start..vec_start + dim])?;
+            tree_keys.push(Some(tree_key));
+            slot
         };
         heap.push(SampleKey(hash, id_owned, slot));
     }
@@ -751,80 +729,33 @@ where
     }
 
     let total_items = estimated_items.map_or(seen, |est| est.max(seen));
-    let target_shard_rows = sizing.target_shard_rows(total_items);
-
-    let mut samples: Vec<(Bytes, TreeKey, Box<[f32]>)> = heap
+    let mut samples: Vec<(Bytes, TreeKey, usize)> = heap
         .into_vec()
         .into_iter()
         .map(|SampleKey(_, id, slot)| {
-            let (tk, rv) = payloads[slot].take().expect("occupied slot");
-            (id, tk, rv)
+            let tk = tree_keys[slot].take().expect("occupied slot");
+            (id, tk, slot)
         })
         .collect();
     samples.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let sample_len = samples.len().max(1);
 
-    let sample_id_bytes: u64 = samples.iter().map(|(id, _, _)| id.len() as u64).sum();
-    let mean_id_bytes = sample_id_bytes / sample_len as u64;
-    let id_bounds = compute_id_bounds(
-        samples.iter().map(|(id, _, _)| id),
+    let layout = prepare_plan_layout(
+        samples,
         total_items,
-        mean_id_bytes,
+        sizing,
+        config,
         worker_memory_bytes,
-    );
-
-    let mut by_tree: BTreeMap<Bytes, TreeSampleGroup> = BTreeMap::new();
-    for (id, tree_key, rot_vec) in samples {
-        by_tree
-            .entry(tree_key.to_bytes())
-            .or_insert_with(|| (tree_key, Vec::new()))
-            .1
-            .push((id, rot_vec));
-    }
-
-    let has_tree_fields = !config.tree_key_fields().is_empty();
-    let initial_heavy_cap = MAX_TOTAL_SHARDS - usize::from(has_tree_fields);
-
-    let mut sampled_tree_counts: Vec<(Bytes, usize)> = Vec::with_capacity(by_tree.len());
-    let mut heavy_candidates = Vec::new();
-    for (tk_bytes, (tree_key, tree_samples)) in by_tree {
-        sampled_tree_counts.push((tk_bytes, tree_samples.len()));
-        let est_rows =
-            ((tree_samples.len() as u128 * total_items as u128) / sample_len as u128) as u64;
-        let tree_target = sizing.tree_target_for(est_rows, total_items, config);
-        if est_rows > tree_target as u64 && tree_samples.len() >= 2 {
-            // Unlike single-driver planning, do not clamp `shards` by `tree_samples.len()`:
-            // Stage 0b supplies the distributed `~0.1%` sample for large heavy trees.
-            let shards = est_rows
-                .div_ceil(tree_target as u64)
-                .clamp(2, initial_heavy_cap as u64) as usize;
-            heavy_candidates.push(HeavyCandidate {
-                tree_key,
-                samples: tree_samples,
-                est_rows,
-                shards,
-            });
-        }
-    }
-
-    let max_light_splitter_bytes = worker_memory_bytes / 16;
-    let (light_tree_key_bounds, light_shard_count) = allocate_light_pool(
-        &mut heavy_candidates,
-        sampled_tree_counts,
-        total_items,
-        target_shard_rows,
-        has_tree_fields,
-        max_light_splitter_bytes,
+        ShardClamp::Unclamped,
     );
 
     let plan_parallelism = parallelism.clamp(1, 8);
-    let mut heavy_trees = Vec::with_capacity(heavy_candidates.len());
+    let mut heavy_trees = Vec::with_capacity(layout.heavy_candidates.len());
     let mut bucket_owners = Vec::new();
     let mut next_shard = 0_u32;
     let mut next_bucket = 0_u32;
     let mut target_sample_rows = 0_u64;
 
-    for (tree_idx, cand) in heavy_candidates.into_iter().enumerate() {
+    for (tree_idx, cand) in layout.heavy_candidates.into_iter().enumerate() {
         check()?;
         let k = cand.shards;
         let n_0 = cand.samples.len();
@@ -839,23 +770,17 @@ where
             .max(k.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD));
         if n_0 >= full_need {
             // Stage 0a already holds >= 128 samples/shard: finalize this heavy tree directly.
-            let train_cap = full_need.min(n_0);
-            let stride = (n_0 / train_cap.max(1)).max(1);
-            let mut flat_train = Vec::with_capacity(train_cap.saturating_mul(dim));
-            for (_, vec) in cand.samples.into_iter().step_by(stride).take(train_cap) {
-                flat_train.extend_from_slice(&vec);
-            }
-            let trained =
-                train_and_finalize_heavy_tree(kernel, &flat_train, k, 8, plan_parallelism, check)?;
-            heavy_trees.push(CoarseHeavyTree::Ready(HeavyTreePlan {
-                tree_key: cand.tree_key,
+            heavy_trees.push(CoarseHeavyTree::Ready(train_ready_heavy_tree(
+                kernel,
+                cand.tree_key,
                 shard_start,
                 shard_count,
-                centers: trained.centers,
-                shard_offsets: trained.shard_offsets,
-                super_centers: trained.super_centers,
-                super_children: trained.super_children,
-            }));
+                &vec_slab,
+                &cand.samples,
+                full_need,
+                plan_parallelism,
+                check,
+            )?));
             continue;
         }
 
@@ -863,8 +788,8 @@ where
         // `bucket_sub_ks` summing to `k`.
         let k1 = stage0a_super_bucket_count(k, n_0);
         let mut flat_all = Vec::with_capacity(n_0.saturating_mul(dim));
-        for (_, vec) in cand.samples {
-            flat_all.extend_from_slice(&vec);
+        for &slot in &cand.samples {
+            flat_all.extend_from_slice(&vec_slab[slot * dim..(slot + 1) * dim]);
         }
         let (super_centers, bucket_sub_ks) = if k1 == 1 {
             let centroid = kernel.centroid_mean(flat_all.chunks_exact(dim), 2)?;
@@ -875,40 +800,16 @@ where
             // directly in place: avoids an extra sample copy and keeps L1 boundaries sharp
             // without requiring global super-Lloyd passes across Stage 0b buckets.
             let super_f32 = train_centers_flat(kernel, &flat_all, k1, 8, plan_parallelism, check)?;
-            let (unique_sc, _) = PackedI8Centers::from_flat_f32(dim, &super_f32)?.dedup_exact()?;
-            if unique_sc.len() == 1 {
-                (unique_sc, vec![shard_count])
-            } else {
-                let mut labels = vec![0_usize; n_0];
-                assign_nearest_i8_parallel(
-                    kernel,
-                    &flat_all,
-                    &unique_sc,
-                    None,
-                    plan_parallelism,
-                    &mut labels,
-                    check,
-                )?;
-                let mut counts = vec![0_usize; unique_sc.len()];
-                for &l in &labels {
-                    counts[l] += 1;
-                }
-                let mut live_idx = Vec::with_capacity(unique_sc.len());
-                let mut live_counts = Vec::with_capacity(unique_sc.len());
-                for (idx, &ct) in counts.iter().enumerate() {
-                    if ct > 0 {
-                        live_idx.push(idx);
-                        live_counts.push(ct);
-                    }
-                }
-                let live_sc = if live_idx.len() == unique_sc.len() {
-                    unique_sc
-                } else {
-                    unique_sc.select_indices(&live_idx)?
-                };
-                let sub_ks = allocate_spans(&live_counts, k);
-                (live_sc, sub_ks)
-            }
+            quantize_count_and_allocate_spans(
+                kernel,
+                &flat_all,
+                &super_f32,
+                k,
+                1,
+                false,
+                plan_parallelism,
+                check,
+            )?
         };
 
         let bucket_start = next_bucket;
@@ -951,12 +852,11 @@ where
         }
     };
 
-    let light_pool = (light_shard_count > 0)
-        .then(|| LightPool::new(next_shard, light_tree_key_bounds))
-        .transpose()?;
-    let total_shards = next_shard
-        .checked_add(light_shard_count)
-        .ok_or_else(corrupt)?;
+    let (light_pool, total_shards) = finish_light_pool(
+        next_shard,
+        layout.light_tree_key_bounds,
+        layout.light_shard_count,
+    )?;
 
     CoarsePlan::new(
         manifest,
@@ -967,7 +867,7 @@ where
         target_sample_rows,
         sample_threshold,
         CoarsePlanData {
-            id_bounds,
+            id_bounds: layout.id_bounds,
             heavy_trees,
             light_pool,
             total_shards,
@@ -977,8 +877,8 @@ where
 }
 
 /// Stage 0b map (stateless workers): validates sample records, routes those belonging to
-/// two-stage heavy trees against Stage 0a's `i8` L1 super-centers in 64-row batches, and
-/// streams self-delimiting `(record_id, rotated_vector)` rows to `emit_row(bucket, bytes)`.
+/// two-stage heavy trees against Stage 0a's `i8` L1 super-centers, and streams
+/// self-delimiting `(record_id, rotated_vector)` rows to `emit_row(bucket, bytes)`.
 pub(crate) fn route_plan_sample_stream<I, F>(
     manifest: &IndexManifest,
     coarse: &CoarsePlan,
@@ -1006,91 +906,10 @@ where
     });
 
     let mut routed = 0_u64;
-    let mut batch_ids: Vec<(Bytes, usize)> = Vec::with_capacity(ROUTE_SAMPLE_BATCH_ROWS);
-    let mut batch_vecs: Vec<f32> = Vec::with_capacity(ROUTE_SAMPLE_BATCH_ROWS.saturating_mul(dim));
-    let mut batch_buckets = [0_u32; ROUTE_SAMPLE_BATCH_ROWS];
-    let mut sub_vecs: Vec<f32> = Vec::new();
-    let mut sub_pos: Vec<usize> = Vec::new();
-    let mut sub_buckets: Vec<u32> = Vec::new();
+    let mut rot_vec = vec![0.0_f32; dim];
     let mut scratch = RouteScratch::new(dim)?;
     let mut row_buf = Encoder::with_capacity(dim.saturating_mul(4).saturating_add(64));
     let empty_sc = PackedI8Centers::empty(dim);
-
-    let route_tree_batch = |tree_idx: usize,
-                            vecs: &[f32],
-                            out: &mut [u32],
-                            scratch: &mut RouteScratch|
-     -> Result<()> {
-        let CoarseHeavyTree::TwoStage {
-            bucket_start,
-            super_centers,
-            ..
-        } = &data.heavy_trees[tree_idx]
-        else {
-            return Err(corrupt());
-        };
-        if super_centers.len() <= 1 {
-            out.fill(*bucket_start);
-            return Ok(());
-        }
-        route_i8_centers_slice(l2, dim, vecs, super_centers, &empty_sc, &[], out, scratch)?;
-        for b in out.iter_mut() {
-            *b += *bucket_start;
-        }
-        Ok(())
-    };
-
-    let mut flush = |batch_ids: &mut Vec<(Bytes, usize)>,
-                     batch_vecs: &mut Vec<f32>,
-                     batch_buckets: &mut [u32; ROUTE_SAMPLE_BATCH_ROWS],
-                     sub_vecs: &mut Vec<f32>,
-                     sub_pos: &mut Vec<usize>,
-                     sub_buckets: &mut Vec<u32>,
-                     scratch: &mut RouteScratch,
-                     row_buf: &mut Encoder,
-                     routed: &mut u64|
-     -> Result<()> {
-        let n = batch_ids.len();
-        if n == 0 {
-            return Ok(());
-        }
-        let first_tree = batch_ids[0].1;
-        if batch_ids.iter().all(|(_, t)| *t == first_tree) {
-            route_tree_batch(first_tree, batch_vecs, &mut batch_buckets[..n], scratch)?;
-        } else {
-            let mut done = [false; ROUTE_SAMPLE_BATCH_ROWS];
-            for i in 0..n {
-                if done[i] {
-                    continue;
-                }
-                let tree_idx = batch_ids[i].1;
-                sub_vecs.clear();
-                sub_pos.clear();
-                for j in i..n {
-                    if !done[j] && batch_ids[j].1 == tree_idx {
-                        done[j] = true;
-                        sub_pos.push(j);
-                        sub_vecs.extend_from_slice(&batch_vecs[j * dim..(j + 1) * dim]);
-                    }
-                }
-                sub_buckets.resize(sub_pos.len(), 0);
-                route_tree_batch(tree_idx, sub_vecs, sub_buckets, scratch)?;
-                for (&pos, &b) in sub_pos.iter().zip(sub_buckets.iter()) {
-                    batch_buckets[pos] = b;
-                }
-            }
-        }
-        for (i, (id, _)) in batch_ids.drain(..).enumerate() {
-            row_buf.clear();
-            write_plan_sample_row(row_buf, &id, &batch_vecs[i * dim..(i + 1) * dim])?;
-            emit_row(batch_buckets[i], row_buf.as_bytes())?;
-            *routed = routed
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        }
-        batch_vecs.clear();
-        Ok(())
-    };
 
     for item in sample {
         let mut record = item?;
@@ -1110,35 +929,28 @@ where
         let Some(tree_idx) = two_stage_idx else {
             continue;
         };
-        let vec_start = batch_vecs.len();
-        batch_vecs.resize(vec_start + dim, 0.0);
-        kernel.preprocess_into(record.vector(), &mut batch_vecs[vec_start..vec_start + dim])?;
-        batch_ids.push((record.id().clone(), tree_idx));
-        if batch_ids.len() == ROUTE_SAMPLE_BATCH_ROWS {
-            flush(
-                &mut batch_ids,
-                &mut batch_vecs,
-                &mut batch_buckets,
-                &mut sub_vecs,
-                &mut sub_pos,
-                &mut sub_buckets,
-                &mut scratch,
-                &mut row_buf,
-                &mut routed,
-            )?;
-        }
+        let CoarseHeavyTree::TwoStage {
+            bucket_start,
+            super_centers,
+            ..
+        } = &data.heavy_trees[tree_idx]
+        else {
+            return Err(corrupt());
+        };
+        kernel.preprocess_into(record.vector(), &mut rot_vec)?;
+        let bucket = if super_centers.len() <= 1 {
+            *bucket_start
+        } else {
+            *bucket_start
+                + route_i8_center_one(l2, &rot_vec, super_centers, &empty_sc, &[], &mut scratch)?
+        };
+        row_buf.clear();
+        write_plan_sample_row(&mut row_buf, record.id(), &rot_vec)?;
+        emit_row(bucket, row_buf.as_bytes())?;
+        routed = routed
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
-    flush(
-        &mut batch_ids,
-        &mut batch_vecs,
-        &mut batch_buckets,
-        &mut sub_vecs,
-        &mut sub_pos,
-        &mut sub_buckets,
-        &mut scratch,
-        &mut row_buf,
-        &mut routed,
-    )?;
     Ok(routed)
 }
 
@@ -1298,14 +1110,12 @@ pub(crate) fn finish_coarse_plan(
         return BuildPlan::new(
             manifest,
             coarse.options(),
-            coarse.memory_bytes(),
             coarse.scatter_units(),
             ShardPlan {
                 id_bounds: data.id_bounds.clone(),
                 heavy_trees,
                 light_pool: data.light_pool.clone(),
                 total_shards: data.total_shards,
-                ..ShardPlan::default()
             },
         );
     }
@@ -1357,7 +1167,7 @@ pub(crate) fn finish_coarse_plan(
                     raw_centers.extend_from(&b_centers)?;
                     raw_spans.extend(b_spans);
                 }
-                let (centers, final_spans) = dedup_i8_centers_with_spans(&raw_centers, &raw_spans)?;
+                let (centers, final_spans) = raw_centers.dedup_with_spans(&raw_spans)?;
                 let shard_offsets = spans_to_offsets(&final_spans, *shard_count)?;
 
                 let (out_super_centers, out_super_children) = if centers.len()
@@ -1372,13 +1182,8 @@ pub(crate) fn finish_coarse_plan(
                         .div_ceil(2)
                         .max(2);
                     if super_centers.len() >= min_reuse && super_centers.len() <= centers.len() {
-                        let mut children =
+                        let children =
                             assign_super_children(kernel, &centers, super_centers, &|| Ok(()))?;
-                        for list in &mut children {
-                            if list.is_empty() {
-                                list.push(0);
-                            }
-                        }
                         (super_centers.clone(), children)
                     } else {
                         let deq = centers.dequantize_flat()?;
@@ -1402,20 +1207,20 @@ pub(crate) fn finish_coarse_plan(
     BuildPlan::new(
         manifest,
         coarse.options(),
-        coarse.memory_bytes(),
         coarse.scatter_units(),
         ShardPlan {
             id_bounds: data.id_bounds.clone(),
             heavy_trees,
             light_pool: data.light_pool.clone(),
             total_shards: data.total_shards,
-            ..ShardPlan::default()
         },
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::api::{
         BulkWorkerOptions, DataType, FieldId, FieldSchema, IndexConfig, Metric, Value,

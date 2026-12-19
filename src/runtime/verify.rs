@@ -43,7 +43,6 @@
 //! truncated pass, so a partial walk cannot invent findings. Verification never
 //! writes, repairs, spills, or samples.
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -55,11 +54,13 @@ use crate::api::{
 use crate::observe::metrics;
 use crate::search::rabitq::{self, LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, ReadOps, ScanItem, ScanLimits, ScanPage};
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey, tree_key_hash};
 use crate::storage::maintenance_hints;
+use crate::storage::values::wire::{Decoder, Encoder};
 use crate::storage::values::{
-    IndexManifest, LeafEntry, PartitionState, PersistentValue, StoredHeader, TreeManifest,
-    ValueCodec, source,
+    ChildEntryScratch, IndexManifest, LeafEntry, PartitionState, PartitionTransition,
+    PersistentValue, StoredHeader, TreeManifest, ValueCodec, source,
 };
 
 use super::compute::controlled_compute;
@@ -98,6 +99,69 @@ const QUIESCENT_RENEWAL_PAGES: usize = 16;
 /// keeping over-full leaves bounded in memory.
 const PARTITION_RECORD_BATCH: usize = 512;
 
+/// One side of a commutative multiset conservation equation: an exact item
+/// count paired with its wrapping 128-bit [`MultisetDigest`] sum.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DigestCount {
+    pub(crate) count: u64,
+    pub(crate) sum: MultisetDigest,
+}
+
+impl DigestCount {
+    pub(crate) fn add(&mut self, digest: MultisetDigest) {
+        self.count = self.count.saturating_add(1);
+        self.sum += digest;
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.sum += other.sum;
+    }
+
+    pub(crate) fn encode(self, w: &mut Encoder) {
+        w.u64(self.count);
+        w.bytes(&self.sum.to_be_bytes());
+    }
+
+    pub(crate) fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
+        Ok(Self {
+            count: r.u64()?,
+            sum: MultisetDigest::from_be_bytes(r.array()?),
+        })
+    }
+}
+
+/// Two opposing [`DigestCount`] accumulators expected to balance across a
+/// complete audit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConservationPair {
+    pub(crate) lhs: DigestCount,
+    pub(crate) rhs: DigestCount,
+}
+
+impl ConservationPair {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.lhs.merge(other.lhs);
+        self.rhs.merge(other.rhs);
+    }
+
+    pub(crate) fn matches(&self) -> bool {
+        self.lhs == self.rhs
+    }
+
+    pub(crate) fn encode(&self, w: &mut Encoder) {
+        self.lhs.encode(w);
+        self.rhs.encode(w);
+    }
+
+    pub(crate) fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
+        Ok(Self {
+            lhs: DigestCount::decode(r)?,
+            rhs: DigestCount::decode(r)?,
+        })
+    }
+}
+
 /// Runs the bounded read-only audit of one Logical Index.
 pub(crate) async fn verify<B: Backend>(
     context: &OperationContext<B>,
@@ -108,8 +172,8 @@ pub(crate) async fn verify<B: Backend>(
     let mut reader = SnapshotReader::open(context.backend_ref(), manifest, options.mode()).await?;
 
     let mut cx = Context::new(manifest, &options);
-    let key_high_water = check_allocators(&mut cx, &mut reader).await?;
-    scan_index(&mut cx, context, &mut reader, key_high_water).await?;
+    check_index_id_allocator(&mut cx, &mut reader).await?;
+    scan_index(&mut cx, context, &mut reader).await?;
     Ok(cx.finish())
 }
 
@@ -155,22 +219,20 @@ pub(crate) async fn verify_partition<B: Backend>(
     options: VerifyOptions,
 ) -> Result<VerifyReport> {
     context.checkpoint()?;
-    let txn = open_validated_read(context.backend_ref(), manifest).await?;
-    let mut raw = txn.into_raw();
+    let mut reader =
+        SnapshotReader::open(context.backend_ref(), manifest, VerifyMode::SingleSnapshot).await?;
 
     let mut cx = Context::new(manifest, &options);
-    let (high_water, tree_manifest) = read_tree_metadata(&mut cx, &mut raw, tree_key).await?;
+    let (high_water, tree_manifest) =
+        read_tree_metadata(&mut cx, reader.raw_mut()?, tree_key).await?;
     if !cx.truncated() {
-        if let Some(tm) = tree_manifest {
-            check_manifest_high_water(&mut cx, high_water, tree_key, tm);
-        }
-        if !cx.truncated()
-            && let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest)
-        {
+        let mut max_observed_id =
+            tree_manifest.map_or(0, |tm| tm.tree_id().get().max(tm.root().get()));
+        if let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest) {
             let manifest_root = tree_manifest.map(TreeManifest::root);
             let counter_bytes = read_partition_reverse_and_counter(
                 &mut cx,
-                &mut raw,
+                reader.raw_mut()?,
                 tree_key,
                 tree_id,
                 partition,
@@ -181,16 +243,19 @@ pub(crate) async fn verify_partition<B: Backend>(
                 audit_partition(
                     &mut cx,
                     context,
-                    &mut raw,
+                    &mut reader,
                     tree_key,
                     tree_id,
                     manifest_root,
                     partition,
-                    high_water,
+                    &mut max_observed_id,
                     counter_bytes,
                 )
                 .await?;
             }
+        }
+        if !cx.truncated() && high_water.is_some_and(|hw| max_observed_id > hw) {
+            cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
         }
     }
     Ok(cx.finish())
@@ -229,8 +294,8 @@ impl<'b, 'm, B: Backend> SnapshotReader<'b, 'm, B> {
             .ok_or_else(|| Error::new(ErrorKind::Backend))
     }
 
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.raw_mut()?.batch_get(keys).await
+    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        self.raw_mut()?.get(key).await
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -267,6 +332,9 @@ struct Context<'m> {
     codec: ValueCodec<'m>,
     /// The ordered Tree Key field types required by key decoding.
     tree_key_types: Box<[DataType]>,
+    /// Reusable scratch buffers for zero-per-entry-allocation `ChildEntry`
+    /// streaming validation.
+    child_entry_scratch: ChildEntryScratch,
     limits: Limits,
     issues: Vec<VerifyIssue>,
     counts: VerifyObjectCounts,
@@ -281,6 +349,7 @@ impl<'m> Context<'m> {
             manifest,
             codec: ValueCodec::for_index(manifest),
             tree_key_types: types[..type_count].into(),
+            child_entry_scratch: ChildEntryScratch::default(),
             limits: Limits::new(options),
             issues: Vec::new(),
             counts: VerifyObjectCounts::default(),
@@ -366,6 +435,23 @@ impl<'m> Context<'m> {
             partition_key: partition,
             record_id,
         });
+    }
+
+    /// Counts one streaming-validated `VectorRecord`.
+    pub(super) fn count_vector_record(&mut self) {
+        self.counts.total = self.counts.total.saturating_add(1);
+        self.counts.vector_records = self.counts.vector_records.saturating_add(1);
+    }
+
+    /// Counts one streaming-validated `OpaquePayload`.
+    fn count_opaque_payload(&mut self) {
+        self.counts.total = self.counts.total.saturating_add(1);
+    }
+
+    /// Counts one streaming-validated `LeafEntry` or `ChildEntry`.
+    fn count_entry(&mut self) {
+        self.counts.total = self.counts.total.saturating_add(1);
+        self.counts.entries = self.counts.entries.saturating_add(1);
     }
 
     /// Counts one successfully decoded object by category.
@@ -480,22 +566,16 @@ fn decode_point<V>(
     Some(extract(value).ok_or(()))
 }
 
-/// Decodes the index-scoped `KeyAllocator`, reporting missing or malformed
-/// bytes through `cx`.
-fn decode_key_allocator(
-    cx: &mut Context<'_>,
-    bytes: Option<Bytes>,
-    count_object: bool,
-) -> Option<u64> {
+/// Decodes and counts the index-scoped `KeyAllocator`, reporting missing or
+/// malformed bytes through `cx`.
+fn decode_key_allocator(cx: &mut Context<'_>, bytes: Option<Bytes>) -> Option<u64> {
     match bytes {
         Some(bytes) => {
             let decoded =
                 ValueCodec::bootstrap().decode(&LogicalKey::KeyAllocator(cx.index()), bytes);
             match decoded {
                 Ok(PersistentValue::KeyAllocator(allocator)) => {
-                    if count_object {
-                        cx.count(&PersistentValue::KeyAllocator(allocator));
-                    }
+                    cx.count(&PersistentValue::KeyAllocator(allocator));
                     Some(allocator.high_water())
                 }
                 Ok(_) | Err(_) => {
@@ -536,26 +616,19 @@ fn decode_tree_manifest_option(
 }
 
 /// Checks the namespace `IndexIdAllocator` high-water mark against this Logical
-/// Index ID and reads the index-wide `KeyAllocator` in one batched snapshot
-/// read.
-async fn check_allocators<B: Backend>(
+/// Index ID. The index-scoped `KeyAllocator` (`0x07`) is audited once when
+/// visited during the keyspace scan.
+async fn check_index_id_allocator<B: Backend>(
     cx: &mut Context<'_>,
     reader: &mut SnapshotReader<'_, '_, B>,
-) -> Result<Option<u64>> {
+) -> Result<()> {
     cx.charge_object();
     if cx.truncated() {
-        return Ok(None);
+        return Ok(());
     }
-    let values = reader
-        .batch_get(vec![
-            Bytes::from(keys::index_id_allocator_key()),
-            Bytes::from(keys::key_allocator_key(cx.index())),
-        ])
+    let ns_bytes = reader
+        .get(Bytes::from(keys::index_id_allocator_key()))
         .await?;
-    let mut values = values.into_iter();
-    let (Some(ns_bytes), Some(alloc_bytes)) = (values.next(), values.next()) else {
-        return Err(Error::new(ErrorKind::Backend));
-    };
     match ns_bytes {
         Some(bytes) => {
             let decoded = ValueCodec::bootstrap().decode(&LogicalKey::IndexIdAllocator, bytes);
@@ -571,9 +644,7 @@ async fn check_allocators<B: Backend>(
         }
         None => cx.issue(VerifyIssueKind::Reachability, None, None, None),
     }
-    // `KeyAllocator` is counted when visited during the index scan.
-    let key_high_water = decode_key_allocator(cx, alloc_bytes, false);
-    Ok(key_high_water)
+    Ok(())
 }
 
 /// Reads the index-wide `KeyAllocator` and one tree's `TreeManifest` in a
@@ -597,7 +668,7 @@ async fn read_tree_metadata<T: ReadOps>(
     let (Some(alloc_bytes), Some(tm_bytes)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let high_water = decode_key_allocator(cx, alloc_bytes, true);
+    let high_water = decode_key_allocator(cx, alloc_bytes);
     let tree_manifest = decode_tree_manifest_option(cx, tree_key, tm_bytes);
     Ok((high_water, tree_manifest))
 }
@@ -613,30 +684,6 @@ fn audit_target(
         Some(tm) => Some((tm.tree_id(), Some(tm))),
         None if manifest.is_zero_tree_key() => Some((TreeId::INITIAL, None)),
         None => None,
-    }
-}
-
-/// Reports a `TreeManifest` whose `TreeId` or root lies above the
-/// `KeyAllocator` high-water mark, which allocation never produces.
-fn check_manifest_high_water(
-    cx: &mut Context<'_>,
-    high_water: Option<u64>,
-    tree_key: &TreeKey,
-    tree_manifest: TreeManifest,
-) {
-    let Some(hw) = high_water else {
-        return;
-    };
-    if tree_manifest.tree_id().get() > hw {
-        cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
-    }
-    if tree_manifest.root().get() > hw {
-        cx.issue(
-            VerifyIssueKind::CountMismatch,
-            Some(tree_key),
-            Some(tree_manifest.root()),
-            None,
-        );
     }
 }
 
@@ -695,10 +742,9 @@ async fn scan_index<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
     reader: &mut SnapshotReader<'_, '_, B>,
-    key_high_water: Option<u64>,
 ) -> Result<()> {
-    let mut records = RecordLedger::new(cx.manifest)?;
-    let mut topology = TopologyLedger::new(key_high_water);
+    let mut records = RecordLedger::default();
+    let mut topology = TopologyLedger::new();
     let counter_range = keys::leaf_counter_range(cx.index());
     let reverse_range = keys::tree_reverse_range(cx.index());
     // The main walk skips `LeafCounter` (`0x02`) and `TreeReverse` (`0x04`),
@@ -706,7 +752,7 @@ async fn scan_index<B: Backend>(
     let segments = keys::verify_full_segments(cx.index());
     let mut ledgers = Ledgers {
         records: Some(&mut records),
-        topology: &mut topology,
+        topology: Some(&mut topology),
     };
     scan_segments(
         cx,
@@ -714,7 +760,7 @@ async fn scan_index<B: Backend>(
         reader,
         &mut ledgers,
         Some(&counter_range),
-        Some((&reverse_range, false)),
+        Some(ReverseCursor::Audit(&reverse_range)),
         &segments,
     )
     .await?;
@@ -745,7 +791,7 @@ async fn scan_tree<B: Backend>(
 ) -> Result<()> {
     let mut topology = TopologyLedger::for_tree(key_high_water, tree_key, tree_id, tree_manifest);
     if let Some(tree_manifest) = tree_manifest {
-        topology.note_tree_manifest(cx, tree_key, tree_manifest);
+        topology.note_tree_manifest(tree_key, tree_manifest);
     }
     // `TreeReverse(tree_id)` is a fixed-length key that sorts before every
     // partition key, so its one-key range leads the same ordered walk.
@@ -758,7 +804,7 @@ async fn scan_tree<B: Backend>(
     let counter_range = keys::tree_leaf_counter_range(cx.index(), tree_id);
     let mut ledgers = Ledgers {
         records: None,
-        topology: &mut topology,
+        topology: Some(&mut topology),
     };
     scan_segments(
         cx,
@@ -777,40 +823,61 @@ async fn scan_tree<B: Backend>(
     Ok(())
 }
 
+/// Mode for merging the `TreeReverse` (`0x04`) auxiliary cursor ahead of
+/// `Partition` (`0x05`) bodies.
+enum ReverseCursor<'a> {
+    /// Audit every `TreeReverse` entry through `Ledgers::process`, charging
+    /// object counts and checking directory conservation.
+    Audit(&'a KeyRange),
+    /// Read-only `TreeId -> TreeKey` hash lookup for `Partitions` shards
+    /// without charging object counts or duplicating `Metadata` checks.
+    LookupOnly(&'a KeyRange),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReverseMode {
+    Audit,
+    LookupOnly,
+}
+
+struct ReverseState {
+    cursor: PagedCursor,
+    mode: ReverseMode,
+}
+
+impl ReverseState {
+    fn from_cursor(cursor: ReverseCursor<'_>) -> Self {
+        match cursor {
+            ReverseCursor::Audit(range) => Self {
+                cursor: PagedCursor::new(range),
+                mode: ReverseMode::Audit,
+            },
+            ReverseCursor::LookupOnly(range) => Self {
+                cursor: PagedCursor::new(range),
+                mode: ReverseMode::LookupOnly,
+            },
+        }
+    }
+}
+
 /// Pages through `segments` in key order, optionally merging `LeafCounter`
 /// (`0x02`) and `TreeReverse` (`0x04`) cursors ahead of `Partition` (`0x05`)
 /// keys, and dispatches each visited object to `ledgers` until the segments
 /// are exhausted or a limit stops the audit.
-///
-/// When `reverse_cursor` is `Some((range, true))`, `TreeReverse` entries act
-/// strictly as read-only `TreeId -> TreeKey` hash lookups for `Partitions`
-/// shards without charging object counts or duplicating `Metadata` checks.
 async fn scan_segments<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
     reader: &mut SnapshotReader<'_, '_, B>,
     ledgers: &mut Ledgers<'_>,
     counter_range: Option<&KeyRange>,
-    reverse_cursor: Option<(&KeyRange, bool)>,
+    reverse_cursor: Option<ReverseCursor<'_>>,
     segments: &[KeyRange],
 ) -> Result<()> {
     let mut counters = counter_range.map(PagedCursor::new);
-    let (mut reverses, reverse_lookup_only) = match reverse_cursor {
-        Some((range, lookup_only)) => (Some(PagedCursor::new(range)), lookup_only),
-        None => (None, false),
-    };
+    let mut reverses = reverse_cursor.map(ReverseState::from_cursor);
     for segment in segments {
-        if segment.start() >= segment.end() {
-            continue;
-        }
-        let mut start = segment.start().to_vec();
-        while !cx.truncated() {
-            context.checkpoint()?;
-            let page = reader
-                .scan(&KeyRange::new(start, segment.end().to_vec()), VERIFY_SCAN)
-                .await?;
-            let page_bytes = page.items().iter().map(page_item_bytes).sum();
-            cx.charge_memory(page_bytes);
+        let mut scan = RangePageScan::new(segment);
+        while let Some((page, page_bytes)) = scan.next_page(cx, context, reader).await? {
             for item in page.items() {
                 if keys::key_reaches_partition(item.key()) {
                     advance_counters(
@@ -820,7 +887,6 @@ async fn scan_segments<B: Backend>(
                         ledgers,
                         counters.as_mut(),
                         reverses.as_mut(),
-                        reverse_lookup_only,
                         Some(item.key()),
                     )
                     .await?;
@@ -830,7 +896,6 @@ async fn scan_segments<B: Backend>(
                         reader,
                         ledgers,
                         reverses.as_mut(),
-                        reverse_lookup_only,
                         Some(item.key()),
                     )
                     .await?;
@@ -842,10 +907,6 @@ async fn scan_segments<B: Backend>(
                 ledgers.process(cx, item);
             }
             cx.release_memory(page_bytes);
-            match page.next_start() {
-                Some(next) => start = next.to_vec(),
-                None => break,
-            }
         }
     }
     advance_counters(
@@ -855,18 +916,20 @@ async fn scan_segments<B: Backend>(
         ledgers,
         counters.as_mut(),
         reverses.as_mut(),
-        reverse_lookup_only,
         None,
     )
     .await?;
-    if !reverse_lookup_only {
-        advance_reverses(cx, context, reader, ledgers, reverses.as_mut(), false, None).await?;
+    if reverses
+        .as_ref()
+        .is_some_and(|state| state.mode == ReverseMode::Audit)
+    {
+        advance_reverses(cx, context, reader, ledgers, reverses.as_mut(), None).await?;
     }
     if let Some(counters) = counters.as_mut() {
         counters.release(cx);
     }
     if let Some(reverses) = reverses.as_mut() {
-        reverses.release(cx);
+        reverses.cursor.release(cx);
     }
     Ok(())
 }
@@ -877,15 +940,15 @@ async fn scan_segments<B: Backend>(
     clippy::too_many_arguments,
     reason = "single-partition audit carries validated tree context, manifest root, and pre-fetched counter"
 )]
-async fn audit_partition<B: Backend, T: ReadOps>(
+async fn audit_partition<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    raw: &mut T,
+    reader: &mut SnapshotReader<'_, '_, B>,
     tree_key: &TreeKey,
     tree_id: TreeId,
     manifest_root: Option<PartitionKey>,
     partition: PartitionKey,
-    high_water: Option<u64>,
+    max_observed_id: &mut u64,
     counter_bytes: Option<Bytes>,
 ) -> Result<()> {
     let tk_hash = tree_key_hash(tree_key);
@@ -924,15 +987,8 @@ async fn audit_partition<B: Backend, T: ReadOps>(
     }
 
     let range = keys::partition_range(cx.index(), tree_id, partition);
-    let mut start = range.start().to_vec();
-    let end = range.end().to_vec();
-    while !cx.truncated() {
-        context.checkpoint()?;
-        let page = raw
-            .scan(&KeyRange::new(start, end.clone()), VERIFY_SCAN)
-            .await?;
-        let page_bytes = page.items().iter().map(page_item_bytes).sum();
-        cx.charge_memory(page_bytes);
+    let mut scan = RangePageScan::new(&range);
+    while let Some((page, page_bytes)) = scan.next_page(cx, context, reader).await? {
         for item in page.items() {
             saw_any_key = true;
             cx.charge_object();
@@ -951,6 +1007,56 @@ async fn audit_partition<B: Backend, T: ReadOps>(
                     continue;
                 }
             };
+            match &key {
+                LogicalKey::LeafEntry { id, .. } => {
+                    if cx
+                        .codec
+                        .validate_leaf_entry_fields(&key, item.value())
+                        .is_err()
+                    {
+                        cx.issue(
+                            VerifyIssueKind::InvalidEncoding,
+                            Some(tree_key),
+                            Some(partition),
+                            Some(id.clone()),
+                        );
+                        continue;
+                    }
+                    cx.count_entry();
+                    facts.absorb_leaf_entry(cx, tk_hash, id);
+                    let entry_bytes = size_of::<(Bytes, Bytes)>() as u64
+                        + id.len() as u64
+                        + item.value().len() as u64;
+                    cx.charge_memory(entry_bytes);
+                    if cx.truncated() {
+                        break;
+                    }
+                    leaf_entries_charged = leaf_entries_charged.saturating_add(entry_bytes);
+                    leaf_entries.push((id.clone(), item.value().clone()));
+                    continue;
+                }
+                LogicalKey::ChildEntry { child, .. } => {
+                    let codec = cx.codec;
+                    let Ok(format) = codec.validate_child_entry_format(
+                        &key,
+                        item.value(),
+                        &mut cx.child_entry_scratch,
+                    ) else {
+                        cx.issue(
+                            VerifyIssueKind::InvalidEncoding,
+                            Some(tree_key),
+                            Some(partition),
+                            None,
+                        );
+                        continue;
+                    };
+                    cx.count_entry();
+                    *max_observed_id = (*max_observed_id).max(child.get());
+                    let _ = facts.absorb_child_entry(cx, tk_hash, *child, format, item.value());
+                    continue;
+                }
+                _ => {}
+            }
             let value = match cx.codec.decode(&key, item.value().clone()) {
                 Ok(value) => value,
                 Err(_) => {
@@ -967,31 +1073,19 @@ async fn audit_partition<B: Backend, T: ReadOps>(
             cx.count(&value);
             match (&key, value) {
                 (LogicalKey::Header { .. }, PersistentValue::PartitionHeader(header)) => {
+                    match header.transition() {
+                        PartitionTransition::Ready => {}
+                        PartitionTransition::DrainingSplit { left, right } => {
+                            *max_observed_id = (*max_observed_id).max(left.get()).max(right.get());
+                        }
+                        PartitionTransition::ReceivingSplit { source } => {
+                            *max_observed_id = (*max_observed_id).max(source.get());
+                        }
+                    }
                     facts.absorb_header(header);
                 }
                 (LogicalKey::LeafCenter { .. }, PersistentValue::LeafCenter(center)) => {
                     facts.absorb_leaf_center(center.into_center());
-                }
-                (LogicalKey::LeafEntry { id, .. }, PersistentValue::LeafEntry(_)) => {
-                    facts.absorb_leaf_entry(cx, tk_hash, id);
-                    let entry_bytes = size_of::<(Bytes, Bytes)>() as u64
-                        + id.len() as u64
-                        + item.value().len() as u64;
-                    cx.charge_memory(entry_bytes);
-                    if cx.truncated() {
-                        break;
-                    }
-                    leaf_entries_charged = leaf_entries_charged.saturating_add(entry_bytes);
-                    leaf_entries.push((id.clone(), item.value().clone()));
-                }
-                (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(entry)) => {
-                    let _ = facts.absorb_child_entry(
-                        cx,
-                        tk_hash,
-                        *child,
-                        entry.model().format(),
-                        item.value(),
-                    );
                 }
                 (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(delta)) => {
                     facts.absorb_child_delta(cx, tk_hash, *epoch, delta.added_format());
@@ -1008,10 +1102,6 @@ async fn audit_partition<B: Backend, T: ReadOps>(
             }
         }
         cx.release_memory(page_bytes);
-        match page.next_start() {
-            Some(next) => start = next.to_vec(),
-            None => break,
-        }
     }
 
     if cx.truncated() {
@@ -1033,17 +1123,10 @@ async fn audit_partition<B: Backend, T: ReadOps>(
         return Ok(());
     }
 
+    *max_observed_id = (*max_observed_id).max(tree_id.get()).max(partition.get());
     if manifest_root.is_none() {
         cx.issue(
             VerifyIssueKind::Reachability,
-            Some(tree_key),
-            Some(partition),
-            None,
-        );
-    }
-    if high_water.is_some_and(|hw| partition.get() > hw) {
-        cx.issue(
-            VerifyIssueKind::CountMismatch,
             Some(tree_key),
             Some(partition),
             None,
@@ -1066,7 +1149,7 @@ async fn audit_partition<B: Backend, T: ReadOps>(
         verify_leaf_entries(
             cx,
             context,
-            raw,
+            reader.raw_mut()?,
             tree_key,
             tree_id,
             partition,
@@ -1252,15 +1335,18 @@ async fn verify_leaf_entries<B: Backend, T: ReadOps>(
     Ok(())
 }
 
-/// The per-scan join state every decoded object is dispatched to; only the
-/// full-index scan and Record/Partition shards carry a record ledger.
+/// The per-scan join state every validated object is dispatched to; only
+/// scans touching `RecordGroup` or `LeafEntry` carry a record ledger, and only
+/// scans touching directory or partition keys carry a topology ledger.
 struct Ledgers<'a> {
     records: Option<&'a mut RecordLedger>,
-    topology: &'a mut TopologyLedger,
+    topology: Option<&'a mut TopologyLedger>,
 }
 
 impl Ledgers<'_> {
-    /// Decodes and dispatches one scanned item to the ledgers.
+    /// Validates and dispatches one scanned item to the ledgers, using
+    /// zero-allocation streaming validators for the four bulk KV families
+    /// (`VectorRecord`, `OpaquePayload`, `LeafEntry`, `ChildEntry`).
     fn process(&mut self, cx: &mut Context<'_>, item: &ScanItem) {
         let key = match keys::decode_key(cx.tree_key_types(), item.key()) {
             Ok(key) => key,
@@ -1269,6 +1355,122 @@ impl Ledgers<'_> {
                 return;
             }
         };
+
+        // Fast zero-allocation streaming validation for bulk data families.
+        match &key {
+            LogicalKey::Record { id, .. } => {
+                if let Some(records) = self.records.as_deref_mut() {
+                    if records
+                        .validate_and_note_record(cx, &key, id, item.value())
+                        .is_err()
+                    {
+                        self.report_invalid(cx, &key);
+                    }
+                } else {
+                    let mut leaf_scratch = Encoder::raw();
+                    let mut tk_scratch = Vec::new();
+                    if cx
+                        .codec
+                        .validate_and_project_vector_record(
+                            &key,
+                            item.value(),
+                            &mut leaf_scratch,
+                            &mut tk_scratch,
+                        )
+                        .is_err()
+                    {
+                        self.report_invalid(cx, &key);
+                        return;
+                    }
+                    cx.count_vector_record();
+                }
+                return;
+            }
+            LogicalKey::Payload { id, .. } => {
+                if cx
+                    .codec
+                    .validate_opaque_payload(&key, item.value())
+                    .is_err()
+                {
+                    self.report_invalid(cx, &key);
+                    return;
+                }
+                cx.count_opaque_payload();
+                if let Some(records) = self.records.as_deref_mut() {
+                    records.note_payload(cx, id);
+                }
+                return;
+            }
+            LogicalKey::LeafEntry {
+                tree_id,
+                partition,
+                id,
+                ..
+            } => {
+                let Ok(fields_bytes) = cx.codec.validate_leaf_entry_fields(&key, item.value())
+                else {
+                    self.report_invalid(cx, &key);
+                    return;
+                };
+                cx.count_entry();
+                if let Some(records) = self.records.as_deref_mut() {
+                    records.finalize_groups(cx);
+                }
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_leaf_entry(
+                        cx,
+                        self.records.as_deref_mut(),
+                        LeafEntryItem {
+                            tree_id: *tree_id,
+                            partition: *partition,
+                            id,
+                            fields_bytes,
+                        },
+                    );
+                }
+                return;
+            }
+            LogicalKey::ChildEntry {
+                tree_id,
+                partition,
+                child,
+                ..
+            } => {
+                let codec = cx.codec;
+                let Ok(format) = codec.validate_child_entry_format(
+                    &key,
+                    item.value(),
+                    &mut cx.child_entry_scratch,
+                ) else {
+                    self.report_invalid(cx, &key);
+                    return;
+                };
+                cx.count_entry();
+                if let Some(records) = self.records.as_deref_mut() {
+                    records.finalize_groups(cx);
+                }
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_child_entry(
+                        cx,
+                        *tree_id,
+                        *partition,
+                        *child,
+                        format,
+                        item.value(),
+                    );
+                }
+                return;
+            }
+            LogicalKey::KeyAllocator(_) => {
+                // Mark `0x07` present before decoding so a corrupt KeyAllocator
+                // emits one `InvalidEncoding` without a spurious `Reachability`.
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.note_key_allocator_present();
+                }
+            }
+            _ => {}
+        }
+
         let value = match cx.codec.decode(&key, item.value().clone()) {
             Ok(value) => value,
             Err(_) => {
@@ -1288,39 +1490,29 @@ impl Ledgers<'_> {
                     | LogicalKey::Header { .. }
                     | LogicalKey::LeafCounter { .. }
                     | LogicalKey::LeafCenter { .. }
-                    | LogicalKey::LeafEntry { .. }
-                    | LogicalKey::ChildEntry { .. }
                     | LogicalKey::ChildDelta { .. }
             )
         {
             records.finalize_groups(cx);
         }
         match (&key, value) {
-            (LogicalKey::Record { id, .. }, PersistentValue::VectorRecord(record)) => {
-                if let Some(records) = self.records.as_deref_mut() {
-                    records.note_record(cx, id, &record);
-                }
-            }
             (LogicalKey::Location { id, .. }, PersistentValue::RecordLocation(location)) => {
                 if let Some(records) = self.records.as_deref_mut() {
                     records.note_location(cx, id, location);
-                }
-            }
-            (LogicalKey::Payload { id, .. }, PersistentValue::OpaquePayload(_)) => {
-                if let Some(records) = self.records.as_deref_mut() {
-                    records.note_payload(cx, id);
                 }
             }
             (
                 LogicalKey::TreeManifest { tree_key, .. },
                 PersistentValue::TreeManifest(tree_manifest),
             ) => {
-                self.topology
-                    .note_tree_manifest(cx, tree_key, tree_manifest);
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.note_tree_manifest(tree_key, tree_manifest);
+                }
             }
             (LogicalKey::TreeReverse { tree_id, .. }, PersistentValue::TreeReverse(reverse)) => {
-                self.topology
-                    .absorb_tree_reverse(cx, *tree_id, reverse.tree_key());
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_tree_reverse(cx, *tree_id, reverse.tree_key());
+                }
             }
             (
                 LogicalKey::Header {
@@ -1328,8 +1520,9 @@ impl Ledgers<'_> {
                 },
                 PersistentValue::PartitionHeader(header),
             ) => {
-                self.topology
-                    .absorb_header(cx, *tree_id, *partition, header);
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_header(cx, *tree_id, *partition, header);
+                }
             }
             (
                 LogicalKey::LeafCounter {
@@ -1337,8 +1530,9 @@ impl Ledgers<'_> {
                 },
                 PersistentValue::LeafCounter(counter),
             ) => {
-                self.topology
-                    .absorb_leaf_counter(cx, *tree_id, *partition, counter);
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_leaf_counter(cx, *tree_id, *partition, counter);
+                }
             }
             (
                 LogicalKey::LeafCenter {
@@ -1346,46 +1540,9 @@ impl Ledgers<'_> {
                 },
                 PersistentValue::LeafCenter(center),
             ) => {
-                self.topology
-                    .absorb_leaf_center(cx, *tree_id, *partition, center.into_center());
-            }
-            (
-                LogicalKey::LeafEntry {
-                    tree_id,
-                    partition,
-                    id,
-                    ..
-                },
-                PersistentValue::LeafEntry(_),
-            ) => {
-                self.topology.absorb_leaf_entry(
-                    cx,
-                    self.records.as_deref_mut(),
-                    LeafEntryItem {
-                        tree_id: *tree_id,
-                        partition: *partition,
-                        id,
-                        raw_value: item.value(),
-                    },
-                );
-            }
-            (
-                LogicalKey::ChildEntry {
-                    tree_id,
-                    partition,
-                    child,
-                    ..
-                },
-                PersistentValue::ChildEntry(entry),
-            ) => {
-                self.topology.absorb_child_entry(
-                    cx,
-                    *tree_id,
-                    *partition,
-                    *child,
-                    entry.model().format(),
-                    item.value(),
-                );
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_leaf_center(cx, *tree_id, *partition, center.into_center());
+                }
             }
             (
                 LogicalKey::ChildDelta {
@@ -1396,13 +1553,20 @@ impl Ledgers<'_> {
                 },
                 PersistentValue::ChildDelta(delta),
             ) => {
-                self.topology.absorb_child_delta(
-                    cx,
-                    *tree_id,
-                    *partition,
-                    *epoch,
-                    delta.added_format(),
-                );
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.absorb_child_delta(
+                        cx,
+                        *tree_id,
+                        *partition,
+                        *epoch,
+                        delta.added_format(),
+                    );
+                }
+            }
+            (LogicalKey::KeyAllocator(_), PersistentValue::KeyAllocator(allocator)) => {
+                if let Some(topology) = self.topology.as_deref_mut() {
+                    topology.note_key_allocator(allocator.high_water());
+                }
             }
             // Persistent Structure Maintenance hints are advisory scheduling
             // pointers; their key framing (`TreeId` + nonzero `PartitionKey`) and
@@ -1414,7 +1578,6 @@ impl Ledgers<'_> {
             // `UnitAttempt` (`0x09`) are deleted atomically on activation, so
             // any leftover key is reported below.
             (LogicalKey::Manifest(_), _)
-            | (LogicalKey::KeyAllocator(_), PersistentValue::KeyAllocator(_))
             | (LogicalKey::IndexIdAllocator, _)
             | (LogicalKey::IndexNameDirectory(_), _) => {}
             _ => self.report_invalid(cx, &key),
@@ -1429,7 +1592,7 @@ impl Ledgers<'_> {
             .map(tree_key_hash)
             .or_else(|| {
                 key.tree_id()
-                    .map(|tid| self.topology.tree_key_hash_for(tid))
+                    .and_then(|tid| self.topology.as_deref().map(|t| t.tree_key_hash_for(tid)))
             })
             .unwrap_or([0; 32]);
         let (partition, record_id) = key_context(key);
@@ -1437,88 +1600,149 @@ impl Ledgers<'_> {
     }
 }
 
-/// A lazily opened paged cursor over one auxiliary key family (`LeafCounter` or
-/// `TreeReverse`) merged in key order ahead of `Partition` bodies.
-struct PagedCursor {
-    page: VecDeque<ScanItem>,
-    page_bytes: u64,
+/// Drives one half-open range scan page by page with uniform cancellation
+/// checkpoints and resident-page memory accounting.
+struct RangePageScan {
     next_start: Option<Vec<u8>>,
     end: Vec<u8>,
 }
 
-impl PagedCursor {
+impl RangePageScan {
     fn new(range: &KeyRange) -> Self {
         let next_start = (range.start() < range.end()).then(|| range.start().to_vec());
         Self {
-            page: VecDeque::new(),
-            page_bytes: 0,
             next_start,
             end: range.end().to_vec(),
         }
     }
 
-    /// Pops the next item whose key satisfies `predicate`, paging lazily from
+    /// Fetches the next page while the range is not exhausted and `cx` is not
+    /// truncated, charging its resident byte size to `cx`.
+    async fn next_page<B: Backend>(
+        &mut self,
+        cx: &mut Context<'_>,
+        context: &OperationContext<B>,
+        reader: &mut SnapshotReader<'_, '_, B>,
+    ) -> Result<Option<(ScanPage, u64)>> {
+        if cx.truncated() {
+            return Ok(None);
+        }
+        let Some(start) = self.next_start.take() else {
+            return Ok(None);
+        };
+        context.checkpoint()?;
+        let page = reader
+            .scan(&KeyRange::new(start, self.end.clone()), VERIFY_SCAN)
+            .await?;
+        self.next_start = page.next_start().map(|next| next.to_vec());
+        let page_bytes = page.items().iter().map(page_item_bytes).sum();
+        cx.charge_memory(page_bytes);
+        if cx.truncated() {
+            return Ok(None);
+        }
+        Ok(Some((page, page_bytes)))
+    }
+}
+
+/// A lazily opened paged cursor over one auxiliary key family (`LeafCounter` or
+/// `TreeReverse`) merged in key order ahead of `Partition` bodies, borrowing
+/// directly from the active [`ScanPage`] without cloning [`ScanItem`]s.
+struct PagedCursor {
+    scan: RangePageScan,
+    page: Option<ScanPage>,
+    cursor: usize,
+    page_bytes: u64,
+}
+
+impl PagedCursor {
+    fn new(range: &KeyRange) -> Self {
+        Self {
+            scan: RangePageScan::new(range),
+            page: None,
+            cursor: 0,
+            page_bytes: 0,
+        }
+    }
+
+    /// Ensures `self.page` holds at least one unread item, paging lazily from
     /// `reader` while the audit is not truncated.
-    async fn pop_if<B: Backend>(
+    async fn refill<B: Backend>(
+        &mut self,
+        cx: &mut Context<'_>,
+        context: &OperationContext<B>,
+        reader: &mut SnapshotReader<'_, '_, B>,
+    ) -> Result<bool> {
+        while !cx.truncated() {
+            if self
+                .page
+                .as_ref()
+                .is_some_and(|page| self.cursor < page.items().len())
+            {
+                return Ok(true);
+            }
+            self.release(cx);
+            let Some((page, page_bytes)) = self.scan.next_page(cx, context, reader).await? else {
+                return Ok(false);
+            };
+            self.page = Some(page);
+            self.cursor = 0;
+            self.page_bytes = page_bytes;
+        }
+        Ok(false)
+    }
+
+    /// Borrows the next item whose key satisfies `predicate`, advancing the
+    /// cursor in place without allocating or cloning.
+    async fn next_if<B: Backend>(
         &mut self,
         cx: &mut Context<'_>,
         context: &OperationContext<B>,
         reader: &mut SnapshotReader<'_, '_, B>,
         predicate: impl Fn(&Bytes) -> bool,
-    ) -> Result<Option<ScanItem>> {
-        while !cx.truncated() {
-            if self.page.is_empty() {
-                self.release(cx);
-                let Some(start) = self.next_start.take() else {
-                    return Ok(None);
-                };
-                context.checkpoint()?;
-                let page = reader
-                    .scan(&KeyRange::new(start, self.end.clone()), VERIFY_SCAN)
-                    .await?;
-                self.next_start = page.next_start().map(|next| next.to_vec());
-                self.page_bytes = page.items().iter().map(page_item_bytes).sum();
-                cx.charge_memory(self.page_bytes);
-                if cx.truncated() {
-                    return Ok(None);
-                }
-                self.page = page.items().iter().cloned().collect();
-                continue;
-            }
-            return Ok(self.page.pop_front_if(|item| predicate(item.key())));
+    ) -> Result<Option<&ScanItem>> {
+        if !self.refill(cx, context, reader).await? {
+            return Ok(None);
         }
-        Ok(None)
+        let Some(item) = self
+            .page
+            .as_ref()
+            .and_then(|page| page.items().get(self.cursor))
+        else {
+            return Ok(None);
+        };
+        if predicate(item.key()) {
+            self.cursor += 1;
+            Ok(Some(item))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Releases the buffered page's memory charge.
     fn release(&mut self, cx: &mut Context<'_>) {
         cx.release_memory(std::mem::take(&mut self.page_bytes));
-        self.page.clear();
+        self.page = None;
+        self.cursor = 0;
     }
 }
 
 /// Drains every `LeafCounter` key sorting at or before `bound` (or all when
 /// `bound` is `None`), advancing `reverses` ahead of each counter so orphan
 /// counters inherit their tree's redacted `TreeKey` hash.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "merged cursor drain coordinates context, snapshot reader, ledgers, and both auxiliary cursors"
-)]
 async fn advance_counters<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
     reader: &mut SnapshotReader<'_, '_, B>,
     ledgers: &mut Ledgers<'_>,
     counters: Option<&mut PagedCursor>,
-    mut reverses: Option<&mut PagedCursor>,
-    reverse_lookup_only: bool,
+    mut reverses: Option<&mut ReverseState>,
     bound: Option<&Bytes>,
 ) -> Result<()> {
     let Some(counters) = counters else {
         return Ok(());
     };
     while let Some(item) = counters
-        .pop_if(cx, context, reader, |key| {
+        .next_if(cx, context, reader, |key| {
             bound.is_none_or(|b| keys::leaf_counter_precedes(key, b))
         })
         .await?
@@ -1529,7 +1753,6 @@ async fn advance_counters<B: Backend>(
             reader,
             ledgers,
             reverses.as_deref_mut(),
-            reverse_lookup_only,
             Some(item.key()),
         )
         .await?;
@@ -1537,7 +1760,7 @@ async fn advance_counters<B: Backend>(
         if cx.truncated() {
             return Ok(());
         }
-        ledgers.process(cx, &item);
+        ledgers.process(cx, item);
     }
     Ok(())
 }
@@ -1549,35 +1772,37 @@ async fn advance_reverses<B: Backend>(
     context: &OperationContext<B>,
     reader: &mut SnapshotReader<'_, '_, B>,
     ledgers: &mut Ledgers<'_>,
-    reverses: Option<&mut PagedCursor>,
-    lookup_only: bool,
+    reverses: Option<&mut ReverseState>,
     bound: Option<&Bytes>,
 ) -> Result<()> {
     let Some(reverses) = reverses else {
         return Ok(());
     };
     while let Some(item) = reverses
-        .pop_if(cx, context, reader, |key| {
+        .cursor
+        .next_if(cx, context, reader, |key| {
             bound.is_none_or(|b| keys::tree_reverse_precedes(key, b))
         })
         .await?
     {
-        if lookup_only {
-            if let Ok(key @ LogicalKey::TreeReverse { tree_id, .. }) =
-                keys::decode_key(cx.tree_key_types(), item.key())
-                && let Ok(PersistentValue::TreeReverse(reverse)) =
-                    cx.codec.decode(&key, item.value().clone())
-            {
-                ledgers
-                    .topology
-                    .set_lookup_reverse(tree_id, reverse.tree_key());
+        match reverses.mode {
+            ReverseMode::LookupOnly => {
+                if let Ok(key @ LogicalKey::TreeReverse { tree_id, .. }) =
+                    keys::decode_key(cx.tree_key_types(), item.key())
+                    && let Ok(PersistentValue::TreeReverse(reverse)) =
+                        cx.codec.decode(&key, item.value().clone())
+                    && let Some(topology) = ledgers.topology.as_deref_mut()
+                {
+                    topology.set_lookup_reverse(tree_id, reverse.tree_key());
+                }
             }
-        } else {
-            cx.charge_object();
-            if cx.truncated() {
-                return Ok(());
+            ReverseMode::Audit => {
+                cx.charge_object();
+                if cx.truncated() {
+                    return Ok(());
+                }
+                ledgers.process(cx, item);
             }
-            ledgers.process(cx, &item);
         }
     }
     Ok(())

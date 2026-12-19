@@ -136,20 +136,6 @@ impl LeafCenter {
         })
     }
 
-    /// Quantizes `vector` and returns both the center and its exact `sum(code_i)`
-    /// in a single pass.
-    pub(super) fn quantize_with_sum(vector: &[f32]) -> Result<(Self, i32)> {
-        let (header, codes, code_sum) = codec::quantize_i8_with_sum(vector)?;
-        Ok((
-            Self {
-                scale: header.scale,
-                code_norm_squared: header.code_norm_squared,
-                codes,
-            },
-            code_sum,
-        ))
-    }
-
     /// The all-zero center at the origin, for fixtures.
     #[cfg(test)]
     pub(crate) fn origin(dimension: usize) -> Result<Self> {
@@ -353,7 +339,7 @@ pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
 
 /// Returns the exact `i8` [`LeafCenter`] payload length (`8 + dimension`).
 pub(crate) fn center_encoded_len(dimension: usize) -> Result<usize> {
-    codec::encoded_len(dimension)
+    CentroidFormat::I8.encoded_len(dimension)
 }
 
 /// Returns the exact [`CentroidCode`] payload length for `format` and `dimension`.

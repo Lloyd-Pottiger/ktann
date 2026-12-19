@@ -112,6 +112,15 @@ impl InternalSingleflight {
     pub(super) fn active_len(&self) -> usize {
         self.active.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
+
+    #[cfg(test)]
+    pub(super) fn follower_count(&self, key: FlightKey) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .map_or(0, watch::Sender::receiver_count)
+    }
 }
 
 /// Drop-safe RAII leadership guard for one active `InternalBody` load.

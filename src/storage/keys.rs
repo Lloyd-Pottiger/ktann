@@ -618,11 +618,10 @@ pub(crate) fn unit_attempts_range(index: LogicalIndexId) -> KeyRange {
 /// excluding `Manifest` (`0x00`), `BuildState` (`0x06`), and `UnitAttempt` (`0x09`).
 #[must_use]
 pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix_with_extra(index, 1);
-    start.push(KIND_RECORD_GROUP);
-    let mut end = index_prefix_with_extra(index, 1);
-    end.push(KIND_BUILD_STATE);
-    KeyRange::new(start, end)
+    KeyRange::new(
+        index_family_prefix(index, KIND_RECORD_GROUP),
+        index_family_prefix(index, KIND_BUILD_STATE),
+    )
 }
 
 /// The Vector Record key for `id` in `index`.
@@ -912,6 +911,14 @@ pub(crate) fn encode_partition_meta_keys_slab(
         encoded.push(frozen.split_to(meta.encoded_len()));
     }
     Ok(encoded)
+}
+
+/// Validates one raw `ChildEntry` key against its `SUB_CHILD_ENTRY` prefix and
+/// returns the child [`PartitionKey`] without allocating a [`LogicalKey`].
+pub(crate) fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
+    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
+    let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
+    PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())
 }
 
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
@@ -1304,16 +1311,12 @@ pub fn index_range(index: LogicalIndexId) -> KeyRange {
 /// The contiguous range of every Tree Manifest directory key in one index.
 #[must_use]
 pub fn tree_manifest_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix_with_extra(index, 1);
-    start.push(KIND_TREE_MANIFEST);
-    KeyRange::for_prefix(start)
+    KeyRange::for_prefix(index_family_prefix(index, KIND_TREE_MANIFEST))
 }
 
 /// The contiguous range of every `TreeReverse` (`0x04`) key in one index.
 pub(crate) fn tree_reverse_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix_with_extra(index, 1);
-    start.push(KIND_TREE_REVERSE);
-    KeyRange::for_prefix(start)
+    KeyRange::for_prefix(index_family_prefix(index, KIND_TREE_REVERSE))
 }
 
 /// Builds `[index prefix][kind]` for one index-scoped key family.
@@ -1335,13 +1338,7 @@ pub(crate) fn record_group_bound(index: LogicalIndexId, id: &Bytes) -> Result<Ve
     let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
     let mut bytes = index_prefix_with_extra(index, 1 + id.len() + zeros);
     bytes.push(KIND_RECORD_GROUP);
-    for &byte in id.as_ref() {
-        if byte == 0x00 {
-            bytes.extend_from_slice(&[0x00, 0xFF]);
-        } else {
-            bytes.push(byte);
-        }
-    }
+    super::tree_key::push_escaped(&mut bytes, id);
     Ok(bytes)
 }
 

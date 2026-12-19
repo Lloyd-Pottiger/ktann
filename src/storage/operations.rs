@@ -1494,7 +1494,7 @@ fn mutation_bytes(key: &Bytes, value: Option<&Bytes>) -> Result<usize> {
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
 }
 
-fn check_hard_limits(limits: HardLimits, key: &Bytes, value: Option<&Bytes>) -> Result<()> {
+fn check_hard_limits(limits: HardLimits, key: &[u8], value: Option<&Bytes>) -> Result<()> {
     if key.len() > limits.max_key_bytes
         || value.is_some_and(|value| value.len() > limits.max_value_bytes)
     {
@@ -1525,6 +1525,10 @@ pub struct WriteLogicalTxn<'manifest, T> {
     hard_limits: HardLimits,
     budget: AdmissionBudget,
     size: TransactionSize,
+    /// Number of `clear_range` operations already staged in this transaction.
+    /// Each `clear_range` counts as one logical mutation in `size.mutations`
+    /// but carries two physical key endpoints (`2 * mutation_key_overhead_bytes`).
+    clear_ranges: usize,
     affected_bytes: usize,
     read_cache: BTreeMap<Bytes, Option<Bytes>>,
     /// Encoded keys already protected in the backend transaction.
@@ -1542,6 +1546,7 @@ impl<T> WriteLogicalTxn<'static, T> {
             hard_limits,
             budget,
             size: TransactionSize::default(),
+            clear_ranges: 0,
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
             protected: BTreeSet::new(),
@@ -1560,6 +1565,7 @@ impl<T> WriteLogicalTxn<'static, T> {
             hard_limits: self.hard_limits,
             budget: self.budget,
             size: self.size,
+            clear_ranges: self.clear_ranges,
             affected_bytes: self.affected_bytes,
             read_cache: self.read_cache,
             protected: self.protected,
@@ -1582,6 +1588,7 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
             hard_limits,
             budget,
             size: TransactionSize::default(),
+            clear_ranges: 0,
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
             protected: BTreeSet::new(),
@@ -1662,6 +1669,45 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         MutationBuilder::new(self.binding, self.hard_limits, remaining)
     }
 
+    /// Checks whether staging `extra_mutations` logical mutations occupying
+    /// `extra_logical_bytes`, `extra_key_endpoints` physical key prefixes, and
+    /// `extra_affected_bytes` conservative affected bytes fits within this
+    /// transaction's remaining mutation count, physical mutation bytes
+    /// (including adapter per-key overhead for both point mutations and both
+    /// endpoints of every range clear), and [`MAX_TXN_AFFECTED_BYTES`] ceiling
+    /// without mutating transaction state.
+    fn can_stage(
+        &self,
+        extra_mutations: usize,
+        extra_logical_bytes: usize,
+        extra_key_endpoints: usize,
+        extra_affected_bytes: usize,
+    ) -> bool {
+        let overhead = self.budget.mutation_key_overhead_bytes;
+        let check = || -> Option<bool> {
+            let total_mutations = self.size.mutations.checked_add(extra_mutations)?;
+            if total_mutations > self.budget.max_mutations {
+                return Some(false);
+            }
+            let total_endpoints = self
+                .size
+                .mutations
+                .checked_add(self.clear_ranges)?
+                .checked_add(extra_key_endpoints)?;
+            let total_physical = self
+                .size
+                .bytes
+                .checked_add(extra_logical_bytes)?
+                .checked_add(total_endpoints.checked_mul(overhead)?)?;
+            if total_physical > self.budget.max_mutation_bytes {
+                return Some(false);
+            }
+            let total_affected = self.affected_bytes.checked_add(extra_affected_bytes)?;
+            Some(total_affected <= MAX_TXN_AFFECTED_BYTES)
+        };
+        check().unwrap_or(false)
+    }
+
     /// Checks whether applying `builder` plus an optional trailing `clear_range`
     /// fits within this transaction's remaining mutation count, physical mutation
     /// bytes (including adapter per-key overhead), and conservative affected-data
@@ -1674,48 +1720,26 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         let overhead = self.budget.mutation_key_overhead_bytes;
         let check = || -> Option<bool> {
             let clear_count = usize::from(clear_range.is_some());
-            let total_mutations = self
-                .size
-                .mutations
-                .checked_add(builder.size.mutations)?
-                .checked_add(clear_count)?;
-            if total_mutations > self.budget.max_mutations {
-                return Some(false);
-            }
-            // Account for adapter physical key overhead on previously applied
-            // point mutations, this builder's point mutations, and both
-            // endpoints of any trailing range clear.
-            let prev_physical = self
-                .size
-                .bytes
-                .checked_add(self.size.mutations.checked_mul(overhead)?)?;
-            let builder_physical = builder
-                .size
-                .bytes
-                .checked_add(builder.size.mutations.checked_mul(overhead)?)?;
-            let (clear_physical, clear_affected) = match clear_range {
+            let extra_mutations = builder.size.mutations.checked_add(clear_count)?;
+            let (clear_bytes, clear_endpoints, clear_affected) = match clear_range {
                 Some(range) => {
                     let start_len = range.raw.start().len();
                     let end_len = range.raw.end().len();
-                    let physical = start_len
-                        .checked_add(end_len)?
-                        .checked_add(overhead.checked_mul(2)?)?;
+                    let bytes = start_len.checked_add(end_len)?;
                     let affected = clear_range_affected_bytes(start_len, end_len, overhead).ok()?;
-                    (physical, affected)
+                    (bytes, 2, affected)
                 }
-                None => (0, 0),
+                None => (0, 0, 0),
             };
-            let total_physical = prev_physical
-                .checked_add(builder_physical)?
-                .checked_add(clear_physical)?;
-            if total_physical > self.budget.max_mutation_bytes {
-                return Some(false);
-            }
-            let total_affected = self
-                .affected_bytes
-                .checked_add(builder.affected_bytes().ok()?)?
-                .checked_add(clear_affected)?;
-            Some(total_affected <= MAX_TXN_AFFECTED_BYTES)
+            let extra_logical_bytes = builder.size.bytes.checked_add(clear_bytes)?;
+            let extra_key_endpoints = builder.size.mutations.checked_add(clear_endpoints)?;
+            let extra_affected = builder.affected_bytes().ok()?.checked_add(clear_affected)?;
+            Some(self.can_stage(
+                extra_mutations,
+                extra_logical_bytes,
+                extra_key_endpoints,
+                extra_affected,
+            ))
         };
         check().unwrap_or(false)
     }
@@ -2000,35 +2024,40 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 
     /// Checks whether staging one point `delete(key)` fits within this
-    /// transaction's remaining mutation, byte, hard-limit, and affected-data
-    /// budgets without mutating transaction state.
+    /// transaction's remaining mutation, physical byte, hard-limit, and
+    /// affected-data budgets without mutating transaction state.
     pub(crate) fn can_delete(&self, key: &LogicalKey) -> bool {
-        let mut mutations = self.mutations();
-        mutations.delete(key.clone()).is_ok() && self.prepare_apply(&mutations).is_ok()
+        let check = || -> Option<bool> {
+            let encoded = encode_input_key(&self.binding, key).ok()?;
+            check_hard_limits(self.hard_limits, &encoded, None).ok()?;
+            let affected =
+                mutation_affected_bytes(encoded.len(), 0, self.budget.mutation_key_overhead_bytes)
+                    .ok()?;
+            Some(self.can_stage(1, encoded.len(), 1, affected))
+        };
+        check().unwrap_or(false)
     }
 
     /// Checks whether staging `clear_range(range)` fits within this
-    /// transaction's remaining mutation, byte, and affected-data budgets
-    /// without mutating transaction state.
+    /// transaction's remaining mutation, physical byte, hard-limit, and
+    /// affected-data budgets without mutating transaction state.
     pub(crate) fn can_clear_range(&self, range: &LogicalRange) -> bool {
-        let check = || -> Result<()> {
-            self.binding.validate_range(range)?;
-            let bytes = range
-                .raw
-                .start()
-                .len()
-                .checked_add(range.raw.end().len())
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            let _ = self.size.with_charge(1, bytes, self.budget)?;
-            let range_affected = clear_range_affected_bytes(
-                range.raw.start().len(),
-                range.raw.end().len(),
+        let check = || -> Option<bool> {
+            self.binding.validate_range(range).ok()?;
+            check_hard_limits(self.hard_limits, range.raw.start(), None).ok()?;
+            check_hard_limits(self.hard_limits, range.raw.end(), None).ok()?;
+            let start_len = range.raw.start().len();
+            let end_len = range.raw.end().len();
+            let logical_bytes = start_len.checked_add(end_len)?;
+            let affected = clear_range_affected_bytes(
+                start_len,
+                end_len,
                 self.budget.mutation_key_overhead_bytes,
-            )?;
-            let _ = self.add_affected(range_affected)?;
-            Ok(())
+            )
+            .ok()?;
+            Some(self.can_stage(1, logical_bytes, 2, affected))
         };
-        check().is_ok()
+        check().unwrap_or(false)
     }
 
     /// Validates `builder` against this transaction's binding, hard limits,
@@ -2147,16 +2176,10 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         }
         let next = self.size.with_charge(kvs.len(), total_bytes, self.budget)?;
         let next_affected = self.add_affected(total_affected)?;
-        let overlap_keys: Vec<Bytes> = self
-            .read_cache
-            .keys()
-            .filter(|cached| kvs.binary_search_by(|(k, _)| k.cmp(cached)).is_ok())
-            .cloned()
-            .collect();
-        self.raw.put_sorted_run(kvs.to_vec()).await?;
-        for key in overlap_keys {
-            self.read_cache.remove(&key);
-        }
+        self.raw.put_sorted_run(kvs).await?;
+        self.read_cache.retain(|cached, _| {
+            cached < first || cached > last || kvs.binary_search_by(|(k, _)| k.cmp(cached)).is_err()
+        });
         self.size = next;
         self.affected_bytes = next_affected;
         Ok(())
@@ -2232,6 +2255,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         self.read_cache
             .retain(|k, _| k.as_ref() < start || k.as_ref() >= end);
         self.size = next;
+        self.clear_ranges = self.clear_ranges.saturating_add(1);
         Ok(())
     }
 
@@ -2366,89 +2390,10 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct StubTxn {
-        data: BTreeMap<Bytes, Bytes>,
-        gets: usize,
-        protected: usize,
-    }
-
-    impl ReadOps for StubTxn {
-        async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
-            self.gets += 1;
-            Ok(self.data.get(&k).cloned())
-        }
-
-        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-            Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
-        }
-
-        async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
-            unreachable!()
-        }
-
-        async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
-            unreachable!()
-        }
-    }
-
-    impl WriteTxn for StubTxn {
-        type BulkRun = crate::storage::backend::NoBulkRun;
-
-        fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
-            self.protected += keys.len();
-            Ok(())
-        }
-
-        fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
-            if range.start() < range.end() {
-                self.protected += 1;
-            }
-            Ok(())
-        }
-
-        async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
-            for m in muts {
-                match m {
-                    Mutation::Put { key, value } => {
-                        self.data.insert(key, value);
-                    }
-                    Mutation::Delete { key } => {
-                        self.data.remove(&key);
-                    }
-                    Mutation::Add { key, operand } => {
-                        let sum = crate::storage::backend::add_le(
-                            self.data.get(&key).map(Bytes::as_ref),
-                            &operand,
-                        );
-                        self.data.insert(key, sum);
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-            match *run {}
-        }
-
-        async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-            self.data
-                .retain(|k, _| k.as_ref() < range.start() || k.as_ref() >= range.end());
-            Ok(())
-        }
-
-        async fn commit_with(self, start: crate::storage::backend::CommitStart) -> Result<()> {
-            start.begin()
-        }
-
-        async fn rollback(self) {}
-    }
-
     #[tokio::test]
     async fn apply_sorted_blind_puts_validates_scope_order_limits_and_skips_read_cache() {
         use crate::api::{IndexConfig, Metric};
-        use crate::storage::test_support::{id, test_manifest};
+        use crate::storage::test_support::{RecordingWriteTxn, id, test_manifest};
 
         let limits = HardLimits {
             max_key_bytes: 16,
@@ -2465,7 +2410,7 @@ mod tests {
         let k = |suffix: &[u8]| Bytes::from([serving.start(), suffix].concat());
         let b = Bytes::from_static;
 
-        let mut unbound = WriteLogicalTxn::bootstrap(StubTxn::default(), limits, budget);
+        let mut unbound = WriteLogicalTxn::bootstrap(RecordingWriteTxn::default(), limits, budget);
         assert_eq!(
             unbound
                 .apply_sorted_blind_puts(&[(k(b"a"), b(b"1"))])
@@ -2475,7 +2420,8 @@ mod tests {
             ErrorKind::InvalidArgument
         );
 
-        let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
+        let mut txn =
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
         let fence = Bytes::from(serving.end().to_vec());
         for (key, value) in [(fence.clone(), b(b"keep")), (k(b"b"), b(b"old"))] {
             txn.read_cache.insert(key, Some(value));
@@ -2534,7 +2480,7 @@ mod tests {
     #[tokio::test]
     async fn clear_range_invalidates_only_cached_keys_inside_cleared_range() {
         use crate::api::{IndexConfig, Metric};
-        use crate::storage::test_support::{id, pk};
+        use crate::storage::test_support::{RecordingWriteTxn, id, pk};
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
@@ -2548,7 +2494,8 @@ mod tests {
             max_mutation_bytes: 4_096,
             mutation_key_overhead_bytes: 0,
         };
-        let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
+        let mut txn =
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
 
         let before = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
         let inside_a = Bytes::from(keys::header_key(id(1), tree_id, pk(2)));
@@ -2571,7 +2518,7 @@ mod tests {
     #[tokio::test]
     async fn apply_final_applies_mutations_without_populating_read_cache() {
         use crate::api::{IndexConfig, Metric};
-        use crate::storage::test_support::{id, pk};
+        use crate::storage::test_support::{RecordingWriteTxn, id, pk};
         use crate::storage::values::{PartitionHeader, PartitionTransition};
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
@@ -2586,7 +2533,8 @@ mod tests {
             max_mutation_bytes: 4_096,
             mutation_key_overhead_bytes: 4,
         };
-        let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
+        let mut txn =
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
 
         // Empty builder is a no-op and preserves existing read cache.
         let cached_key = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
@@ -3034,5 +2982,90 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidArgument
         );
+    }
+
+    #[tokio::test]
+    async fn can_delete_and_can_clear_range_enforce_physical_overhead_and_affected_ceiling() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::test_support::{RecordingWriteTxn, id, pk};
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [7; 32]).unwrap();
+        let tree_id = TreeId::INITIAL;
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        };
+        let r1 = LogicalRange::partition(&manifest, tree_id, pk(1)).unwrap();
+        let r2 = LogicalRange::partition(&manifest, tree_id, pk(2)).unwrap();
+        let del_key = LogicalKey::Header {
+            index: id(1),
+            tree_id,
+            partition: pk(3),
+        };
+        let del_len = keys::encode_key(&del_key).unwrap().len();
+        let r1_logical = r1.raw.start().len() + r1.raw.end().len();
+        let r2_logical = r2.raw.start().len() + r2.raw.end().len();
+        let overhead = 256_usize;
+
+        // Budget fits `r1` physically (`r1_logical + 2 * overhead`), fits `r1 + r2`
+        // logically, and would even fit `r1 + r2` if `r1` only counted `1 * overhead`,
+        // but does NOT fit `r1 + r2` with `2 * overhead` on both range clears.
+        let r1_phys = r1_logical + 2 * overhead;
+        let r2_phys = r2_logical + 2 * overhead;
+        let budget = AdmissionBudget {
+            max_mutations: 16,
+            max_mutation_bytes: r1_phys + r2_phys - 1,
+            mutation_key_overhead_bytes: overhead,
+        };
+        let mut txn =
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
+        assert!(txn.can_clear_range(&r1));
+        txn.clear_range(&r1).await.unwrap();
+        // Second range clear exceeds physical budget because `r1` charged `2 * overhead`.
+        assert!(!txn.can_clear_range(&r2));
+
+        // Tight physical budget for a single `delete` after one `clear_range`:
+        // `r1_phys + (del_len + overhead)` fits, `r1_phys + (del_len + overhead) - 1` does not.
+        let del_phys = del_len + overhead;
+        let exact_del_budget = AdmissionBudget {
+            max_mutations: 16,
+            max_mutation_bytes: r1_phys + del_phys,
+            mutation_key_overhead_bytes: overhead,
+        };
+        let mut exact_txn = WriteLogicalTxn::for_index(
+            RecordingWriteTxn::default(),
+            &manifest,
+            limits,
+            exact_del_budget,
+        );
+        exact_txn.clear_range(&r1).await.unwrap();
+        assert!(exact_txn.can_delete(&del_key));
+
+        let tight_del_budget = AdmissionBudget {
+            max_mutation_bytes: r1_phys + del_phys - 1,
+            ..exact_del_budget
+        };
+        let mut tight_txn = WriteLogicalTxn::for_index(
+            RecordingWriteTxn::default(),
+            &manifest,
+            limits,
+            tight_del_budget,
+        );
+        tight_txn.clear_range(&r1).await.unwrap();
+        assert!(!tight_txn.can_delete(&del_key));
+
+        // Both `can_clear_range` and `can_delete` enforce `MAX_TXN_AFFECTED_BYTES`
+        // even when `max_mutations` and `max_mutation_bytes` are generous.
+        let generous = AdmissionBudget {
+            max_mutations: 10_000,
+            max_mutation_bytes: 64 * 1024 * 1024,
+            mutation_key_overhead_bytes: overhead,
+        };
+        let mut aff_txn =
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, generous);
+        aff_txn.affected_bytes = MAX_TXN_AFFECTED_BYTES;
+        assert!(!aff_txn.can_clear_range(&r1));
+        assert!(!aff_txn.can_delete(&del_key));
     }
 }

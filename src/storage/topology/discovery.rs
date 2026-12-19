@@ -61,9 +61,7 @@ pub(super) fn parse_raw_child_key(
     raw_key: &[u8],
     raw_value: &[u8],
 ) -> Result<PartitionKey> {
-    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-    let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
-    let child = PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())?;
+    let child = crate::storage::keys::parse_raw_child_key(prefix, raw_key)?;
     // O(1) framing and exact level-specific payload byte length check.
     let _ = ChildEntry::encoded_centroid_slice_for_level(raw_value, dimension, parent_level)?;
     Ok(child)

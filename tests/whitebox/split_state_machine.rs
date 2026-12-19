@@ -93,9 +93,7 @@ async fn relocate_split_leaf<T: WriteTxn>(
         .expect("source header");
     let targets = topology::lock_split_targets(txn, tree_id, source, source_header).await?;
     let moves: Vec<_> = moves.iter().map(LeafMove::entry).collect();
-    topology::relocate_raw_leaf_entries(txn, tree_id, &targets, &moves)
-        .await
-        .map(|(moved, _)| moved)
+    topology::relocate_raw_leaf_entries(txn, tree_id, &targets, &moves).await
 }
 
 /// Locks `source` and target internal Headers in `txn` and delegates to
@@ -117,9 +115,7 @@ async fn relocate_children<T: WriteTxn>(
         }
         other => panic!("unexpected internal relocation source transition {other:?}"),
     };
-    topology::relocate_child_entries(txn, tree_id, &targets, moves)
-        .await
-        .map(|(moved, _)| moved)
+    topology::relocate_child_entries(txn, tree_id, &targets, moves).await
 }
 
 /// Stages one foreground record insert through the unified prepared membership API.

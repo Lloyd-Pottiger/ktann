@@ -841,39 +841,7 @@ impl ExactQuery<'_> {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let (r_blocks, r_tail) = record.as_chunks::<8>();
-        match self.metric {
-            Metric::L2 => Ok((
-                sum_f64_8(
-                    self.components,
-                    r_blocks.iter().copied(),
-                    r_tail.iter().copied(),
-                    |q, b| {
-                        let d = q - b;
-                        d * d
-                    },
-                ),
-                0.0,
-            )),
-            Metric::InnerProduct => Ok((
-                -sum_f64_8(
-                    self.components,
-                    r_blocks.iter().copied(),
-                    r_tail.iter().copied(),
-                    |q, b| q * b,
-                ),
-                0.0,
-            )),
-            Metric::Cosine => {
-                let (dot, record_norm_sq) = cosine_f64_8(
-                    self.components,
-                    r_blocks.iter().copied(),
-                    r_tail.iter().copied(),
-                );
-                let record_norm = record_norm_sq.sqrt();
-                let distance = finish_cosine_with_norm(dot, self.norm, record_norm)?;
-                Ok((distance, record_norm))
-            }
-        }
+        self.score_blocks(r_blocks.iter().copied(), r_tail.iter().copied())
     }
 
     #[inline(always)]
@@ -883,17 +851,14 @@ impl ExactQuery<'_> {
             return Err(Error::new(ErrorKind::Corruption));
         }
         if matches!(self.metric, Metric::Cosine) {
-            let norm = record.norm();
-            if norm > 0.0 && norm.is_finite() {
-                let (r_blocks, r_tail) = vec.as_chunks::<8>();
-                let dot = sum_f64_8(
-                    self.components,
-                    r_blocks.iter().copied(),
-                    r_tail.iter().copied(),
-                    |q, b| q * b,
-                );
-                return finish_cosine_with_norm(dot, self.norm, norm);
-            }
+            let (r_blocks, r_tail) = vec.as_chunks::<8>();
+            let dot = sum_f64_8(
+                self.components,
+                r_blocks.iter().copied(),
+                r_tail.iter().copied(),
+                |q, b| q * b,
+            );
+            return finish_cosine_with_norm(dot, self.norm, record.norm());
         }
         self.distance_validated_portable(vec)
     }
@@ -919,20 +884,11 @@ impl ExactQuery<'_> {
                 Ok((-da, -db))
             }
             Metric::Cosine => {
-                let na = left.norm();
-                let nb = right.norm();
-                if na > 0.0 && na.is_finite() && nb > 0.0 && nb.is_finite() {
-                    let (da, db) = sum_pair_f64_8(self.components, a, b, |q, v| q * v);
-                    Ok((
-                        finish_cosine_with_norm(da, self.norm, na)?,
-                        finish_cosine_with_norm(db, self.norm, nb)?,
-                    ))
-                } else {
-                    Ok((
-                        self.distance_cached_portable(left)?,
-                        self.distance_cached_portable(right)?,
-                    ))
-                }
+                let (da, db) = sum_pair_f64_8(self.components, a, b, |q, v| q * v);
+                Ok((
+                    finish_cosine_with_norm(da, self.norm, left.norm())?,
+                    finish_cosine_with_norm(db, self.norm, right.norm())?,
+                ))
             }
         }
     }
@@ -949,6 +905,7 @@ impl ExactQuery<'_> {
             }),
             r_tail.iter().copied().map(f32::from_le_bytes),
         )
+        .map(|(ranking, _)| ranking)
     }
 
     #[inline(always)]
@@ -956,16 +913,23 @@ impl ExactQuery<'_> {
         &self,
         blocks: impl Iterator<Item = [f32; 8]>,
         tail: impl Iterator<Item = f32>,
-    ) -> Result<f64> {
+    ) -> Result<(f64, f64)> {
         match self.metric {
-            Metric::L2 => Ok(sum_f64_8(self.components, blocks, tail, |q, b| {
-                let d = q - b;
-                d * d
-            })),
-            Metric::InnerProduct => Ok(-sum_f64_8(self.components, blocks, tail, |q, b| q * b)),
+            Metric::L2 => Ok((
+                sum_f64_8(self.components, blocks, tail, |q, b| {
+                    let d = q - b;
+                    d * d
+                }),
+                0.0,
+            )),
+            Metric::InnerProduct => {
+                Ok((-sum_f64_8(self.components, blocks, tail, |q, b| q * b), 0.0))
+            }
             Metric::Cosine => {
                 let (dot, record_norm_sq) = cosine_f64_8(self.components, blocks, tail);
-                finish_cosine_exact(dot, self.norm, record_norm_sq)
+                let record_norm = record_norm_sq.sqrt();
+                let distance = finish_cosine_with_norm(dot, self.norm, record_norm)?;
+                Ok((distance, record_norm))
             }
         }
     }
@@ -1029,8 +993,8 @@ mod wide {
     use crate::api::{Error, ErrorKind, Metric};
 
     use super::{
-        CachedRecord, ExactQuery, Result, WideIsa, finish_cosine_exact, finish_cosine_with_norm,
-        reduce_lanes, validate_canonical_le_f32s,
+        CachedRecord, ExactQuery, Result, WideIsa, finish_cosine_with_norm, reduce_lanes,
+        validate_canonical_le_f32s,
     };
 
     /// Dispatches [`ExactQuery::distance_validated`] to the detected path.
@@ -1353,16 +1317,6 @@ mod wide {
     /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
     unsafe fn distance_cached_avx2(q: &ExactQuery<'_>, record: &CachedRecord) -> Result<f64> {
-        let vec = record.vector();
-        if vec.len() != q.components.len() {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        if matches!(q.metric, Metric::Cosine) && !(record.norm() > 0.0 && record.norm().is_finite())
-        {
-            // SAFETY: caller guarantees AVX2 support.
-            return unsafe { distance_validated_with_norm_avx2(q, vec) }
-                .map(|(ranking, _)| ranking);
-        }
         q.distance_cached_portable(record)
     }
 
@@ -1389,21 +1343,12 @@ mod wide {
                 Ok((-da, -db))
             }
             Metric::Cosine => {
-                let na = left.norm();
-                let nb = right.norm();
-                if na > 0.0 && na.is_finite() && nb > 0.0 && nb.is_finite() {
-                    // SAFETY: caller guarantees AVX2 and all three lengths match above.
-                    let (da, db) = unsafe { dot_pair_avx2(q.components, a, b) };
-                    Ok((
-                        finish_cosine_with_norm(da, q.norm, na)?,
-                        finish_cosine_with_norm(db, q.norm, nb)?,
-                    ))
-                } else {
-                    // SAFETY: caller guarantees AVX2 support.
-                    Ok((unsafe { distance_cached_avx2(q, left) }?, unsafe {
-                        distance_cached_avx2(q, right)
-                    }?))
-                }
+                // SAFETY: caller guarantees AVX2 and all three lengths match above.
+                let (da, db) = unsafe { dot_pair_avx2(q.components, a, b) };
+                Ok((
+                    finish_cosine_with_norm(da, q.norm, left.norm())?,
+                    finish_cosine_with_norm(db, q.norm, right.norm())?,
+                ))
             }
         }
     }
@@ -1418,7 +1363,7 @@ mod wide {
             // SAFETY: caller guarantees AVX2 and `validate_canonical_le_f32s`
             // verified `raw.len() == q.components.len() * 4`.
             let (dot, record_norm_sq) = unsafe { cosine_le_bytes_avx2(q.components, raw) };
-            return finish_cosine_exact(dot, q.norm, record_norm_sq);
+            return finish_cosine_with_norm(dot, q.norm, record_norm_sq.sqrt());
         }
         q.distance_le_bytes_portable(raw)
     }
@@ -1469,13 +1414,8 @@ pub(crate) fn decode_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<
 }
 
 #[inline(always)]
-fn finish_cosine_exact(dot: f64, query_norm: f64, record_norm_sq: f64) -> Result<f64> {
-    finish_cosine_with_norm(dot, query_norm, record_norm_sq.sqrt())
-}
-
-#[inline(always)]
 fn finish_cosine_with_norm(dot: f64, query_norm: f64, record_norm: f64) -> Result<f64> {
-    if !record_norm.is_finite() || record_norm == 0.0 {
+    if !record_norm.is_finite() || record_norm <= 0.0 {
         return Err(vector_error(VectorSource::Persistent));
     }
     let distance = 1.0 - dot / (query_norm * record_norm);
@@ -2150,8 +2090,6 @@ mod tests {
 
                 let cached_l = CachedRecord::new(Arc::clone(&left_vec), norm_l);
                 let cached_r = CachedRecord::new(Arc::clone(&right_vec), norm_r);
-                let unnormed_l = CachedRecord::new(Arc::clone(&left_vec), 0.0);
-                let unnormed_r = CachedRecord::new(Arc::clone(&right_vec), 0.0);
 
                 for isa in WideIsa::supported() {
                     let exact = kernel
@@ -2167,40 +2105,30 @@ mod tests {
                         want_l.to_bits(),
                         "{isa:?} {metric:?} dim={dimension}"
                     );
+                    let (pl, pr) = exact.distance_pair_cached(&cached_l, &cached_r).unwrap();
                     assert_eq!(
-                        exact.distance_cached(&unnormed_l).unwrap().to_bits(),
+                        pl.to_bits(),
                         want_l.to_bits(),
-                        "fallback norm=0 {isa:?} {metric:?} dim={dimension}"
+                        "pair left {isa:?} {metric:?} dim={dimension}"
                     );
-                    for (pair_l, pair_r) in [
-                        (&cached_l, &cached_r),
-                        (&cached_l, &unnormed_r),
-                        (&unnormed_l, &cached_r),
-                        (&unnormed_l, &unnormed_r),
-                    ] {
-                        let (pl, pr) = exact.distance_pair_cached(pair_l, pair_r).unwrap();
-                        assert_eq!(
-                            pl.to_bits(),
-                            want_l.to_bits(),
-                            "pair left {isa:?} {metric:?} dim={dimension}"
-                        );
-                        assert_eq!(
-                            pr.to_bits(),
-                            want_r.to_bits(),
-                            "pair right {isa:?} {metric:?} dim={dimension}"
-                        );
-                    }
+                    assert_eq!(
+                        pr.to_bits(),
+                        want_r.to_bits(),
+                        "pair right {isa:?} {metric:?} dim={dimension}"
+                    );
                 }
             }
         }
 
-        // Wrong vector length and zero Cosine record fail closed as Corruption.
+        // Wrong vector length and invalid cached Cosine norms fail closed as Corruption.
         let cos = MetricKernel::new(4, Metric::Cosine).unwrap();
         let query = [1.0_f32, 2.0, 3.0, 4.0];
         let q_norm = cos.norm_validated(&query);
         let good = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0, 0.0]), 1.0);
         let short = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0]), 1.0);
         let zero = CachedRecord::new(Arc::from([0.0_f32; 4]), 0.0);
+        let bogus_zero_norm = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0, 0.0]), 0.0);
+        let bogus_nan_norm = CachedRecord::new(Arc::from([1.0_f32, 0.0, 0.0, 0.0]), f64::NAN);
         for isa in WideIsa::supported() {
             let exact = cos.exact_query_from_validated(&query, q_norm).with_isa(isa);
             assert_eq!(
@@ -2210,25 +2138,20 @@ mod tests {
                     .kind(),
                 ErrorKind::Corruption
             );
-            assert_eq!(
-                exact.distance_cached(&short).unwrap_err().kind(),
-                ErrorKind::Corruption
-            );
-            assert_eq!(
-                exact.distance_cached(&zero).unwrap_err().kind(),
-                ErrorKind::Corruption
-            );
-            assert_eq!(
-                exact
-                    .distance_pair_cached(&good, &short)
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Corruption
-            );
-            assert_eq!(
-                exact.distance_pair_cached(&good, &zero).unwrap_err().kind(),
-                ErrorKind::Corruption
-            );
+            for bad in [&short, &zero, &bogus_zero_norm, &bogus_nan_norm] {
+                assert_eq!(
+                    exact.distance_cached(bad).unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+                assert_eq!(
+                    exact.distance_pair_cached(&good, bad).unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+                assert_eq!(
+                    exact.distance_pair_cached(bad, &good).unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+            }
         }
     }
 }

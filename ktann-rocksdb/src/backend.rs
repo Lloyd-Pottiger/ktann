@@ -212,12 +212,16 @@ impl PhysicalPrefix {
         Ok(())
     }
 
-    pub(crate) fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
+    pub(crate) fn encode_key_vec(&self, logical_key: &[u8]) -> Result<Vec<u8>> {
         self.check_key_len(logical_key)?;
         let mut physical_key = Vec::with_capacity(self.bytes.len() + logical_key.len());
         physical_key.extend_from_slice(&self.bytes);
         physical_key.extend_from_slice(logical_key);
-        Ok(Bytes::from(physical_key))
+        Ok(physical_key)
+    }
+
+    pub(crate) fn encode_key(&self, logical_key: &[u8]) -> Result<Bytes> {
+        self.encode_key_vec(logical_key).map(Bytes::from)
     }
 
     fn decode_key<'a>(&self, physical_key: &'a [u8]) -> Result<&'a [u8]> {
@@ -231,6 +235,13 @@ impl PhysicalPrefix {
             start: self.encode_key(range.start())?,
             end: self.encode_key(range.end())?,
         })
+    }
+
+    fn encode_key_range(&self, range: &KeyRange) -> Result<KeyRange> {
+        Ok(KeyRange::new(
+            self.encode_key_vec(range.start())?,
+            self.encode_key_vec(range.end())?,
+        ))
     }
 }
 
@@ -277,6 +288,8 @@ enum CommitPayload {
         /// Whether the commit must be durable before it is acknowledged. Only a
         /// commit whose writes are all sorted runs may skip its WAL sync.
         durable: bool,
+        /// Whether `writes` may contain any `StagedWrite::Add` entry.
+        has_adds: bool,
     },
     /// Solo external SST file ingestion produced by [`RocksDbBulkRunWriter`].
     IngestSst(RocksDbBulkRun),
@@ -444,6 +457,45 @@ impl fmt::Debug for RocksDbReadTxn<'_> {
     }
 }
 
+/// Staged mutations owned by one [`RocksDbWriteTxn`].
+///
+/// A transaction either stages ordinary point/range/sorted-run mutations or
+/// ingests one out-of-band [`RocksDbBulkRun`] SST — never both.
+enum StagedMutations {
+    Batch {
+        /// Staged point mutations keyed by physical key.
+        writes: BTreeMap<Bytes, StagedWrite>,
+        /// Coalesced, sorted, disjoint physical cleared ranges.
+        clears: Vec<KeyRange>,
+        /// Coalesced, sorted, disjoint physical ranges covering every
+        /// [`WriteTxn::put_sorted_run`], recorded as range conflict evidence in
+        /// place of their individual keys.
+        runs: Vec<KeyRange>,
+        /// Whether any put, delete, or add was staged outside `put_sorted_run`.
+        /// Such a commit must be durable before it is acknowledged even when its
+        /// keys fall inside a run's range.
+        point_writes: bool,
+        /// Whether any `StagedWrite::Add` was staged in `writes`.
+        has_adds: bool,
+    },
+    /// Out-of-band staged SST run to ingest atomically at commit time.
+    /// Cannot be combined with staged point writes, clears, sorted runs, or
+    /// subsequent reads.
+    BulkRun(RocksDbBulkRun),
+}
+
+impl StagedMutations {
+    fn empty_batch() -> Self {
+        Self::Batch {
+            writes: BTreeMap::new(),
+            clears: Vec::new(),
+            runs: Vec::new(),
+            point_writes: false,
+            has_adds: false,
+        }
+    }
+}
+
 /// An atomic RocksDB write transaction with snapshot reads and read-your-writes.
 ///
 /// Holds an immutable native snapshot plus an in-memory overlay of staged
@@ -460,22 +512,8 @@ pub struct RocksDbWriteTxn<'backend> {
     /// Coalesced, sorted, disjoint physical ranges whose overlapping concurrent
     /// writes or clears abort this commit.
     protected_ranges: Vec<KeyRange>,
-    /// Staged point mutations keyed by physical key.
-    writes: BTreeMap<Bytes, StagedWrite>,
-    /// Coalesced, sorted, disjoint physical cleared ranges.
-    clears: Vec<KeyRange>,
-    /// Coalesced, sorted, disjoint physical ranges covering every
-    /// [`WriteTxn::put_sorted_run`], recorded as range conflict evidence in
-    /// place of their individual keys.
-    runs: Vec<KeyRange>,
-    /// Whether any put, delete, or add was staged outside `put_sorted_run`.
-    /// Such a commit must be durable before it is acknowledged even when its
-    /// keys fall inside a run's range.
-    point_writes: bool,
-    /// Optional out-of-band staged SST run to ingest atomically at commit time.
-    /// Cannot be combined with staged point writes, clears, sorted runs, or
-    /// subsequent reads.
-    bulk_run: Option<RocksDbBulkRun>,
+    /// Staged batch mutations or one exclusive out-of-band bulk SST run.
+    staged: StagedMutations,
     /// Owner identity of the backend that opened this write transaction.
     bulk_owner_id: u64,
     size: TransactionSize,
@@ -553,11 +591,7 @@ impl Backend for RocksDbBackend {
             conflicts: &self.conflicts,
             protected: BTreeSet::new(),
             protected_ranges: Vec::new(),
-            writes: BTreeMap::new(),
-            clears: Vec::new(),
-            runs: Vec::new(),
-            point_writes: false,
-            bulk_run: None,
+            staged: StagedMutations::empty_batch(),
             bulk_owner_id: self.bulk_ingest.owner_id(),
             size: TransactionSize::default(),
         })
@@ -732,14 +766,17 @@ impl RocksDbReadTxn<'_> {
             })?;
             if resolved < chunk.len() {
                 let remaining = &order[chunk_start + resolved..];
-                let missing_keys: Vec<Bytes> =
-                    remaining.iter().map(|&idx| keys[idx].clone()).collect();
                 let permit = self.blocking.acquire().await?;
-                let fetched =
-                    permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, &missing_keys))?;
-                for (&idx, value) in remaining.iter().zip(fetched) {
-                    values[idx] = value;
-                }
+                permit.run(|| {
+                    batch_get_sorted_indices(
+                        &self.snapshot,
+                        db_cf,
+                        self.prefix,
+                        keys,
+                        remaining,
+                        &mut values,
+                    )
+                })?;
                 return Ok(values);
             }
             chunk_start = chunk_end;
@@ -786,14 +823,10 @@ impl RocksDbReadTxn<'_> {
 }
 
 impl RocksDbWriteTxn<'_> {
-    fn has_overlay(&self) -> bool {
-        !self.writes.is_empty() || !self.clears.is_empty()
-    }
-
-    fn overlay(&self) -> Overlay<'_> {
-        Overlay {
-            writes: &self.writes,
-            clears: &self.clears,
+    fn batch_overlay(&self) -> Result<Overlay<'_>> {
+        match &self.staged {
+            StagedMutations::Batch { writes, clears, .. } => Ok(Overlay { writes, clears }),
+            StagedMutations::BulkRun(_) => Err(Error::new(ErrorKind::InvalidArgument)),
         }
     }
 
@@ -803,9 +836,11 @@ impl RocksDbWriteTxn<'_> {
         })
     }
 
-    /// Admits and stages `mutations` in order without classifying them as
-    /// point writes; callers record whether they were.
+    /// Admits and stages point `mutations` in order.
     fn stage_batch(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+        if !matches!(self.staged, StagedMutations::Batch { .. }) {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
         let (prepared, size) = PreparedMutation::batch(
             mutations,
             self.size,
@@ -813,41 +848,54 @@ impl RocksDbWriteTxn<'_> {
             |mutation| self.prepare(mutation),
         )?;
         self.size = size;
+        let StagedMutations::Batch {
+            writes,
+            clears,
+            has_adds,
+            ..
+        } = &mut self.staged
+        else {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        };
         for mutation in prepared {
-            self.apply_prepared(mutation);
+            apply_prepared(writes, clears, has_adds, mutation);
         }
         Ok(())
     }
+}
 
-    fn apply_prepared(&mut self, mutation: PreparedMutation) {
-        let key = mutation.key().clone();
-        match mutation.op() {
-            MutationOp::Put(value) => {
-                self.writes.insert(key, StagedWrite::Put(value.clone()));
-            }
-            MutationOp::Delete => {
-                self.writes.insert(key, StagedWrite::Delete);
-            }
-            MutationOp::Add(operand) => {
-                if let Some(existing) = self.writes.get_mut(&key) {
-                    match existing {
-                        StagedWrite::Put(value) => {
-                            *value = add_le(Some(value.as_ref()), operand);
-                        }
-                        StagedWrite::Delete => {
-                            *existing = StagedWrite::Put(add_le(None, operand));
-                        }
-                        StagedWrite::Add(operands) => {
-                            operands.push(operand.clone());
-                        }
+fn apply_prepared(
+    writes: &mut BTreeMap<Bytes, StagedWrite>,
+    clears: &[KeyRange],
+    has_adds: &mut bool,
+    mutation: PreparedMutation,
+) {
+    let (key, op) = mutation.into_parts();
+    match op {
+        MutationOp::Put(value) => {
+            writes.insert(key, StagedWrite::Put(value));
+        }
+        MutationOp::Delete => {
+            writes.insert(key, StagedWrite::Delete);
+        }
+        MutationOp::Add(operand) => {
+            if let Some(existing) = writes.get_mut(&key) {
+                match existing {
+                    StagedWrite::Put(value) => {
+                        *value = add_le(Some(value.as_ref()), &operand);
                     }
-                } else if sorted_ranges_contain(&self.clears, &key) {
-                    self.writes
-                        .insert(key, StagedWrite::Put(add_le(None, operand)));
-                } else {
-                    self.writes
-                        .insert(key, StagedWrite::Add(vec![operand.clone()]));
+                    StagedWrite::Delete => {
+                        *existing = StagedWrite::Put(add_le(None, &operand));
+                    }
+                    StagedWrite::Add(operands) => {
+                        operands.push(operand);
+                    }
                 }
+            } else if sorted_ranges_contain(clears, &key) {
+                writes.insert(key, StagedWrite::Put(add_le(None, &operand)));
+            } else {
+                *has_adds = true;
+                writes.insert(key, StagedWrite::Add(vec![operand]));
             }
         }
     }
@@ -855,27 +903,23 @@ impl RocksDbWriteTxn<'_> {
 
 impl ReadOps for RocksDbWriteTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        if self.bulk_run.is_some() {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
+        let overlay = self.batch_overlay()?;
         let physical = self.view.prefix.encode_key(&key)?;
-        match self.writes.get(&physical) {
+        match overlay.writes.get(&physical) {
             Some(StagedWrite::Put(value)) => Ok(Some(value.clone())),
             Some(StagedWrite::Delete) => Ok(None),
             Some(StagedWrite::Add(operands)) => {
                 let base = self.view.get_physical(&physical).await?;
                 Ok(Some(fold_adds(base.as_deref(), operands)))
             }
-            None if sorted_ranges_contain(&self.clears, &physical) => Ok(None),
+            None if sorted_ranges_contain(overlay.clears, &physical) => Ok(None),
             None => self.view.get_physical(&physical).await,
         }
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        if self.bulk_run.is_some() {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-        if !self.has_overlay() {
+        let overlay = self.batch_overlay()?;
+        if overlay.writes.is_empty() && overlay.clears.is_empty() {
             return self.view.batch_get(keys).await;
         }
         for key in &keys {
@@ -885,18 +929,22 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         let mut values: Vec<Option<Bytes>> = vec![None; keys.len()];
         let mut snapshot_indices: Vec<(usize, Option<Bytes>)> = Vec::new();
         let mut snapshot_keys: Vec<Bytes> = Vec::new();
+        let prefix = self.view.prefix.as_bytes();
+        let mut physical = Vec::with_capacity(prefix.len() + 64);
+        physical.extend_from_slice(prefix);
 
         for (index, logical_key) in keys.into_iter().enumerate() {
-            let physical = self.view.prefix.encode_key(&logical_key)?;
-            match self.writes.get(&physical) {
+            physical.truncate(prefix.len());
+            physical.extend_from_slice(&logical_key);
+            match overlay.writes.get(physical.as_slice()) {
                 Some(StagedWrite::Put(value)) => values[index] = Some(value.clone()),
                 Some(StagedWrite::Delete) => {}
                 Some(StagedWrite::Add(_)) => {
-                    snapshot_indices.push((index, Some(physical)));
+                    snapshot_indices.push((index, Some(Bytes::copy_from_slice(&physical))));
                     snapshot_keys.push(logical_key);
                 }
                 None => {
-                    if !sorted_ranges_contain(&self.clears, &physical) {
+                    if !sorted_ranges_contain(overlay.clears, &physical) {
                         snapshot_indices.push((index, None));
                         snapshot_keys.push(logical_key);
                     }
@@ -909,7 +957,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
             for ((index, add_physical), base) in snapshot_indices.into_iter().zip(fetched) {
                 values[index] = match add_physical {
                     Some(physical) => {
-                        let Some(StagedWrite::Add(operands)) = self.writes.get(&physical) else {
+                        let Some(StagedWrite::Add(operands)) = overlay.writes.get(&physical) else {
                             return Err(Error::new(ErrorKind::Backend));
                         };
                         Some(fold_adds(base.as_deref(), operands))
@@ -922,10 +970,8 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        if self.bulk_run.is_some() {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-        self.view.scan_overlay(self.overlay(), range, limits).await
+        let overlay = self.batch_overlay()?;
+        self.view.scan_overlay(overlay, range, limits).await
     }
 
     async fn batch_scan(
@@ -933,12 +979,8 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        if self.bulk_run.is_some() {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-        self.view
-            .batch_scan_overlay(self.overlay(), ranges, limits)
-            .await
+        let overlay = self.batch_overlay()?;
+        self.view.batch_scan_overlay(overlay, ranges, limits).await
     }
 
     async fn batch_get_and_scan(
@@ -947,10 +989,8 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-        if self.bulk_run.is_some() {
-            return Err(Error::new(ErrorKind::InvalidArgument));
-        }
-        if !self.has_overlay() {
+        let overlay = self.batch_overlay()?;
+        if overlay.writes.is_empty() && overlay.clears.is_empty() {
             return self.view.batch_get_and_scan(keys, ranges, limits).await;
         }
         limits.validate()?;
@@ -984,120 +1024,163 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         if range.start() >= range.end() {
             return Ok(());
         }
-        let physical = self.view.prefix.encode_range(range)?;
-        let phys_range = KeyRange::new(physical.start.to_vec(), physical.end.to_vec());
+        let phys_range = self.view.prefix.encode_key_range(range)?;
         self.protected_ranges = coalesce_range(&self.protected_ranges, &phys_range);
         Ok(())
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-        if self.bulk_run.is_some() {
+        if !matches!(self.staged, StagedMutations::Batch { .. }) {
             return Err(Error::new(ErrorKind::InvalidArgument));
         }
         if !mutations.is_empty() {
             self.stage_batch(mutations)?;
-            self.point_writes = true;
+            if let StagedMutations::Batch { point_writes, .. } = &mut self.staged {
+                *point_writes = true;
+            }
         }
         Ok(())
     }
 
-    async fn put_sorted_run(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
-        if self.bulk_run.is_some() {
+    async fn put_sorted_run(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
+        let StagedMutations::Batch { writes, runs, .. } = &mut self.staged else {
             return Err(Error::new(ErrorKind::InvalidArgument));
-        }
+        };
         let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
             return Ok(());
         };
         if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
             return Err(Error::new(ErrorKind::InvalidArgument));
         }
+        let budget = self.view.prefix.admission_budget();
+        let prefix = self.view.prefix.as_bytes();
+        let max_logical_key = self.view.prefix.max_logical_key_bytes();
+        let mut size = self.size.with_charge(kvs.len(), 0, budget)?;
+        for (key, value) in kvs {
+            if key.len() > max_logical_key || value.len() > ROCKSDB_MAX_VALUE_BYTES {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            let charged = prefix
+                .len()
+                .checked_add(key.len())
+                .and_then(|n| n.checked_add(value.len()))
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            size = size.with_charge(0, charged, budget)?;
+        }
         // The prefix encoding preserves order, so the physical run spans
         // `[encode(first), successor(encode(last)))`.
-        let start = self.view.prefix.encode_key(first)?.to_vec();
-        let mut end = self.view.prefix.encode_key(last)?.to_vec();
+        let start = self.view.prefix.encode_key_vec(first)?;
+        let mut end = self.view.prefix.encode_key_vec(last)?;
         end.push(0);
-        self.stage_batch(
-            kvs.into_iter()
-                .map(|(key, value)| Mutation::Put { key, value })
-                .collect(),
-        )?;
-        self.runs = coalesce_range(&self.runs, &KeyRange::new(start, end));
+        for (key, value) in kvs {
+            let mut physical = Vec::with_capacity(prefix.len() + key.len());
+            physical.extend_from_slice(prefix);
+            physical.extend_from_slice(key);
+            writes.insert(Bytes::from(physical), StagedWrite::Put(value.clone()));
+        }
+        self.size = size;
+        *runs = coalesce_range(runs, &KeyRange::new(start, end));
         Ok(())
     }
 
     async fn ingest_bulk_run(&mut self, run: &RocksDbBulkRun) -> Result<()> {
-        if self.bulk_run.is_some()
-            || self.has_overlay()
-            || !self.runs.is_empty()
-            || self.point_writes
+        let StagedMutations::Batch {
+            writes,
+            clears,
+            runs,
+            point_writes,
+            ..
+        } = &self.staged
+        else {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        };
+        if !writes.is_empty()
+            || !clears.is_empty()
+            || !runs.is_empty()
+            || *point_writes
             || run.owner_id() != self.bulk_owner_id
             || run.is_claimed()
         {
             return Err(Error::new(ErrorKind::InvalidArgument));
         }
-        self.bulk_run = Some(run.clone());
+        self.staged = StagedMutations::BulkRun(run.clone());
         Ok(())
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-        if self.bulk_run.is_some() {
+        let StagedMutations::Batch { writes, clears, .. } = &mut self.staged else {
             return Err(Error::new(ErrorKind::InvalidArgument));
-        }
+        };
         if range.start() >= range.end() {
             return Ok(());
         }
-        let physical = self.view.prefix.encode_range(range)?;
-        let bytes = physical
-            .start
+        let phys_range = self.view.prefix.encode_key_range(range)?;
+        let bytes = phys_range
+            .start()
             .len()
-            .checked_add(physical.end.len())
+            .checked_add(phys_range.end().len())
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         self.size = self
             .size
             .with_charge(1, bytes, self.view.prefix.admission_budget())?;
-        self.writes.retain(|key, _| {
-            key.as_ref() < physical.start.as_ref() || key.as_ref() >= physical.end.as_ref()
-        });
-        let phys_range = KeyRange::new(physical.start.to_vec(), physical.end.to_vec());
-        self.clears = coalesce_range(&self.clears, &phys_range);
+        writes
+            .retain(|key, _| key.as_ref() < phys_range.start() || key.as_ref() >= phys_range.end());
+        *clears = coalesce_range(clears, &phys_range);
         Ok(())
     }
 
     async fn commit_with(self, start: CommitStart) -> Result<()> {
         let ownership = CommitOwnership::waiting();
-        let (written, ranges, charged_bytes, payload) = if let Some(run) = self.bulk_run {
-            let range = run.physical_range().clone();
-            let bytes = run.logical_bytes();
-            (
-                BTreeSet::new(),
-                vec![range],
-                bytes,
-                CommitPayload::IngestSst(run),
-            )
-        } else {
-            // Keys inside a sorted run are covered by the run's range evidence.
-            let written: BTreeSet<Bytes> = self
-                .writes
-                .keys()
-                .filter(|key| !sorted_ranges_contain(&self.runs, key))
-                .cloned()
-                .collect();
-            // Durability follows what was staged, not the conflict evidence: a
-            // point write inside a run's range is absent from `written` but still
-            // needs a synced commit.
-            let durable = self.point_writes || !self.clears.is_empty();
-            let mut ranges = self.clears.clone();
-            ranges.extend(self.runs);
-            (
-                written,
-                ranges,
-                self.size.bytes(),
-                CommitPayload::Batch {
-                    clears: self.clears,
-                    writes: self.writes,
-                    durable,
-                },
-            )
+        let (written, ranges, charged_bytes, payload) = match self.staged {
+            StagedMutations::BulkRun(run) => {
+                let range = run.physical_range().clone();
+                let bytes = run.logical_bytes();
+                (
+                    Vec::new(),
+                    vec![range],
+                    bytes,
+                    CommitPayload::IngestSst(run),
+                )
+            }
+            StagedMutations::Batch {
+                writes,
+                clears,
+                runs,
+                point_writes,
+                has_adds,
+            } => {
+                // Keys inside a sorted run are covered by the run's range evidence.
+                // When no point writes were staged outside `put_sorted_run`, every
+                // key in `writes` falls inside `runs`.
+                let written: Vec<Bytes> = if !point_writes && !runs.is_empty() {
+                    Vec::new()
+                } else if runs.is_empty() {
+                    writes.keys().cloned().collect()
+                } else {
+                    writes
+                        .keys()
+                        .filter(|key| !sorted_ranges_contain(&runs, key))
+                        .cloned()
+                        .collect()
+                };
+                // Durability follows what was staged, not the conflict evidence: a
+                // point write inside a run's range is absent from `written` but still
+                // needs a synced commit.
+                let durable = point_writes || !clears.is_empty();
+                let mut ranges = clears.clone();
+                ranges.extend(runs);
+                (
+                    written,
+                    ranges,
+                    self.size.bytes(),
+                    CommitPayload::Batch {
+                        clears,
+                        writes,
+                        durable,
+                        has_adds,
+                    },
+                )
+            }
         };
 
         let RocksDbReadTxn {
@@ -1155,12 +1238,17 @@ fn publish_group(
     for payload in &group.payloads {
         match payload {
             CommitPayload::Batch {
-                writes, durable, ..
+                writes,
+                durable,
+                has_adds,
+                ..
             } => {
                 sync |= *durable;
-                for (key, op) in writes {
-                    if matches!(op, StagedWrite::Add(_)) {
-                        added.insert(key.clone());
+                if *has_adds {
+                    for (key, op) in writes {
+                        if matches!(op, StagedWrite::Add(_)) {
+                            added.insert(key.clone());
+                        }
                     }
                 }
             }
@@ -1294,6 +1382,17 @@ fn resident_read_options(snapshot: &SnapshotWithThreadMode<'_, DB>) -> ReadOptio
     read_options
 }
 
+/// Reserves initial `BytesMut` slab capacity lazily on the first resident value
+/// so cold probes allocate nothing while warm waves avoid repeated reallocations.
+fn reserve_value_slab(slab: &mut BytesMut, key_count: usize, value_len: usize) {
+    if slab.capacity() == 0 && value_len > 0 {
+        let initial = key_count
+            .saturating_mul(value_len.max(24))
+            .min(4 * 1024 * 1024);
+        slab.reserve(initial.max(value_len));
+    }
+}
+
 /// Probes `keys` in caller order with memory-only point reads and returns the
 /// values of the longest prefix resident in the memtable or block cache. The
 /// first key that would need storage IO ends the probe, so a mostly
@@ -1325,13 +1424,7 @@ fn batch_get_resident(
                 if spans.is_empty() {
                     spans.reserve(keys.len());
                 }
-                if slab.capacity() == 0 && !slice.is_empty() {
-                    let initial = keys
-                        .len()
-                        .saturating_mul(slice.len().max(24))
-                        .min(4 * 1024 * 1024);
-                    slab.reserve(initial.max(slice.len()));
-                }
+                reserve_value_slab(&mut slab, keys.len(), slice.len());
                 let start = slab.len();
                 slab.extend_from_slice(&slice);
                 spans.push(Some((start, slab.len())));
@@ -1485,13 +1578,7 @@ fn batch_get_resident_sorted_chunk(
                     if present.is_empty() {
                         present.reserve(order.len());
                     }
-                    if slab.capacity() == 0 && !found_val.is_empty() {
-                        let initial = order
-                            .len()
-                            .saturating_mul(found_val.len().max(24))
-                            .min(4 * 1024 * 1024);
-                        slab.reserve(initial.max(found_val.len()));
-                    }
+                    reserve_value_slab(&mut slab, order.len(), found_val.len());
                     let start = slab.len();
                     slab.extend_from_slice(found_val);
                     let end = slab.len();
@@ -1557,28 +1644,31 @@ fn scatter_batch_values<V: AsRef<[u8]>>(
     Ok(())
 }
 
-/// Reads `keys` from `snapshot` in sorted physical-key order via RocksDB's
+/// Reads the keys indexed by already-sorted `order` from `snapshot` via RocksDB's
 /// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices,
-/// deduplicating repeated keys and mapping results back to caller order.
+/// deduplicating repeated keys and writing results directly into `values[idx]`.
 ///
-/// Callers have already checked every logical key against the key-length limit.
-fn batch_get(
+/// Callers have already checked every logical key against the key-length limit
+/// and sorted `order` by ascending `keys[idx]`.
+fn batch_get_sorted_indices(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
     (database, cf): (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
     keys: &[Bytes],
-) -> Result<Vec<Option<Bytes>>> {
-    if keys.len() == 1 {
-        let physical_key = prefix.encode_key(&keys[0])?;
-        return Ok(vec![get(snapshot, &physical_key)?]);
+    order: &[usize],
+    values: &mut [Option<Bytes>],
+) -> Result<()> {
+    if order.is_empty() {
+        return Ok(());
     }
-    // PhysicalPrefix prepends a constant prefix, so logical byte order matches
-    // physical key order in RocksDB.
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_unstable_by(|&left, &right| keys[left].cmp(&keys[right]));
+    if order.len() == 1 {
+        let idx = order[0];
+        let physical_key = prefix.encode_key(&keys[idx])?;
+        values[idx] = get(snapshot, &physical_key)?;
+        return Ok(());
+    }
 
-    let mut values = vec![None; keys.len()];
-    let chunk_capacity = keys.len().min(MAX_BATCH_POINT_READS);
+    let chunk_capacity = order.len().min(MAX_BATCH_POINT_READS);
     let mut key_slab: Vec<u8> = Vec::new();
     let mut key_spans: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
@@ -1615,12 +1705,37 @@ fn batch_get(
 
         let key_slices = key_spans.iter().map(|&(s, e)| &key_slab[s..e]);
         scatter_batch_values(
-            &mut values,
-            &order,
+            values,
+            order,
             &groups,
             database.batched_multi_get_cf_opt(cf, key_slices, true, &read_options),
         )?;
     }
+    Ok(())
+}
+
+/// Reads `keys` from `snapshot` in sorted physical-key order via RocksDB's
+/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices,
+/// deduplicating repeated keys and mapping results back to caller order.
+///
+/// Callers have already checked every logical key against the key-length limit.
+fn batch_get(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    db_cf: (&DB, &ColumnFamily),
+    prefix: &PhysicalPrefix,
+    keys: &[Bytes],
+) -> Result<Vec<Option<Bytes>>> {
+    if keys.len() == 1 {
+        let physical_key = prefix.encode_key(&keys[0])?;
+        return Ok(vec![get(snapshot, &physical_key)?]);
+    }
+    // PhysicalPrefix prepends a constant prefix, so logical byte order matches
+    // physical key order in RocksDB.
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_unstable_by(|&left, &right| keys[left].cmp(&keys[right]));
+
+    let mut values = vec![None; keys.len()];
+    batch_get_sorted_indices(snapshot, db_cf, prefix, keys, &order, &mut values)?;
     Ok(values)
 }
 
@@ -2045,6 +2160,9 @@ mod tests {
         db.flush().expect("flush seed");
 
         let payload = |clears: Vec<KeyRange>, writes: Vec<(&'static [u8], StagedWrite)>| {
+            let has_adds = writes
+                .iter()
+                .any(|(_, op)| matches!(op, StagedWrite::Add(_)));
             CommitPayload::Batch {
                 clears,
                 writes: writes
@@ -2052,6 +2170,7 @@ mod tests {
                     .map(|(key, op)| (Bytes::from_static(key), op))
                     .collect(),
                 durable: true,
+                has_adds,
             }
         };
         let add = |operand: Bytes| StagedWrite::Add(vec![operand]);

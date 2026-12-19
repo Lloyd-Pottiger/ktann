@@ -22,9 +22,10 @@ use crate::api::{DataType, Error, ErrorKind, MAX_FIELDS, PartitionKey, Result, T
 use crate::storage::bulk_emit::{PartitionEmitSummary, RecordEmitSummary};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::values::UnitAttempt;
 use crate::storage::values::wire::Decoder;
 
-use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, frame_writer};
+use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame_kind, finish_frame, frame_writer};
 
 /// Fence for one claimed epoch, shipped by a driver to the workers that run its units.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -69,10 +70,7 @@ impl WriterGrant {
     /// # Errors
     /// `UnsupportedFormat` or `Corruption` for malformed bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (kind, body) = decode_frame(bytes)?;
-        if kind != KIND_GRANT {
-            return Err(corrupt());
-        }
+        let body = decode_frame_kind(bytes, KIND_GRANT)?;
         let mut r = Decoder::unbounded(body);
         let grant = Self {
             epoch: r.u64()?,
@@ -352,7 +350,7 @@ impl UnitTally {
         self,
         grant: WriterGrant,
         unit: u32,
-        attempt: u64,
+        attempt: UnitAttempt,
     ) -> UnitReceipt {
         UnitReceipt {
             map_epoch: grant.map_epoch,
@@ -528,7 +526,7 @@ pub struct UnitReceipt {
     /// Unit ID within the Shard Map.
     pub(crate) unit: u32,
     /// Per-unit monotonic attempt number (`>= 1`) verified against `UnitAttempt(unit)`.
-    pub(crate) attempt: u64,
+    pub(crate) attempt: UnitAttempt,
     /// Role-tagged O(1)-size counts, bounds, identifier spans, and cross-unit digests.
     pub(crate) tally: UnitTally,
 }
@@ -570,7 +568,7 @@ impl UnitReceipt {
     /// Per-unit monotonic attempt number (`>= 1`) that wrote this receipt's KVs.
     #[must_use]
     pub const fn attempt(&self) -> u64 {
-        self.attempt
+        self.attempt.get()
     }
 
     /// Vector Records written by this unit.
@@ -600,7 +598,7 @@ impl UnitReceipt {
         w.u64(self.map_epoch);
         w.bytes(&self.shard_map);
         w.u32(self.unit);
-        w.u64(self.attempt);
+        w.u64(self.attempt.get());
         match &self.tally {
             UnitTally::Records {
                 first_id,
@@ -698,15 +696,12 @@ impl UnitReceipt {
     /// # Errors
     /// `UnsupportedFormat` or `Corruption` for malformed or noncanonical bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let (kind, body) = decode_frame(bytes)?;
-        if kind != KIND_RECEIPT {
-            return Err(corrupt());
-        }
+        let body = decode_frame_kind(bytes, KIND_RECEIPT)?;
         let mut r = Decoder::unbounded(body);
         let map_epoch = r.u64()?;
         let shard_map = r.array()?;
         let unit = r.u32()?;
-        let attempt = r.u64()?;
+        let attempt = UnitAttempt::new(r.u64()?).map_err(|_| corrupt())?;
         let tally = match r.u8()? {
             0 => UnitTally::Records {
                 first_id: r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?,
@@ -760,7 +755,7 @@ impl UnitReceipt {
             _ => return Err(corrupt()),
         };
         r.finish()?;
-        if map_epoch == 0 || attempt == 0 || shard_map == [0; 32] {
+        if map_epoch == 0 || shard_map == [0; 32] {
             return Err(corrupt());
         }
         tally.validate()?;
@@ -847,7 +842,7 @@ type HeavySliceEntry = (
 pub(crate) fn verify_receipts(
     binding: ReceiptBinding,
     receipts: Vec<UnitReceipt>,
-) -> Result<(ReceiptTotals, Vec<u64>)> {
+) -> Result<(ReceiptTotals, Vec<UnitAttempt>)> {
     if binding.map_epoch == 0
         || binding.shard_map == [0; 32]
         || binding.tree_key_types.1 > MAX_FIELDS
@@ -871,9 +866,6 @@ pub(crate) fn verify_receipts(
     let (mut location_digest, mut entry_digest) = (MultisetDigest::ZERO, MultisetDigest::ZERO);
 
     for r in &unique {
-        if r.attempt == 0 {
-            return Err(corrupt());
-        }
         r.tally.validate()?;
         records = records.checked_add(r.tally.records()).ok_or_else(corrupt)?;
         leaf_entries = leaf_entries
@@ -1152,7 +1144,7 @@ mod tests {
     }
 
     fn wrap(unit: u32, tally: UnitTally) -> UnitReceipt {
-        tally.into_receipt(grant(), unit, 1)
+        tally.into_receipt(grant(), unit, UnitAttempt::FIRST)
     }
 
     fn rec(
@@ -1291,7 +1283,7 @@ mod tests {
         let (binding, mut receipts) = valid();
         receipts.push(receipts[0].clone());
         let mut newer = receipts[1].clone();
-        newer.attempt = 4;
+        newer.attempt = UnitAttempt::new(4).unwrap();
         receipts.push(newer);
         receipts.reverse();
         let (totals, attempts) = verify_receipts(binding, receipts).unwrap();
@@ -1305,7 +1297,13 @@ mod tests {
                 max_key_id: NonZeroU64::new(1001).unwrap(),
             }
         );
-        assert_eq!(attempts, vec![1, 4, 1, 1, 1, 1]);
+        assert_eq!(
+            attempts
+                .into_iter()
+                .map(UnitAttempt::get)
+                .collect::<Vec<_>>(),
+            vec![1, 4, 1, 1, 1, 1]
+        );
 
         let (empty, empty_attempts) = verify_receipts(
             ReceiptBinding {
@@ -1396,9 +1394,6 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
-
-        // Zero attempt fails closed as `Corruption`.
-        assert_eq!(err_after(|r| r[0].attempt = 0), ErrorKind::Corruption);
 
         // Overlapping Record-ID interval.
         assert_eq!(
@@ -1736,15 +1731,31 @@ mod tests {
         assert!(!dbg.contains("secret-id") && !dbg.contains("secret-tk"));
 
         // Self-inconsistent receipts fail closed on decode.
+        // Zero attempt cannot be represented by `UnitAttempt`, so verify wire rejection directly.
+        let mut zero_attempt_wire = frame_writer(KIND_RECEIPT);
+        zero_attempt_wire.u64(1);
+        zero_attempt_wire.bytes(&[7; 32]);
+        zero_attempt_wire.u32(0);
+        zero_attempt_wire.u64(0);
+        zero_attempt_wire.u8(0);
+        zero_attempt_wire.sized_u32_bytes(b"a").unwrap();
+        zero_attempt_wire.sized_u32_bytes(b"a").unwrap();
+        zero_attempt_wire.u64(1);
+        zero_attempt_wire.u64(2);
+        zero_attempt_wire.bytes(&d(1).to_be_bytes());
+        assert_eq!(
+            UnitReceipt::from_bytes(&finish_frame(zero_attempt_wire))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
         let mut zero_map_epoch = receipts[0].clone();
         zero_map_epoch.map_epoch = 0;
-        let mut zero_attempt = receipts[0].clone();
-        zero_attempt.attempt = 0;
         let mut zero_map = receipts[0].clone();
         zero_map.shard_map = [0; 32];
         let bad_cases = [
             zero_map_epoch,
-            zero_attempt,
             zero_map,
             rec(0, b"z", b"a", 2, d(1)),
             rec(0, b"a", b"a", 2, d(1)),

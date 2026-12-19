@@ -1141,6 +1141,115 @@ fn dot_batch_u4_scalar(
     }
 }
 
+/// 4-way tiled `i8` batch driver expanded inside each `#[target_feature]`
+/// wrapper so SIMD calls keep exact target-feature boundaries.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! tile4_i8 {
+    (contiguous, $left:expr, $rights:expr, $out:expr, $dot4:path, $dot1:path $(, $extra:expr)*) => {{
+        let dim = $left.len();
+        let n = $out.len();
+        debug_assert!($rights.len() >= n * dim);
+        let mut i = 0;
+        while i + 4 <= n {
+            // SAFETY: caller guarantees target features and `rights.len() >= n * dim`.
+            let res = unsafe {
+                $dot4(
+                    $left,
+                    $($extra,)*
+                    &$rights[i * dim..(i + 1) * dim],
+                    &$rights[(i + 1) * dim..(i + 2) * dim],
+                    &$rights[(i + 2) * dim..(i + 3) * dim],
+                    &$rights[(i + 3) * dim..(i + 4) * dim],
+                )
+            };
+            $out[i..i + 4].copy_from_slice(&res);
+            i += 4;
+        }
+        while i < n {
+            // SAFETY: caller guarantees target features and `rights.len() >= n * dim`.
+            $out[i] = unsafe { $dot1($left, $($extra,)* &$rights[i * dim..(i + 1) * dim]) };
+            i += 1;
+        }
+    }};
+    (indexed, $left:expr, $rights:expr, $indices:expr, $out:expr, $dot4:path, $dot1:path $(, $extra:expr)*) => {{
+        let dim = $left.len();
+        let n = $out.len();
+        debug_assert_eq!($indices.len(), n);
+        let mut i = 0;
+        while i + 4 <= n {
+            let r0 = $indices[i] as usize;
+            let r1 = $indices[i + 1] as usize;
+            let r2 = $indices[i + 2] as usize;
+            let r3 = $indices[i + 3] as usize;
+            // SAFETY: caller guarantees target features and in-bounds indices.
+            let res = unsafe {
+                $dot4(
+                    $left,
+                    $($extra,)*
+                    &$rights[r0 * dim..(r0 + 1) * dim],
+                    &$rights[r1 * dim..(r1 + 1) * dim],
+                    &$rights[r2 * dim..(r2 + 1) * dim],
+                    &$rights[r3 * dim..(r3 + 1) * dim],
+                )
+            };
+            $out[i..i + 4].copy_from_slice(&res);
+            i += 4;
+        }
+        while i < n {
+            let r_idx = $indices[i] as usize;
+            // SAFETY: caller guarantees target features and in-bounds index.
+            $out[i] = unsafe {
+                $dot1($left, $($extra,)* &$rights[r_idx * dim..(r_idx + 1) * dim])
+            };
+            i += 1;
+        }
+    }};
+}
+
+/// 4-way tiled `u4` batch driver expanded inside each `#[target_feature]`
+/// wrapper so SIMD calls keep exact target-feature boundaries.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! tile4_u4 {
+    ($left:expr, $left_sum:expr, $rights_packed:expr, $code_norms:expr, $out:expr, $dot4_raw:path, $dot1_raw:path) => {{
+        let dim = $left.len();
+        let row_bytes = dim.div_ceil(2);
+        let n = $out.len();
+        debug_assert!($rights_packed.len() >= n * row_bytes);
+        debug_assert!($code_norms.len() >= n);
+        let mut i = 0;
+        while i + 4 <= n {
+            // SAFETY: caller guarantees target features and `rights_packed.len() >= n * row_bytes`.
+            let raw = unsafe {
+                $dot4_raw(
+                    $left,
+                    &$rights_packed[i * row_bytes..(i + 1) * row_bytes],
+                    &$rights_packed[(i + 1) * row_bytes..(i + 2) * row_bytes],
+                    &$rights_packed[(i + 2) * row_bytes..(i + 3) * row_bytes],
+                    &$rights_packed[(i + 3) * row_bytes..(i + 4) * row_bytes],
+                )
+            };
+            for (k, raw_dot) in raw.into_iter().enumerate() {
+                let row = i + k;
+                $out[row] = super::finish_u4_dot(raw_dot, $left_sum, $code_norms[row]);
+            }
+            i += 4;
+        }
+        while i < n {
+            let norm = $code_norms[i];
+            $out[i] = if norm == 0 {
+                0
+            } else {
+                // SAFETY: caller guarantees target features and `rights_packed.len() >= n * row_bytes`.
+                let raw = unsafe {
+                    $dot1_raw($left, &$rights_packed[i * row_bytes..(i + 1) * row_bytes])
+                };
+                super::finish_u4_dot(raw, $left_sum, norm)
+            };
+            i += 1;
+        }
+    }};
+}
+
 /// x86 centroid-code kernels; each requires its target features at runtime
 /// (callers must check) and reads only within the caller's slices.
 #[cfg(target_arch = "x86_64")]
@@ -1262,29 +1371,7 @@ mod code_x86 {
     /// The CPU must support AVX2 and `rights.len() >= out.len() * left.len()`.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn dot_batch_avx2(left: &[i8], rights: &[i8], out: &mut [i32]) {
-        let dim = left.len();
-        let n = out.len();
-        debug_assert!(rights.len() >= n * dim);
-        let mut i = 0;
-        while i + 4 <= n {
-            // SAFETY: caller guarantees AVX2 and `rights.len() >= n * dim`.
-            let res = unsafe {
-                dot4_avx2(
-                    left,
-                    &rights[i * dim..(i + 1) * dim],
-                    &rights[(i + 1) * dim..(i + 2) * dim],
-                    &rights[(i + 2) * dim..(i + 3) * dim],
-                    &rights[(i + 3) * dim..(i + 4) * dim],
-                )
-            };
-            out[i..i + 4].copy_from_slice(&res);
-            i += 4;
-        }
-        while i < n {
-            // SAFETY: caller contract guarantees AVX2.
-            out[i] = unsafe { dot_avx2(left, &rights[i * dim..(i + 1) * dim]) };
-            i += 1;
-        }
+        tile4_i8!(contiguous, left, rights, out, dot4_avx2, dot_avx2);
     }
 
     /// 4-way tiled AVX2 batch dot over indexed centroid rows in `rights`.
@@ -1300,34 +1387,7 @@ mod code_x86 {
         indices: &[u32],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let n = out.len();
-        debug_assert_eq!(indices.len(), n);
-        let mut i = 0;
-        while i + 4 <= n {
-            let r0 = indices[i] as usize;
-            let r1 = indices[i + 1] as usize;
-            let r2 = indices[i + 2] as usize;
-            let r3 = indices[i + 3] as usize;
-            // SAFETY: caller guarantees AVX2 and every `(idx + 1) * dim <= rights.len()`.
-            let res = unsafe {
-                dot4_avx2(
-                    left,
-                    &rights[r0 * dim..(r0 + 1) * dim],
-                    &rights[r1 * dim..(r1 + 1) * dim],
-                    &rights[r2 * dim..(r2 + 1) * dim],
-                    &rights[r3 * dim..(r3 + 1) * dim],
-                )
-            };
-            out[i..i + 4].copy_from_slice(&res);
-            i += 4;
-        }
-        while i < n {
-            let r_idx = indices[i] as usize;
-            // SAFETY: caller contract guarantees AVX2 and in-bounds index.
-            out[i] = unsafe { dot_avx2(left, &rights[r_idx * dim..(r_idx + 1) * dim]) };
-            i += 1;
-        }
+        tile4_i8!(indexed, left, rights, indices, out, dot4_avx2, dot_avx2);
     }
 
     /// Single-dot AVX-512 VNNI using precomputed `bias = 128 * sum(left)`,
@@ -1467,30 +1527,15 @@ mod code_x86 {
         rights: &[i8],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let n = out.len();
-        debug_assert!(rights.len() >= n * dim);
-        let mut i = 0;
-        while i + 4 <= n {
-            // SAFETY: caller guarantees AVX-512F/BW/VNNI and `rights.len() >= n * dim`.
-            let res = unsafe {
-                dot4_avx512_vnni(
-                    left,
-                    bias,
-                    &rights[i * dim..(i + 1) * dim],
-                    &rights[(i + 1) * dim..(i + 2) * dim],
-                    &rights[(i + 2) * dim..(i + 3) * dim],
-                    &rights[(i + 3) * dim..(i + 4) * dim],
-                )
-            };
-            out[i..i + 4].copy_from_slice(&res);
-            i += 4;
-        }
-        while i < n {
-            // SAFETY: caller contract guarantees AVX-512F/BW/VNNI.
-            out[i] = unsafe { dot_avx512_vnni_biased(left, bias, &rights[i * dim..(i + 1) * dim]) };
-            i += 1;
-        }
+        tile4_i8!(
+            contiguous,
+            left,
+            rights,
+            out,
+            dot4_avx512_vnni,
+            dot_avx512_vnni_biased,
+            bias
+        );
     }
 
     /// 4-way tiled AVX-512 VNNI batch dot over indexed centroid rows in `rights`,
@@ -1509,37 +1554,16 @@ mod code_x86 {
         indices: &[u32],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let n = out.len();
-        debug_assert_eq!(indices.len(), n);
-        let mut i = 0;
-        while i + 4 <= n {
-            let r0 = indices[i] as usize;
-            let r1 = indices[i + 1] as usize;
-            let r2 = indices[i + 2] as usize;
-            let r3 = indices[i + 3] as usize;
-            // SAFETY: caller guarantees AVX-512F/BW/VNNI and in-bounds indices.
-            let res = unsafe {
-                dot4_avx512_vnni(
-                    left,
-                    bias,
-                    &rights[r0 * dim..(r0 + 1) * dim],
-                    &rights[r1 * dim..(r1 + 1) * dim],
-                    &rights[r2 * dim..(r2 + 1) * dim],
-                    &rights[r3 * dim..(r3 + 1) * dim],
-                )
-            };
-            out[i..i + 4].copy_from_slice(&res);
-            i += 4;
-        }
-        while i < n {
-            let r_idx = indices[i] as usize;
-            // SAFETY: caller contract guarantees AVX-512F/BW/VNNI and in-bounds index.
-            out[i] = unsafe {
-                dot_avx512_vnni_biased(left, bias, &rights[r_idx * dim..(r_idx + 1) * dim])
-            };
-            i += 1;
-        }
+        tile4_i8!(
+            indexed,
+            left,
+            rights,
+            indices,
+            out,
+            dot4_avx512_vnni,
+            dot_avx512_vnni_biased,
+            bias
+        );
     }
 
     /// Exact `sum(left_i * u_i)` over one canonical `U4` code using AVX2
@@ -1590,6 +1614,99 @@ mod code_x86 {
         hsum256_i32(acc) + super::dot_u4_tail_scalar(&left[d_off..], &packed[b_off..])
     }
 
+    /// Computes four exact `sum(left_i * u_i)` sums over canonical `U4` codes
+    /// sharing one AVX2 load of `left` per 128-dimension block.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2, and every `r0..=r3` must have length
+    /// `>= left.len().div_ceil(2)`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dot4_u4_avx2(left: &[i8], r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8]) -> [i32; 4] {
+        let dim = left.len();
+        let row_bytes = dim.div_ceil(2);
+        debug_assert!(
+            r0.len() >= row_bytes
+                && r1.len() >= row_bytes
+                && r2.len() >= row_bytes
+                && r3.len() >= row_bytes
+        );
+        let mask0f = _mm256_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let (lp, p0, p1, p2, p3) = (
+            left.as_ptr(),
+            r0.as_ptr(),
+            r1.as_ptr(),
+            r2.as_ptr(),
+            r3.as_ptr(),
+        );
+        let mut a0 = _mm256_setzero_si256();
+        let mut a1 = _mm256_setzero_si256();
+        let mut a2 = _mm256_setzero_si256();
+        let mut a3 = _mm256_setzero_si256();
+        let mut d_off = 0_usize;
+        let mut b_off = 0_usize;
+        while d_off + 128 <= dim {
+            // SAFETY: `d_off + 128 <= dim` keeps all query and packed loads in bounds.
+            let (l0, l1, l2, l3) = unsafe {
+                (
+                    _mm256_loadu_si256(lp.add(d_off).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(d_off + 32).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(d_off + 64).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(d_off + 96).cast::<__m256i>()),
+                )
+            };
+            macro_rules! step_row {
+                ($acc:ident, $ptr:expr) => {{
+                    let (ra, rb) = unsafe {
+                        (
+                            _mm256_loadu_si256($ptr.add(b_off).cast::<__m256i>()),
+                            _mm256_loadu_si256($ptr.add(b_off + 32).cast::<__m256i>()),
+                        )
+                    };
+                    let s_lo = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(_mm256_and_si256(ra, mask0f), l0),
+                        _mm256_maddubs_epi16(_mm256_and_si256(rb, mask0f), l1),
+                    );
+                    let s_hi = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ra), mask0f),
+                            l2,
+                        ),
+                        _mm256_maddubs_epi16(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(rb), mask0f),
+                            l3,
+                        ),
+                    );
+                    $acc = _mm256_add_epi32(
+                        $acc,
+                        _mm256_madd_epi16(_mm256_add_epi16(s_lo, s_hi), ones),
+                    );
+                }};
+            }
+            step_row!(a0, p0);
+            step_row!(a1, p1);
+            step_row!(a2, p2);
+            step_row!(a3, p3);
+            d_off += 128;
+            b_off += 64;
+        }
+        let tail_l = &left[d_off..dim];
+        let mut out = [
+            hsum256_i32(a0),
+            hsum256_i32(a1),
+            hsum256_i32(a2),
+            hsum256_i32(a3),
+        ];
+        if !tail_l.is_empty() {
+            for (slot, row) in out.iter_mut().zip([r0, r1, r2, r3]) {
+                *slot += super::dot_u4_tail_scalar(tail_l, &row[b_off..row_bytes]);
+            }
+        }
+        out
+    }
+
     /// 4-way tiled AVX2 batch dot over packed canonical `U4` centroids.
     ///
     /// # Safety
@@ -1604,105 +1721,15 @@ mod code_x86 {
         code_norms: &[u32],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let row_bytes = dim.div_ceil(2);
-        let n = out.len();
-        debug_assert!(rights_packed.len() >= n * row_bytes);
-        debug_assert!(code_norms.len() >= n);
-        let mask0f = _mm256_set1_epi8(0x0f);
-        let ones = _mm256_set1_epi16(1);
-        let lp = left.as_ptr();
-        let rp = rights_packed.as_ptr();
-        let mut i = 0;
-        while i + 4 <= n {
-            // SAFETY: `i + 4 <= n` and `rights_packed.len() >= n * row_bytes`.
-            let (p0, p1, p2, p3) = unsafe {
-                (
-                    rp.add(i * row_bytes),
-                    rp.add((i + 1) * row_bytes),
-                    rp.add((i + 2) * row_bytes),
-                    rp.add((i + 3) * row_bytes),
-                )
-            };
-            let mut a0 = _mm256_setzero_si256();
-            let mut a1 = _mm256_setzero_si256();
-            let mut a2 = _mm256_setzero_si256();
-            let mut a3 = _mm256_setzero_si256();
-            let mut d_off = 0_usize;
-            let mut b_off = 0_usize;
-            while d_off + 128 <= dim {
-                // SAFETY: `d_off + 128 <= dim` keeps all query and packed loads in bounds.
-                let (l0, l1, l2, l3) = unsafe {
-                    (
-                        _mm256_loadu_si256(lp.add(d_off).cast::<__m256i>()),
-                        _mm256_loadu_si256(lp.add(d_off + 32).cast::<__m256i>()),
-                        _mm256_loadu_si256(lp.add(d_off + 64).cast::<__m256i>()),
-                        _mm256_loadu_si256(lp.add(d_off + 96).cast::<__m256i>()),
-                    )
-                };
-                macro_rules! step_row {
-                    ($acc:ident, $ptr:expr) => {{
-                        let (ra, rb) = unsafe {
-                            (
-                                _mm256_loadu_si256($ptr.add(b_off).cast::<__m256i>()),
-                                _mm256_loadu_si256($ptr.add(b_off + 32).cast::<__m256i>()),
-                            )
-                        };
-                        let s_lo = _mm256_add_epi16(
-                            _mm256_maddubs_epi16(_mm256_and_si256(ra, mask0f), l0),
-                            _mm256_maddubs_epi16(_mm256_and_si256(rb, mask0f), l1),
-                        );
-                        let s_hi = _mm256_add_epi16(
-                            _mm256_maddubs_epi16(
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(ra), mask0f),
-                                l2,
-                            ),
-                            _mm256_maddubs_epi16(
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(rb), mask0f),
-                                l3,
-                            ),
-                        );
-                        $acc = _mm256_add_epi32(
-                            $acc,
-                            _mm256_madd_epi16(_mm256_add_epi16(s_lo, s_hi), ones),
-                        );
-                    }};
-                }
-                step_row!(a0, p0);
-                step_row!(a1, p1);
-                step_row!(a2, p2);
-                step_row!(a3, p3);
-                d_off += 128;
-                b_off += 64;
-            }
-            let tail_l = &left[d_off..dim];
-            for (k, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
-                let row = i + k;
-                let tail = if tail_l.is_empty() {
-                    0
-                } else {
-                    super::dot_u4_tail_scalar(
-                        tail_l,
-                        &rights_packed[row * row_bytes + b_off..(row + 1) * row_bytes],
-                    )
-                };
-                out[row] = super::finish_u4_dot(hsum256_i32(acc) + tail, left_sum, code_norms[row]);
-            }
-            i += 4;
-        }
-        while i < n {
-            let norm = code_norms[i];
-            out[i] = if norm == 0 {
-                0
-            } else {
-                // SAFETY: caller contract guarantees AVX2.
-                let raw = unsafe {
-                    dot_u4_raw_avx2(left, &rights_packed[i * row_bytes..(i + 1) * row_bytes])
-                };
-                super::finish_u4_dot(raw, left_sum, norm)
-            };
-            i += 1;
-        }
+        tile4_u4!(
+            left,
+            left_sum,
+            rights_packed,
+            code_norms,
+            out,
+            dot4_u4_avx2,
+            dot_u4_raw_avx2
+        );
     }
 
     /// Exact `sum(left_i * u_i)` over one canonical `U4` code using AVX-512
@@ -1742,6 +1769,98 @@ mod code_x86 {
         _mm512_reduce_add_epi32(acc) + super::dot_u4_tail_scalar(&left[d_off..], &packed[b_off..])
     }
 
+    /// Computes four exact `sum(left_i * u_i)` sums over canonical `U4` codes
+    /// sharing one AVX-512 VNNI load of `left` per 128-dimension block.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-512F, AVX-512BW, and AVX-512 VNNI, and every
+    /// `r0..=r3` must have length `>= left.len().div_ceil(2)`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    unsafe fn dot4_u4_avx512_vnni(
+        left: &[i8],
+        r0: &[u8],
+        r1: &[u8],
+        r2: &[u8],
+        r3: &[u8],
+    ) -> [i32; 4] {
+        let dim = left.len();
+        let row_bytes = dim.div_ceil(2);
+        debug_assert!(
+            r0.len() >= row_bytes
+                && r1.len() >= row_bytes
+                && r2.len() >= row_bytes
+                && r3.len() >= row_bytes
+        );
+        let mask0f = _mm512_set1_epi8(0x0f);
+        let (lp, p0, p1, p2, p3) = (
+            left.as_ptr(),
+            r0.as_ptr(),
+            r1.as_ptr(),
+            r2.as_ptr(),
+            r3.as_ptr(),
+        );
+        let mut a0 = _mm512_setzero_si512();
+        let mut a1 = _mm512_setzero_si512();
+        let mut a2 = _mm512_setzero_si512();
+        let mut a3 = _mm512_setzero_si512();
+        let mut d_off = 0_usize;
+        let mut b_off = 0_usize;
+        while d_off + 128 <= dim {
+            // SAFETY: `d_off + 128 <= dim` keeps all query and packed loads in bounds.
+            let (l_lo, l_hi, v0, v1, v2, v3) = unsafe {
+                (
+                    _mm512_loadu_si512(lp.add(d_off).cast::<__m512i>()),
+                    _mm512_loadu_si512(lp.add(d_off + 64).cast::<__m512i>()),
+                    _mm512_loadu_si512(p0.add(b_off).cast::<__m512i>()),
+                    _mm512_loadu_si512(p1.add(b_off).cast::<__m512i>()),
+                    _mm512_loadu_si512(p2.add(b_off).cast::<__m512i>()),
+                    _mm512_loadu_si512(p3.add(b_off).cast::<__m512i>()),
+                )
+            };
+            a0 = _mm512_dpbusd_epi32(a0, _mm512_and_si512(v0, mask0f), l_lo);
+            a0 = _mm512_dpbusd_epi32(
+                a0,
+                _mm512_and_si512(_mm512_srli_epi16::<4>(v0), mask0f),
+                l_hi,
+            );
+            a1 = _mm512_dpbusd_epi32(a1, _mm512_and_si512(v1, mask0f), l_lo);
+            a1 = _mm512_dpbusd_epi32(
+                a1,
+                _mm512_and_si512(_mm512_srli_epi16::<4>(v1), mask0f),
+                l_hi,
+            );
+            a2 = _mm512_dpbusd_epi32(a2, _mm512_and_si512(v2, mask0f), l_lo);
+            a2 = _mm512_dpbusd_epi32(
+                a2,
+                _mm512_and_si512(_mm512_srli_epi16::<4>(v2), mask0f),
+                l_hi,
+            );
+            a3 = _mm512_dpbusd_epi32(a3, _mm512_and_si512(v3, mask0f), l_lo);
+            a3 = _mm512_dpbusd_epi32(
+                a3,
+                _mm512_and_si512(_mm512_srli_epi16::<4>(v3), mask0f),
+                l_hi,
+            );
+            d_off += 128;
+            b_off += 64;
+        }
+        let tail_l = &left[d_off..dim];
+        let mut out = [
+            _mm512_reduce_add_epi32(a0),
+            _mm512_reduce_add_epi32(a1),
+            _mm512_reduce_add_epi32(a2),
+            _mm512_reduce_add_epi32(a3),
+        ];
+        if !tail_l.is_empty() {
+            for (slot, row) in out.iter_mut().zip([r0, r1, r2, r3]) {
+                *slot += super::dot_u4_tail_scalar(tail_l, &row[b_off..row_bytes]);
+            }
+        }
+        out
+    }
+
     /// 4-way tiled AVX-512 VNNI batch dot over packed canonical `U4` centroids.
     ///
     /// # Safety
@@ -1757,102 +1876,15 @@ mod code_x86 {
         code_norms: &[u32],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let row_bytes = dim.div_ceil(2);
-        let n = out.len();
-        debug_assert!(rights_packed.len() >= n * row_bytes);
-        debug_assert!(code_norms.len() >= n);
-        let mask0f = _mm512_set1_epi8(0x0f);
-        let lp = left.as_ptr();
-        let rp = rights_packed.as_ptr();
-        let mut i = 0;
-        while i + 4 <= n {
-            // SAFETY: `i + 4 <= n` and `rights_packed.len() >= n * row_bytes`.
-            let (p0, p1, p2, p3) = unsafe {
-                (
-                    rp.add(i * row_bytes),
-                    rp.add((i + 1) * row_bytes),
-                    rp.add((i + 2) * row_bytes),
-                    rp.add((i + 3) * row_bytes),
-                )
-            };
-            let mut a0 = _mm512_setzero_si512();
-            let mut a1 = _mm512_setzero_si512();
-            let mut a2 = _mm512_setzero_si512();
-            let mut a3 = _mm512_setzero_si512();
-            let mut d_off = 0_usize;
-            let mut b_off = 0_usize;
-            while d_off + 128 <= dim {
-                // SAFETY: `d_off + 128 <= dim` keeps all query and packed loads in bounds.
-                let (l_lo, l_hi, r0, r1, r2, r3) = unsafe {
-                    (
-                        _mm512_loadu_si512(lp.add(d_off).cast::<__m512i>()),
-                        _mm512_loadu_si512(lp.add(d_off + 64).cast::<__m512i>()),
-                        _mm512_loadu_si512(p0.add(b_off).cast::<__m512i>()),
-                        _mm512_loadu_si512(p1.add(b_off).cast::<__m512i>()),
-                        _mm512_loadu_si512(p2.add(b_off).cast::<__m512i>()),
-                        _mm512_loadu_si512(p3.add(b_off).cast::<__m512i>()),
-                    )
-                };
-                a0 = _mm512_dpbusd_epi32(a0, _mm512_and_si512(r0, mask0f), l_lo);
-                a0 = _mm512_dpbusd_epi32(
-                    a0,
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(r0), mask0f),
-                    l_hi,
-                );
-                a1 = _mm512_dpbusd_epi32(a1, _mm512_and_si512(r1, mask0f), l_lo);
-                a1 = _mm512_dpbusd_epi32(
-                    a1,
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(r1), mask0f),
-                    l_hi,
-                );
-                a2 = _mm512_dpbusd_epi32(a2, _mm512_and_si512(r2, mask0f), l_lo);
-                a2 = _mm512_dpbusd_epi32(
-                    a2,
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(r2), mask0f),
-                    l_hi,
-                );
-                a3 = _mm512_dpbusd_epi32(a3, _mm512_and_si512(r3, mask0f), l_lo);
-                a3 = _mm512_dpbusd_epi32(
-                    a3,
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(r3), mask0f),
-                    l_hi,
-                );
-                d_off += 128;
-                b_off += 64;
-            }
-            let tail_l = &left[d_off..dim];
-            for (k, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
-                let row = i + k;
-                let tail = if tail_l.is_empty() {
-                    0
-                } else {
-                    super::dot_u4_tail_scalar(
-                        tail_l,
-                        &rights_packed[row * row_bytes + b_off..(row + 1) * row_bytes],
-                    )
-                };
-                out[row] = super::finish_u4_dot(
-                    _mm512_reduce_add_epi32(acc) + tail,
-                    left_sum,
-                    code_norms[row],
-                );
-            }
-            i += 4;
-        }
-        while i < n {
-            let norm = code_norms[i];
-            out[i] = if norm == 0 {
-                0
-            } else {
-                // SAFETY: caller contract guarantees AVX-512F/BW/VNNI.
-                let raw = unsafe {
-                    dot_u4_raw_avx512_vnni(left, &rights_packed[i * row_bytes..(i + 1) * row_bytes])
-                };
-                super::finish_u4_dot(raw, left_sum, norm)
-            };
-            i += 1;
-        }
+        tile4_u4!(
+            left,
+            left_sum,
+            rights_packed,
+            code_norms,
+            out,
+            dot4_u4_avx512_vnni,
+            dot_u4_raw_avx512_vnni
+        );
     }
 }
 
@@ -1956,29 +1988,14 @@ mod code_aarch64 {
     /// The CPU must support ARM64 `dotprod` and `rights.len() >= out.len() * left.len()`.
     #[target_feature(enable = "dotprod")]
     pub(super) unsafe fn dot_batch_neon_dotprod(left: &[i8], rights: &[i8], out: &mut [i32]) {
-        let dim = left.len();
-        let n = out.len();
-        debug_assert!(rights.len() >= n * dim);
-        let mut i = 0;
-        while i + 4 <= n {
-            // SAFETY: caller guarantees ARM64 `dotprod` and `rights.len() >= n * dim`.
-            let res = unsafe {
-                dot4_neon_dotprod(
-                    left,
-                    &rights[i * dim..(i + 1) * dim],
-                    &rights[(i + 1) * dim..(i + 2) * dim],
-                    &rights[(i + 2) * dim..(i + 3) * dim],
-                    &rights[(i + 3) * dim..(i + 4) * dim],
-                )
-            };
-            out[i..i + 4].copy_from_slice(&res);
-            i += 4;
-        }
-        while i < n {
-            // SAFETY: caller contract guarantees ARM64 `dotprod`.
-            out[i] = unsafe { dot_neon_dotprod(left, &rights[i * dim..(i + 1) * dim]) };
-            i += 1;
-        }
+        tile4_i8!(
+            contiguous,
+            left,
+            rights,
+            out,
+            dot4_neon_dotprod,
+            dot_neon_dotprod
+        );
     }
 
     /// 4-way tiled ARM64 NEON `sdot` batch dot over indexed centroid rows in
@@ -1995,34 +2012,15 @@ mod code_aarch64 {
         indices: &[u32],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let n = out.len();
-        debug_assert_eq!(indices.len(), n);
-        let mut i = 0;
-        while i + 4 <= n {
-            let r0 = indices[i] as usize;
-            let r1 = indices[i + 1] as usize;
-            let r2 = indices[i + 2] as usize;
-            let r3 = indices[i + 3] as usize;
-            // SAFETY: caller guarantees ARM64 `dotprod` and in-bounds indices.
-            let res = unsafe {
-                dot4_neon_dotprod(
-                    left,
-                    &rights[r0 * dim..(r0 + 1) * dim],
-                    &rights[r1 * dim..(r1 + 1) * dim],
-                    &rights[r2 * dim..(r2 + 1) * dim],
-                    &rights[r3 * dim..(r3 + 1) * dim],
-                )
-            };
-            out[i..i + 4].copy_from_slice(&res);
-            i += 4;
-        }
-        while i < n {
-            let r_idx = indices[i] as usize;
-            // SAFETY: caller contract guarantees ARM64 `dotprod` and in-bounds index.
-            out[i] = unsafe { dot_neon_dotprod(left, &rights[r_idx * dim..(r_idx + 1) * dim]) };
-            i += 1;
-        }
+        tile4_i8!(
+            indexed,
+            left,
+            rights,
+            indices,
+            out,
+            dot4_neon_dotprod,
+            dot_neon_dotprod
+        );
     }
 
     /// Exact `sum(left_i * u_i)` over one canonical `U4` code using ARM64 NEON
@@ -2059,6 +2057,84 @@ mod code_aarch64 {
         vaddvq_s32(acc) + super::dot_u4_tail_scalar(&left[d_off..], &packed[b_off..])
     }
 
+    /// Computes four exact `sum(left_i * u_i)` sums over canonical `U4` codes
+    /// sharing one ARM64 NEON load of `left` per 128-dimension block.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support ARM64 `dotprod`, and every `r0..=r3` must have
+    /// length `>= left.len().div_ceil(2)`.
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot4_u4_neon_dotprod(
+        left: &[i8],
+        r0: &[u8],
+        r1: &[u8],
+        r2: &[u8],
+        r3: &[u8],
+    ) -> [i32; 4] {
+        let dim = left.len();
+        let row_bytes = dim.div_ceil(2);
+        debug_assert!(
+            r0.len() >= row_bytes
+                && r1.len() >= row_bytes
+                && r2.len() >= row_bytes
+                && r3.len() >= row_bytes
+        );
+        let mask0f = vdupq_n_u8(0x0f);
+        let (lp, p0, p1, p2, p3) = (
+            left.as_ptr(),
+            r0.as_ptr(),
+            r1.as_ptr(),
+            r2.as_ptr(),
+            r3.as_ptr(),
+        );
+        let mut a0 = vdupq_n_s32(0);
+        let mut a1 = vdupq_n_s32(0);
+        let mut a2 = vdupq_n_s32(0);
+        let mut a3 = vdupq_n_s32(0);
+        let mut d_off = 0_usize;
+        let mut b_off = 0_usize;
+        while d_off + 128 <= dim {
+            for k in 0..4 {
+                // SAFETY: `d_off + 128 <= dim` keeps all loads in bounds.
+                let (l_lo, l_hi, v0, v1, v2, v3) = unsafe {
+                    (
+                        vld1q_s8(lp.add(d_off + k * 16)),
+                        vld1q_s8(lp.add(d_off + 64 + k * 16)),
+                        vld1q_u8(p0.add(b_off + k * 16)),
+                        vld1q_u8(p1.add(b_off + k * 16)),
+                        vld1q_u8(p2.add(b_off + k * 16)),
+                        vld1q_u8(p3.add(b_off + k * 16)),
+                    )
+                };
+                a0 = vdotq_s32(a0, l_lo, vreinterpretq_s8_u8(vandq_u8(v0, mask0f)));
+                a0 = vdotq_s32(a0, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v0)));
+                a1 = vdotq_s32(a1, l_lo, vreinterpretq_s8_u8(vandq_u8(v1, mask0f)));
+                a1 = vdotq_s32(a1, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v1)));
+                a2 = vdotq_s32(a2, l_lo, vreinterpretq_s8_u8(vandq_u8(v2, mask0f)));
+                a2 = vdotq_s32(a2, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v2)));
+                a3 = vdotq_s32(a3, l_lo, vreinterpretq_s8_u8(vandq_u8(v3, mask0f)));
+                a3 = vdotq_s32(a3, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3)));
+            }
+            d_off += 128;
+            b_off += 64;
+        }
+        let tail_l = &left[d_off..dim];
+        let mut out = [
+            vaddvq_s32(a0),
+            vaddvq_s32(a1),
+            vaddvq_s32(a2),
+            vaddvq_s32(a3),
+        ];
+        if !tail_l.is_empty() {
+            for (slot, row) in out.iter_mut().zip([r0, r1, r2, r3]) {
+                *slot += super::dot_u4_tail_scalar(tail_l, &row[b_off..row_bytes]);
+            }
+        }
+        out
+    }
+
     /// 4-way tiled ARM64 NEON `sdot` batch dot over packed canonical `U4` centroids.
     ///
     /// # Safety
@@ -2074,86 +2150,14 @@ mod code_aarch64 {
         code_norms: &[u32],
         out: &mut [i32],
     ) {
-        let dim = left.len();
-        let row_bytes = dim.div_ceil(2);
-        let n = out.len();
-        debug_assert!(rights_packed.len() >= n * row_bytes);
-        debug_assert!(code_norms.len() >= n);
-        let mask0f = vdupq_n_u8(0x0f);
-        let lp = left.as_ptr();
-        let rp = rights_packed.as_ptr();
-        let mut i = 0;
-        while i + 4 <= n {
-            // SAFETY: `i + 4 <= n` and `rights_packed.len() >= n * row_bytes`.
-            let (p0, p1, p2, p3) = unsafe {
-                (
-                    rp.add(i * row_bytes),
-                    rp.add((i + 1) * row_bytes),
-                    rp.add((i + 2) * row_bytes),
-                    rp.add((i + 3) * row_bytes),
-                )
-            };
-            let mut a0 = vdupq_n_s32(0);
-            let mut a1 = vdupq_n_s32(0);
-            let mut a2 = vdupq_n_s32(0);
-            let mut a3 = vdupq_n_s32(0);
-            let mut d_off = 0_usize;
-            let mut b_off = 0_usize;
-            while d_off + 128 <= dim {
-                for k in 0..4 {
-                    // SAFETY: `d_off + 128 <= dim` keeps all loads in bounds.
-                    let (l_lo, l_hi, r0, r1, r2, r3) = unsafe {
-                        (
-                            vld1q_s8(lp.add(d_off + k * 16)),
-                            vld1q_s8(lp.add(d_off + 64 + k * 16)),
-                            vld1q_u8(p0.add(b_off + k * 16)),
-                            vld1q_u8(p1.add(b_off + k * 16)),
-                            vld1q_u8(p2.add(b_off + k * 16)),
-                            vld1q_u8(p3.add(b_off + k * 16)),
-                        )
-                    };
-                    a0 = vdotq_s32(a0, l_lo, vreinterpretq_s8_u8(vandq_u8(r0, mask0f)));
-                    a0 = vdotq_s32(a0, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(r0)));
-                    a1 = vdotq_s32(a1, l_lo, vreinterpretq_s8_u8(vandq_u8(r1, mask0f)));
-                    a1 = vdotq_s32(a1, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(r1)));
-                    a2 = vdotq_s32(a2, l_lo, vreinterpretq_s8_u8(vandq_u8(r2, mask0f)));
-                    a2 = vdotq_s32(a2, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(r2)));
-                    a3 = vdotq_s32(a3, l_lo, vreinterpretq_s8_u8(vandq_u8(r3, mask0f)));
-                    a3 = vdotq_s32(a3, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(r3)));
-                }
-                d_off += 128;
-                b_off += 64;
-            }
-            let tail_l = &left[d_off..dim];
-            for (k, acc) in [a0, a1, a2, a3].into_iter().enumerate() {
-                let row = i + k;
-                let tail = if tail_l.is_empty() {
-                    0
-                } else {
-                    super::dot_u4_tail_scalar(
-                        tail_l,
-                        &rights_packed[row * row_bytes + b_off..(row + 1) * row_bytes],
-                    )
-                };
-                out[row] = super::finish_u4_dot(vaddvq_s32(acc) + tail, left_sum, code_norms[row]);
-            }
-            i += 4;
-        }
-        while i < n {
-            let norm = code_norms[i];
-            out[i] = if norm == 0 {
-                0
-            } else {
-                // SAFETY: caller contract guarantees ARM64 `dotprod`.
-                let raw = unsafe {
-                    dot_u4_raw_neon_dotprod(
-                        left,
-                        &rights_packed[i * row_bytes..(i + 1) * row_bytes],
-                    )
-                };
-                super::finish_u4_dot(raw, left_sum, norm)
-            };
-            i += 1;
-        }
+        tile4_u4!(
+            left,
+            left_sum,
+            rights_packed,
+            code_norms,
+            out,
+            dot4_u4_neon_dotprod,
+            dot_u4_raw_neon_dotprod
+        );
     }
 }

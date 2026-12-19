@@ -29,7 +29,7 @@ use super::sharded::{
     write_shard_locations, write_shard_rows_chunked, write_shard_upper,
 };
 use super::stage::ShardMap;
-use super::{lock_mutex, read_rwlock, write_rwlock};
+use super::{corrupt, lock_mutex, read_rwlock, write_rwlock};
 
 /// Maximum simultaneous open spill file descriptors across any single phase.
 const MAX_OPEN_FDS: usize = 64;
@@ -62,10 +62,6 @@ const SCRATCH_WRITE_BUF_MAX: usize = 256 * 1024;
 /// Target frame size for `vec` spill writes and mid-scatter promotion flushes, bounding
 /// both the promotion `Encoder` and Wave 0 `stream_frames` buffers.
 const SPILL_VEC_FRAME_BYTES: usize = 1024 * 1024;
-
-pub(crate) fn corrupt() -> Error {
-    Error::new(ErrorKind::Corruption)
-}
 
 fn io_error(error: std::io::Error) -> Error {
     Error::with_source(ErrorKind::Other, error)
@@ -1074,9 +1070,9 @@ enum ShuffleBackend {
     Spilled {
         dir: PathBuf,
         quota: Arc<ScratchQuota>,
-        vec_shuffle: Mutex<Option<Box<SpilledShuffle>>>,
-        loc_shuffle: Mutex<Option<Box<SpilledShuffle>>>,
-        rec_shuffle: Mutex<Option<Box<SpilledShuffle>>>,
+        vec_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
+        loc_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
+        rec_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
     },
 }
 
@@ -1108,9 +1104,9 @@ impl ShuffleBackend {
         Ok(Self::Spilled {
             dir,
             quota,
-            vec_shuffle: Mutex::new(Some(Box::new(vec_shuffle))),
-            loc_shuffle: Mutex::new(Some(Box::new(loc_shuffle))),
-            rec_shuffle: Mutex::new(None),
+            vec_shuffle: RwLock::new(Some(Box::new(vec_shuffle))),
+            loc_shuffle: RwLock::new(Some(Box::new(loc_shuffle))),
+            rec_shuffle: RwLock::new(None),
         })
     }
 }
@@ -1232,7 +1228,7 @@ impl ShuffleStore {
                 };
                 let mut buf = Encoder::raw();
                 {
-                    let shuffle_guard = lock_mutex(vec_shuffle);
+                    let shuffle_guard = read_rwlock(vec_shuffle);
                     let shuffle = shuffle_guard.as_ref().ok_or_else(corrupt)?;
                     for (s, slot) in vec_shards.iter().enumerate() {
                         let rows = lock_mutex(slot);
@@ -1340,7 +1336,7 @@ impl ShuffleStore {
                 }
                 ShuffleBackend::Spilled { vec_shuffle, .. } => {
                     let mut buf = Encoder::raw();
-                    let guard = lock_mutex(vec_shuffle);
+                    let guard = read_rwlock(vec_shuffle);
                     let shuffle = guard.as_ref().ok_or_else(corrupt)?;
                     for (s, rows) in rows_by_shard.into_iter().enumerate() {
                         if rows.rows.is_empty() {
@@ -1364,7 +1360,7 @@ impl ShuffleStore {
     /// Flushes scatter writers so later stages do not share FDs with them.
     pub(crate) fn finish_scatter(&self) -> Result<()> {
         if let ShuffleBackend::Spilled { vec_shuffle, .. } = &*read_rwlock(&self.backend)
-            && let Some(s) = lock_mutex(vec_shuffle).as_ref()
+            && let Some(s) = write_rwlock(vec_shuffle).as_ref()
         {
             s.flush_and_close()?;
         }
@@ -1389,7 +1385,7 @@ impl ShuffleStore {
                 ))))
             }
             ShuffleBackend::Spilled { vec_shuffle, .. } => {
-                let shuffle = lock_mutex(vec_shuffle).take().ok_or_else(corrupt)?;
+                let shuffle = write_rwlock(vec_shuffle).take().ok_or_else(corrupt)?;
                 Ok(VecShuffleCursor(VecShuffleCursorKind::Spilled(
                     shuffle.into_batches(Some(remap), check)?,
                 )))
@@ -1400,7 +1396,7 @@ impl ShuffleStore {
     /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 64`.
     fn flush_locations(&self) -> Result<()> {
         if let ShuffleBackend::Spilled { loc_shuffle, .. } = &*read_rwlock(&self.backend)
-            && let Some(s) = lock_mutex(loc_shuffle).as_ref()
+            && let Some(s) = write_rwlock(loc_shuffle).as_ref()
         {
             s.flush_and_close()?;
         }
@@ -1424,7 +1420,7 @@ impl ShuffleStore {
             }
             ShuffleBackend::Spilled { loc_shuffle, .. } => {
                 let mut buf = Encoder::raw();
-                let guard = lock_mutex(loc_shuffle);
+                let guard = read_rwlock(loc_shuffle);
                 let shuffle = guard.as_ref().ok_or_else(corrupt)?;
                 for (b, list) in by_bucket.into_iter().enumerate() {
                     if list.is_empty() {
@@ -1494,7 +1490,7 @@ impl ShuffleStore {
                 Ok(())
             }
             ShuffleBackend::Spilled { loc_shuffle, .. } => {
-                if let Some(s) = lock_mutex(loc_shuffle).as_ref() {
+                if let Some(s) = write_rwlock(loc_shuffle).as_ref() {
                     s.flush_and_close()?;
                 }
                 Ok(())
@@ -1563,7 +1559,7 @@ impl ShuffleStore {
                         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 }
                 shuffle.flush_and_close()?;
-                *lock_mutex(rec_shuffle) = Some(Box::new(shuffle));
+                *write_rwlock(rec_shuffle) = Some(Box::new(shuffle));
                 Ok(count)
             }
         }
@@ -1584,8 +1580,8 @@ impl ShuffleStore {
                 rec_shuffle,
                 ..
             } => {
-                let rec = lock_mutex(rec_shuffle).take().ok_or_else(corrupt)?;
-                let loc = lock_mutex(loc_shuffle).take().ok_or_else(corrupt)?;
+                let rec = write_rwlock(rec_shuffle).take().ok_or_else(corrupt)?;
+                let loc = write_rwlock(loc_shuffle).take().ok_or_else(corrupt)?;
                 Ok(RecordShuffleCursor(RecordShuffleCursorKind::Spilled(
                     Box::new((
                         rec.into_batches(None, check)?,
@@ -2036,7 +2032,7 @@ mod tests {
             else {
                 panic!("expected promoted Spilled backend");
             };
-            let shuffle = lock_mutex(vec_shuffle).take().unwrap();
+            let shuffle = write_rwlock(vec_shuffle).take().unwrap();
             let mut iter = shuffle.into_batches(None, &ok).unwrap();
             let dim = m.config().dimension();
             while let Some(batch) = iter.next_batch(&ok).unwrap() {

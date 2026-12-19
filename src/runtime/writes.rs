@@ -843,7 +843,7 @@ mod tests {
                 OperationOptions::default(),
                 move |mut ctx| async move {
                     let backend = ctx.backend();
-                    // First call stages 0 mutations (simulating NoReadyMergeTarget) -> must NOT consume Armed boundary.
+                    // First call stages 0 mutations (simulating NoPopulatedPeer) -> must NOT consume Armed boundary.
                     let skipped = run_write_step(
                         backend.as_ref(),
                         WriteControl::Foreground(&mut ctx),

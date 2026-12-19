@@ -1,22 +1,24 @@
 //! Shared execution of Bulk Build Units over typed inputs and fenced commit lanes.
 //!
-//! Each unit kind is one function here, used verbatim by the local driver (typed inputs from
-//! its `ShuffleStore`) and by the public `emit_shard` / `emit_tree_top` / `emit_records`
-//! primitives (inputs decoded from plain row shuffles and typed boundary tokens). A unit reads
-//! its inputs through [`UnitSource`], hands derived outputs to [`UnitSink`], streams its
-//! serving KVs into a [`ChunkCommitSender`], and returns a [`UnitTally`] that becomes its Unit
-//! Receipt once every chunk committed.
+//! Each unit kind is one typed prepare/emit pair here, used verbatim by the local driver
+//! (typed inputs from its `ShuffleStore`) and by the public `emit_shard` / `emit_tree_top` /
+//! `emit_records` primitives (inputs decoded from plain row shuffles and typed boundary
+//! tokens). A unit streams its serving KVs into a [`ChunkCommitSender`] and returns a
+//! [`UnitTally`] (plus typed derived outputs for `EmitShard`) that becomes its Unit Receipt
+//! once every chunk committed.
 //!
 //! Every attempt of one unit writes the same KV set with the same bytes: keys come from the
 //! Shard Map's bit-partitioned key slices, and every algorithm here is deterministic under
 //! any parallelism.
 
-use std::sync::Arc;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
+use crate::bulk::WriterGrant;
 use crate::bulk::receipt::UnitTally;
 use crate::bulk::sharded::{
     BucketLocations, BuiltShard, InternalNodePlan, ShardLeaf, ShardRows, ShardTreeOwnership,
@@ -36,12 +38,11 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, PersistentValue, UnitAttempt, expect_unit_attempt, source,
 };
-use crate::storage::{LogicalRange, WriteLogicalTxn};
+use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{
-    BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit, WriteFence,
-    check_txn_fence, commit_raw_prepared, corrupt, effective_budget, retry_raw_write,
-    retry_raw_write_with,
+    BulkContext, CommitStep, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit,
+    check_in_flight_fence, check_txn_fence, corrupt, effective_budget, retry_read,
 };
 
 /// Maximum internal nodes encoded together in one upper-tree batch.
@@ -65,7 +66,7 @@ pub(crate) struct StageEnv<B: Backend> {
     pub writer_lanes: usize,
     pub admission: CpuAdmission<B>,
     pub manifest: IndexManifest,
-    pub fence: WriteFence,
+    pub fence: WriterGrant,
     pub budget: AdmissionBudget,
     pub retry: RetryPolicy,
 }
@@ -91,7 +92,7 @@ impl<B: Backend> StageEnv<B> {
     pub(crate) fn new(
         bulk: &BulkContext<'_, B>,
         manifest: &IndexManifest,
-        fence: WriteFence,
+        fence: WriterGrant,
         options: &BulkWorkerOptions,
     ) -> Result<Self> {
         let budget = effective_budget(
@@ -130,11 +131,10 @@ impl<B: Backend> StageEnv<B> {
     async fn begin_fenced_txn(
         &self,
         unit: u32,
-        attempt: u64,
+        attempt: UnitAttempt,
     ) -> Result<WriteLogicalTxn<'_, B::WriteTxn<'_>>> {
         let id = self.manifest.logical_index_id();
         let attempt_key = LogicalKey::UnitAttempt { index: id, unit };
-        let expected_attempt = UnitAttempt::new(attempt)?;
         let raw = self.backend.begin_write().await?;
         let mut txn = WriteLogicalTxn::for_index(
             raw,
@@ -150,10 +150,62 @@ impl<B: Backend> StageEnv<B> {
         .await?;
         check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
         let current = expect_unit_attempt(txn.get_for_update(attempt_key).await?)?;
-        if current != Some(expected_attempt) {
+        if current != Some(attempt) {
             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
         }
         Ok(txn)
+    }
+
+    /// Executes one write-transaction closure with bounded retries and explicit
+    /// [`UnknownCommit`] handling.
+    async fn retry_write<'a, T, F, Fut>(
+        &'a self,
+        unknown: UnknownCommit,
+        mut prepare: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<(WriteLogicalTxn<'a, B::WriteTxn<'a>>, T)>>,
+    {
+        let mut attempts = 0;
+        loop {
+            crate::runtime::check_control(&self.control)?;
+            let step = match prepare().await {
+                Ok((txn, out)) => match txn.commit().await {
+                    Ok(()) => CommitStep::Done(out),
+                    Err(e) => CommitStep::CommitFailed(e),
+                },
+                Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
+                Err(e) => CommitStep::Fatal(e),
+            };
+            if let Some(done) = step
+                .resolve(Operation::RunBulkBuild, self.retry, &mut attempts, unknown)
+                .await?
+            {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// Executes one write-transaction closure fenced on `(Manifest, BuildState, UnitAttempt)`
+    /// with bounded retries and explicit [`UnknownCommit`] handling.
+    async fn retry_fenced_write<'a, T, F, Fut>(
+        &'a self,
+        unit: u32,
+        attempt: UnitAttempt,
+        unknown: UnknownCommit,
+        body: F,
+    ) -> Result<T>
+    where
+        F: Fn(WriteLogicalTxn<'a, B::WriteTxn<'a>>) -> Fut,
+        Fut: Future<Output = Result<(WriteLogicalTxn<'a, B::WriteTxn<'a>>, T)>>,
+    {
+        let body = &body;
+        self.retry_write(unknown, || async move {
+            let txn = self.begin_fenced_txn(unit, attempt).await?;
+            body(txn).await
+        })
+        .await
     }
 
     /// Commits one sorted batch (either a bounded `put_sorted_run` chunk or a
@@ -167,37 +219,21 @@ impl<B: Backend> StageEnv<B> {
         match item.payload {
             EmittedBatch::Chunk(kvs) => {
                 let chunk_ref = kvs.as_slice();
-                retry_raw_write(
-                    &self.control,
-                    Operation::RunBulkBuild,
-                    self.retry,
-                    || async {
-                        let prepared = async {
-                            let mut txn = self.begin_fenced_txn(unit, attempt).await?;
-                            txn.apply_sorted_blind_puts(chunk_ref).await?;
-                            Ok((Some(txn), ()))
-                        }
-                        .await;
-                        commit_raw_prepared(prepared).await
-                    },
-                )
+                self.retry_fenced_write(unit, attempt, UnknownCommit::Retry, |mut txn| async move {
+                    txn.apply_sorted_blind_puts(chunk_ref).await?;
+                    Ok((txn, ()))
+                })
                 .await
             }
             EmittedBatch::BulkRun(run) => {
                 let run_ref = &run;
-                retry_raw_write_with(
-                    &self.control,
-                    Operation::RunBulkBuild,
-                    self.retry,
+                self.retry_fenced_write(
+                    unit,
+                    attempt,
                     UnknownCommit::Propagate,
-                    || async {
-                        let prepared = async {
-                            let mut txn = self.begin_fenced_txn(unit, attempt).await?;
-                            txn.ingest_bulk_run(run_ref).await?;
-                            Ok((Some(txn), ()))
-                        }
-                        .await;
-                        commit_raw_prepared(prepared).await
+                    |mut txn| async move {
+                        txn.ingest_bulk_run(run_ref).await?;
+                        Ok((txn, ()))
                     },
                 )
                 .await
@@ -206,20 +242,29 @@ impl<B: Backend> StageEnv<B> {
     }
 
     /// Fails fast when the writer grant's `(Manifest, BuildState)` fence no longer holds,
-    /// before a unit runs expensive clustering or planning.
+    /// using a retried read-only snapshot before a unit decodes inputs or runs expensive
+    /// clustering or planning.
     pub(crate) async fn check_fence(&self) -> Result<()> {
         let id = self.manifest.logical_index_id();
-        let raw = self.backend.begin_write().await?;
-        let mut txn = WriteLogicalTxn::for_index(
-            raw,
+        let backend = Arc::clone(&self.backend);
+        let fetched = retry_read(&self.control, self.retry, || {
+            let backend = Arc::clone(&backend);
+            async move {
+                let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+                txn.batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                    .await
+            }
+        })
+        .await?;
+        let [manifest_val, state_val]: [Option<PersistentValue>; 2] = fetched
+            .try_into()
+            .map_err(|_| Error::new(ErrorKind::Backend))?;
+        check_in_flight_fence(
+            manifest_val.as_ref(),
+            state_val.as_ref(),
             &self.manifest,
-            self.backend.hard_limits(),
-            self.budget,
-        );
-        txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-            .await?;
-        check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
-        txn.rollback().await;
+            self.fence,
+        )?;
         Ok(())
     }
 
@@ -227,105 +272,90 @@ impl<B: Backend> StageEnv<B> {
     /// partial or prior-attempt KVs in `unit`'s disjoint key slice when `attempt > 1`.
     ///
     /// On the first attempt (`UnitAttempt(unit)` absent -> `1`), no KVs exist in the
-    /// unit's slice, so the attempt installs with zero clears. On any retry (`>= 2`),
-    /// clearing packs as many slice clear operations as fit `self.budget` into the
-    /// bump transaction and spills any remainder into follow-up transactions guarded by
-    /// `UnitAttempt(unit) == attempt`.
+    /// unit's slice, so the attempt installs with zero clears and without allocating
+    /// clear-range descriptors. On any retry (`>= 2`), clearing packs as many slice
+    /// clear operations as fit `self.budget` into the bump transaction and spills any
+    /// remainder into follow-up transactions guarded by `UnitAttempt(unit) == attempt`.
     pub(crate) async fn begin_unit_attempt(
         &self,
         map: &ShardMap,
         heavy_trees: &[TreeKey],
         unit: u32,
-    ) -> Result<u64> {
+    ) -> Result<UnitAttempt> {
         let spec = map.unit(unit)?;
-        let clear_ops = unit_clear_ops(&self.manifest, map, heavy_trees, spec.kind)?;
         let id = self.manifest.logical_index_id();
         let attempt_key = LogicalKey::UnitAttempt { index: id, unit };
-        let clear_ops_ref = clear_ops.as_slice();
         let attempt_key_ref = &attempt_key;
+        let clear_ops: OnceLock<Vec<UnitClearOp>> = OnceLock::new();
+        let clear_ops_ref = &clear_ops;
 
         // Txn 1: verify fence, bump `UnitAttempt(unit)`, and pack as many clear ops as
         // fit `self.budget` when `attempt > 1`.
-        let (attempt, cleared) = retry_raw_write(
-            &self.control,
-            Operation::RunBulkBuild,
-            self.retry,
-            || async {
-                let prepared = async {
-                    let raw = self.backend.begin_write().await?;
-                    let mut txn = WriteLogicalTxn::for_index(
-                        raw,
-                        &self.manifest,
-                        self.backend.hard_limits(),
-                        self.budget,
-                    );
-                    txn.warm_for_update(vec![
-                        LogicalKey::Manifest(id),
-                        LogicalKey::BuildState(id),
-                        attempt_key_ref.clone(),
-                    ])
+        let (attempt, cleared) = self
+            .retry_write(UnknownCommit::Retry, || async {
+                let raw = self.backend.begin_write().await?;
+                let mut txn = WriteLogicalTxn::for_index(
+                    raw,
+                    &self.manifest,
+                    self.backend.hard_limits(),
+                    self.budget,
+                );
+                txn.warm_for_update(vec![
+                    LogicalKey::Manifest(id),
+                    LogicalKey::BuildState(id),
+                    attempt_key_ref.clone(),
+                ])
+                .await?;
+                check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
+                let current =
+                    expect_unit_attempt(txn.get_for_update(attempt_key_ref.clone()).await?)?;
+                let next = match current {
+                    None => UnitAttempt::FIRST,
+                    Some(cur) => cur.next()?,
+                };
+                txn.put(attempt_key_ref.clone(), PersistentValue::UnitAttempt(next))
                     .await?;
-                    check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
-                    let current =
-                        expect_unit_attempt(txn.get_for_update(attempt_key_ref.clone()).await?)?;
-                    let next = match current {
-                        None => 1_u64,
-                        Some(cur) => cur
-                            .get()
-                            .checked_add(1)
-                            .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
-                    };
-                    txn.put(
-                        attempt_key_ref.clone(),
-                        PersistentValue::UnitAttempt(UnitAttempt::new(next)?),
-                    )
-                    .await?;
-                    let mut idx = 0_usize;
-                    if next > 1 {
-                        while idx < clear_ops_ref.len()
-                            && can_apply_clear_op(&txn, &clear_ops_ref[idx])
-                        {
-                            apply_clear_op(&mut txn, &clear_ops_ref[idx]).await?;
-                            idx += 1;
+                let mut idx = 0_usize;
+                if next > UnitAttempt::FIRST {
+                    let ops = match clear_ops_ref.get() {
+                        Some(ops) => ops.as_slice(),
+                        None => {
+                            let built =
+                                unit_clear_ops(&self.manifest, map, heavy_trees, spec.kind)?;
+                            let _ = clear_ops_ref.set(built);
+                            clear_ops_ref.get().ok_or_else(corrupt)?.as_slice()
                         }
-                    } else {
-                        idx = clear_ops_ref.len();
+                    };
+                    while idx < ops.len() && can_apply_clear_op(&txn, &ops[idx]) {
+                        apply_clear_op(&mut txn, &ops[idx]).await?;
+                        idx += 1;
                     }
-                    Ok((Some(txn), (next, idx)))
                 }
-                .await;
-                commit_raw_prepared(prepared).await
-            },
-        )
-        .await?;
+                Ok((txn, (next, idx)))
+            })
+            .await?;
 
         // Txns 2..M: finish any remaining clear ops (e.g. a Light shard with many
         // interior heavy keys or tight worker transaction limits), guarded by
         // `UnitAttempt(unit) == attempt`.
-        let mut cursor = cleared;
-        while cursor < clear_ops.len() {
-            let start = cursor;
-            cursor = retry_raw_write(
-                &self.control,
-                Operation::RunBulkBuild,
-                self.retry,
-                || async {
-                    let prepared = async {
-                        let mut txn = self.begin_fenced_txn(unit, attempt).await?;
+        if let Some(ops) = clear_ops.into_inner() {
+            let ops_ref = ops.as_slice();
+            let mut cursor = cleared;
+            while cursor < ops_ref.len() {
+                let start = cursor;
+                cursor = self
+                    .retry_fenced_write(unit, attempt, UnknownCommit::Retry, |mut txn| async move {
                         let mut idx = start;
-                        while idx < clear_ops_ref.len()
-                            && (idx == start || can_apply_clear_op(&txn, &clear_ops_ref[idx]))
+                        while idx < ops_ref.len()
+                            && (idx == start || can_apply_clear_op(&txn, &ops_ref[idx]))
                         {
-                            apply_clear_op(&mut txn, &clear_ops_ref[idx]).await?;
+                            apply_clear_op(&mut txn, &ops_ref[idx]).await?;
                             idx += 1;
                         }
-                        Ok((Some(txn), idx))
-                    }
-                    .await;
-                    commit_raw_prepared(prepared).await
-                },
-            )
-            .await?;
+                        Ok((txn, idx))
+                    })
+                    .await?;
+            }
         }
         Ok(attempt)
     }
@@ -493,7 +523,7 @@ fn unit_clear_ops(
 /// One pre-sorted serving batch carrying the `(unit, attempt)` fence its commit lane enforces.
 struct CommitItem<R> {
     unit: u32,
-    attempt: u64,
+    attempt: UnitAttempt,
     payload: EmittedBatch<R>,
 }
 
@@ -521,7 +551,7 @@ impl<B: Backend> Clone for ChunkCommitSender<B> {
 pub(crate) struct UnitChunkSender<B: Backend> {
     sender: ChunkCommitSender<B>,
     unit: u32,
-    attempt: u64,
+    attempt: UnitAttempt,
 }
 
 impl<B: Backend> Clone for UnitChunkSender<B> {
@@ -542,7 +572,7 @@ fn lane_failed() -> Error {
 
 impl<B: Backend> ChunkCommitSender<B> {
     /// Binds this pipeline handle to one claimed `(unit, attempt)` pair.
-    pub(crate) fn for_unit(&self, unit: u32, attempt: u64) -> UnitChunkSender<B> {
+    pub(crate) fn for_unit(&self, unit: u32, attempt: UnitAttempt) -> UnitChunkSender<B> {
         UnitChunkSender {
             sender: self.clone(),
             unit,
@@ -704,35 +734,6 @@ impl<B: Backend> ChunkCommitPipeline<B> {
 // Unit inputs, outputs, and tallies
 // ============================================================================
 
-/// Typed inputs of `EmitShard` and `EmitTreeTop` Build Units: the local driver's
-/// `ShuffleStore` or decoded plain row shuffles / [`ShardUpper`](crate::bulk::ShardUpper) tokens.
-pub(crate) trait UnitSource: Sync {
-    /// Moves destination `shard`'s routed rows out of the source (`EmitShard`).
-    fn take_shard_rows(&self, shard: u32) -> Result<ShardRows>;
-
-    /// Moves all `(PartitionKey, TrainedCentroid)` entries emitted for heavy `(tree, shard)`
-    /// out of the source (`EmitTreeTop`).
-    fn take_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>>;
-}
-
-/// Artifacts derived by Wave 0 (`EmitShard`) units for Wave 1 units.
-pub(crate) trait UnitSink: Sync {
-    /// Emits per-Record-ID-bucket final locations produced by `shard`.
-    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()>;
-
-    /// Emits `ShardUpper` `(PartitionKey, TrainedCentroid)` pairs for heavy `(tree, shard)`.
-    fn put_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-        entries: Vec<(PartitionKey, TrainedCentroid)>,
-    ) -> Result<()>;
-}
-
 /// Immutable inputs of `EmitShard` and `EmitTreeTop` unit bodies.
 pub(crate) struct UnitContext<'a> {
     pub manifest: &'a IndexManifest,
@@ -746,66 +747,41 @@ pub(crate) struct UnitContext<'a> {
 
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
-/// In-memory output of preparing one `EmitShard` or `EmitTreeTop` Build Unit before
-/// claiming its `UnitAttempt` and streaming serving KVs.
+/// In-memory output of preparing one `EmitShard` Build Unit before claiming its
+/// `UnitAttempt` and streaming serving KVs.
+pub(crate) struct PreparedShard {
+    pub(crate) shard: u32,
+    role: ShardRole,
+    built: BuiltShard,
+}
+
+/// In-memory output of preparing one `EmitTreeTop` Build Unit before claiming its
+/// `UnitAttempt` and streaming serving KVs.
+pub(crate) struct PreparedTreeTop {
+    tree: u32,
+    internal_nodes: Vec<InternalNodePlan>,
+}
+
+/// In-memory output of preparing either an `EmitShard` or `EmitTreeTop` Build Unit.
 ///
 /// Running preparation (Tree Key ownership validation, clustering, refinement, and
 /// upper-level planning) ahead of `StageEnv::begin_unit_attempt` keeps corrupt inputs
 /// from bumping `UnitAttempt` and prevents late speculative copies from superseding a
 /// nearly-finished peer during compute.
 pub(crate) enum PreparedUnit {
-    Shard {
-        shard: u32,
-        role: ShardRole,
-        built: BuiltShard,
-    },
-    TreeTop {
-        tree: u32,
-        internal_nodes: Vec<InternalNodePlan>,
-    },
+    Shard(PreparedShard),
+    TreeTop(PreparedTreeTop),
 }
 
-/// Prepares one `EmitShard` or `EmitTreeTop` Build Unit in memory without writing.
-pub(crate) fn prepare_unit_body(
-    ctx: &UnitContext<'_>,
-    kind: UnitKind,
-    source: &dyn UnitSource,
-    check: Check<'_>,
-) -> Result<PreparedUnit> {
-    check()?;
-    match kind {
-        UnitKind::EmitShard { shard } => ctx.prepare_shard(shard, source, check),
-        UnitKind::EmitTreeTop { tree } => ctx.prepare_tree_top(tree, source, check),
-        UnitKind::EmitRecords { .. } => Err(Error::invalid_argument()),
-    }
-}
+/// Decoded `(PartitionKey, TrainedCentroid)` upper entries emitted by one heavy shard.
+pub(crate) type ShardUpperEntries = Vec<(PartitionKey, TrainedCentroid)>;
 
-/// Emits one prepared `EmitShard` or `EmitTreeTop` Build Unit into `sender`, returning
-/// its unsealed [`UnitTally`].
-///
-/// `check` also fails once a commit lane of `sender` failed, so the body stops computing
-/// promptly; [`ChunkCommitPipeline::finish`] then reports the lane's error.
-pub(crate) fn emit_prepared_unit<B: Backend>(
-    ctx: &UnitContext<'_>,
-    prepared: PreparedUnit,
-    sink: &dyn UnitSink,
-    sender: &UnitChunkSender<B>,
-    check: Check<'_>,
-) -> Result<UnitTally> {
-    let check: Check<'_> = &|| {
-        check()?;
-        sender.ensure_open()
-    };
-    check()?;
-    match prepared {
-        PreparedUnit::Shard { shard, role, built } => {
-            ctx.emit_shard(shard, role, built, sink, sender, check)
-        }
-        PreparedUnit::TreeTop {
-            tree,
-            internal_nodes,
-        } => ctx.emit_tree_top(tree, &internal_nodes, sender, check),
-    }
+/// Typed derived outputs of one Wave 0 `EmitShard` unit.
+pub(crate) struct ShardEmitOutput {
+    pub tally: UnitTally,
+    pub locations: Vec<BucketLocations>,
+    /// Present only for `ShardRole::MultiShardHeavy` shards: `(heavy_tree, entries)`.
+    pub upper: Option<(u32, ShardUpperEntries)>,
 }
 
 impl UnitContext<'_> {
@@ -931,7 +907,7 @@ impl UnitContext<'_> {
 
     /// Emits one shard's slice of a multi-shard heavy tree: leaves in `[base, base + L)` and
     /// optional shard-local level-2 nodes for 3+-level trees, returning `ShardUpper` entries
-    /// for Wave 1 (handed to `UnitSink` after `emitter.finish`).
+    /// for Wave 1.
     #[expect(
         clippy::too_many_arguments,
         reason = "emits one multi-shard heavy slice into the shard's emitter and leaf locations"
@@ -1002,13 +978,13 @@ impl UnitContext<'_> {
 
     /// Wave 0 prepare: verifies Tree Key ownership against `ShardMap` and builds refined
     /// leaves for `shard` in memory before claiming `UnitAttempt`.
-    fn prepare_shard(
+    pub(crate) fn prepare_shard(
         &self,
         shard: u32,
-        source: &dyn UnitSource,
+        rows: ShardRows,
         check: Check<'_>,
-    ) -> Result<PreparedUnit> {
-        let rows = source.take_shard_rows(shard)?;
+    ) -> Result<PreparedShard> {
+        check()?;
         let expected = self
             .map
             .shard_rows()
@@ -1045,20 +1021,27 @@ impl UnitContext<'_> {
         if built.leaves.is_empty() {
             return Err(corrupt());
         }
-        Ok(PreparedUnit::Shard { shard, role, built })
+        Ok(PreparedShard { shard, role, built })
     }
 
     /// Wave 0 emit: streams prepared leaves/partitions into `shard`'s disjoint slice and
-    /// writes `ShardUpper` / `ShardLocations` after flushing tails.
-    fn emit_shard<B: Backend>(
+    /// returns the unsealed [`UnitTally`], per-bucket locations, and optional `ShardUpper`
+    /// entries after flushing tails.
+    ///
+    /// `check` also fails once a commit lane of `sender` failed, so the body stops computing
+    /// promptly; [`ChunkCommitPipeline::finish`] then reports the lane's error.
+    pub(crate) fn emit_shard<B: Backend>(
         &self,
-        shard: u32,
-        role: ShardRole,
-        built: BuiltShard,
-        sink: &dyn UnitSink,
+        prepared: PreparedShard,
         sender: &UnitChunkSender<B>,
         check: Check<'_>,
-    ) -> Result<UnitTally> {
+    ) -> Result<ShardEmitOutput> {
+        let PreparedShard { shard, role, built } = prepared;
+        let check: Check<'_> = &|| {
+            check()?;
+            sender.ensure_open()
+        };
+        check()?;
         let mut leaf_locs = Vec::with_capacity(built.leaves.len());
         let mut flush = |batch| sender.send_batch_blocking(batch);
         let mut emitter = TreeBatchEmitter::new(
@@ -1068,7 +1051,7 @@ impl UnitContext<'_> {
             Some(sender.backend()),
         )?;
 
-        let (tally, upper_out) = match role {
+        let (tally, upper) = match role {
             ShardRole::HeavySingleShard { tree } => {
                 let (tree_key, tree_id) = self.heavy_tree(tree)?;
                 self.emit_complete_tree(
@@ -1142,29 +1125,38 @@ impl UnitContext<'_> {
             }
         };
 
-        if let Some((tree, upper)) = upper_out {
-            sink.put_shard_upper(tree, shard, upper)?;
-        }
-        let by_bucket = shard_locations_by_bucket(self.map, &built, &leaf_locs)?;
-        sink.put_shard_locations(shard, by_bucket)?;
-        Ok(tally)
+        let locations = shard_locations_by_bucket(self.map, &built, &leaf_locs)?;
+        Ok(ShardEmitOutput {
+            tally,
+            locations,
+            upper,
+        })
     }
 
-    /// Wave 1 prepare: validates `ShardUpper` inputs and plans upper internal levels of
-    /// one multi-shard heavy tree in memory before claiming `UnitAttempt`.
-    fn prepare_tree_top(
+    /// Wave 1 prepare: validates `ShardUpper` inputs (in `active_shards` order) and plans
+    /// upper internal levels of one multi-shard heavy tree in memory before claiming
+    /// `UnitAttempt`.
+    pub(crate) fn prepare_tree_top(
         &self,
         tree: u32,
-        source: &dyn UnitSource,
+        shard_uppers: Vec<(u32, ShardUpperEntries)>,
         check: Check<'_>,
-    ) -> Result<PreparedUnit> {
+    ) -> Result<PreparedTreeTop> {
+        check()?;
         let entry = self.map.heavy_tree(tree)?;
         let _ = self.heavy_tree(tree)?;
+        if shard_uppers.len() != entry.active_shards.len() {
+            return Err(corrupt());
+        }
         let mut children = Vec::new();
-        for &s in &entry.active_shards {
+        for (&expected_shard, (shard, shard_entries)) in
+            entry.active_shards.iter().zip(shard_uppers)
+        {
             check()?;
-            let shard_entries = source.take_shard_upper(tree, s)?;
-            validate_shard_upper(s, &shard_entries)?;
+            if shard != expected_shard {
+                return Err(corrupt());
+            }
+            validate_shard_upper(shard, &shard_entries)?;
             children.extend(shard_entries);
         }
         if children.is_empty() {
@@ -1179,7 +1171,7 @@ impl UnitContext<'_> {
             TREE_TOP_KEY_BASE - 1,
             check,
         )?;
-        Ok(PreparedUnit::TreeTop {
+        Ok(PreparedTreeTop {
             tree,
             internal_nodes,
         })
@@ -1191,19 +1183,29 @@ impl UnitContext<'_> {
     /// Keeps emission on inline `put_sorted_run` chunks (disabling SST promotion)
     /// because tree tops are compact and their `INITIAL_ROOT` (`pk = 1`) plus
     /// `TREE_TOP_KEY_BASE..` keys bracket every heavy shard slice.
-    fn emit_tree_top<B: Backend>(
+    pub(crate) fn emit_tree_top<B: Backend>(
         &self,
-        tree: u32,
-        internal_nodes: &[InternalNodePlan],
+        prepared: &PreparedTreeTop,
         sender: &UnitChunkSender<B>,
         check: Check<'_>,
     ) -> Result<UnitTally> {
-        let (tree_key, tree_id) = self.heavy_tree(tree)?;
+        let check: Check<'_> = &|| {
+            check()?;
+            sender.ensure_open()
+        };
+        check()?;
+        let (tree_key, tree_id) = self.heavy_tree(prepared.tree)?;
         let mut flush = |batch| sender.send_batch_blocking(batch);
         let mut emitter =
             TreeBatchEmitter::new(self.manifest, self.hard_limits, sender.budget(), None::<&B>)?;
         emitter.push_tree_directory(tree_key, tree_id, PartitionKey::INITIAL_ROOT, &mut flush)?;
-        self.emit_nodes(&mut emitter, tree_id, internal_nodes, check, &mut flush)?;
+        self.emit_nodes(
+            &mut emitter,
+            tree_id,
+            &prepared.internal_nodes,
+            check,
+            &mut flush,
+        )?;
         let summary = emitter.finish(&mut flush)?;
         UnitTally::from_tree_top(summary)
     }
@@ -1255,7 +1257,7 @@ fn validate_shard_upper(shard: u32, entries: &[(PartitionKey, TrainedCentroid)])
     Ok(())
 }
 
-/// Strictly ascending record input for [`emit_records_body`]: either caller-streamed
+/// Strictly ascending record input for [`emit_records_verified`]: either caller-streamed
 /// [`Record`]s (external `emit_records` and local `InMemory`) or spilled record frames
 /// holding their serving bytes (local `Spilled`).
 pub(crate) enum SortedRecordSource<'a> {
@@ -1272,7 +1274,7 @@ pub(crate) enum SortedRecordSource<'a> {
 /// or a vector, field, or payload whose record fingerprint differs from the routed row's)
 /// mean the caller's source changed since Scatter and fail before that record's KVs are
 /// sent, with `InvalidArgument` in both record forms; spilled frames are a copy of that
-/// source, so only undecodable spill bytes are `Corruption`. Like [`emit_prepared_unit`],
+/// source, so only undecodable spill bytes are `Corruption`. Like [`UnitContext::emit_shard`],
 /// `check` also fails once a commit lane of `sender` failed.
 pub(crate) fn emit_records_verified<B: Backend>(
     manifest: &IndexManifest,
@@ -1362,7 +1364,7 @@ mod tests {
             writer_lanes: 2,
             admission: CpuAdmission(None, std::marker::PhantomData),
             manifest: test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]),
-            fence: WriteFence {
+            fence: WriterGrant {
                 epoch: 1,
                 map_epoch: 1,
                 shard_map: [0; 32],
@@ -1371,7 +1373,7 @@ mod tests {
             retry: RetryPolicy::from_config(&RuntimeConfig::default()),
         };
         let (pipeline, sender) = ChunkCommitPipeline::new(&env);
-        let unit_sender = sender.for_unit(0, 1);
+        let unit_sender = sender.for_unit(0, UnitAttempt::FIRST);
         drop(sender);
         let body = tokio::task::spawn_blocking(move || -> Result<()> {
             // Every chunk commit fails (`Backend`) when its lane reads the fence.
@@ -1482,14 +1484,8 @@ mod tests {
             total_shards: 4,
             ..ShardPlan::default()
         };
-        let plan = BuildPlan::new(
-            &manifest,
-            BulkBuildOptions::new(),
-            1 << 20,
-            1,
-            shard_plan.clone(),
-        )
-        .unwrap();
+        let plan =
+            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1, shard_plan.clone()).unwrap();
         // Shard 0 is `HeavySingleShard { tree: 0 }` (shard 1 remaps into 0); shards 2 (`< "r"`)
         // and 3 (`>= "r"`) are `Light`.
         let map = ShardMapData::build(
@@ -1502,22 +1498,6 @@ mod tests {
         )
         .unwrap();
         let heavy_trees = map.bind(&manifest).unwrap();
-
-        struct SingleRowSource(ShardRows);
-
-        impl UnitSource for SingleRowSource {
-            fn take_shard_rows(&self, _shard: u32) -> Result<ShardRows> {
-                Ok(self.0.clone())
-            }
-
-            fn take_shard_upper(
-                &self,
-                _tree: u32,
-                _shard: u32,
-            ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-                unreachable!()
-            }
-        }
 
         let run_case = |shard: u32, row_tk: TreeKey| -> ErrorKind {
             let rows = ShardRows {
@@ -1538,15 +1518,10 @@ mod tests {
                 hard_limits: FailingBackend.hard_limits(),
                 parallelism: 1,
             };
-            prepare_unit_body(
-                &ctx,
-                UnitKind::EmitShard { shard },
-                &SingleRowSource(rows),
-                &|| Ok(()),
-            )
-            .err()
-            .unwrap()
-            .kind()
+            ctx.prepare_shard(shard, rows, &|| Ok(()))
+                .err()
+                .unwrap()
+                .kind()
         };
 
         // `HeavySingleShard(0)` rejects a light key; `Light(2)` (`< "r"`) rejects both the
@@ -1555,5 +1530,340 @@ mod tests {
         assert_eq!(run_case(2, heavy_tk), ErrorKind::Corruption);
         assert_eq!(run_case(2, split_tk), ErrorKind::Corruption);
         assert_eq!(run_case(3, enc_tk("a")), ErrorKind::Corruption);
+    }
+
+    /// Regression test for P0 #1: on a `Light` shard retry with interior heavy trees and
+    /// realistic physical key prefix overhead (`mutation_key_overhead_bytes = 256`), tight
+    /// `max_mutation_bytes` (where logical bytes would fit in Txn 1 but physical bytes exceed
+    /// the budget) must spill clear ops into Txn 2..M instead of failing inside `apply_clear_op`.
+    #[tokio::test]
+    async fn begin_unit_attempt_spills_clear_ops_on_tight_physical_budget() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use crate::api::{BulkBuildOptions, DataType, FieldId, FieldSchema, Value};
+        use crate::bulk::ShardPlan;
+        use crate::bulk::plan::{HeavyTreePlan, LightPool, PackedI8Centers};
+        use crate::bulk::stage::{BuildPlan, ShardMapData};
+        use crate::storage::backend::{
+            CommitStart, Mutation, NoBulkRun, ReadOps, ReadTxn, ScanLimits, ScanPage,
+            TransactionSize,
+        };
+        use crate::storage::keys::{self, KeyRange};
+        use crate::storage::values::{BuildState, IndexLifecycle, ValueCodec};
+
+        struct PhysicalBudgetState {
+            data: BTreeMap<Bytes, Bytes>,
+            committed_txns: usize,
+        }
+
+        struct PhysicalBudgetBackend {
+            state: Mutex<PhysicalBudgetState>,
+            budget: AdmissionBudget,
+        }
+
+        struct PhysicalBudgetRead;
+
+        impl ReadOps for PhysicalBudgetRead {
+            async fn get(&mut self, _: Bytes) -> Result<Option<Bytes>> {
+                unreachable!()
+            }
+
+            async fn batch_get(&mut self, _: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                unreachable!()
+            }
+
+            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
+                unreachable!()
+            }
+
+            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
+                unreachable!()
+            }
+        }
+
+        impl ReadTxn for PhysicalBudgetRead {}
+
+        struct PhysicalBudgetWrite<'a> {
+            backend: &'a PhysicalBudgetBackend,
+            snapshot: BTreeMap<Bytes, Bytes>,
+            size: TransactionSize,
+        }
+
+        impl ReadOps for PhysicalBudgetWrite<'_> {
+            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                Ok(self.snapshot.get(&key).cloned())
+            }
+
+            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                Ok(keys.iter().map(|k| self.snapshot.get(k).cloned()).collect())
+            }
+
+            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
+                unreachable!()
+            }
+
+            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
+                unreachable!()
+            }
+        }
+
+        impl WriteTxn for PhysicalBudgetWrite<'_> {
+            type BulkRun = NoBulkRun;
+
+            fn protect(&mut self, _: &[Bytes]) -> Result<()> {
+                Ok(())
+            }
+
+            fn protect_range(&mut self, _: &KeyRange) -> Result<()> {
+                Ok(())
+            }
+
+            async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+                let overhead = self.backend.budget.mutation_key_overhead_bytes;
+                let mut size = self
+                    .size
+                    .with_charge(mutations.len(), 0, self.backend.budget)?;
+                for m in &mutations {
+                    let phys = match m {
+                        Mutation::Put { key, value }
+                        | Mutation::Add {
+                            key,
+                            operand: value,
+                        } => key.len() + overhead + value.len(),
+                        Mutation::Delete { key } => key.len() + overhead,
+                    };
+                    size = size.with_charge(0, phys, self.backend.budget)?;
+                }
+                self.size = size;
+                for m in mutations {
+                    match m {
+                        Mutation::Put { key, value } => {
+                            self.snapshot.insert(key, value);
+                        }
+                        Mutation::Delete { key } => {
+                            self.snapshot.remove(&key);
+                        }
+                        Mutation::Add { .. } => unreachable!(),
+                    }
+                }
+                Ok(())
+            }
+
+            async fn ingest_bulk_run(&mut self, run: &NoBulkRun) -> Result<()> {
+                match *run {}
+            }
+
+            async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+                let overhead = self.backend.budget.mutation_key_overhead_bytes;
+                let phys = range.start().len() + range.end().len() + 2 * overhead;
+                self.size = self.size.with_charge(1, phys, self.backend.budget)?;
+                self.snapshot
+                    .retain(|k, _| k.as_ref() < range.start() || k.as_ref() >= range.end());
+                Ok(())
+            }
+
+            async fn commit_with(self, start: CommitStart) -> Result<()> {
+                start.begin()?;
+                let mut state = self.backend.state.lock().unwrap();
+                state.data = self.snapshot;
+                state.committed_txns += 1;
+                Ok(())
+            }
+
+            async fn rollback(self) {}
+        }
+
+        impl Backend for PhysicalBudgetBackend {
+            type ReadTxn<'backend> = PhysicalBudgetRead;
+            type WriteTxn<'backend> = PhysicalBudgetWrite<'backend>;
+            type BulkRun = NoBulkRun;
+            type BulkRunWriter<'backend> = NoBulkRun;
+
+            fn hard_limits(&self) -> HardLimits {
+                HardLimits {
+                    max_key_bytes: 4_096,
+                    max_value_bytes: 64 * 1024,
+                }
+            }
+
+            fn admission_budget(&self) -> AdmissionBudget {
+                self.budget
+            }
+
+            async fn sync_commits(&self) -> Result<()> {
+                Ok(())
+            }
+
+            fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+                Ok(None)
+            }
+
+            async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
+                Ok(PhysicalBudgetRead)
+            }
+
+            async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
+                let snapshot = self.state.lock().unwrap().data.clone();
+                Ok(PhysicalBudgetWrite {
+                    backend: self,
+                    snapshot,
+                    size: TransactionSize::default(),
+                })
+            }
+        }
+
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_fields(vec![FieldSchema::new("tenant", DataType::String).unwrap()])
+            .unwrap()
+            .with_tree_key_fields(vec![FieldId(0)])
+            .unwrap()
+            .with_leaf_partition_entries(2, 8)
+            .unwrap();
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            config,
+            [5; 32],
+        )
+        .unwrap();
+        let kernel = manifest.vector_kernel().unwrap();
+        let enc_tk =
+            |s: &str| TreeKey::encode(&[DataType::String], &[Value::string(s).unwrap()]).unwrap();
+        let shard_plan = ShardPlan {
+            heavy_trees: vec![
+                HeavyTreePlan {
+                    tree_key: enc_tk("c"),
+                    shard_start: 0,
+                    shard_count: 1,
+                    centers: PackedI8Centers::empty(2),
+                    shard_offsets: Vec::new(),
+                    super_centers: PackedI8Centers::empty(2),
+                    super_children: Vec::new(),
+                },
+                HeavyTreePlan {
+                    tree_key: enc_tk("m"),
+                    shard_start: 1,
+                    shard_count: 1,
+                    centers: PackedI8Centers::empty(2),
+                    shard_offsets: Vec::new(),
+                    super_centers: PackedI8Centers::empty(2),
+                    super_children: Vec::new(),
+                },
+            ],
+            light_pool: Some(LightPool::new(1, Vec::new()).unwrap()),
+            total_shards: 3,
+            ..ShardPlan::default()
+        };
+        let plan =
+            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1, shard_plan.clone()).unwrap();
+        let map = ShardMapData::build(&plan, &shard_plan, &manifest, kernel, &[1, 1, 1], vec![3])
+            .unwrap();
+        let heavy_trees = map.bind(&manifest).unwrap();
+        let light_unit = map.unit_for_shard(2).unwrap();
+
+        // `Light` shard 2 with 2 interior heavy trees produces 6 `ClearRange` ops.
+        // With `overhead = 256` and `max_mutation_bytes = 900`, all 6 ops fit in *logical*
+        // bytes (< 250 B total), but only 1 clear op (~550 B physical) fits per transaction
+        // alongside the `UnitAttempt` put (~280 B physical) -> must spill across multiple txns.
+        let budget = AdmissionBudget {
+            max_mutations: 64,
+            max_mutation_bytes: 900,
+            mutation_key_overhead_bytes: 256,
+        };
+        let id = manifest.logical_index_id();
+        let mut seed = BTreeMap::new();
+        let codec = ValueCodec::bootstrap();
+        seed.insert(
+            Bytes::from(keys::encode_key(&LogicalKey::Manifest(id)).unwrap()),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
+                    .unwrap(),
+            ),
+        );
+        let state = BuildState {
+            epoch: 1,
+            map_epoch: 1,
+            shard_map: map.digest(),
+            units: u32::try_from(map.units().len()).unwrap(),
+            total_items: map.total_rows(),
+        };
+        seed.insert(
+            Bytes::from(keys::encode_key(&LogicalKey::BuildState(id)).unwrap()),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::BuildState(Box::new(state)))
+                    .unwrap(),
+            ),
+        );
+        seed.insert(
+            Bytes::from(
+                keys::encode_key(&LogicalKey::UnitAttempt {
+                    index: id,
+                    unit: light_unit,
+                })
+                .unwrap(),
+            ),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::UnitAttempt(UnitAttempt::FIRST))
+                    .unwrap(),
+            ),
+        );
+        // Seed one orphan TreeManifest in each of the 3 light intervals plus one heavy TreeManifest.
+        let orphan_keys: Vec<Bytes> = ["a", "g", "z"]
+            .into_iter()
+            .map(|s| Bytes::from(keys::tree_manifest_key(id, &enc_tk(s))))
+            .collect();
+        for k in &orphan_keys {
+            seed.insert(k.clone(), Bytes::from_static(b"orphan"));
+        }
+        let heavy_keep = Bytes::from(keys::tree_manifest_key(id, &enc_tk("c")));
+        seed.insert(heavy_keep.clone(), Bytes::from_static(b"heavy"));
+
+        let backend = Arc::new(PhysicalBudgetBackend {
+            state: Mutex::new(PhysicalBudgetState {
+                data: seed,
+                committed_txns: 0,
+            }),
+            budget,
+        });
+        let env = StageEnv {
+            backend: Arc::clone(&backend),
+            control: OperationOptions::default(),
+            writer_lanes: 1,
+            admission: CpuAdmission(None, std::marker::PhantomData),
+            manifest,
+            fence: WriterGrant {
+                epoch: 1,
+                map_epoch: 1,
+                shard_map: map.digest(),
+            },
+            budget,
+            retry: RetryPolicy::from_config(&RuntimeConfig::default()),
+        };
+
+        let attempt = env
+            .begin_unit_attempt(&map, &heavy_trees, light_unit)
+            .await
+            .expect("physical-overhead retry clears must spill cleanly instead of LimitExceeded");
+        assert_eq!(attempt.get(), 2);
+
+        let guard = backend.state.lock().unwrap();
+        assert!(
+            guard.committed_txns >= 4,
+            "expected multi-txn spill under tight physical budget, got {} txns",
+            guard.committed_txns
+        );
+        for k in &orphan_keys {
+            assert!(!guard.data.contains_key(k), "orphan light key not cleared");
+        }
+        assert_eq!(
+            guard.data.get(&heavy_keep),
+            Some(&Bytes::from_static(b"heavy")),
+            "interior heavy key must be preserved"
+        );
     }
 }

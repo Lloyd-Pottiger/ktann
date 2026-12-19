@@ -650,15 +650,16 @@ missing or extra inputs) return `InvalidArgument` and are never persisted.
   after `BulkBuildSuperseded`).
 - **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
   driver or primitive call, with validated consuming builders and read-only
-  getters. `plan_from_sample` and `plan_coarse` pin `memory_bytes` into the
-  plan; later unit calls use the pinned value and stream serving KVs directly
-  through transaction-budget chunk buffers:
+  getters. `plan_coarse` pins `memory_bytes` into `CoarsePlan` so heterogeneous
+  Stage 0b `train_plan_bucket` workers retain identical reservoirs; emission
+  unit calls stream serving KVs directly through transaction-budget chunk
+  buffers:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
 | `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
 | `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; pinned by `plan_from_sample`, `plan_coarse`, and `complete` to size samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode; `train_plan_bucket` checks it as a worker ceiling against the pinned bucket working set (`LimitExceeded` if insufficient) |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; sizes samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode in `plan_from_sample`, `plan_coarse`, and `complete`; `plan_coarse` pins it in `CoarsePlan` and `train_plan_bucket` checks it as a worker ceiling against the pinned bucket working set (`LimitExceeded` if insufficient) |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 

@@ -207,33 +207,13 @@ pub(super) fn parse_raw_leaf_entry_key<'a>(
         .strip_prefix(partition_prefix)
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     match rest.split_first() {
-        Some((&entry, id)) if entry == subkind + 1 => parse_raw_leaf_key(&[], id),
+        Some((&entry, id))
+            if entry == subkind + 1 && !id.is_empty() && id.len() <= MAX_RECORD_ID_BYTES =>
+        {
+            Ok(id)
+        }
         _ => Err(Error::new(ErrorKind::Corruption)),
     }
-}
-
-/// Validates one raw Leaf Entry key against its range prefix, returning the
-/// terminal Record ID bytes without allocating a `LogicalKey`.
-fn parse_raw_leaf_key<'a>(prefix: &[u8], raw_key: &'a [u8]) -> Result<&'a [u8]> {
-    let suffix = raw_key
-        .strip_prefix(prefix)
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    if suffix.is_empty() || suffix.len() > MAX_RECORD_ID_BYTES {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    Ok(suffix)
-}
-
-/// Validates one raw Child Entry key against its range prefix, returning the
-/// child `PartitionKey` without allocating a `LogicalKey`.
-pub(super) fn parse_raw_child_key(prefix: &[u8], raw_key: &[u8]) -> Result<PartitionKey> {
-    let suffix = raw_key
-        .strip_prefix(prefix)
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let bytes: [u8; 8] = suffix
-        .try_into()
-        .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| Error::new(ErrorKind::Corruption))
 }
 
 /// Typed incremental body accumulator owned by [`BodyDecoder`].
@@ -268,7 +248,6 @@ impl BodyDecoder {
             DecoderBody::Internal(InternalBodyBuilder::new(
                 manifest.config().dimension(),
                 scan.header.level(),
-                0,
             ))
         };
         let mut decoder = Self {
@@ -873,8 +852,7 @@ impl BodyWave {
             decoder.push_page(items, next_cursor, manifest)?;
         }
         if resolved_immediately && any_remaining {
-            tokio::task::yield_now().await;
-            check()?;
+            crate::search::cooperate(check).await?;
         }
         Ok(())
     }
@@ -1179,12 +1157,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
         for ((idx, child, _), value) in chunk.iter().zip(values) {
             let entry =
                 expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let model = entry.into_model();
-            let expected_format = CentroidFormat::for_child_level(dim, items[*idx].header.level());
-            if model.dimension() != dim || model.format() != expected_format {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            net_added_maps[*idx].insert(*child, Some(model));
+            net_added_maps[*idx].insert(*child, Some(entry.into_model()));
         }
     }
 

@@ -321,6 +321,8 @@ pub(super) fn quantize_u4(vector: &[f32]) -> Result<(CodeHeader, Box<[u8]>)> {
     let rms = (sum_sq / (dim as f64)).sqrt();
     let mut best_step = 0.0_f64;
     let mut best_obj_sq = -1.0_f64;
+    let mut best_dot = 0.0_f64;
+    let mut best_norm_sq = 0_u32;
 
     for idx in 0..=U4_CLIP_GRID_STEPS {
         let step = if idx < U4_CLIP_GRID_STEPS {
@@ -334,18 +336,18 @@ pub(super) fn quantize_u4(vector: &[f32]) -> Result<(CodeHeader, Box<[u8]>)> {
         let mut dot = 0.0_f64;
         let mut norm_sq = 0_u32;
         for &component in vector {
-            let u = ((f64::from(component) / step) + 8.0)
-                .floor()
-                .clamp(0.0, 15.0) as usize;
-            let g = 2 * (u as i32) - 15;
+            let u = quantize_u4_nibble(component, step);
+            let g = 2 * i32::from(u) - 15;
             dot += f64::from(component) * f64::from(g);
-            norm_sq += U4_ODD_SQUARED[u];
+            norm_sq += U4_ODD_SQUARED[usize::from(u)];
         }
         if dot > 0.0 && norm_sq > 0 {
             let obj_sq = (dot * dot) / f64::from(norm_sq);
             if obj_sq > best_obj_sq {
                 best_obj_sq = obj_sq;
                 best_step = step;
+                best_dot = dot;
+                best_norm_sq = norm_sq;
             }
         }
     }
@@ -355,23 +357,7 @@ pub(super) fn quantize_u4(vector: &[f32]) -> Result<(CodeHeader, Box<[u8]>)> {
         return Ok((zero, packed.into_boxed_slice()));
     }
 
-    let mut nibbles = Vec::new();
-    nibbles
-        .try_reserve_exact(dim)
-        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    let mut numerator = 0.0_f64;
-    let mut code_norm_squared = 0_u32;
-    for &component in vector {
-        let u = ((f64::from(component) / best_step) + 8.0)
-            .floor()
-            .clamp(0.0, 15.0) as u8;
-        let g = 2 * i32::from(u) - 15;
-        nibbles.push(u);
-        numerator += f64::from(component) * f64::from(g);
-        code_norm_squared += U4_ODD_SQUARED[usize::from(u)];
-    }
-
-    let exact_scale = (numerator / f64::from(code_norm_squared)).max(0.0);
+    let exact_scale = (best_dot / f64::from(best_norm_sq)).max(0.0);
     let raw_scale = exact_scale as f32;
     if !raw_scale.is_finite() || raw_scale.is_sign_negative() {
         return Err(Error::invalid_argument());
@@ -381,47 +367,62 @@ pub(super) fn quantize_u4(vector: &[f32]) -> Result<(CodeHeader, Box<[u8]>)> {
         return Ok((zero, packed.into_boxed_slice()));
     }
 
-    pack_u4(&nibbles, &mut packed);
+    pack_u4_quantized(vector, best_step, &mut packed);
     debug_assert_eq!(packed.len(), row_bytes);
     Ok((
         CodeHeader {
             scale: raw_scale,
-            code_norm_squared,
+            code_norm_squared: best_norm_sq,
         },
         packed.into_boxed_slice(),
     ))
 }
 
-/// Packs `u_i ∈ 0..=15` into canonical SIMD-native block-128 / 64 / 32 /
-/// sequential-pair bytes (`dim.div_ceil(2)` bytes total, zero upper padding
-/// nibble on odd `dim`).
-pub(super) fn pack_u4(nibbles: &[u8], out: &mut Vec<u8>) {
-    let dim = nibbles.len();
+#[inline]
+fn quantize_u4_nibble(component: f32, step: f64) -> u8 {
+    ((f64::from(component) / step) + 8.0)
+        .floor()
+        .clamp(0.0, 15.0) as u8
+}
+
+/// Quantizes `vector` at `step` and packs nibbles `u_i ∈ 0..=15` directly into
+/// canonical SIMD-native block-128 / 64 / 32 / sequential-pair bytes
+/// (`dim.div_ceil(2)` bytes total, zero upper padding nibble on odd `dim`).
+fn pack_u4_quantized(vector: &[f32], step: f64, out: &mut Vec<u8>) {
+    let dim = vector.len();
     let mut d = 0_usize;
     while d + 128 <= dim {
         for j in 0..64 {
-            out.push((nibbles[d + j] & 0x0f) | ((nibbles[d + 64 + j] & 0x0f) << 4));
+            let lo = quantize_u4_nibble(vector[d + j], step);
+            let hi = quantize_u4_nibble(vector[d + 64 + j], step);
+            out.push(lo | (hi << 4));
         }
         d += 128;
     }
     if d + 64 <= dim {
         for j in 0..32 {
-            out.push((nibbles[d + j] & 0x0f) | ((nibbles[d + 32 + j] & 0x0f) << 4));
+            let lo = quantize_u4_nibble(vector[d + j], step);
+            let hi = quantize_u4_nibble(vector[d + 32 + j], step);
+            out.push(lo | (hi << 4));
         }
         d += 64;
     }
     if d + 32 <= dim {
         for j in 0..16 {
-            out.push((nibbles[d + j] & 0x0f) | ((nibbles[d + 16 + j] & 0x0f) << 4));
+            let lo = quantize_u4_nibble(vector[d + j], step);
+            let hi = quantize_u4_nibble(vector[d + 16 + j], step);
+            out.push(lo | (hi << 4));
         }
         d += 32;
     }
     while d + 2 <= dim {
-        out.push((nibbles[d] & 0x0f) | ((nibbles[d + 1] & 0x0f) << 4));
+        let lo = quantize_u4_nibble(vector[d], step);
+        let hi = quantize_u4_nibble(vector[d + 1], step);
+        out.push(lo | (hi << 4));
         d += 2;
     }
     if d < dim {
-        out.push(nibbles[d] & 0x0f);
+        out.push(quantize_u4_nibble(vector[d], step));
     }
 }
 
@@ -600,10 +601,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
-}
-
-pub(super) fn encoded_len(dimension: usize) -> Result<usize> {
-    CentroidFormat::I8.encoded_len(dimension)
 }
 
 const fn corrupt() -> Error {

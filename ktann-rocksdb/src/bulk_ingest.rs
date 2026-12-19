@@ -252,10 +252,13 @@ impl<'backend> RocksDbBulkRunWriter<'backend> {
         let Some(mut active) = self.active.take() else {
             return Ok(None);
         };
-        active.writer.finish().map_err(map_operation_error)?;
+        if let Err(error) = active.writer.finish() {
+            self.io_failed = true;
+            return Err(map_operation_error(error));
+        }
         let prefix_len = self.prefix.as_bytes().len();
         let last_logical_key = Bytes::copy_from_slice(&self.physical_key_buf[prefix_len..]);
-        let start = self.prefix.encode_key(&active.first_logical_key)?.to_vec();
+        let start = self.prefix.encode_key_vec(&active.first_logical_key)?;
         let mut end = Vec::with_capacity(self.physical_key_buf.len() + 1);
         end.extend_from_slice(&self.physical_key_buf);
         end.push(0);

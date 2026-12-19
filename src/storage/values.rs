@@ -412,11 +412,9 @@ impl<'a> ValueCodec<'a> {
     /// as [`LeafEntry::encoded_fields_slice`] returns them from a stored entry.
     pub(crate) fn encode_leaf_fields(self, leaf_fields: &[Value]) -> Result<Vec<u8>> {
         let manifest = self.require_manifest()?;
-        let mut encoder = Encoder::new(ValueKind::LeafEntry);
+        let mut encoder = Encoder::raw();
         entry::encode_fields_only(&mut encoder, manifest, leaf_fields)?;
-        let mut bytes = encoder.finish()?;
-        bytes.remove(0);
-        Ok(bytes)
+        encoder.finish()
     }
 
     /// Decodes owned backend bytes and rejects every noncanonical byte.
@@ -569,30 +567,12 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         codes_out: &mut Vec<i8>,
     ) -> Result<(f32, u32, f64)> {
-        let manifest = self.require_manifest()?;
-        let dim = manifest.config().dimension();
-        let start = codes_out.len();
-        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
-        let result = (|| {
-            let code_len = crate::search::rabitq::centroid_encoded_len(
-                dim,
-                crate::search::rabitq::CentroidFormat::I8,
-            )
-            .map_err(|_| corrupt())?;
-            let (scale, norm) =
-                crate::search::rabitq::decode_i8_code_into(decoder.take(code_len)?, dim, codes_out)
-                    .map_err(|_| corrupt())?;
-            let dispersion = decoder.canonical_f64()?;
-            if !(0.0..=1.0).contains(&dispersion) {
-                return Err(corrupt());
-            }
-            decoder.finish()?;
-            Ok((scale, norm, dispersion))
-        })();
-        if result.is_err() {
-            codes_out.truncate(start);
-        }
-        result
+        self.decode_child_entry_code_into(
+            bytes.as_ref(),
+            crate::search::rabitq::CentroidFormat::I8,
+            codes_out,
+            crate::search::rabitq::decode_i8_code_into,
+        )
     }
 
     /// Decodes a canonical `U4` `ChildEntry` from a borrowed slice by appending
@@ -606,25 +586,36 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         packed_out: &mut Vec<u8>,
     ) -> Result<(f32, u32, f64)> {
+        self.decode_child_entry_code_into(
+            bytes.as_ref(),
+            crate::search::rabitq::CentroidFormat::U4,
+            packed_out,
+            crate::search::rabitq::decode_u4_code_into,
+        )
+    }
+
+    /// Shared fail-closed `ChildEntry` decoder validating format eligibility,
+    /// frame, canonical centroid code payload, canonical dispersion, and exact
+    /// byte exhaustion, rolling back `out` on any error.
+    fn decode_child_entry_code_into<T>(
+        self,
+        bytes: &[u8],
+        format: crate::search::rabitq::CentroidFormat,
+        out: &mut Vec<T>,
+        decode_code: impl FnOnce(&[u8], usize, &mut Vec<T>) -> Result<(f32, u32)>,
+    ) -> Result<(f32, u32, f64)> {
         let manifest = self.require_manifest()?;
         let dim = manifest.config().dimension();
-        if !crate::search::rabitq::CentroidFormat::U4.is_valid_for_dimension(dim) {
+        if !format.is_valid_for_dimension(dim) {
             return Err(corrupt());
         }
-        let start = packed_out.len();
-        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
+        let start = out.len();
+        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
         let result = (|| {
-            let code_len = crate::search::rabitq::centroid_encoded_len(
-                dim,
-                crate::search::rabitq::CentroidFormat::U4,
-            )
-            .map_err(|_| corrupt())?;
-            let (scale, norm) = crate::search::rabitq::decode_u4_code_into(
-                decoder.take(code_len)?,
-                dim,
-                packed_out,
-            )
-            .map_err(|_| corrupt())?;
+            let code_len =
+                crate::search::rabitq::centroid_encoded_len(dim, format).map_err(|_| corrupt())?;
+            let (scale, norm) =
+                decode_code(decoder.take(code_len)?, dim, out).map_err(|_| corrupt())?;
             let dispersion = decoder.canonical_f64()?;
             if !(0.0..=1.0).contains(&dispersion) {
                 return Err(corrupt());
@@ -633,7 +624,7 @@ impl<'a> ValueCodec<'a> {
             Ok((scale, norm, dispersion))
         })();
         if result.is_err() {
-            packed_out.truncate(start);
+            out.truncate(start);
         }
         result
     }
@@ -687,9 +678,165 @@ impl<'a> ValueCodec<'a> {
         Ok(value.into_center())
     }
 
+    /// Validates a canonical `VectorRecord` key scope and value bytes in place
+    /// without allocating `Box<[f32]>` or `Box<[Value]>`, writing canonical
+    /// non-Tree-Key leaf field bytes into `leaf_fields_out` and projected Tree
+    /// Key bytes into `tree_key_out`.
+    ///
+    /// Returns `Ok(Ok(tree_key_hash))` when both wire validation and projection
+    /// succeed, `Ok(Err(()))` when the record is canonically encoded but its
+    /// projected `TreeKey` exceeds `MAX_TREE_KEY_BYTES`, and `Err(Corruption)`
+    /// on key-scope or wire-encoding corruption.
+    pub(crate) fn validate_and_project_vector_record(
+        self,
+        key: &LogicalKey,
+        bytes: &[u8],
+        leaf_fields_out: &mut Encoder,
+        tree_key_out: &mut Vec<u8>,
+    ) -> Result<std::result::Result<[u8; 32], ()>> {
+        let manifest = self.require_manifest()?;
+        if value_kind_for_key(key) != ValueKind::VectorRecord {
+            return Err(corrupt());
+        }
+        validate_key_scope(key, manifest)?;
+        let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes)?;
+        let projected = record::validate_and_project_vector_record(
+            &mut decoder,
+            bytes,
+            manifest,
+            leaf_fields_out,
+            tree_key_out,
+        )?;
+        decoder.finish()?;
+        Ok(projected)
+    }
+
+    /// Validates a canonical `OpaquePayload` key scope and wire framing in place
+    /// without copying its payload bytes.
+    pub(crate) fn validate_opaque_payload(self, key: &LogicalKey, bytes: &[u8]) -> Result<()> {
+        let manifest = self.require_manifest()?;
+        if value_kind_for_key(key) != ValueKind::OpaquePayload {
+            return Err(corrupt());
+        }
+        validate_key_scope(key, manifest)?;
+        let mut decoder = Decoder::framed(ValueKind::OpaquePayload, bytes)?;
+        record::validate_opaque_payload(&mut decoder)?;
+        decoder.finish()
+    }
+
+    /// Validates a canonical `LeafEntry` key scope, value frame, non-Tree-Key
+    /// typed fields, canonical RaBitQ code, and exact byte exhaustion in place
+    /// without allocating, returning the raw encoded non-Tree-Key fields slice.
+    pub(crate) fn validate_leaf_entry_fields<'b>(
+        self,
+        key: &LogicalKey,
+        bytes: &'b [u8],
+    ) -> Result<&'b [u8]> {
+        let manifest = self.require_manifest()?;
+        if value_kind_for_key(key) != ValueKind::LeafEntry {
+            return Err(corrupt());
+        }
+        validate_key_scope(key, manifest)?;
+        let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
+        let fields_start = decoder.position();
+        data::validate_fields(&mut decoder, manifest.leaf_field_schemas())?;
+        let fields_end = decoder.position();
+        let dimension = manifest.config().dimension();
+        let expected_len = crate::search::rabitq::encoded_len(dimension).map_err(|_| corrupt())?;
+        let rabitq = decoder.take(expected_len)?;
+        crate::search::rabitq::validate(rabitq, dimension)?;
+        decoder.finish()?;
+        Ok(&bytes[fields_start..fields_end])
+    }
+
+    /// Validates a canonical `ChildEntry` key scope, value frame, centroid code,
+    /// canonical dispersion, and exact byte exhaustion using reusable `scratch`
+    /// buffers, returning its persistent [`CentroidFormat`].
+    pub(crate) fn validate_child_entry_format(
+        self,
+        key: &LogicalKey,
+        bytes: &[u8],
+        scratch: &mut ChildEntryScratch,
+    ) -> Result<crate::search::rabitq::CentroidFormat> {
+        use crate::search::rabitq::{self, CentroidFormat};
+
+        let manifest = self.require_manifest()?;
+        if value_kind_for_key(key) != ValueKind::ChildEntry {
+            return Err(corrupt());
+        }
+        validate_key_scope(key, manifest)?;
+        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes)?;
+        let dim = manifest.config().dimension();
+        let i8_len = rabitq::centroid_encoded_len(dim, CentroidFormat::I8)
+            .map_err(|_| corrupt())?
+            .checked_add(8)
+            .ok_or_else(corrupt)?;
+        let remaining = decoder.remaining();
+        let format = if remaining == i8_len {
+            CentroidFormat::I8
+        } else if CentroidFormat::U4.is_valid_for_dimension(dim) {
+            let u4_len = rabitq::centroid_encoded_len(dim, CentroidFormat::U4)
+                .map_err(|_| corrupt())?
+                .checked_add(8)
+                .ok_or_else(corrupt)?;
+            if remaining == u4_len {
+                CentroidFormat::U4
+            } else {
+                return Err(corrupt());
+            }
+        } else {
+            return Err(corrupt());
+        };
+        let code_len = rabitq::centroid_encoded_len(dim, format).map_err(|_| corrupt())?;
+        let code_bytes = decoder.take(code_len)?;
+        match format {
+            CentroidFormat::I8 => {
+                scratch.i8_codes.clear();
+                rabitq::decode_i8_code_into(code_bytes, dim, &mut scratch.i8_codes)
+                    .map_err(|_| corrupt())?;
+            }
+            CentroidFormat::U4 => {
+                scratch.u4_packed.clear();
+                rabitq::decode_u4_code_into(code_bytes, dim, &mut scratch.u4_packed)
+                    .map_err(|_| corrupt())?;
+            }
+        }
+        let dispersion = decoder.canonical_f64()?;
+        if !(0.0..=1.0).contains(&dispersion) {
+            return Err(corrupt());
+        }
+        decoder.finish()?;
+        Ok(format)
+    }
+
     fn require_manifest(self) -> Result<&'a IndexManifest> {
         self.manifest.ok_or_else(Error::invalid_argument)
     }
+}
+
+/// Reusable scratch buffers for zero-per-entry-allocation streaming `ChildEntry`
+/// validation.
+#[derive(Default)]
+pub(crate) struct ChildEntryScratch {
+    i8_codes: Vec<i8>,
+    u4_packed: Vec<u8>,
+}
+
+/// Rejects a logical key whose index ID or Tree ID falls outside `manifest`.
+fn validate_key_scope(key: &LogicalKey, manifest: &IndexManifest) -> Result<()> {
+    if key
+        .index()
+        .is_some_and(|actual| manifest.logical_index_id() != actual)
+    {
+        return Err(corrupt());
+    }
+    if key
+        .tree_id()
+        .is_some_and(|tree_id| !manifest.allows_tree_id(tree_id))
+    {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
@@ -848,6 +995,182 @@ mod tests {
         assert_eq!(
             codec
                 .validate_leaf_entry(bad_leaf.as_slice())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
+
+    #[test]
+    fn streaming_verify_validators_match_decode_and_project_reordered_tree_keys() {
+        use crate::api::{
+            DataType, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, TreeId, Value,
+        };
+        use crate::search::rabitq::{CentroidFormat, ValidatedRaBitQ};
+        use crate::storage::keys::{TreeKey, tree_key_hash};
+        use crate::storage::test_support::id;
+
+        // Schema has 3 fields; Tree Key uses [2, 0] (reordered) leaving [1] as leaf field.
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_fields(vec![
+                FieldSchema::new("a", DataType::I64).unwrap(),
+                FieldSchema::new("b", DataType::String).unwrap().nullable(),
+                FieldSchema::new("c", DataType::Bool).unwrap(),
+            ])
+            .unwrap()
+            .with_tree_key_fields(vec![FieldId(2), FieldId(0)])
+            .unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+
+        let rec_fields = [
+            Value::I64(-42),
+            Value::String("leaf-val".to_owned()),
+            Value::Bool(true),
+        ];
+        let encoded_rec = codec
+            .encode(&PersistentValue::VectorRecord(VectorRecord::new(
+                [1.0_f32, -2.0_f32],
+                rec_fields.clone(),
+            )))
+            .unwrap();
+        let rec_key = LogicalKey::Record {
+            index: id(1),
+            id: Bytes::from_static(b"r1"),
+        };
+        let mut leaf_enc = Encoder::raw();
+        let mut tk_buf = Vec::new();
+        let tk_hash = codec
+            .validate_and_project_vector_record(&rec_key, &encoded_rec, &mut leaf_enc, &mut tk_buf)
+            .unwrap()
+            .unwrap();
+        let expected_tk = TreeKey::encode(
+            &[DataType::Bool, DataType::I64],
+            &[Value::Bool(true), Value::I64(-42)],
+        )
+        .unwrap();
+        assert_eq!(tk_hash, tree_key_hash(&expected_tk));
+        let expected_leaf_fields = codec
+            .encode_leaf_fields(&[Value::String("leaf-val".to_owned())])
+            .unwrap();
+        assert_eq!(leaf_enc.as_bytes(), expected_leaf_fields.as_slice());
+
+        // Rejects -0.0 vector component and wrong index ID.
+        let mut neg_zero_rec = encoded_rec.clone();
+        neg_zero_rec[1..5].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+        assert_eq!(
+            codec
+                .validate_and_project_vector_record(
+                    &rec_key,
+                    &neg_zero_rec,
+                    &mut leaf_enc,
+                    &mut tk_buf
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        let wrong_index_key = LogicalKey::Record {
+            index: id(2),
+            id: Bytes::from_static(b"r1"),
+        };
+        assert_eq!(
+            codec
+                .validate_and_project_vector_record(
+                    &wrong_index_key,
+                    &encoded_rec,
+                    &mut leaf_enc,
+                    &mut tk_buf
+                )
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // OpaquePayload in-place validation.
+        let pay_key = LogicalKey::Payload {
+            index: id(1),
+            id: Bytes::from_static(b"r1"),
+        };
+        let encoded_pay = codec
+            .encode(&PersistentValue::OpaquePayload(
+                OpaquePayload::new(Bytes::from_static(b"hello")).unwrap(),
+            ))
+            .unwrap();
+        codec
+            .validate_opaque_payload(&pay_key, &encoded_pay)
+            .unwrap();
+        let mut bad_pay = encoded_pay.clone();
+        bad_pay.push(0);
+        assert_eq!(
+            codec
+                .validate_opaque_payload(&pay_key, &bad_pay)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // LeafEntry in-place validation returns exact non-Tree-Key fields slice.
+        let rabitq = ValidatedRaBitQ::encode_origin(&[1.0_f32, 2.0_f32])
+            .unwrap()
+            .into_bytes();
+        let encoded_leaf = codec
+            .encode(&PersistentValue::LeafEntry(LeafEntry::new(
+                [Value::String("leaf-val".to_owned())],
+                rabitq,
+            )))
+            .unwrap();
+        let leaf_key = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_id: TreeId::INITIAL,
+            partition: PartitionKey::INITIAL_ROOT,
+            id: Bytes::from_static(b"r1"),
+        };
+        let fields_slice = codec
+            .validate_leaf_entry_fields(&leaf_key, &encoded_leaf)
+            .unwrap();
+        assert_eq!(fields_slice, expected_leaf_fields.as_slice());
+
+        // ChildEntry streaming format validation + zero-tree-key tree_id scope check.
+        let centroid = PartitionCentroid::with_dispersion(&[0.5_f32, -0.5_f32], 0.25).unwrap();
+        let encoded_child = codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                centroid,
+            )))
+            .unwrap();
+        let child_key = LogicalKey::ChildEntry {
+            index: id(1),
+            tree_id: TreeId::INITIAL,
+            partition: PartitionKey::INITIAL_ROOT,
+            child: PartitionKey::new(2).unwrap(),
+        };
+        let mut scratch = ChildEntryScratch::default();
+        assert_eq!(
+            codec
+                .validate_child_entry_format(&child_key, &encoded_child, &mut scratch)
+                .unwrap(),
+            CentroidFormat::I8
+        );
+
+        // Zero-tree-key index rejects TreeId != 1 on LeafEntry and ChildEntry.
+        let zero_tk_manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(1),
+            IndexConfig::new(2, Metric::L2).unwrap(),
+            [9; 32],
+        )
+        .unwrap();
+        let zero_codec = ValueCodec::for_index(&zero_tk_manifest);
+        let bad_tree_child = LogicalKey::ChildEntry {
+            index: id(1),
+            tree_id: TreeId::new(2).unwrap(),
+            partition: PartitionKey::INITIAL_ROOT,
+            child: PartitionKey::new(2).unwrap(),
+        };
+        assert_eq!(
+            zero_codec
+                .validate_child_entry_format(&bad_tree_child, &encoded_child, &mut scratch)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

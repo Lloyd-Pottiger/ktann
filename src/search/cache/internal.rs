@@ -10,6 +10,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::footprint::{Footprint, grow_within};
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::digest::MultisetDigest;
+use crate::storage::keys::parse_raw_child_key;
 #[cfg(test)]
 use crate::storage::values::ChildEntry;
 use crate::storage::values::{
@@ -17,7 +18,6 @@ use crate::storage::values::{
 };
 
 use super::leaf::LeafBody;
-use super::loader::parse_raw_child_key;
 
 /// Contiguous packed centroid codes owned by an [`InternalBody`], matching the
 /// partition's canonical [`CentroidFormat`].
@@ -62,14 +62,6 @@ impl SoaCodes {
         match format {
             CentroidFormat::I8 => Self::I8(Vec::new()),
             CentroidFormat::U4 => Self::U4(Vec::new()),
-        }
-    }
-
-    fn with_capacity(format: CentroidFormat, items: usize, dimension: usize) -> Self {
-        let cap = items.saturating_mul(format.code_bytes(dimension));
-        match format {
-            CentroidFormat::I8 => Self::I8(Vec::with_capacity(cap)),
-            CentroidFormat::U4 => Self::U4(Vec::with_capacity(cap)),
         }
     }
 
@@ -556,15 +548,15 @@ pub(crate) struct InternalBodyBuilder {
 }
 
 impl InternalBodyBuilder {
-    pub(crate) fn new(dimension: usize, level: u32, initial_items: usize) -> Self {
+    pub(crate) const fn new(dimension: usize, level: u32) -> Self {
         let format = CentroidFormat::for_child_level(dimension, level);
         Self {
             dimension,
             buffers: SoaBuffers {
-                keys: Vec::with_capacity(initial_items),
-                codes: SoaCodes::with_capacity(format, initial_items, dimension),
-                scales: Vec::with_capacity(initial_items),
-                code_norms: Vec::with_capacity(initial_items),
+                keys: Vec::new(),
+                codes: SoaCodes::new(format),
+                scales: Vec::new(),
+                code_norms: Vec::new(),
                 dispersions: Vec::new(),
             },
             digest_sum: MultisetDigest::ZERO,

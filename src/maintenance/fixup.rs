@@ -2,16 +2,17 @@
 //!
 //! A partition is worth offering only when its committed Header can advance:
 //! an oversized `Ready` partition can split, an undersized non-root `Ready`
-//! partition can begin a merge, and durable split/merge source states can
-//! resume. Healthy `Ready` partitions and `ReceivingSplit` targets cannot
-//! advance and stay out of the process-local queue.
+//! partition can merge, a single-child internal root can collapse, and durable
+//! `DrainingSplit` sources can resume. Healthy `Ready` partitions and
+//! `ReceivingSplit` targets cannot advance and stay out of the process-local
+//! queue.
 //!
 //! Classification is owned by `maintenance_hints::classify`. Execution reads
 //! the authoritative Partition Header once, then dispatches directly to the
 //! owning state machine and returns one flat `StepOutcome` observed uniformly
 //! in `crate::runtime::fixup`.
 
-use crate::api::{IndexConfig, PartitionKey, Result, TreeId};
+use crate::api::{PartitionKey, Result, TreeId};
 use crate::observe::labels::FixupKind;
 use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
@@ -103,61 +104,6 @@ impl StepOutcome {
 
 /// Result of one directly dispatched Fixup step.
 pub(crate) type StepResult = Result<StepOutcome>;
-
-/// Committed target Headers and optional parent transition from a finished split.
-pub(super) type FinalizedSplitHeaders = (
-    [PartitionHeader; 2],
-    Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
-);
-
-/// Selects post-split follow-up partitions whose committed Headers are
-/// immediately actionable (and for `parent`, only on an actionable boundary
-/// crossing), or conservatively offers `[left, right]` when an idempotent
-/// replay observes an already-finalized split without target Headers.
-pub(super) fn split_followups(
-    config: &IndexConfig,
-    left: PartitionKey,
-    right: PartitionKey,
-    finalized: Option<FinalizedSplitHeaders>,
-) -> Vec<PartitionKey> {
-    let Some(([left_header, right_header], updated_parent)) = finalized else {
-        return vec![left, right];
-    };
-    let mut out = Vec::with_capacity(3);
-    if maintenance_hints::is_actionable(config, left_header) {
-        out.push(left);
-    }
-    if maintenance_hints::is_actionable(config, right_header) {
-        out.push(right);
-    }
-    if let Some((parent, parent_before, parent_after)) = updated_parent
-        && maintenance_hints::crossed_actionable(config, parent_before, parent_after)
-    {
-        out.push(parent);
-    }
-    out
-}
-
-/// Returns non-actionable promoted leaf targets whose `MaintenanceHint` was
-/// marked unconditionally by `finalize_split` (ADR 0032), for delayed local
-/// confirmation.
-pub(super) fn split_confirm_hints(
-    config: &IndexConfig,
-    left: PartitionKey,
-    right: PartitionKey,
-    finalized: Option<FinalizedSplitHeaders>,
-) -> Vec<PartitionKey> {
-    let Some(([left_header, right_header], _)) = finalized else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (partition, header) in [(left, left_header), (right, right_header)] {
-        if header.level() == 1 && !maintenance_hints::is_actionable(config, header) {
-            out.push(partition);
-        }
-    }
-    out
-}
 
 /// Shared runtime resources threaded into maintenance state-machine steps.
 ///

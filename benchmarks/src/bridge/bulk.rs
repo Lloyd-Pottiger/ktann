@@ -390,8 +390,12 @@ fn write_record(w: &mut impl Write, rec: &Record) -> Result<u64> {
 
     let vec = rec.vector();
     w.write_all(&(vec.len() as u32).to_le_bytes()).map_err(io)?;
-    for &x in vec {
-        w.write_all(&x.to_le_bytes()).map_err(io)?;
+    let mut vec_buf = [0_u8; 1024];
+    for chunk in vec.chunks(256) {
+        for (dst, &x) in vec_buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = x.to_le_bytes();
+        }
+        w.write_all(&vec_buf[..chunk.len() * 4]).map_err(io)?;
     }
     written += 4 + (vec.len() * 4) as u64;
 
@@ -470,15 +474,18 @@ fn read_record(r: &mut impl Read) -> Result<Record> {
     r.read_exact(&mut id).map_err(io)?;
 
     let dim = read_u32(r)? as usize;
-    let mut raw_vec = vec![0_u8; dim * 4];
-    r.read_exact(&mut raw_vec).map_err(io)?;
-    let vec: Vec<f32> = raw_vec
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f32::from_le_bytes)
-        .collect();
+    let mut vec = Vec::with_capacity(dim);
+    let mut vec_buf = [0_u8; 1024];
+    let mut remaining = dim;
+    while remaining > 0 {
+        let take = remaining.min(256);
+        let bytes = &mut vec_buf[..take * 4];
+        r.read_exact(bytes).map_err(io)?;
+        for &chunk in bytes.as_chunks::<4>().0 {
+            vec.push(f32::from_le_bytes(chunk));
+        }
+        remaining -= take;
+    }
 
     let nfields = read_u16(r)? as usize;
     let mut fields = Vec::with_capacity(nfields);

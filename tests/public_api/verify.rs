@@ -146,6 +146,19 @@ async fn raw_delete(backend: &MemoryBackend, key: Vec<u8>) {
     txn.commit().await.expect("commit");
 }
 
+async fn read_typed(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: LogicalKey,
+) -> PersistentValue {
+    let raw = backend.begin_read().await.expect("begin read");
+    let mut txn = ReadLogicalTxn::for_index(raw, manifest);
+    txn.get(key)
+        .await
+        .expect("typed read")
+        .expect("typed value present")
+}
+
 async fn read_leaf_entry(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
@@ -154,21 +167,66 @@ async fn read_leaf_entry(
     id: Bytes,
 ) -> LeafEntry {
     let tree_id = tree_id_of(backend, manifest, &tree_key(bucket)).await;
-    let raw = backend.begin_read().await.expect("begin read");
-    let mut txn = ReadLogicalTxn::for_index(raw, manifest);
-    match txn
-        .get(LogicalKey::LeafEntry {
+    match read_typed(
+        backend,
+        manifest,
+        LogicalKey::LeafEntry {
             index: manifest.logical_index_id(),
             tree_id,
             partition,
             id,
-        })
-        .await
-        .expect("read leaf entry")
+        },
+    )
+    .await
     {
-        Some(PersistentValue::LeafEntry(entry)) => entry,
+        PersistentValue::LeafEntry(entry) => entry,
         other => panic!("leaf entry must exist, got {other:?}"),
     }
+}
+
+async fn advance_split_to_completion(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    partition: PartitionKey,
+    max_steps: u32,
+) {
+    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+    for _ in 0..max_steps {
+        let outcome = split::advance(backend, manifest, tree_id, partition, &retry)
+            .await
+            .expect("advance split");
+        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+            break;
+        }
+    }
+}
+
+fn assert_corrupt_frame<T: std::fmt::Debug>(
+    encoded: &[u8],
+    decode: impl Fn(&[u8]) -> ktann::api::Result<T>,
+) {
+    let mut bad_magic = encoded.to_vec();
+    bad_magic[0] ^= 0xFF;
+    assert_eq!(
+        decode(&bad_magic).unwrap_err().kind(),
+        ErrorKind::Corruption
+    );
+
+    let mut bad_ver = encoded.to_vec();
+    bad_ver[8] ^= 0x01;
+    assert_eq!(
+        decode(&bad_ver).unwrap_err().kind(),
+        ErrorKind::UnsupportedFormat
+    );
+
+    let mut bad_crc = encoded.to_vec();
+    *bad_crc.last_mut().unwrap() ^= 0x01;
+    assert_eq!(decode(&bad_crc).unwrap_err().kind(), ErrorKind::Corruption);
+
+    let mut trailing = encoded.to_vec();
+    trailing.push(0x00);
+    assert_eq!(decode(&trailing).unwrap_err().kind(), ErrorKind::Corruption);
 }
 
 fn kinds(report: &VerifyReport) -> Vec<VerifyIssueKind> {
@@ -663,15 +721,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
     let id = index.logical_index_id();
     let tk = tree_key(1);
     let tid = tree_id_of(&backend, &manifest, &tk).await;
-    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-    for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
-            .await
-            .expect("advance root split");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
+    advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
 
     // Build a 3-level tree where two level-2 parents both hold a ChildEntry to
     // the same level-1 leaf (`leaf_a`), keeping counts exact so only dual parent
@@ -1134,13 +1184,9 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         tree_id: tid,
         partition: pk(1),
     };
-    let orig_counter = {
-        let raw = backend.begin_read().await.expect("read");
-        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        match txn.get(counter_key.clone()).await.expect("get counter") {
-            Some(PersistentValue::LeafCounter(counter)) => counter,
-            other => panic!("expected leaf counter, got {other:?}"),
-        }
+    let orig_counter = match read_typed(&backend, &manifest, counter_key.clone()).await {
+        PersistentValue::LeafCounter(counter) => counter,
+        other => panic!("expected leaf counter, got {other:?}"),
     };
     raw_delete(
         &backend,
@@ -1334,14 +1380,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
         let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
         let tid = tree_id_of(&backend, &manifest, &tk).await;
         let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-        for _ in 0..16 {
-            let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
-                .await
-                .expect("advance split");
-            if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-                break;
-            }
-        }
+        advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
 
         // Exercise in-place upsert on a post-split leaf.
         index
@@ -1363,15 +1402,15 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
         let (left_leaf, right_leaf) = (leaves[0], leaves[1]);
         let mut left_ids = Vec::new();
         for i in 0..6_u32 {
-            let raw = backend.begin_read().await.expect("read");
-            let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-            let Some(PersistentValue::RecordLocation(loc)) = txn
-                .get(LogicalKey::Location {
+            let PersistentValue::RecordLocation(loc) = read_typed(
+                &backend,
+                &manifest,
+                LogicalKey::Location {
                     index: index.logical_index_id(),
                     id: rid(i),
-                })
-                .await
-                .expect("read location")
+                },
+            )
+            .await
             else {
                 panic!("missing location for {i}");
             };
@@ -1775,15 +1814,7 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let tid_1 = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     let tid_2 = tree_id_of(&backend, &manifest, &tree_key(2)).await;
-    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-    for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, tid_1, pk(1), &retry)
-            .await
-            .expect("advance split");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
+    advance_split_to_completion(&backend, &manifest, tid_1, pk(1), 16).await;
 
     // Corrupt tree 2's LeafCounter and inject an orphan Payload in RecordGroup.
     let tree2_leaf = audit::list_partitions(&backend, index.logical_index_id())
@@ -1873,7 +1904,10 @@ async fn quiescent_mode_renews_snapshots_across_pages() {
         .expect("single-snapshot verify");
     assert!(single.complete && single.issues.is_empty());
     let single_gets = backend.operation_counts().get;
-    assert_eq!(single_gets, 1, "SingleSnapshot opens exactly one snapshot");
+    assert_eq!(
+        single_gets, 2,
+        "SingleSnapshot opens one snapshot (Manifest + IndexIdAllocator get)"
+    );
 
     backend.reset_operation_counts();
     let quiescent = index
@@ -1885,8 +1919,8 @@ async fn quiescent_mode_renews_snapshots_across_pages() {
     assert_eq!(quiescent.topology, single.topology);
     let quiescent_gets = backend.operation_counts().get;
     assert!(
-        quiescent_gets >= 2,
-        "Quiescent mode must renew snapshots and re-validate Manifest across pages, got {quiescent_gets} gets"
+        quiescent_gets > single_gets,
+        "Quiescent mode must renew snapshots and re-validate Manifest across pages, got {quiescent_gets} gets vs {single_gets}"
     );
 
     // Verify a single tree in Quiescent mode also completes cleanly.
@@ -1913,15 +1947,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
-    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-    for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
-            .await
-            .expect("advance split");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
+    advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
 
     // Find r0's leaf and a sibling leaf, then clone r0's LeafEntry into the
     // sibling leaf while bumping that sibling's LeafCounter so only duplicate
@@ -1934,41 +1960,37 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         .map(|(_, p, _)| p)
         .collect();
     assert_eq!(leaves.len(), 2);
-    let r0_loc = {
-        let raw = backend.begin_read().await.expect("read");
-        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        match txn
-            .get(LogicalKey::Location {
-                index: index.logical_index_id(),
-                id: rid(0),
-            })
-            .await
-            .expect("get loc")
-        {
-            Some(PersistentValue::RecordLocation(loc)) => loc,
-            other => panic!("expected location, got {other:?}"),
-        }
+    let r0_loc = match read_typed(
+        &backend,
+        &manifest,
+        LogicalKey::Location {
+            index: index.logical_index_id(),
+            id: rid(0),
+        },
+    )
+    .await
+    {
+        PersistentValue::RecordLocation(loc) => loc,
+        other => panic!("expected location, got {other:?}"),
     };
     let other_leaf = leaves
         .into_iter()
         .find(|&p| p != r0_loc.leaf())
         .expect("sibling leaf");
     let dup_entry = read_leaf_entry(&backend, &manifest, 1, r0_loc.leaf(), rid(0)).await;
-    let other_counter = {
-        let raw = backend.begin_read().await.expect("read");
-        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        match txn
-            .get(LogicalKey::LeafCounter {
-                index: index.logical_index_id(),
-                tree_id: tid,
-                partition: other_leaf,
-            })
-            .await
-            .expect("get counter")
-        {
-            Some(PersistentValue::LeafCounter(counter)) => counter,
-            other => panic!("expected counter, got {other:?}"),
-        }
+    let other_counter = match read_typed(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: index.logical_index_id(),
+            tree_id: tid,
+            partition: other_leaf,
+        },
+    )
+    .await
+    {
+        PersistentValue::LeafCounter(counter) => counter,
+        other => panic!("expected counter, got {other:?}"),
     };
     typed_put(
         &backend,
@@ -2299,8 +2321,8 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
 
     // 6. Compound corruption: delete TreeReverse(tid1), point TreeReverse(tid2)
     //    at a wrong TreeKey, AND swap r0's TreeKey field simultaneously. Per-tree
-    //    bijection and TreeManifest-derived projection hashes must report ALL
-    //    THREE defects independently without masking.
+    //    bijection (`VerifyTreeBinding`) and `TreeReverse`-derived projection
+    //    hashes must report ALL THREE defects independently without masking.
     raw_delete(&backend, keys::tree_reverse_key(index_id, tid1)).await;
     typed_put(
         &backend,
@@ -2385,20 +2407,16 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
 
     // 7. verify_partition catches root-flag disagreement with TreeManifest.root
     //    and missing authoritative root partition.
-    let saved_root_header = {
-        let mut txn = ktann::storage::ReadLogicalTxn::for_index(
-            backend.begin_read().await.expect("read"),
-            &manifest,
-        );
-        txn.get(LogicalKey::Header {
+    let saved_root_header = read_typed(
+        &backend,
+        &manifest,
+        LogicalKey::Header {
             index: index_id,
             tree_id: tid1,
             partition: pk(1),
-        })
-        .await
-        .expect("read root header")
-        .expect("root header present")
-    };
+        },
+    )
+    .await;
     typed_put(
         &backend,
         &manifest,
@@ -2574,15 +2592,7 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         .await;
         let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
         let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
-        let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-        for _ in 0..16 {
-            let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
-                .await
-                .expect("advance root split");
-            if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-                break;
-            }
-        }
+        advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
         (backend, runtime, index, manifest, tid)
     };
 
@@ -2988,8 +2998,7 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
 async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
     // 1. Multi-thousand-partition single tree: Bulk Build 3,000 records with
     //    leaf max=2 / internal max=4 produces >1,500 partitions across >=5
-    //    levels. Old BTreeMap<PK, PartitionSummary> + Vec<(PK, PK)> + transient
-    //    maps required >300 KiB; O(1)-RAM streaming completes under 128 KiB.
+    //    levels; O(1)-RAM streaming topology verification completes under 128 KiB.
     {
         let backend = MemoryBackend::with_test_config(TestConfig::default());
         let runtime =
@@ -3048,9 +3057,8 @@ async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
         runtime.shutdown().await.expect("shutdown");
     }
 
-    // 2. Multi-thousand-tree Sharded Forest: 1,500 distinct Tree Keys would
-    //    require >168 KiB for TopologyLedger's old BTreeMap<TreeId, ManifestEntry>
-    //    alone; O(1)-RAM directory conservation completes cleanly under 128 KiB.
+    // 2. Multi-thousand-tree Sharded Forest: O(1)-RAM directory conservation
+    //    audits 1,500 distinct Tree Keys cleanly under a 128 KiB memory limit.
     {
         let (_backend, runtime, index) = setup(config()).await;
         let trees = 1_500_u32;
@@ -3106,14 +3114,7 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
     // Split tree 0 to convergence (multi-level) and leave tree 1 mid-drain
     // (DrainingSplit + ReceivingSplit) so split pairs span separate partition shards.
-    for _ in 0..32 {
-        let outcome = split::advance(&backend, &manifest, tid0, pk(1), &retry)
-            .await
-            .expect("split tid0");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
+    advance_split_to_completion(&backend, &manifest, tid0, pk(1), 32).await;
     split::expose_targets(&backend, &manifest, tid1, pk(1), &retry)
         .await
         .expect("expose tid1");
@@ -3198,20 +3199,14 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
     }
     let zero_manifest =
         crate::support::read_manifest(&backend, zero_index.logical_index_id()).await;
-    for _ in 0..16 {
-        let outcome = split::advance(
-            &backend,
-            &zero_manifest,
-            TreeId::new(1).expect("t1"),
-            pk(1),
-            &retry,
-        )
-        .await
-        .expect("split zero-tk");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
+    advance_split_to_completion(
+        &backend,
+        &zero_manifest,
+        TreeId::new(1).expect("t1"),
+        pk(1),
+        16,
+    )
+    .await;
     let zero_full = zero_index
         .verify(VerifyOptions::default())
         .await
@@ -3494,48 +3489,36 @@ async fn merge_verify_shards_planner_and_wire_codecs_fail_closed() {
     .to_bytes()
     .expect("encode range");
     let encoded_summary = meta.to_bytes().expect("encode summary");
-    for encoded in [&encoded_range, &encoded_summary] {
-        // Bad magic -> Corruption
-        let mut bad_magic = encoded.to_vec();
-        bad_magic[0] ^= 0xFF;
-        assert_eq!(
-            VerifyShardRange::from_bytes(&bad_magic)
-                .or_else(|_| VerifyShardSummary::from_bytes(&bad_magic)
-                    .map(|_| VerifyShardRange::Metadata))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        // Wrong format version -> UnsupportedFormat
-        let mut bad_ver = encoded.to_vec();
-        bad_ver[8] ^= 0x01;
-        let ver_err = if std::ptr::eq(encoded, &encoded_range) {
-            VerifyShardRange::from_bytes(&bad_ver).unwrap_err()
-        } else {
-            VerifyShardSummary::from_bytes(&bad_ver).unwrap_err()
-        };
-        assert_eq!(ver_err.kind(), ErrorKind::UnsupportedFormat);
-        // Flipped checksum bit -> Corruption
-        let mut bad_crc = encoded.to_vec();
-        *bad_crc.last_mut().unwrap() ^= 0x01;
-        let crc_err = if std::ptr::eq(encoded, &encoded_range) {
-            VerifyShardRange::from_bytes(&bad_crc).unwrap_err()
-        } else {
-            VerifyShardSummary::from_bytes(&bad_crc).unwrap_err()
-        };
-        assert_eq!(crc_err.kind(), ErrorKind::Corruption);
-        // Trailing byte -> Corruption
-        let mut trailing = encoded.to_vec();
-        trailing.push(0x00);
-        let tr_err = if std::ptr::eq(encoded, &encoded_range) {
-            VerifyShardRange::from_bytes(&trailing).unwrap_err()
-        } else {
-            VerifyShardSummary::from_bytes(&trailing).unwrap_err()
-        };
-        assert_eq!(tr_err.kind(), ErrorKind::Corruption);
-    }
+    assert_corrupt_frame(&encoded_range, VerifyShardRange::from_bytes);
+    assert_corrupt_frame(&encoded_summary, VerifyShardSummary::from_bytes);
 
-    // 6. Missing KeyAllocator: planner still succeeds (falling back to 1 partition
+    // 6. Corrupt KeyAllocator: both full verify and sharded verify emit exactly
+    //    one InvalidEncoding issue (no duplicate report or spurious Reachability).
+    raw_put(
+        &backend,
+        keys::key_allocator_key(index.logical_index_id()),
+        Bytes::from_static(b"\xff\x00"),
+    )
+    .await;
+    let corrupt_full = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("full verify on corrupt allocator");
+    assert!(corrupt_full.complete);
+    assert_eq!(kinds(&corrupt_full), vec![VerifyIssueKind::InvalidEncoding]);
+    let corrupt_plan = index
+        .plan_verify_shards(&[], 4)
+        .await
+        .expect("planner fallback on corrupt allocator");
+    let corrupt_sharded = run_sharded_verify(&index, corrupt_plan, VerifyOptions::default()).await;
+    assert!(corrupt_sharded.complete);
+    assert_eq!(
+        kinds(&corrupt_sharded),
+        vec![VerifyIssueKind::InvalidEncoding]
+    );
+    assert_eq!(corrupt_sharded.objects, corrupt_full.objects);
+
+    // 7. Missing KeyAllocator: planner still succeeds (falling back to 1 partition
     //    shard) so sharded verify can diagnose and report Reachability.
     raw_delete(&backend, keys::key_allocator_key(index.logical_index_id())).await;
     let fallback_plan = index

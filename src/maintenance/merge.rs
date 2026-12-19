@@ -16,6 +16,8 @@
 //!   internal merge, child routing collapses onto a single nearest `Ready` peer
 //!   to narrow target `Header` locks to one partition.
 
+use std::ops::ControlFlow;
+
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
@@ -26,6 +28,7 @@ use crate::runtime::{reads, writes};
 use crate::search::numeric::{add_to_centroid_sum, finish_centroid_mean_raw};
 use crate::search::rabitq::CentroidFormat;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
+use crate::storage::keys::{self, LogicalKey};
 use crate::storage::maintenance_hints;
 use crate::storage::topology::TargetUse;
 use crate::storage::values::{
@@ -201,9 +204,8 @@ async fn merge_partition_step<'b, B: Backend>(
     observed: reads::PartitionRead<'_, B::ReadTxn<'b>>,
 ) -> StepResult {
     let mut plan = match plan_merge(manifest, tree_id, source, ctx, observed, false).await? {
-        PlanOutcome::Ready(plan) => plan,
-        PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
-        PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
+        ControlFlow::Continue(plan) => plan,
+        ControlFlow::Break(status) => return Ok(StepOutcome::status(status)),
     };
 
     let mut failures = 0_u32;
@@ -233,20 +235,20 @@ async fn merge_partition_step<'b, B: Backend>(
                 .collect(),
             MergePlan::Internal { .. } => Vec::new(),
         };
-        let (atomic_plan, leaf_header) = match &plan {
+        let (atomic_plan, source_header) = match &plan {
             MergePlan::Leaf { header, .. } => (
                 topology::AtomicMergePlan::Leaf {
                     snapshot_epoch: header.cache_epoch(),
                     moves: &leaf_moves,
                 },
-                Some(*header),
+                *header,
             ),
             MergePlan::Internal { header, moves } => (
                 topology::AtomicMergePlan::Internal {
                     snapshot_epoch: header.cache_epoch(),
                     moves,
                 },
-                None,
+                *header,
             ),
         };
         let attempt = writes::run_write_attempt(
@@ -256,21 +258,16 @@ async fn merge_partition_step<'b, B: Backend>(
             Operation::MergeFixup,
             |txn| {
                 writes::boxed_step(async move {
-                    let parent_candidates = match leaf_header {
-                        Some(header) => {
-                            routing::stale_leaf_parent_candidates(
-                                txn,
-                                manifest,
-                                tree_id,
-                                source,
-                                header,
-                                ctx.cache(),
-                                ctx.cancel(),
-                            )
-                            .await?
-                        }
-                        None => Vec::new(),
-                    };
+                    let parent_candidates = routing::stale_leaf_parent_candidates(
+                        txn,
+                        manifest,
+                        tree_id,
+                        source,
+                        source_header,
+                        ctx.cache(),
+                        ctx.cancel(),
+                    )
+                    .await?;
                     let outcome = topology::atomic_merge(
                         txn,
                         tree_id,
@@ -321,15 +318,9 @@ async fn merge_partition_step<'b, B: Backend>(
                     return Ok(StepOutcome::status(StepStatus::Contended));
                 }
                 epoch_retries += 1;
-                let Some(fresh) =
-                    reads::open_authority_read(backend, manifest, tree_id, source).await?
-                else {
-                    return Ok(StepOutcome::status(StepStatus::Idle));
-                };
-                match plan_merge(manifest, tree_id, source, ctx, fresh, false).await? {
-                    PlanOutcome::Ready(next) => plan = next,
-                    PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
-                    PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
+                match replan_merge(backend, manifest, tree_id, source, ctx, false).await? {
+                    ControlFlow::Continue(next) => plan = next,
+                    ControlFlow::Break(status) => return Ok(StepOutcome::status(status)),
                 }
             }
             writes::AttemptOutcome::Retry if is_leaf => {
@@ -377,9 +368,8 @@ async fn merge_partition_step<'b, B: Backend>(
                 }
                 epoch_retries += 1;
                 match plan_merge(manifest, tree_id, source, ctx, fresh, false).await? {
-                    PlanOutcome::Ready(next) => plan = next,
-                    PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
-                    PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
+                    ControlFlow::Continue(next) => plan = next,
+                    ControlFlow::Break(status) => return Ok(StepOutcome::status(status)),
                 }
             }
             writes::AttemptOutcome::Done(
@@ -390,27 +380,15 @@ async fn merge_partition_step<'b, B: Backend>(
                 if !wait_or_contended(ctx, &mut failures).await? {
                     return Ok(StepOutcome::status(StepStatus::Contended));
                 }
-                let Some(fresh) =
-                    reads::open_authority_read(backend, manifest, tree_id, source).await?
-                else {
-                    return Ok(StepOutcome::status(StepStatus::Idle));
-                };
                 // Collapse to one nearest Ready peer on retry so concurrent
                 // leaf splits under multiple targets cannot starve the merge.
-                match plan_merge(manifest, tree_id, source, ctx, fresh, true).await? {
-                    PlanOutcome::Ready(next) => plan = next,
-                    PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
-                    PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
+                match replan_merge(backend, manifest, tree_id, source, ctx, true).await? {
+                    ControlFlow::Continue(next) => plan = next,
+                    ControlFlow::Break(status) => return Ok(StepOutcome::status(status)),
                 }
             }
         }
     }
-}
-
-enum PlanOutcome<T> {
-    Ready(T),
-    Idle,
-    Stalled,
 }
 
 enum MergePlan {
@@ -458,6 +436,22 @@ async fn select_targets<B: Backend>(
     Ok(selected.map(|targets| targets.into_iter().map(|t| t.partition).collect()))
 }
 
+/// Opens a fresh authority snapshot and plans a merge, returning
+/// `ControlFlow::Break` when the partition is no longer eligible or stalled.
+async fn replan_merge<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+    ctx: StepContext<'_, B>,
+    single_target: bool,
+) -> Result<ControlFlow<StepStatus, MergePlan>> {
+    let Some(fresh) = reads::open_authority_read(backend, manifest, tree_id, source).await? else {
+        return Ok(ControlFlow::Break(StepStatus::Idle));
+    };
+    plan_merge(manifest, tree_id, source, ctx, fresh, single_target).await
+}
+
 async fn plan_merge<B: Backend>(
     manifest: &IndexManifest,
     tree_id: TreeId,
@@ -465,13 +459,13 @@ async fn plan_merge<B: Backend>(
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
     single_target: bool,
-) -> Result<PlanOutcome<MergePlan>> {
+) -> Result<ControlFlow<StepStatus, MergePlan>> {
     let reads::PartitionRead {
         mut txn,
         header: source_header,
     } = observed;
     if !is_merge_eligible(manifest, source_header) {
-        return Ok(PlanOutcome::Idle);
+        return Ok(ControlFlow::Break(StepStatus::Idle));
     }
     let dim = manifest.config().dimension();
     if source_header.level() == 1 {
@@ -490,11 +484,11 @@ async fn plan_merge<B: Backend>(
             let Some(selected) =
                 select_targets(&mut txn, manifest, tree_id, 1, source, &slices, ctx).await?
             else {
-                return Ok(PlanOutcome::Stalled);
+                return Ok(ControlFlow::Break(StepStatus::Stalled));
             };
             targets = selected;
         }
-        return Ok(PlanOutcome::Ready(MergePlan::Leaf {
+        return Ok(ControlFlow::Continue(MergePlan::Leaf {
             header: source_header,
             entries,
             flat_routings,
@@ -523,7 +517,7 @@ async fn plan_merge<B: Backend>(
             )
             .await?
             else {
-                return Ok(PlanOutcome::Stalled);
+                return Ok(ControlFlow::Break(StepStatus::Stalled));
             };
             vec![selected[0]; children.len()]
         } else {
@@ -539,7 +533,7 @@ async fn plan_merge<B: Backend>(
             )
             .await?
             else {
-                return Ok(PlanOutcome::Stalled);
+                return Ok(ControlFlow::Break(StepStatus::Stalled));
             };
             selected
         };
@@ -549,7 +543,7 @@ async fn plan_merge<B: Backend>(
             .map(|((child, entry), target)| (child, entry, target))
             .collect();
     }
-    Ok(PlanOutcome::Ready(MergePlan::Internal {
+    Ok(ControlFlow::Continue(MergePlan::Internal {
         header: source_header,
         moves,
     }))
@@ -579,15 +573,8 @@ async fn load_internal_source<T: ReadOps>(
             .scan_raw_validated(&range, cursor.as_ref(), INTERNAL_MERGE_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
-            let suffix = raw_key
-                .strip_prefix(prefix)
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let bytes: [u8; 8] = suffix
-                .try_into()
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
-            let child = PartitionKey::new(u64::from_be_bytes(bytes))
-                .map_err(|_| Error::new(ErrorKind::Corruption))?;
-            let key = crate::storage::keys::LogicalKey::ChildEntry {
+            let child = keys::parse_raw_child_key(prefix, &raw_key)?;
+            let key = LogicalKey::ChildEntry {
                 index,
                 tree_id,
                 partition: source,
@@ -637,7 +624,7 @@ async fn wait_or_contended<B: Backend>(
 /// single-child root or undersized internal ahead of target follow-ups.
 fn merge_followups(
     manifest: &IndexManifest,
-    (parent, _parent_before, parent_after): (PartitionKey, PartitionHeader, PartitionHeader),
+    (parent, parent_after): (PartitionKey, PartitionHeader),
     target_followups: Vec<PartitionKey>,
 ) -> Vec<PartitionKey> {
     let config = manifest.config();

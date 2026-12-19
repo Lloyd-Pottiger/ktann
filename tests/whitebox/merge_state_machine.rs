@@ -1583,7 +1583,7 @@ async fn atomic_merge_fails_closed_on_missing_edge_and_resolves_stale_parent_hin
         matches!(
             outcome,
             topology::AtomicMergeOutcome::Completed {
-                updated_parent: (parent, _, _),
+                updated_parent: (parent, _),
                 ..
             } if parent == pk(6)
         ),

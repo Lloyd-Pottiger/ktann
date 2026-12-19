@@ -94,7 +94,7 @@ pub mod keys {
         child_delta_epoch_range, child_delta_prefix, child_entry_range, encode_key,
         encode_partition_meta_keys_slab, encode_record_keys, key_reaches_partition,
         leaf_body_range, leaf_counter_pk_slice_range, leaf_counter_precedes, leaf_entry_range,
-        location_key_len, parse_raw_child_delta_key, partition_pk_slice_range,
+        location_key_len, parse_raw_child_delta_key, parse_raw_child_key, partition_pk_slice_range,
         partition_slice_ranges, record_group_slice, serving_data_range, successor,
         tree_id_leaf_counter_range, tree_id_partition_range, tree_id_reverse_range, tree_key_hash,
         tree_leaf_counter_range, tree_manifest_excluded_ranges, tree_manifest_key_len,

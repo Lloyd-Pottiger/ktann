@@ -37,7 +37,7 @@
 //!   leaf in `LeafAccumulator::flush_actionable` and commit via `apply_final`
 //!   in canonical key order, so concurrent batches writing the same leaf do
 //!   not conflict on its count.
-//! - **Retry.** A definite backend abort or `NoReadyMergeTarget` discards every
+//! - **Retry.** A definite backend abort or `NoPopulatedPeer` discards every
 //!   route and replays the complete operation from a fresh snapshot under one
 //!   bounded contention policy (`writes::run_write_step`). A commit of unknown
 //!   outcome is never retried and returns `CommitOutcomeUnknown`.
@@ -290,7 +290,7 @@ async fn apply_all<T: WriteTxn>(
         }
         // Routing queued no writes (except possibly lazy tree creation which
         // rolls back with the attempt); retry under the shared bounded policy.
-        RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
+        RouteAll::NoPopulatedPeer => return Ok(writes::StepControl::Retry),
     };
     drop(routing_timer);
 
@@ -372,7 +372,7 @@ enum RouteAll {
     NeedsTreeIds(usize),
     /// An empty non-root internal partition blocked routing and no populated
     /// `Ready` same-level peer exists.
-    NoReadyMergeTarget,
+    NoPopulatedPeer,
 }
 
 /// Reads plain raw keys in bounded [`membership::MEMBERSHIP_READ_CHUNK`] batches,
@@ -502,8 +502,8 @@ async fn route_all<T: WriteTxn>(
                         .max(1);
                     return Ok(RouteAll::NeedsTreeIds(needed));
                 }
-                routing::GroupedDescent::NoReadyMergeTarget => {
-                    return Ok(RouteAll::NoReadyMergeTarget);
+                routing::GroupedDescent::NoPopulatedPeer => {
+                    return Ok(RouteAll::NoPopulatedPeer);
                 }
             };
         if created {

@@ -21,7 +21,8 @@ use super::discovery::{
     resolve_and_lock_parent,
 };
 use super::relocation::{
-    RawLeafDrainEntry, read_ready_targets, stage_child_moves, stage_leaf_moves, stage_raw_leaf_move,
+    RawLeafDrainEntry, read_ready_targets, stage_merge_child_moves, stage_merge_leaf_moves,
+    stage_raw_leaf_move,
 };
 use super::{
     Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
@@ -539,14 +540,13 @@ fn stage_membership_edit<T: WriteTxn>(
     if !admitted {
         let (added_keys, removed_keys) = fallback.ok_or_else(corrupt)?;
         let key_only = ChildDelta::new(added_keys, removed_keys).map_err(|_| corrupt())?;
-        mutations.put(
-            LogicalKey::ChildDelta {
-                index,
-                tree_id,
-                partition: parent,
-                epoch: after.cache_epoch(),
-            },
-            PersistentValue::ChildDelta(key_only),
+        stage_child_delta(
+            mutations,
+            index,
+            tree_id,
+            parent,
+            after.cache_epoch(),
+            key_only,
         )?;
     }
     Ok(())
@@ -950,6 +950,19 @@ pub async fn finalize_split<T: WriteTxn>(
     }
     let level = header.level();
 
+    // Coalesce both targets' views and the advisory parent edge into one plain
+    // snapshot round trip; `header_for_update` and `resolve_and_lock_parent`
+    // below hit the transaction-local cache and protect only structure and the
+    // resolved incoming edge.
+    let mut warm_keys = Vec::with_capacity(6);
+    for target in [left, right] {
+        warm_keys.extend(header_keys(index, tree_id, target));
+    }
+    if let Some(hint) = header.parent_hint() {
+        warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
+    }
+    txn.batch_get_raw_plain(warm_keys).await?;
+
     // Promote both targets; a target in any other state contradicts the
     // committed DrainingSplit source and is Corruption. Only their structure
     // changes, so it alone is protected and their counters keep accumulating
@@ -1066,8 +1079,8 @@ pub enum AtomicMergeOutcome {
     /// (if any) relocated atomically to `Ready` targets, the parent removed
     /// `source` with one `ChildDelta`, and `source` was retired.
     Completed {
-        /// `(parent, before, after)` for boundary-crossing parent follow-up.
-        updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
+        /// Updated `(parent, after)` for post-merge follow-up admission.
+        updated_parent: (PartitionKey, PartitionHeader),
         /// Actionable `Ready` targets whose post-move view requires
         /// maintenance (for example, after crossing `max_*_partition_entries`).
         target_followups: Vec<PartitionKey>,
@@ -1129,78 +1142,75 @@ pub async fn atomic_merge<T: WriteTxn>(
         return Err(corrupt());
     }
 
-    let mut targets = plan.distinct_targets();
-    let mut warm_keys = Vec::with_capacity(2 + (2 + usize::from(is_leaf)) * targets.len());
-    if let Some(hint) = header.parent_hint() {
-        warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
-    }
-    for &partition in &targets {
-        if is_leaf {
-            warm_keys.extend(header_keys(index, tree_id, partition));
-            warm_keys.push(LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition,
-            });
-        } else {
-            warm_keys.push(LogicalKey::Header {
-                index,
-                tree_id,
-                partition,
-            });
+    let (incoming, mut mutations, target_followups, target_confirm_hints) = if plan.len() == 0 {
+        let mut warm_keys = Vec::with_capacity(2);
+        if let Some(hint) = header.parent_hint() {
+            warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
         }
-    }
-
-    let mut located = None;
-    if targets.is_empty() {
         // An empty source retires on its zero count alone: probe for a live
         // entry in the same round trip and fail closed if count drifted.
         if warm_and_probe_entries(txn, manifest, tree_id, source, is_leaf, &warm_keys).await? {
             return Err(corrupt());
         }
-        let (incoming, Some(witness)) =
+        let (incoming, Some(_witness)) =
             lock_incoming_edge_and_ready_witness(txn, tree_id, source, header, parent_candidates)
                 .await?
         else {
             return Ok(AtomicMergeOutcome::NoReadyTarget);
         };
-        located = Some(incoming);
-        targets.push(witness);
-    } else if !warm_keys.is_empty() {
+        (incoming, txn.mutations(), Vec::new(), Vec::new())
+    } else {
+        let targets = plan.distinct_targets();
+        let mut warm_keys = Vec::with_capacity(2 + (2 + usize::from(is_leaf)) * targets.len());
+        if let Some(hint) = header.parent_hint() {
+            warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
+        }
+        for &partition in &targets {
+            if is_leaf {
+                warm_keys.extend(header_keys(index, tree_id, partition));
+                warm_keys.push(LogicalKey::LeafCenter {
+                    index,
+                    tree_id,
+                    partition,
+                });
+            } else {
+                warm_keys.push(LogicalKey::Header {
+                    index,
+                    tree_id,
+                    partition,
+                });
+            }
+        }
         txn.batch_get_raw_plain(warm_keys).await?;
-    }
+        let Some(ready_targets) =
+            read_ready_targets(txn, manifest, tree_id, source, header, &targets).await?
+        else {
+            return Ok(AtomicMergeOutcome::TargetChanged);
+        };
+        let target_fence: Vec<LogicalKey> = ready_targets.header_keys(index, tree_id).collect();
+        txn.protect(&target_fence)?;
+        let incoming =
+            resolve_and_lock_parent(txn, tree_id, source, header, parent_candidates).await?;
 
-    let Some(ready_targets) =
-        read_ready_targets(txn, manifest, tree_id, source, header, &targets).await?
-    else {
-        return Ok(AtomicMergeOutcome::TargetChanged);
+        let mut mutations = txn.mutations();
+        let (followups, confirm_hints) = match plan {
+            AtomicMergePlan::Leaf { moves, .. } => {
+                stage_merge_leaf_moves(txn, &mut mutations, tree_id, &ready_targets, moves).await?
+            }
+            AtomicMergePlan::Internal { moves, .. } => {
+                let followups = stage_merge_child_moves(
+                    &mut mutations,
+                    manifest,
+                    tree_id,
+                    &ready_targets,
+                    moves,
+                )?;
+                (followups, Vec::new())
+            }
+        };
+        (incoming, mutations, followups, confirm_hints)
     };
-    let target_fence: Vec<LogicalKey> = ready_targets.header_keys(index, tree_id).collect();
-    txn.protect(&target_fence)?;
-
-    let incoming = match located {
-        Some(incoming) => incoming,
-        None => resolve_and_lock_parent(txn, tree_id, source, header, parent_candidates).await?,
-    };
-
-    let mut mutations = txn.mutations();
-    let (target_followups, target_confirm_hints) = match plan {
-        AtomicMergePlan::Leaf { moves, .. } => {
-            stage_leaf_moves(txn, &mut mutations, tree_id, &ready_targets, moves, false).await?
-        }
-        AtomicMergePlan::Internal { moves, .. } => {
-            let (_, _, followups) = stage_child_moves(
-                &mut mutations,
-                manifest,
-                tree_id,
-                &ready_targets,
-                moves,
-                false,
-            )?;
-            (followups, Vec::new())
-        }
-    };
-    let updated_parent =
+    let (parent, _, parent_after) =
         stage_remove_incoming_edge(txn, &mut mutations, manifest, tree_id, source, incoming)?;
     let clear_range = stage_source_retirement(&mut mutations, manifest, tree_id, source, header)?;
     if !txn.can_apply_with_clear(&mutations, Some(&clear_range)) {
@@ -1209,7 +1219,7 @@ pub async fn atomic_merge<T: WriteTxn>(
     txn.apply_final(mutations).await?;
     txn.clear_range(&clear_range).await?;
     Ok(AtomicMergeOutcome::Completed {
-        updated_parent,
+        updated_parent: (parent, parent_after),
         target_followups,
         target_confirm_hints,
     })
@@ -2199,7 +2209,7 @@ mod tests {
         {
             // Case A: Non-empty leaf (2 entries) merges into peer pk(3) (count 5 -> 7 > max 6),
             // emitting target_followups=[pk(3)], single ChildDelta(-pk(2)), and retiring pk(2).
-            let (raw, parent_before, peer_digest) = seed_two_leaf_merge_fixture(
+            let (raw, _parent_before, peer_digest) = seed_two_leaf_merge_fixture(
                 &manifest,
                 &tree_key,
                 tree_id,
@@ -2219,7 +2229,7 @@ mod tests {
                 .await
                 .unwrap();
             let AtomicMergeOutcome::Completed {
-                updated_parent: (parent, before, after_parent),
+                updated_parent: (parent, after_parent),
                 target_followups,
                 target_confirm_hints,
             } = outcome
@@ -2227,7 +2237,6 @@ mod tests {
                 panic!("expected Completed, got {outcome:?}");
             };
             assert_eq!(parent, pk(1));
-            assert_eq!(before, parent_before);
             assert_eq!(after_parent.entry_count(), 1);
             assert_eq!(after_parent.cache_epoch(), 5);
             assert_eq!(after_parent.child_digest(), peer_digest.to_be_bytes());
@@ -2333,7 +2342,7 @@ mod tests {
                 .await
                 .unwrap();
             let AtomicMergeOutcome::Completed {
-                updated_parent: (parent, _, after_parent),
+                updated_parent: (parent, after_parent),
                 target_followups,
                 target_confirm_hints,
             } = outcome_empty
@@ -2586,7 +2595,7 @@ mod tests {
         let moves = [(pk(4), ChildEntry::from_centroid(c0), pk(3))];
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         let AtomicMergeOutcome::Completed {
-            updated_parent: (parent, _, after_root),
+            updated_parent: (parent, after_root),
             target_followups,
             target_confirm_hints,
         } = atomic_merge(

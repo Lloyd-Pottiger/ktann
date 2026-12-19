@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{
     Error, ErrorKind, LogicalIndexId, MAX_RECORD_ID_BYTES, MAX_VERIFY_ISSUES, PartitionKey, Result,
@@ -21,22 +20,20 @@ use crate::api::{
     VerifyPartitionStateCounts, VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
 };
 use crate::observe::metrics;
-use crate::storage::FORMAT_VERSION;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, LogicalKey};
-use crate::storage::values::wire::{Decoder, Encoder};
+use crate::storage::values::wire::{ChecksummedFrame, Decoder, Encoder};
 use crate::storage::values::{IndexManifest, PersistentValue, ValueCodec};
 
 use super::super::OperationContext;
 use super::super::reads::open_validated_read;
 use super::records::{RecordConservation, RecordLedger};
-use super::topology::{TopologyConservation, TopologyLedger};
-use super::{Context, Ledgers, SnapshotReader, check_allocators, scan_segments};
+use super::topology::{ConservationScope, TopologyConservation, TopologyLedger};
+use super::{
+    Context, Ledgers, ReverseCursor, SnapshotReader, check_index_id_allocator, scan_segments,
+};
 
-const MAGIC: &[u8; 7] = b"KTANNVF";
-const PREFIX_BYTES: usize = 7 + 2 + 1;
-const CHECKSUM_BYTES: usize = 8;
+const FRAME: ChecksummedFrame = ChecksummedFrame::new(b"KTANNVF");
 const KIND_SHARD_RANGE: u8 = 1;
 const KIND_SHARD_SUMMARY: u8 = 2;
 
@@ -74,12 +71,12 @@ pub(crate) async fn verify_shard<B: Backend>(
 
     let (records_conservation, topology_conservation, key_allocator_high_water) = match &range {
         VerifyShardRange::Metadata => {
-            let high_water = check_allocators(&mut cx, &mut reader).await?;
-            let mut topology = TopologyLedger::new(None);
+            check_index_id_allocator(&mut cx, &mut reader).await?;
+            let mut topology = TopologyLedger::new();
             let segments = keys::verify_metadata_segments(cx.index());
             let mut ledgers = Ledgers {
                 records: None,
-                topology: &mut topology,
+                topology: Some(&mut topology),
             };
             scan_segments(
                 &mut cx,
@@ -91,21 +88,20 @@ pub(crate) async fn verify_shard<B: Backend>(
                 &segments,
             )
             .await?;
-            let topo = if cx.truncated() {
-                TopologyConservation::default()
+            let (topo, high_water) = if cx.truncated() {
+                (TopologyConservation::default(), None)
             } else {
-                topology.finish_shard(&mut cx)
+                topology.finish_metadata_shard(&mut cx)
             };
             (RecordConservation::default(), topo, high_water)
         }
         VerifyShardRange::Records { start, end } => {
-            let mut records = RecordLedger::new(cx.manifest)?;
-            let mut topology = TopologyLedger::new(None);
+            let mut records = RecordLedger::default();
             let slice = keys::record_group_slice(cx.index(), start.as_ref(), end.as_ref())?;
             let segments = [slice];
             let mut ledgers = Ledgers {
                 records: Some(&mut records),
-                topology: &mut topology,
+                topology: None,
             };
             scan_segments(
                 &mut cx,
@@ -127,14 +123,14 @@ pub(crate) async fn verify_shard<B: Backend>(
             )
         }
         VerifyShardRange::Partitions { start, end } => {
-            let mut records = RecordLedger::new(cx.manifest)?;
-            let mut topology = TopologyLedger::new(None);
+            let mut records = RecordLedger::default();
+            let mut topology = TopologyLedger::new();
             let (part_range, counter_range, reverse_lookup_range) =
                 keys::partition_slice_ranges(cx.index(), *start, *end);
             let segments = [part_range];
             let mut ledgers = Ledgers {
                 records: Some(&mut records),
-                topology: &mut topology,
+                topology: Some(&mut topology),
             };
             scan_segments(
                 &mut cx,
@@ -142,7 +138,7 @@ pub(crate) async fn verify_shard<B: Backend>(
                 &mut reader,
                 &mut ledgers,
                 Some(&counter_range),
-                Some((&reverse_lookup_range, true)),
+                Some(ReverseCursor::LookupOnly(&reverse_lookup_range)),
                 &segments,
             )
             .await?;
@@ -188,47 +184,39 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
 
     let mut plan = Vec::with_capacity(1 + record_splits.len() + 2);
     plan.push(VerifyShardRange::Metadata);
-    push_record_ranges(&mut plan, record_splits);
+    push_ranges(&mut plan, record_splits, |start, end| {
+        VerifyShardRange::Records { start, end }
+    });
 
-    if partition_shards == 1 {
-        plan.push(VerifyShardRange::Partitions {
-            start: None,
-            end: None,
+    let boundaries = if partition_shards > 1 {
+        let index = manifest.logical_index_id();
+        let alloc_bytes = raw.get(Bytes::from(keys::key_allocator_key(index))).await?;
+        let high_water = alloc_bytes.and_then(|bytes| {
+            match ValueCodec::bootstrap().decode(&LogicalKey::KeyAllocator(index), bytes) {
+                Ok(PersistentValue::KeyAllocator(alloc)) => Some(alloc.high_water()),
+                _ => None,
+            }
         });
-        return Ok(plan);
-    }
-
-    let index = manifest.logical_index_id();
-    let alloc_bytes = raw.get(Bytes::from(keys::key_allocator_key(index))).await?;
-    let Some(high_water) = alloc_bytes.and_then(|bytes| {
-        match ValueCodec::bootstrap().decode(&LogicalKey::KeyAllocator(index), bytes) {
-            Ok(PersistentValue::KeyAllocator(alloc)) => Some(alloc.high_water()),
-            _ => None,
+        match high_water {
+            // Fall back to one unsplit Partition shard when `KeyAllocator` is
+            // missing, corrupt, or has <= 1 allocated ID so callers can still
+            // run verification to diagnose the index.
+            Some(hw) if hw > 1 => {
+                if manifest.is_zero_tree_key() {
+                    split_single_tree(TreeId::INITIAL, hw, partition_shards)
+                } else {
+                    plan_keyed_partition_boundaries(manifest, &mut raw, hw, partition_shards)
+                        .await?
+                }
+            }
+            _ => Vec::new(),
         }
-    }) else {
-        // Fall back to one unsplit Partition shard so callers can still run
-        // verification to diagnose a missing or corrupt `KeyAllocator`.
-        plan.push(VerifyShardRange::Partitions {
-            start: None,
-            end: None,
-        });
-        return Ok(plan);
-    };
-
-    if high_water <= 1 {
-        plan.push(VerifyShardRange::Partitions {
-            start: None,
-            end: None,
-        });
-        return Ok(plan);
-    }
-
-    let boundaries = if manifest.is_zero_tree_key() {
-        split_single_tree(TreeId::INITIAL, high_water, partition_shards)
     } else {
-        plan_keyed_partition_boundaries(manifest, &mut raw, high_water, partition_shards).await?
+        Vec::new()
     };
-    push_partition_ranges(&mut plan, &boundaries);
+    push_ranges(&mut plan, &boundaries, |start, end| {
+        VerifyShardRange::Partitions { start, end }
+    });
     Ok(plan)
 }
 
@@ -250,35 +238,20 @@ pub(crate) fn validate_plan_inputs(record_splits: &[Bytes], partition_shards: us
     Ok(())
 }
 
-fn push_record_ranges(plan: &mut Vec<VerifyShardRange>, splits: &[Bytes]) {
-    let mut prev: Option<Bytes> = None;
-    for split in splits {
-        plan.push(VerifyShardRange::Records {
-            start: prev,
-            end: Some(split.clone()),
-        });
-        prev = Some(split.clone());
-    }
-    plan.push(VerifyShardRange::Records {
-        start: prev,
-        end: None,
-    });
-}
-
-fn push_partition_ranges(plan: &mut Vec<VerifyShardRange>, boundaries: &[(TreeId, PartitionKey)]) {
+/// Appends half-open `[None, b_0), [b_0, b_1), ..., [b_{n-1}, None)` shards
+/// covering one key family (an empty `boundaries` slice emits `[None, None)`).
+fn push_ranges<B: Clone>(
+    plan: &mut Vec<VerifyShardRange>,
+    boundaries: &[B],
+    mut make: impl FnMut(Option<B>, Option<B>) -> VerifyShardRange,
+) {
     plan.reserve(boundaries.len() + 1);
-    let mut prev: Option<(TreeId, PartitionKey)> = None;
-    for &bound in boundaries {
-        plan.push(VerifyShardRange::Partitions {
-            start: prev,
-            end: Some(bound),
-        });
-        prev = Some(bound);
+    let mut prev: Option<B> = None;
+    for bound in boundaries {
+        plan.push(make(prev, Some(bound.clone())));
+        prev = Some(bound.clone());
     }
-    plan.push(VerifyShardRange::Partitions {
-        start: prev,
-        end: None,
-    });
+    plan.push(make(prev, None));
 }
 
 /// Computes strictly ascending `(tree_id, pk)` boundaries inside `2..=high_water`
@@ -498,7 +471,7 @@ pub(crate) fn merge_verify_shards(
         {
             emit(VerifyIssueKind::CountMismatch);
         }
-        topo_cons.check(true, false, &mut emit);
+        topo_cons.check(ConservationScope::FullForest, &mut emit);
         record_cons.check(&mut emit);
     }
 
@@ -588,42 +561,6 @@ fn merge_topology(dst: &mut VerifyTopology, src: &VerifyTopology) {
 // Canonical versioned, checksummed wire framing (`KTANNVF`)
 // ---------------------------------------------------------------------------
 
-fn frame_writer(kind: u8) -> Encoder {
-    let mut w = Encoder::raw();
-    w.bytes(MAGIC);
-    w.u16(FORMAT_VERSION);
-    w.u8(kind);
-    w
-}
-
-fn finish_frame(mut w: Encoder) -> Bytes {
-    let checksum = xxh3_64(w.as_bytes());
-    w.u64(checksum);
-    Bytes::from(w.into_bytes())
-}
-
-fn decode_frame(bytes: &[u8], expected_kind: u8) -> Result<&[u8]> {
-    if bytes.len() < PREFIX_BYTES + CHECKSUM_BYTES {
-        return Err(corrupt());
-    }
-    let payload_len = bytes.len() - CHECKSUM_BYTES;
-    if &bytes[..MAGIC.len()] != MAGIC {
-        return Err(corrupt());
-    }
-    let version = u16::from_be_bytes([bytes[7], bytes[8]]);
-    if version != FORMAT_VERSION {
-        return Err(Error::new(ErrorKind::UnsupportedFormat));
-    }
-    if bytes[9] != expected_kind {
-        return Err(corrupt());
-    }
-    let expected = u64::from_be_bytes(bytes[payload_len..].try_into().map_err(|_| corrupt())?);
-    if xxh3_64(&bytes[..payload_len]) != expected {
-        return Err(corrupt());
-    }
-    Ok(&bytes[PREFIX_BYTES..payload_len])
-}
-
 fn encode_range_body(w: &mut Encoder, range: &VerifyShardRange) -> Result<()> {
     range.validate()?;
     match range {
@@ -702,14 +639,12 @@ fn decode_opt_partition_bound(r: &mut Decoder<&[u8]>) -> Result<Option<(TreeId, 
 /// Encodes one [`VerifyShardRange`] into its canonical versioned, checksummed
 /// binary representation.
 pub(crate) fn encode_shard_range(range: &VerifyShardRange) -> Result<Bytes> {
-    let mut w = frame_writer(KIND_SHARD_RANGE);
-    encode_range_body(&mut w, range)?;
-    Ok(finish_frame(w))
+    FRAME.build(KIND_SHARD_RANGE, |w| encode_range_body(w, range))
 }
 
 /// Decodes one [`VerifyShardRange`] produced by [`encode_shard_range`].
 pub(crate) fn decode_shard_range(bytes: &[u8]) -> Result<VerifyShardRange> {
-    let body = decode_frame(bytes, KIND_SHARD_RANGE)?;
+    let body = FRAME.decode_kind(bytes, KIND_SHARD_RANGE)?;
     let mut r = Decoder::unbounded(body);
     let range = decode_range_body(&mut r)?;
     r.finish()?;
@@ -737,47 +672,30 @@ fn issue_kind_from_u8(byte: u8) -> Result<VerifyIssueKind> {
     }
 }
 
-fn encode_level_u64_map(w: &mut Encoder, map: &BTreeMap<u32, u64>) -> Result<()> {
+fn encode_level_map<V: Copy>(
+    w: &mut Encoder,
+    map: &BTreeMap<u32, V>,
+    mut write_value: impl FnMut(&mut Encoder, V),
+) -> Result<()> {
     w.len_u32(map.len())?;
     for (&level, &value) in map {
         w.u32(level);
-        w.u64(value);
+        write_value(w, value);
     }
     Ok(())
 }
 
-fn decode_level_u64_map(r: &mut Decoder<&[u8]>) -> Result<BTreeMap<u32, u64>> {
-    let count = r.count(12)?;
+fn decode_level_map<'a, V>(
+    r: &mut Decoder<&'a [u8]>,
+    value_bytes: usize,
+    mut read_value: impl FnMut(&mut Decoder<&'a [u8]>) -> Result<V>,
+) -> Result<BTreeMap<u32, V>> {
+    let count = r.count(4 + value_bytes)?;
     let mut map = BTreeMap::new();
     let mut prev: Option<u32> = None;
     for _ in 0..count {
         let level = r.u32()?;
-        let value = r.u64()?;
-        if level == 0 || prev.is_some_and(|p| level <= p) {
-            return Err(corrupt());
-        }
-        prev = Some(level);
-        map.insert(level, value);
-    }
-    Ok(map)
-}
-
-fn encode_level_u32_map(w: &mut Encoder, map: &BTreeMap<u32, u32>) -> Result<()> {
-    w.len_u32(map.len())?;
-    for (&level, &value) in map {
-        w.u32(level);
-        w.u32(value);
-    }
-    Ok(())
-}
-
-fn decode_level_u32_map(r: &mut Decoder<&[u8]>) -> Result<BTreeMap<u32, u32>> {
-    let count = r.count(8)?;
-    let mut map = BTreeMap::new();
-    let mut prev: Option<u32> = None;
-    for _ in 0..count {
-        let level = r.u32()?;
-        let value = r.u32()?;
+        let value = read_value(r)?;
         if level == 0 || prev.is_some_and(|p| level <= p) {
             return Err(corrupt());
         }
@@ -790,7 +708,7 @@ fn decode_level_u32_map(r: &mut Decoder<&[u8]>) -> Result<BTreeMap<u32, u32>> {
 /// Encodes one [`VerifyShardSummary`] into its canonical versioned, checksummed
 /// binary representation.
 pub(crate) fn encode_shard_summary(summary: &VerifyShardSummary) -> Result<Bytes> {
-    let mut w = frame_writer(KIND_SHARD_SUMMARY);
+    let mut w = FRAME.writer(KIND_SHARD_SUMMARY);
     w.u64(summary.logical_index_id().get());
     w.bytes(&summary.manifest_digest());
     encode_range_body(&mut w, summary.range())?;
@@ -835,45 +753,23 @@ pub(crate) fn encode_shard_summary(summary: &VerifyShardSummary) -> Result<Bytes
             w.u32(level);
         }
     }
-    encode_level_u64_map(&mut w, &topo.partitions_by_level)?;
-    encode_level_u64_map(&mut w, &topo.entries_by_level)?;
-    encode_level_u32_map(&mut w, &topo.max_entries_by_level)?;
+    encode_level_map(&mut w, &topo.partitions_by_level, Encoder::u64)?;
+    encode_level_map(&mut w, &topo.entries_by_level, Encoder::u64)?;
+    encode_level_map(&mut w, &topo.max_entries_by_level, Encoder::u32)?;
     w.u64(topo.partition_states.ready);
     w.u64(topo.partition_states.receiving_split);
     w.u64(topo.partition_states.draining_split);
     w.u64(topo.actionable_partitions);
 
-    let rec = summary.records_conservation();
-    w.u64(rec.record_count);
-    w.u64(rec.leaf_count);
-    w.bytes(&rec.record_membership_sum.to_be_bytes());
-    w.bytes(&rec.leaf_membership_sum.to_be_bytes());
-    w.bytes(&rec.record_projection_sum.to_be_bytes());
-    w.bytes(&rec.leaf_projection_sum.to_be_bytes());
-    w.bool(rec.projection_check_valid);
+    summary.records_conservation().encode(&mut w);
+    summary.topology_conservation().encode(&mut w);
 
-    let tc = summary.topology_conservation();
-    for (count, digest) in [
-        (tc.manifest_count, tc.manifest_binding_sum),
-        (tc.reverse_count, tc.reverse_binding_sum),
-        (tc.manifest_root_count, tc.manifest_root_sum),
-        (tc.header_root_count, tc.header_root_sum),
-        (tc.non_root_header_count, tc.non_root_header_sum),
-        (tc.incoming_edge_count, tc.incoming_edge_sum),
-        (tc.draining_pair_count, tc.draining_pair_sum),
-        (tc.receiving_pair_count, tc.receiving_pair_sum),
-    ] {
-        w.u64(count);
-        w.bytes(&digest.to_be_bytes());
-    }
-    w.u64(tc.max_observed_id);
-
-    Ok(finish_frame(w))
+    Ok(ChecksummedFrame::finish(w))
 }
 
 /// Decodes one [`VerifyShardSummary`] produced by [`encode_shard_summary`].
 pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
-    let body = decode_frame(bytes, KIND_SHARD_SUMMARY)?;
+    let body = FRAME.decode_kind(bytes, KIND_SHARD_SUMMARY)?;
     let mut r = Decoder::unbounded(body);
 
     let logical_index_id = LogicalIndexId::new(r.u64()?).map_err(|_| corrupt())?;
@@ -940,9 +836,9 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
         }
         _ => return Err(corrupt()),
     };
-    let partitions_by_level = decode_level_u64_map(&mut r)?;
-    let entries_by_level = decode_level_u64_map(&mut r)?;
-    let max_entries_by_level = decode_level_u32_map(&mut r)?;
+    let partitions_by_level = decode_level_map(&mut r, 8, Decoder::u64)?;
+    let entries_by_level = decode_level_map(&mut r, 8, Decoder::u64)?;
+    let max_entries_by_level = decode_level_map(&mut r, 4, Decoder::u32)?;
     let partition_states = VerifyPartitionStateCounts {
         ready: r.u64()?,
         receiving_split: r.u64()?,
@@ -960,47 +856,8 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
         actionable_partitions,
     };
 
-    let records_conservation = RecordConservation {
-        record_count: r.u64()?,
-        leaf_count: r.u64()?,
-        record_membership_sum: MultisetDigest::from_be_bytes(r.array()?),
-        leaf_membership_sum: MultisetDigest::from_be_bytes(r.array()?),
-        record_projection_sum: MultisetDigest::from_be_bytes(r.array()?),
-        leaf_projection_sum: MultisetDigest::from_be_bytes(r.array()?),
-        projection_check_valid: r.bool()?,
-    };
-
-    let read_pair = |r: &mut Decoder<&[u8]>| -> Result<(u64, MultisetDigest)> {
-        Ok((r.u64()?, MultisetDigest::from_be_bytes(r.array()?)))
-    };
-    let (manifest_count, manifest_binding_sum) = read_pair(&mut r)?;
-    let (reverse_count, reverse_binding_sum) = read_pair(&mut r)?;
-    let (manifest_root_count, manifest_root_sum) = read_pair(&mut r)?;
-    let (header_root_count, header_root_sum) = read_pair(&mut r)?;
-    let (non_root_header_count, non_root_header_sum) = read_pair(&mut r)?;
-    let (incoming_edge_count, incoming_edge_sum) = read_pair(&mut r)?;
-    let (draining_pair_count, draining_pair_sum) = read_pair(&mut r)?;
-    let (receiving_pair_count, receiving_pair_sum) = read_pair(&mut r)?;
-    let max_observed_id = r.u64()?;
-    let topology_conservation = TopologyConservation {
-        manifest_count,
-        manifest_binding_sum,
-        reverse_count,
-        reverse_binding_sum,
-        manifest_root_count,
-        manifest_root_sum,
-        header_root_count,
-        header_root_sum,
-        non_root_header_count,
-        non_root_header_sum,
-        incoming_edge_count,
-        incoming_edge_sum,
-        draining_pair_count,
-        draining_pair_sum,
-        receiving_pair_count,
-        receiving_pair_sum,
-        max_observed_id,
-    };
+    let records_conservation = RecordConservation::decode(&mut r)?;
+    let topology_conservation = TopologyConservation::decode(&mut r)?;
 
     r.finish()?;
     Ok(VerifyShardSummary::from_parts(
@@ -1015,4 +872,329 @@ pub(crate) fn decode_shard_summary(bytes: &[u8]) -> Result<VerifyShardSummary> {
         topology_conservation,
         key_allocator_high_water,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idx(v: u64) -> LogicalIndexId {
+        LogicalIndexId::new(v).expect("index id")
+    }
+
+    fn tid(v: u64) -> TreeId {
+        TreeId::new(v).expect("tree id")
+    }
+
+    fn pk(v: u64) -> PartitionKey {
+        PartitionKey::new(v).expect("pk")
+    }
+
+    fn empty_summary(
+        index: LogicalIndexId,
+        digest: [u8; 32],
+        range: VerifyShardRange,
+        high_water: Option<u64>,
+    ) -> VerifyShardSummary {
+        VerifyShardSummary::from_parts(
+            index,
+            digest,
+            range,
+            true,
+            Vec::new(),
+            VerifyObjectCounts::default(),
+            VerifyTopology::default(),
+            RecordConservation::default(),
+            TopologyConservation::default(),
+            high_water,
+        )
+    }
+
+    /// Recomputes the trailing `xxh3_64` checksum on a mutated `KTANNVF` frame
+    /// so tests can isolate payload-level validation failures.
+    fn resign_frame(mut frame: Vec<u8>) -> Vec<u8> {
+        let payload_len = frame.len() - ChecksummedFrame::CHECKSUM_BYTES;
+        let checksum = xxhash_rust::xxh3::xxh3_64(&frame[..payload_len]);
+        frame[payload_len..].copy_from_slice(&checksum.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn even_cuts_handles_small_spans_and_u64_max_without_overflow() {
+        assert!(even_cuts(0, 4).is_empty());
+        assert!(even_cuts(1, 4).is_empty());
+        assert!(even_cuts(10, 1).is_empty());
+        assert_eq!(even_cuts(2, 4), vec![2]);
+        assert_eq!(even_cuts(3, 8), vec![2, 3]);
+        assert_eq!(even_cuts(100, 4), vec![26, 51, 76]);
+
+        let large = even_cuts(u64::MAX, 4);
+        assert_eq!(large.len(), 3);
+        assert!(large.windows(2).all(|w| w[0] < w[1]));
+        assert!(large.iter().all(|&c| c > 1));
+    }
+
+    #[test]
+    fn shard_summary_decoder_rejects_malformed_wire_invariants() {
+        let index = idx(7);
+        let digest = [0xAB; 32];
+
+        // 1. KeyAllocator high_water == Some(0) on Metadata shard -> Corruption.
+        let valid_meta = encode_shard_summary(&empty_summary(
+            index,
+            digest,
+            VerifyShardRange::Metadata,
+            Some(5),
+        ))
+        .unwrap();
+        let hw_offset = ChecksummedFrame::PREFIX_BYTES + 8 + 32 + 1 + 1 + 1;
+        let mut zero_hw = valid_meta.to_vec();
+        zero_hw[hw_offset..hw_offset + 8].copy_from_slice(&0_u64.to_be_bytes());
+        assert_eq!(
+            decode_shard_summary(&resign_frame(zero_hw))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // 2. Non-None key_allocator_high_water on non-Metadata shard -> Corruption.
+        let valid_rec = encode_shard_summary(&empty_summary(
+            index,
+            digest,
+            VerifyShardRange::Records {
+                start: None,
+                end: None,
+            },
+            Some(5),
+        ))
+        .unwrap();
+        assert_eq!(
+            decode_shard_summary(&valid_rec).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        // 3. Issue with mismatched logical_index_id -> Corruption.
+        let bad_issue_summary = VerifyShardSummary::from_parts(
+            index,
+            digest,
+            VerifyShardRange::Metadata,
+            true,
+            vec![VerifyIssue {
+                kind: VerifyIssueKind::Reachability,
+                logical_index_id: idx(99),
+                tree_key_hash: [0; 32],
+                partition_key: None,
+                record_id: None,
+            }],
+            VerifyObjectCounts::default(),
+            VerifyTopology::default(),
+            RecordConservation::default(),
+            TopologyConservation::default(),
+            Some(5),
+        );
+        let bad_issue_bytes = encode_shard_summary(&bad_issue_summary).unwrap();
+        assert_eq!(
+            decode_shard_summary(&bad_issue_bytes).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        // 4. issue_count > MAX_VERIFY_ISSUES -> Corruption.
+        let too_many_issues: Vec<VerifyIssue> = (0..=MAX_VERIFY_ISSUES)
+            .map(|_| VerifyIssue {
+                kind: VerifyIssueKind::Membership,
+                logical_index_id: index,
+                tree_key_hash: [0; 32],
+                partition_key: None,
+                record_id: None,
+            })
+            .collect();
+        let over_cap = VerifyShardSummary::from_parts(
+            index,
+            digest,
+            VerifyShardRange::Metadata,
+            true,
+            too_many_issues,
+            VerifyObjectCounts::default(),
+            VerifyTopology::default(),
+            RecordConservation::default(),
+            TopologyConservation::default(),
+            Some(5),
+        );
+        let over_cap_bytes = encode_shard_summary(&over_cap).unwrap();
+        assert_eq!(
+            decode_shard_summary(&over_cap_bytes).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        // 5. max_level == Some(0) -> Corruption.
+        let zero_max_level = VerifyShardSummary::from_parts(
+            index,
+            digest,
+            VerifyShardRange::Metadata,
+            true,
+            Vec::new(),
+            VerifyObjectCounts::default(),
+            VerifyTopology {
+                max_level: Some(0),
+                ..VerifyTopology::default()
+            },
+            RecordConservation::default(),
+            TopologyConservation::default(),
+            Some(5),
+        );
+        let zero_level_bytes = encode_shard_summary(&zero_max_level).unwrap();
+        assert_eq!(
+            decode_shard_summary(&zero_level_bytes).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        // 6. Level map key == 0 or non-ascending level keys -> Corruption.
+        let mut level_zero_topo = VerifyTopology::default();
+        level_zero_topo.partitions_by_level.insert(0, 1);
+        let lz_summary = VerifyShardSummary::from_parts(
+            index,
+            digest,
+            VerifyShardRange::Metadata,
+            true,
+            Vec::new(),
+            VerifyObjectCounts::default(),
+            level_zero_topo,
+            RecordConservation::default(),
+            TopologyConservation::default(),
+            Some(5),
+        );
+        let lz_bytes = encode_shard_summary(&lz_summary).unwrap();
+        assert_eq!(
+            decode_shard_summary(&lz_bytes).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        // Non-ascending level map keys (levels [2, 1]) crafted directly on wire.
+        let mut enc_non_asc = Encoder::raw();
+        enc_non_asc.u32(2);
+        enc_non_asc.u32(2);
+        enc_non_asc.u64(10);
+        enc_non_asc.u32(1);
+        enc_non_asc.u64(20);
+        let raw_non_asc = enc_non_asc.into_bytes();
+        let mut dec = Decoder::unbounded(raw_non_asc.as_slice());
+        assert_eq!(
+            decode_level_map(&mut dec, 8, Decoder::u64)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Wrong frame kind (range decoded as summary and vice versa) -> Corruption.
+        let range_bytes = encode_shard_range(&VerifyShardRange::Metadata).unwrap();
+        assert_eq!(
+            decode_shard_summary(&range_bytes).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            decode_shard_range(&valid_meta).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+    }
+
+    #[test]
+    fn merge_verify_shards_enforces_coverage_binding_and_allocator_bound() {
+        let index = idx(3);
+        let digest = [0x11; 32];
+
+        // Healthy minimal set with regressed high-water (max_observed_id = 9 > hw = 4).
+        let meta = empty_summary(index, digest, VerifyShardRange::Metadata, Some(4));
+        let rec = empty_summary(
+            index,
+            digest,
+            VerifyShardRange::Records {
+                start: None,
+                end: None,
+            },
+            None,
+        );
+        let part_tc = TopologyConservation {
+            max_observed_id: 9,
+            ..TopologyConservation::default()
+        };
+        let part = VerifyShardSummary::from_parts(
+            index,
+            digest,
+            VerifyShardRange::Partitions {
+                start: None,
+                end: None,
+            },
+            true,
+            Vec::new(),
+            VerifyObjectCounts::default(),
+            VerifyTopology::default(),
+            RecordConservation::default(),
+            part_tc,
+            None,
+        );
+        let report = merge_verify_shards([meta.clone(), rec.clone(), part.clone()]).unwrap();
+        assert!(report.complete);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].kind, VerifyIssueKind::CountMismatch);
+
+        // Gap in partition shards -> InvalidArgument.
+        let p_first = empty_summary(
+            index,
+            digest,
+            VerifyShardRange::Partitions {
+                start: None,
+                end: Some((tid(1), pk(5))),
+            },
+            None,
+        );
+        let p_gap = empty_summary(
+            index,
+            digest,
+            VerifyShardRange::Partitions {
+                start: Some((tid(1), pk(6))),
+                end: None,
+            },
+            None,
+        );
+        assert_eq!(
+            merge_verify_shards([meta.clone(), rec.clone(), p_first, p_gap])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // Trailing gap (no `end: None`) -> InvalidArgument.
+        let p_open = empty_summary(
+            index,
+            digest,
+            VerifyShardRange::Partitions {
+                start: None,
+                end: Some((tid(1), pk(5))),
+            },
+            None,
+        );
+        assert_eq!(
+            merge_verify_shards([meta.clone(), rec.clone(), p_open])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // Mismatched manifest digest -> InvalidArgument.
+        let bad_digest = empty_summary(
+            index,
+            [0x22; 32],
+            VerifyShardRange::Partitions {
+                start: None,
+                end: None,
+            },
+            None,
+        );
+        assert_eq!(
+            merge_verify_shards([meta, rec, bad_digest])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
 }

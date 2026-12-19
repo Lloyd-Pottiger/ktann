@@ -10,20 +10,17 @@
 //! [`Index::verify`](crate::api::Index::verify) audits persistent invariants on demand.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use crate::api::{Error, ErrorKind, Result};
 use crate::bulk::UnitReceipt;
 use crate::bulk::receipt::{ReceiptBinding, ReceiptTotals, verify_receipts};
 use crate::observe::labels::Operation;
-use crate::storage::backend::{Backend, ReadTxn, ScanLimits};
+use crate::storage::LogicalRange;
+use crate::storage::backend::{Backend, ScanLimits};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue};
-use crate::storage::{LogicalRange, ReadLogicalTxn};
 
-use super::bulk_worker::{
-    self, BuildView, BulkContext, UnknownCommit, corrupt, retry_ctx_write, retry_read,
-};
+use super::bulk_worker::{self, BuildView, BulkContext, UnknownCommit, corrupt, retry_ctx_write};
 
 /// Bounded scan page for the `0x09` `UnitAttempt` verification sweep inside publication.
 const UNIT_ATTEMPT_SCAN_LIMITS: ScanLimits = ScanLimits {
@@ -125,7 +122,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
                     if *unit > expected_unit {
                         return Err(Error::invalid_argument());
                     }
-                    match actual.get().cmp(&expected_ref[*unit as usize]) {
+                    match actual.cmp(&expected_ref[*unit as usize]) {
                         Ordering::Equal => {}
                         Ordering::Greater => {
                             return Err(Error::new(ErrorKind::BulkBuildSuperseded));
@@ -160,39 +157,4 @@ pub(crate) async fn publish_receipts<B: Backend>(
     )
     .await?;
     Ok((published, totals))
-}
-
-/// Recognizes publication for the handle's immutable identity across transient read aborts.
-pub(super) async fn already_active_retry<B: Backend>(
-    bulk: &BulkContext<'_, B>,
-    expected: &IndexManifest,
-) -> Result<Option<IndexManifest>> {
-    let backend = bulk.backend();
-    retry_read(bulk.options(), bulk.retry(), || {
-        let backend = Arc::clone(&backend);
-        async move {
-            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            read_active(&mut txn, expected).await
-        }
-    })
-    .await
-}
-
-async fn read_active<T: ReadTxn>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    expected: &IndexManifest,
-) -> Result<Option<IndexManifest>> {
-    match txn
-        .get(LogicalKey::Manifest(expected.logical_index_id()))
-        .await?
-    {
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
-            match m.lifecycle() {
-                IndexLifecycle::Active => Ok(Some(*m)),
-                IndexLifecycle::Building => Ok(None),
-            }
-        }
-        None => Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => Err(corrupt()),
-    }
 }

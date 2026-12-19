@@ -38,7 +38,7 @@ pub(crate) use discovery::{
     TargetUse, find_first_ready_peer, parent_hint_is_live, read_split_target_centroids,
 };
 #[cfg(any(test, feature = "test-support"))]
-pub use relocation::{LockedTargets, leaf_entry_for, read_routing_vector};
+pub use relocation::{LockedSplitTargets, leaf_entry_for, read_routing_vector};
 pub use relocation::{
     RawLeafDrainEntry, lock_split_targets, read_child_drain_candidates,
     read_raw_leaf_drain_candidates, relocate_child_entries, relocate_raw_leaf_entries,
@@ -285,7 +285,7 @@ pub(crate) fn stage_header(
 /// without marking its `MaintenanceHint`.
 ///
 /// Only for leaves whose actionability no concurrent writer can hide: a
-/// split or merge source (hinted for its whole transition) and a split target
+/// draining-split source (hinted for its whole transition) and a split target
 /// (whose promotion fences the source count every drain batch changes).
 /// Every other counter change uses [`stage_marked_leaf_delta`].
 pub(crate) fn stage_leaf_delta(

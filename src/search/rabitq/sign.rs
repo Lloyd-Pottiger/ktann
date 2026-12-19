@@ -98,11 +98,21 @@ pub(crate) fn encode(vector: &[f32], center: I8CodeRef<'_>) -> Result<Bytes> {
     }
 }
 
+/// Maximum number of 64-bit words per bit-plane (`MAX_DIMENSION / 64`).
+const MAX_WORDS: usize = MAX_DIMENSION.div_ceil(64);
+
+/// Maximum number of 64-bit words per bit-plane in 2-bit mode.
+const TWO_BIT_MAX_WORDS: usize = TWO_BIT_MAX_DIMENSION.div_ceil(64);
+
+const _: () = assert!(MAX_DIMENSION <= MAX_WORDS * 64);
+const _: () = assert!(TWO_BIT_MAX_DIMENSION <= TWO_BIT_MAX_WORDS * 64);
+const _: () = assert!(TWO_BIT_MAX_DIMENSION <= u16::MAX as usize);
+
 /// Encodes a 1-bit sign code (`g_i ∈ {-1, +1}`) for `D > 256`.
 fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Bytes> {
     let dimension = vector.len();
     let words = dimension.div_ceil(64);
-    let mut bits = vec![0_u64; words];
+    let mut bits = [0_u64; MAX_WORDS];
     let (mut abs_sum, mut norm_sq, mut center_residual, mut center_signs) =
         (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     for (i, &component) in vector.iter().enumerate() {
@@ -139,7 +149,7 @@ fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
             error_unit,
         ]
     };
-    pack_encoded(exact, &bits, len)
+    pack_encoded(exact, &bits[..words], len)
 }
 
 /// Encodes a 2-bit Extended RaBitQ code (`g_i ∈ {-3, -1, +1, +3}`) for
@@ -151,27 +161,32 @@ fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
 /// coordinate index for cross-process determinism).
 fn encode_2bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Bytes> {
     let dimension = vector.len();
+    debug_assert!(dimension <= TWO_BIT_MAX_DIMENSION);
     let words = dimension.div_ceil(64);
-    let mut planes = vec![0_u64; 2 * words];
-    let mut residuals = Vec::with_capacity(dimension);
+    let mut planes = [0_u64; 2 * TWO_BIT_MAX_WORDS];
+    let mut residuals = [0.0_f64; TWO_BIT_MAX_DIMENSION];
     let (mut norm_sq, mut center_residual) = (0.0_f64, 0.0_f64);
     for (i, &component) in vector.iter().enumerate() {
         let c = center.component(i);
         let r = f64::from(component) - c;
-        residuals.push(r);
+        residuals[i] = r;
         norm_sq += r * r;
         center_residual += c * r;
     }
     if norm_sq == 0.0 {
-        return pack_encoded([center_residual, 0.0, 0.0, 0.0, 0.0], &planes, len);
+        return pack_encoded(
+            [center_residual, 0.0, 0.0, 0.0, 0.0],
+            &planes[..2 * words],
+            len,
+        );
     }
 
     let norm = norm_sq.sqrt();
-    let mut order: Vec<(f64, usize)> = residuals
-        .iter()
-        .enumerate()
-        .map(|(i, &r)| (r.abs() / norm, i))
-        .collect();
+    let mut order_buf = [(0.0_f64, 0_u16); TWO_BIT_MAX_DIMENSION];
+    for (i, &r) in residuals[..dimension].iter().enumerate() {
+        order_buf[i] = (r.abs() / norm, i as u16);
+    }
+    let order = &mut order_buf[..dimension];
     order.sort_unstable_by(|left, right| {
         right
             .0
@@ -195,19 +210,16 @@ fn encode_2bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
         }
     }
 
-    let mut magnitudes = vec![1_i32; dimension];
+    let mut magnitudes = [1_i8; TWO_BIT_MAX_DIMENSION];
     for &(_, idx) in &order[..best_k] {
-        magnitudes[idx] = 3;
+        magnitudes[usize::from(idx)] = 3;
     }
 
     let (mut rg_dot, mut g_norm_sq, mut center_signs) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for (i, &r) in residuals.iter().enumerate() {
+    for (i, &r) in residuals[..dimension].iter().enumerate() {
         let c = center.component(i);
-        let g = if r.is_sign_negative() {
-            -magnitudes[i]
-        } else {
-            magnitudes[i]
-        };
+        let mag = i32::from(magnitudes[i]);
+        let g = if r.is_sign_negative() { -mag } else { mag };
         // Bijection `{-3, -1, +1, +3} -> {0, 1, 2, 3}` packed into 2 bit-planes.
         let code_val = ((g + 3) / 2) as u8;
         let word = i / 64;
@@ -238,7 +250,7 @@ fn encode_2bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
             center_signs,
             error_unit,
         ],
-        &planes,
+        &planes[..2 * words],
         len,
     )
 }
