@@ -237,6 +237,10 @@ Why KTANN pulls ahead on Cohere 1M:
 - **Filter-aware traversal:** exact columnar Leaf Entry filtering refills an
   effective-leaf beam instead of exhausting a fixed `nprobe` budget (keeping
   `int99p` recall at `0.9518` vs `IVF_RABITQ`'s `0.7351`).
+- **Even wider gap under continuous updates:** KTANN updates records and leaf
+  membership atomically in place and maintains partition balance via incremental
+  splits and merges, without sealed-segment immutability, multi-segment search
+  fan-out, or HNSW rebuilds/compaction.
 
 The [documentation guide](docs/README.md) links the module designs and architectural
 decisions. [CONTEXT.md](CONTEXT.md) defines domain terminology and system invariants.
