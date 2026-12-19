@@ -13,10 +13,10 @@ use ktann::api::{
 use ktann::runtime::Runtime;
 use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{AdmissionBudget, Backend};
-use ktann::storage::keys::LogicalKey;
+use ktann::storage::keys::{self, VerifyKey};
 use ktann::storage::values::{
     ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
-    PartitionTransition, PersistentValue, StoredHeader,
+    PartitionTransition, StoredHeader,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -328,11 +328,12 @@ async fn a_building_or_dropped_index_fails_closed() {
         let limits = backend.hard_limits();
         let budget = backend.admission_budget();
         let mut txn = WriteLogicalTxn::bootstrap(raw, limits, budget);
-        txn.put(
-            LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(Box::new(
-                manifest.with_lifecycle(IndexLifecycle::Building),
-            )),
+        txn.put_bytes(
+            keys::manifest_key(manifest.logical_index_id()),
+            manifest
+                .with_lifecycle(IndexLifecycle::Building)
+                .encode()
+                .expect("encode building manifest"),
         )
         .await
         .expect("put building manifest");
@@ -450,7 +451,7 @@ fn header_entry(
     partition: PartitionKey,
     level: u32,
     count: u32,
-) -> Vec<(LogicalKey, PersistentValue)> {
+) -> Vec<(Bytes, Bytes)> {
     let parent_hint = (partition.get() != 1).then_some(pk(1));
     header_entries(
         index,
@@ -463,20 +464,24 @@ fn header_entry(
 
 /// One Child Entry seed edge from `parent` to `child`.
 fn edge_entry(
-    index: LogicalIndexId,
+    manifest: &IndexManifest,
     tree_id: TreeId,
     parent: PartitionKey,
     child: PartitionKey,
     centroid: f32,
-) -> (LogicalKey, PersistentValue) {
+) -> (Bytes, Bytes) {
     (
-        LogicalKey::ChildEntry {
-            index,
+        Bytes::from(keys::child_entry_key(
+            manifest.logical_index_id(),
             tree_id,
-            partition: parent,
+            parent,
             child,
-        },
-        PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
+        )),
+        Bytes::from(
+            ChildEntry::new(vec![centroid])
+                .encode(manifest)
+                .expect("encode child entry"),
+        ),
     )
 }
 
@@ -484,7 +489,7 @@ fn edge_entry(
 async fn seed_topology(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    entries: impl IntoIterator<Item = (LogicalKey, PersistentValue)>,
+    entries: impl IntoIterator<Item = (Bytes, Bytes)>,
 ) {
     let raw = backend.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
@@ -505,35 +510,36 @@ async fn seed_topology(
 async fn stage_leaf_center<T: ktann::storage::backend::WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    key: &LogicalKey,
-    value: &PersistentValue,
+    key: &Bytes,
+    value: &Bytes,
 ) {
-    let (
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        },
-        PersistentValue::PartitionHeader(header),
-    ) = (key, value)
+    let Ok(VerifyKey::Header {
+        index,
+        tree_id,
+        partition,
+    }) = keys::decode_for_verify(&[], key)
     else {
         return;
     };
-    let center_key = LogicalKey::LeafCenter {
-        index: *index,
-        tree_id: *tree_id,
-        partition: *partition,
+    let Ok(header) = StoredHeader::decode(value) else {
+        return;
     };
+    let center_key = keys::leaf_center_key(index, tree_id, partition);
     if header.level() == 1 {
         let origin = vec![0.0; manifest.config().dimension()];
-        txn.put(
+        txn.put_bytes(
             center_key,
-            PersistentValue::LeafCenter(LeafCenterValue::quantize(&origin).expect("center")),
+            LeafCenterValue::quantize(&origin)
+                .expect("center")
+                .encode(manifest)
+                .expect("encode center"),
         )
         .await
         .expect("seed leaf center");
     } else {
-        txn.delete(center_key).await.expect("drop leaf center");
+        txn.delete_bytes(center_key)
+            .await
+            .expect("drop leaf center");
     }
 }
 
@@ -553,9 +559,9 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
     .into_iter()
     .flatten()
     .collect();
-    seeded.push(edge_entry(index, tree_id, pk(1), pk(2), 0.0));
-    seeded.push(edge_entry(index, tree_id, pk(1), pk(3), 10.0));
-    populate_internal_digests(&mut seeded);
+    seeded.push(edge_entry(manifest, tree_id, pk(1), pk(2), 0.0));
+    seeded.push(edge_entry(manifest, tree_id, pk(1), pk(3), 10.0));
+    populate_internal_digests(manifest, &mut seeded);
     seed_topology(backend, manifest, seeded).await;
     tree_id
 }
@@ -580,12 +586,12 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
     .flatten()
     .collect();
     entries.extend([
-        edge_entry(index, tree_id, pk(2), pk(4), 0.0),
-        edge_entry(index, tree_id, pk(2), pk(5), 1.0),
-        edge_entry(index, tree_id, pk(3), pk(6), 10.0),
-        edge_entry(index, tree_id, pk(3), pk(7), 11.0),
+        edge_entry(manifest, tree_id, pk(2), pk(4), 0.0),
+        edge_entry(manifest, tree_id, pk(2), pk(5), 1.0),
+        edge_entry(manifest, tree_id, pk(3), pk(6), 10.0),
+        edge_entry(manifest, tree_id, pk(3), pk(7), 11.0),
     ]);
-    populate_internal_digests(&mut entries);
+    populate_internal_digests(manifest, &mut entries);
     seed_topology(backend, manifest, entries).await;
     sync_internal_digests(backend, manifest, &key, &[pk(1)]).await;
 }
@@ -610,12 +616,18 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
     .into_iter()
     .flatten()
     .collect();
-    entries.push(edge_entry(index, tree_id, pk(1), pk(2), 0.0));
-    entries.push(edge_entry(index, tree_id, pk(1), pk(3), 1_000.0));
+    entries.push(edge_entry(manifest, tree_id, pk(1), pk(2), 0.0));
+    entries.push(edge_entry(manifest, tree_id, pk(1), pk(3), 1_000.0));
     for i in 0..BODY_CHILDREN {
-        entries.push(edge_entry(index, tree_id, pk(2), pk(1_000 + i), i as f32));
         entries.push(edge_entry(
-            index,
+            manifest,
+            tree_id,
+            pk(2),
+            pk(1_000 + i),
+            i as f32,
+        ));
+        entries.push(edge_entry(
+            manifest,
             tree_id,
             pk(3),
             pk(2_000 + i),
@@ -629,7 +641,7 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
             entries.extend(header_entry(index, tree_id, leaf, 1, 0));
         }
     }
-    populate_internal_digests(&mut entries);
+    populate_internal_digests(manifest, &mut entries);
     for chunk in entries.chunks(128) {
         seed_topology(backend, manifest, chunk.iter().cloned()).await;
     }
@@ -1035,13 +1047,13 @@ async fn upserts_and_deletes_read_only_record_locations() {
             assert_eq!(counts.batch_mutate, 0, "absent delete writes nothing");
         }
         for key in reads {
-            let decoded = keys::decode_key(&[DataType::I64], &key).expect("logical key");
+            let decoded = keys::decode_for_verify(&[DataType::I64], &key).expect("logical key");
             assert!(
                 !matches!(
                     decoded,
-                    LogicalKey::Record { .. }
-                        | LogicalKey::Payload { .. }
-                        | LogicalKey::LeafEntry { .. }
+                    VerifyKey::Record { .. }
+                        | VerifyKey::Payload { .. }
+                        | VerifyKey::LeafEntry { .. }
                 ),
                 "step {step} read a record-group or entry key: {decoded:?}"
             );
@@ -1049,10 +1061,7 @@ async fn upserts_and_deletes_read_only_record_locations() {
             // read; deletes read no partition key at all.
             if matches!(step, 3 | 4) {
                 assert!(
-                    matches!(
-                        decoded,
-                        LogicalKey::Manifest(_) | LogicalKey::Location { .. }
-                    ),
+                    matches!(decoded, VerifyKey::Manifest(_) | VerifyKey::Location { .. }),
                     "step {step} read {decoded:?}"
                 );
             }
@@ -1166,7 +1175,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
         let id = manifest.logical_index_id();
         let pk = |value| PartitionKey::new(value).expect("partition");
         let mut entries = header_entry(id, tree_id, pk(1), 3, 3);
-        entries.push(edge_entry(id, tree_id, pk(1), pk(8), 20.0));
+        entries.push(edge_entry(&manifest, tree_id, pk(1), pk(8), 20.0));
         for (partition, count, transition) in [
             (
                 pk(2),
@@ -1188,14 +1197,14 @@ async fn batched_routing_scans_each_split_family_body_once() {
             ),
         ] {
             entries.push((
-                LogicalKey::Header {
-                    index: id,
-                    tree_id,
-                    partition,
-                },
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new(2, count, 0, Some(pk(1)), transition).expect("header"),
-                )),
+                Bytes::from(keys::header_key(id, tree_id, partition)),
+                Bytes::from(
+                    StoredHeader::from(
+                        PartitionHeader::new(2, count, 0, Some(pk(1)), transition).expect("header"),
+                    )
+                    .encode()
+                    .expect("encode header"),
+                ),
             ));
         }
         // Faraway children force three scan pages without changing the
@@ -1207,7 +1216,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
                 (pk(3), pk(2_000 + u64::from(offset))),
             ] {
                 entries.push(edge_entry(
-                    id,
+                    &manifest,
                     tree_id,
                     parent,
                     child,
@@ -1330,28 +1339,26 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
         let pk = |value| PartitionKey::new(value).expect("partition");
         let mut update_entries = vec![
             (
-                LogicalKey::Header {
-                    index: id,
-                    tree_id,
-                    partition: pk(1),
-                },
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new(2, 3, 1, None, PartitionTransition::Ready)
-                        .expect("header"),
-                )),
-            ),
-            (
-                LogicalKey::ChildDelta {
-                    index: id,
-                    tree_id,
-                    partition: pk(1),
-                    epoch: 1,
-                },
-                PersistentValue::ChildDelta(
-                    ChildDelta::new(vec![pk(4)], Vec::new()).expect("child delta"),
+                Bytes::from(keys::header_key(id, tree_id, pk(1))),
+                Bytes::from(
+                    StoredHeader::from(
+                        PartitionHeader::new(2, 3, 1, None, PartitionTransition::Ready)
+                            .expect("header"),
+                    )
+                    .encode()
+                    .expect("encode header"),
                 ),
             ),
-            edge_entry(id, tree_id, pk(1), pk(4), 20.0),
+            (
+                Bytes::from(keys::child_delta_key(id, tree_id, pk(1), 1)),
+                Bytes::from(
+                    ChildDelta::new(vec![pk(4)], Vec::new())
+                        .expect("child delta")
+                        .encode(&manifest)
+                        .expect("encode child delta"),
+                ),
+            ),
+            edge_entry(&manifest, tree_id, pk(1), pk(4), 20.0),
         ];
         update_entries.extend(header_entry(id, tree_id, pk(4), 1, 0));
         seed_topology(&backend, &manifest, update_entries).await;
@@ -1376,7 +1383,7 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
 async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_keys() {
     use ktann::storage::backend::WriteTxn;
     use ktann::storage::keys;
-    use ktann::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+    use ktann::storage::values::{IndexLifecycle, IndexManifest};
 
     let shared = backend(TestConfig::default());
     let runtime =
@@ -1413,9 +1420,7 @@ async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_k
         .expect("corrupt header");
         let building = IndexManifest::new(IndexLifecycle::Building, index_id, cfg, [0; 32])
             .expect("building manifest");
-        let encoded = ValueCodec::bootstrap()
-            .encode(&PersistentValue::IndexManifest(Box::new(building)))
-            .expect("encode");
+        let encoded = building.encode().expect("encode");
         raw.put(
             Bytes::from(keys::manifest_key(index_id)),
             Bytes::from(encoded),

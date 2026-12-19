@@ -29,7 +29,7 @@ use crate::storage::keys::{self, KeyRange};
 use crate::storage::test_support::{MockReadTxn, TestRng, id, pk, test_manifest, tid};
 use crate::storage::values::{
     ChildDelta, ChildEntry, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
-    PartitionHeader, PartitionTransition, PersistentValue, ValueCodec, child_entry_digest,
+    PartitionHeader, PartitionTransition, child_entry_digest,
 };
 
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
@@ -503,16 +503,10 @@ fn mock_txn(data: BTreeMap<Vec<u8>, Vec<u8>>) -> MockReadTxn {
     MockReadTxn::new(data).with_failing_batch_gets()
 }
 
-fn encode(manifest: &IndexManifest, value: &PersistentValue) -> Vec<u8> {
-    ValueCodec::for_index(manifest)
-        .encode(value)
-        .expect("encode test value")
-}
-
 /// Encoded rows of one partition's complete view (`Header` and, for a
 /// leaf, `LeafCounter`).
 fn header_items(
-    manifest: &IndexManifest,
+    _manifest: &IndexManifest,
     partition: u64,
     level: u32,
     entry_count: u32,
@@ -529,7 +523,7 @@ fn header_items(
     .expect("valid header");
     crate::storage::topology::header_entries(index(), tree_id(), pk(partition), header)
         .into_iter()
-        .map(|(key, value)| (keys::encode_key(&key).unwrap(), encode(manifest, &value)))
+        .map(|(key, value)| (key.to_vec(), value.to_vec()))
         .collect()
 }
 
@@ -538,10 +532,9 @@ fn center_item(manifest: &IndexManifest, partition: u64) -> (Vec<u8>, Vec<u8>) {
     let center = LeafCenter::origin(manifest.config().dimension()).expect("origin");
     (
         keys::leaf_center_key(index(), tree_id(), pk(partition)),
-        encode(
-            manifest,
-            &PersistentValue::LeafCenter(LeafCenterValue::new(center)),
-        ),
+        LeafCenterValue::new(center)
+            .encode(manifest)
+            .expect("encode center"),
     )
 }
 
@@ -553,18 +546,12 @@ fn leaf_item(manifest: &IndexManifest, partition: u64, id: &[u8]) -> (Vec<u8>, V
         &Bytes::copy_from_slice(id),
     )
     .expect("valid leaf entry key");
-    (
-        key,
-        encode(manifest, &PersistentValue::LeafEntry(leaf_entry())),
-    )
+    (key, leaf_entry().encode(manifest).expect("encode leaf"))
 }
 
 fn child_item(manifest: &IndexManifest, partition: u64, child: u64) -> (Vec<u8>, Vec<u8>) {
     let key = keys::child_entry_key(index(), tree_id(), pk(partition), pk(child));
-    (
-        key,
-        encode(manifest, &PersistentValue::ChildEntry(child_entry())),
-    )
+    (key, child_entry().encode(manifest).expect("encode child"))
 }
 
 fn leaf_data(manifest: &IndexManifest, ids: &[&[u8]], epoch: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -592,8 +579,9 @@ async fn load(
     let [header_key, counter_key] =
         crate::storage::topology::header_keys(manifest.logical_index_id(), tree, pk(partition));
     let header = crate::storage::topology::compose_header(
-        txn.get(header_key).await?,
-        txn.get(counter_key).await?,
+        pk(partition),
+        txn.get_raw(header_key).await?,
+        txn.get_raw(counter_key).await?,
     )?
     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let hit_or_stale = if header.level() == 1 {
@@ -768,7 +756,7 @@ async fn internal_bodies_decode_soa_child_entries_and_preserve_dispersion() {
             PartitionCentroid::with_dispersion(&[child as f32], disp).expect("valid"),
         );
         let k = keys::child_entry_key(index(), tree_id(), pk(1), pk(child));
-        let v = encode(&manifest, &PersistentValue::ChildEntry(entry.clone()));
+        let v = entry.encode(&manifest).expect("encode child");
         data.insert(k, v);
         entries.push((pk(child), entry));
     }
@@ -785,7 +773,7 @@ async fn internal_bodies_decode_soa_child_entries_and_preserve_dispersion() {
     data.extend(
         crate::storage::topology::header_entries(index(), tree_id(), pk(1), header)
             .into_iter()
-            .map(|(key, value)| (keys::encode_key(&key).unwrap(), encode(&manifest, &value))),
+            .map(|(key, value)| (key.to_vec(), value.to_vec())),
     );
 
     let (body, _) = load(&cache, &manifest, mock_txn(data), 1)
@@ -1105,9 +1093,7 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
 fn internal_body_builder_exact_capacity_preserves_values() {
     let manifest = manifest();
     let tree = tree_id();
-    let range =
-        crate::storage::LogicalRange::child_entries(&manifest, tree, pk(1)).expect("child range");
-    let codec = ValueCodec::for_index(&manifest);
+    let range = keys::child_entry_range(manifest.logical_index_id(), tree, pk(1));
     let n = 300_usize;
     let mut builder = InternalBodyBuilder::new(1, 2);
 
@@ -1125,7 +1111,7 @@ fn internal_body_builder_exact_capacity_preserves_values() {
         })
         .to_be_bytes();
     builder
-        .push_raw_page(range.prefix(), codec, n, items)
+        .push_raw_page(range.start(), &manifest, n, items)
         .expect("push exact");
 
     let body = builder.finish(n, expected_digest).expect("finish");
@@ -1138,9 +1124,7 @@ fn internal_body_builder_exact_capacity_preserves_values() {
 fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
     let manifest = manifest();
     let tree = tree_id();
-    let range =
-        crate::storage::LogicalRange::child_entries(&manifest, tree, pk(1)).expect("child range");
-    let codec = ValueCodec::for_index(&manifest);
+    let range = keys::child_entry_range(manifest.logical_index_id(), tree, pk(1));
     let pair = |child: u64| {
         let (k, v) = child_item(&manifest, 1, child);
         (Bytes::from(k), Bytes::from(v))
@@ -1149,16 +1133,16 @@ fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
 
     // Duplicate child key fails closed as Corruption.
     let err = InternalBodyBuilder::new(1, 2)
-        .push_raw_page(range.prefix(), codec, 2, vec![e2.clone(), e2.clone()])
+        .push_raw_page(range.start(), &manifest, 2, vec![e2.clone(), e2.clone()])
         .expect_err("duplicate child key must fail closed");
     assert_eq!(err.kind(), ErrorKind::Corruption);
 
     // Descending child key across or within a page fails closed as Corruption.
     let mut desc = InternalBodyBuilder::new(1, 2);
-    desc.push_raw_page(range.prefix(), codec, 2, vec![e3])
+    desc.push_raw_page(range.start(), &manifest, 2, vec![e3])
         .expect("first page");
     let err = desc
-        .push_raw_page(range.prefix(), codec, 2, vec![e2])
+        .push_raw_page(range.start(), &manifest, 2, vec![e2])
         .expect_err("descending child key must fail closed");
     assert_eq!(err.kind(), ErrorKind::Corruption);
 }
@@ -1562,7 +1546,7 @@ fn string_heavy_leaves(leaves: u64, entries: u32) -> (IndexManifest, BTreeMap<Ve
                 &Bytes::copy_from_slice(&id.to_be_bytes()),
             )
             .expect("leaf entry key");
-            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+            data.insert(key, entry.encode(&manifest).expect("encode leaf"));
         }
     }
     (manifest, data)
@@ -1647,7 +1631,7 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
             let key = keys::leaf_entry_key(index(), tree_id(), pk(1), &Bytes::from(id))
                 .expect("leaf entry key");
             let entry = LeafEntry::new(Vec::new(), code.clone());
-            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+            data.insert(key, entry.encode(&manifest).expect("encode leaf"));
         }
         let raw: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
         let share = super::leg_scan_limits(BODY_SCAN_LIMITS, cap, super::BODY_PREFETCH_BATCH);
@@ -1702,7 +1686,7 @@ async fn tiny_wave_caps_page_at_least_the_minimum_leg_bytes() {
         let key = keys::leaf_entry_key(index(), tree_id(), pk(1), &Bytes::from(id))
             .expect("leaf entry key");
         let entry = LeafEntry::new(Vec::new(), code.clone());
-        data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+        data.insert(key, entry.encode(&manifest).expect("encode leaf"));
     }
     let max_item = data.iter().map(|(k, v)| k.len() + v.len()).max().unwrap();
     let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
@@ -1758,7 +1742,7 @@ async fn wave_groups_count_decoded_null_columns_against_the_cap() {
             let key = keys::leaf_entry_key(index(), tree_id(), pk(partition), &Bytes::from(id))
                 .expect("leaf entry key");
             let entry = LeafEntry::new(vec![Value::Null; 15], code.clone());
-            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+            data.insert(key, entry.encode(&manifest).expect("encode leaf"));
         }
     }
     let leaf_raw = data.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() / leaves as usize;
@@ -1799,12 +1783,9 @@ async fn cold_internal_misses_group_by_their_header_bound_without_discards() {
         IndexConfig::new(768, Metric::L2).expect("768D config"),
         [7; 32],
     );
-    let codec = ValueCodec::for_index(&manifest);
     let centroid = PartitionCentroid::new_for_level(&vec![0.25_f32; 768], 2).expect("centroid");
-    let raw_value = codec
-        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-            centroid.clone(),
-        )))
+    let raw_value = ChildEntry::from_centroid(centroid.clone())
+        .encode(&manifest)
         .expect("encode child entry");
     let (internals, children) = (8_u64, 1_200_u32);
     let mut data = BTreeMap::new();
@@ -1886,7 +1867,7 @@ async fn growing_entry_sizes_bound_rereads_by_the_legs_ahead() {
                 &Bytes::copy_from_slice(&id.to_be_bytes()),
             )
             .expect("leaf entry key");
-            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+            data.insert(key, entry.encode(&manifest).expect("encode leaf"));
         }
     }
     let counts = vec![entries; leaves as usize];
@@ -1967,7 +1948,7 @@ async fn high_dim_512_leaf_wave_groups_upfront_with_zero_discards() {
             let key = keys::leaf_entry_key(index(), tree_id(), pk(p), &Bytes::from(id))
                 .expect("leaf entry key");
             let entry = LeafEntry::new(Vec::new(), code.clone());
-            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+            data.insert(key, entry.encode(&manifest).expect("encode leaf"));
         }
     }
     let total_wire: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
@@ -2000,14 +1981,11 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
         IndexConfig::new(768, Metric::L2).expect("768D config"),
         [7; 32],
     );
-    let codec = ValueCodec::for_index(&manifest);
     let tree = tree_id();
     let count = 3_000_usize;
     let centroid = PartitionCentroid::new(&vec![0.25_f32; 768]).expect("centroid");
-    let raw_value = codec
-        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-            centroid.clone(),
-        )))
+    let raw_value = ChildEntry::from_centroid(centroid.clone())
+        .encode(&manifest)
         .expect("encode child entry");
     let mut data = BTreeMap::new();
     let mut digest = MultisetDigest::ZERO;
@@ -2077,7 +2055,6 @@ fn seed_internal_fixture(
     children: &[(PartitionKey, PartitionCentroid)],
     epoch: u64,
 ) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionHeader, CachedInternal) {
-    let codec = ValueCodec::for_index(manifest);
     let tree = tree_id();
     let mut data = BTreeMap::new();
     let mut digest = MultisetDigest::ZERO;
@@ -2086,9 +2063,7 @@ fn seed_internal_fixture(
         let entry = ChildEntry::from_centroid(centroid.clone());
         data.insert(
             keys::child_entry_key(manifest.logical_index_id(), tree, partition, *child),
-            codec
-                .encode(&PersistentValue::ChildEntry(entry.clone()))
-                .expect("encode child entry"),
+            entry.encode(manifest).expect("encode child entry"),
         );
         digest += child_entry_digest(*child, centroid);
         entries.push((*child, entry));
@@ -2123,12 +2098,9 @@ fn put_child_delta(
     epoch: u64,
     delta: ChildDelta,
 ) {
-    let codec = ValueCodec::for_index(manifest);
     data.insert(
         keys::child_delta_key(manifest.logical_index_id(), tree_id(), partition, epoch),
-        codec
-            .encode(&PersistentValue::ChildDelta(delta))
-            .expect("encode delta"),
+        delta.encode(manifest).expect("encode delta"),
     );
 }
 
@@ -2250,7 +2222,6 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
 #[tokio::test]
 async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_children() {
     let manifest = manifest_dim(4);
-    let codec = ValueCodec::for_index(&manifest);
     let parent = pk(1);
     let initial: Vec<_> = (10..=15_u64)
         .map(|k| (pk(k), centroid_4d(k as f32)))
@@ -2275,10 +2246,8 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
     // Provide `ChildEntry` ONLY for key-only pk(20), omitting inline pk(25).
     data.insert(
         keys::child_entry_key(manifest.logical_index_id(), tree_id(), parent, pk(20)),
-        codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-                centroid_4d(20.0),
-            )))
+        ChildEntry::from_centroid(centroid_4d(20.0))
+            .encode(&manifest)
             .expect("encode child 20"),
     );
 
@@ -3236,7 +3205,6 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
         IndexConfig::new(dim, Metric::Cosine).expect("768D config"),
         [7; 32],
     );
-    let codec = ValueCodec::for_index(&manifest);
     let tree = tree_id();
     let v1: Vec<f32> = (0..dim).map(|i| ((i % 31) as f32 - 15.0) / 20.0).collect();
     let v2: Vec<f32> = (0..dim).map(|i| ((i % 17) as f32 - 8.0) / 12.0).collect();
@@ -3280,9 +3248,7 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
     let mut data = BTreeMap::new();
     data.insert(
         keys::child_delta_key(index(), tree, pk(1), 2),
-        codec
-            .encode(&PersistentValue::ChildDelta(delta))
-            .expect("encode u4 delta"),
+        delta.encode(&manifest).expect("encode u4 delta"),
     );
     let next_digest = (crate::storage::values::child_entry_digest(pk(2), &u4_c1)
         + crate::storage::values::child_entry_digest(pk(3), &u4_c2))
@@ -3316,32 +3282,33 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
     assert_eq!(flat.keys(), &[pk(2), pk(3)]);
 
     // 3. Cross-level format mismatch fails closed as Corruption on both scan and ChildDelta.
-    let range = crate::storage::LogicalRange::child_entries(&manifest, tree, pk(1)).unwrap();
+    let range = keys::child_entry_range(manifest.logical_index_id(), tree, pk(1));
     let raw_i8 = Bytes::from(
-        codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-                i8_c1.clone(),
-            )))
+        ChildEntry::from_centroid(i8_c1.clone())
+            .encode(&manifest)
             .unwrap(),
     );
     let raw_u4 = Bytes::from(
-        codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
-                u4_c1.clone(),
-            )))
+        ChildEntry::from_centroid(u4_c1.clone())
+            .encode(&manifest)
             .unwrap(),
     );
     let child_key = Bytes::from(keys::child_entry_key(index(), tree, pk(1), pk(2)));
     assert_eq!(
         InternalBodyBuilder::new(dim, 2)
-            .push_raw_page(range.prefix(), codec, 1, vec![(child_key.clone(), raw_i8)])
+            .push_raw_page(
+                range.start(),
+                &manifest,
+                1,
+                vec![(child_key.clone(), raw_i8)]
+            )
             .unwrap_err()
             .kind(),
         ErrorKind::Corruption
     );
     assert_eq!(
         InternalBodyBuilder::new(dim, 3)
-            .push_raw_page(range.prefix(), codec, 1, vec![(child_key, raw_u4)])
+            .push_raw_page(range.start(), &manifest, 1, vec![(child_key, raw_u4)])
             .unwrap_err()
             .kind(),
         ErrorKind::Corruption
@@ -3352,9 +3319,7 @@ async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_f
     let mut bad_data = BTreeMap::new();
     bad_data.insert(
         keys::child_delta_key(index(), tree, pk(1), 2),
-        codec
-            .encode(&PersistentValue::ChildDelta(wrong_delta))
-            .unwrap(),
+        wrong_delta.encode(&manifest).unwrap(),
     );
     let bad_scan = BodyScan::new(
         &manifest,

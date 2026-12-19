@@ -15,11 +15,12 @@ use crate::observe::labels::Operation;
 use crate::runtime::search::{SearchObserver, search_with_observer};
 use crate::search::candidates::SelectedCandidates;
 use crate::storage::backend::{Backend, ScanLimits};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionState, PartitionTransition, PersistentValue,
+    ChildEntry, IndexManifest, LeafCounter, PartitionState, PartitionTransition, RecordLocation,
+    TreeManifest,
 };
-use crate::storage::{LogicalRange, ReadLogicalTxn, topology};
+use crate::storage::{ReadLogicalTxn, topology};
 
 /// Bounded point-read chunk size for untimed diagnostic lookups.
 const DIAGNOSTIC_BATCH: usize = 256;
@@ -176,21 +177,16 @@ async fn count_truth_in_leaves<B: Backend>(
     let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await?, manifest);
     let mut count = 0_usize;
     for chunk in ids.chunks(DIAGNOSTIC_BATCH) {
-        let keys: Vec<LogicalKey> = chunk
-            .iter()
-            .map(|id| LogicalKey::Location {
-                index,
-                id: id.clone(),
-            })
-            .collect();
-        let values = txn.batch_get(keys).await?;
+        let mut raw_keys = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            raw_keys.push(Bytes::from(keys::location_key(index, id)?));
+        }
+        let values = txn.batch_get_raw(raw_keys).await?;
         for value in values {
-            let Some(value) = value else {
+            let Some(raw) = value else {
                 continue;
             };
-            let PersistentValue::RecordLocation(location) = value else {
-                return Err(Error::corruption());
-            };
+            let location = RecordLocation::decode(manifest, &raw)?;
             if scanned_leaves.contains(&location.leaf()) {
                 count += 1;
             }
@@ -219,18 +215,16 @@ async fn truth_leaves_from_backend<B: Backend>(
     let mut located: Vec<(TreeId, PartitionKey)> = Vec::with_capacity(ids.len());
     let mut unique_leaves: BTreeMap<PartitionKey, TreeId> = BTreeMap::new();
     for chunk in ids.chunks(DIAGNOSTIC_BATCH) {
-        let keys: Vec<LogicalKey> = chunk
-            .iter()
-            .map(|id| LogicalKey::Location {
-                index,
-                id: id.clone(),
-            })
-            .collect();
-        let values = txn.batch_get(keys).await?;
+        let mut raw_keys = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            raw_keys.push(Bytes::from(keys::location_key(index, id)?));
+        }
+        let values = txn.batch_get_raw(raw_keys).await?;
         for value in values {
-            let Some(PersistentValue::RecordLocation(location)) = value else {
+            let Some(raw) = value else {
                 return Err(Error::corruption());
             };
+            let location = RecordLocation::decode(manifest, &raw)?;
             let leaf = location.leaf();
             let tree_id = location.tree_id();
             unique_leaves.entry(leaf).or_insert(tree_id);
@@ -242,20 +236,17 @@ async fn truth_leaves_from_backend<B: Backend>(
     let leaf_list: Vec<(PartitionKey, TreeId)> = unique_leaves.into_iter().collect();
     let mut counts: BTreeMap<PartitionKey, u32> = BTreeMap::new();
     for chunk in leaf_list.chunks(DIAGNOSTIC_BATCH) {
-        let keys: Vec<LogicalKey> = chunk
+        let raw_keys: Vec<Bytes> = chunk
             .iter()
-            .map(|&(leaf, tree_id)| LogicalKey::LeafCounter {
-                index,
-                tree_id,
-                partition: leaf,
-            })
+            .map(|&(leaf, tree_id)| Bytes::from(keys::leaf_counter_key(index, tree_id, leaf)))
             .collect();
-        let values = txn.batch_get(keys).await?;
+        let values = txn.batch_get_raw(raw_keys).await?;
         for ((leaf, _), value) in chunk.iter().zip(values) {
             // Only leaves carry a Leaf Counter, so its presence proves level 1.
-            let Some(PersistentValue::LeafCounter(counter)) = value else {
+            let Some(raw) = value else {
                 return Err(Error::corruption());
             };
+            let counter = LeafCounter::decode(&raw)?;
             let count = u32::try_from(counter.entry_count()).map_err(|_| Error::corruption())?;
             counts.insert(*leaf, count);
         }
@@ -285,12 +276,11 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     let index = manifest.logical_index_id();
     let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await?, manifest);
     let tree_key = TreeKey::encode(&[], &[])?;
-    let Some(PersistentValue::TreeManifest(tree)) = txn
-        .get(LogicalKey::TreeManifest { index, tree_key })
+    let raw_tree = txn
+        .get_raw(Bytes::from(keys::tree_manifest_key(index, &tree_key)))
         .await?
-    else {
-        return Err(Error::corruption());
-    };
+        .ok_or_else(Error::corruption)?;
+    let tree = TreeManifest::decode(manifest, &raw_tree)?;
     let tree_id = tree.tree_id();
     let dimension = manifest.config().dimension();
     let mut all_leaves: Vec<(PartitionKey, u32)> = Vec::new();
@@ -313,18 +303,12 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
                     all_leaves.push((partition, header.entry_count()));
                 } else {
                     let is_level2 = header.level() == 2;
-                    let range = LogicalRange::child_entries(manifest, tree_id, partition)?;
+                    let range = keys::child_entry_range(index, tree_id, partition);
                     let mut cursor = None;
                     loop {
-                        let (items, next) = txn
-                            .scan_raw_validated(&range, cursor.as_ref(), SCAN)
-                            .await?;
+                        let (items, next) = txn.scan_raw(&range, cursor.as_ref(), SCAN).await?;
                         for (raw_key, raw_value) in items {
-                            let LogicalKey::ChildEntry { child, .. } =
-                                keys::decode_key(&[], &raw_key)?
-                            else {
-                                return Err(Error::corruption());
-                            };
+                            let child = keys::parse_raw_child_key(range.start(), &raw_key)?;
                             if !seen.insert(child) {
                                 return Err(Error::corruption());
                             }
@@ -365,16 +349,12 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
         hash.update(entry_count.to_le_bytes());
         hash.update((centroid.len() as u64).to_le_bytes());
         hash.update(centroid);
-        let range = LogicalRange::leaf_entries(manifest, tree_id, partition)?;
+        let range = keys::leaf_entry_range(index, tree_id, partition);
         let mut cursor = None;
         loop {
-            let (items, next) = txn
-                .scan_raw_validated(&range, cursor.as_ref(), SCAN)
-                .await?;
+            let (items, next) = txn.scan_raw(&range, cursor.as_ref(), SCAN).await?;
             for (raw_key, raw_value) in items {
-                let LogicalKey::LeafEntry { id, .. } = keys::decode_key(&[], &raw_key)? else {
-                    return Err(Error::corruption());
-                };
+                let id = keys::parse_raw_leaf_entry_id(range.start(), &raw_key)?;
                 hash.update((id.len() as u64).to_le_bytes());
                 hash.update(id);
                 hash.update((raw_value.len() as u64).to_le_bytes());
@@ -404,19 +384,17 @@ async fn partition_settlement_from_backend<B: Backend>(
     let index = manifest.logical_index_id();
     let config = manifest.config();
 
+    let (tree_types, tree_type_count) = manifest.tree_key_types();
+    let tree_key_types = &tree_types[..tree_type_count];
     let mut trees = Vec::new();
-    let tree_range = LogicalRange::tree_manifests(manifest);
+    let tree_range = keys::tree_manifest_range(index);
     let mut cursor = None;
     loop {
-        let page = txn.scan(&tree_range, cursor.as_ref(), SCAN).await?;
-        let (items, next) = page.into_parts();
-        for item in items {
-            match (item.key(), item.value()) {
-                (LogicalKey::TreeManifest { .. }, PersistentValue::TreeManifest(tree)) => {
-                    trees.push((tree.tree_id(), tree.root()))
-                }
-                _ => return Err(Error::corruption()),
-            }
+        let (items, next) = txn.scan_raw(&tree_range, cursor.as_ref(), SCAN).await?;
+        for (raw_key, raw_value) in items {
+            let _ = keys::parse_tree_manifest_key(index, tree_key_types, &raw_key)?;
+            let tree = TreeManifest::decode(manifest, &raw_value)?;
+            trees.push((tree.tree_id(), tree.root()));
         }
         cursor = next;
         if cursor.is_none() {
@@ -446,17 +424,17 @@ async fn partition_settlement_from_backend<B: Backend>(
                 }
             }
             if header.level() > 1 {
-                let child_range = LogicalRange::child_entries(manifest, tree_id, partition)?;
+                let child_range = keys::child_entry_range(index, tree_id, partition);
                 let mut child_cursor = None;
                 loop {
-                    let page = txn.scan(&child_range, child_cursor.as_ref(), SCAN).await?;
-                    let (items, next) = page.into_parts();
-                    for item in items {
-                        let LogicalKey::ChildEntry { child, .. } = item.key() else {
-                            return Err(Error::corruption());
-                        };
-                        if seen.insert(*child) {
-                            stack.push(*child);
+                    let (items, next) = txn
+                        .scan_raw(&child_range, child_cursor.as_ref(), SCAN)
+                        .await?;
+                    for (raw_key, raw_value) in items {
+                        let child = keys::parse_raw_child_key(child_range.start(), &raw_key)?;
+                        let _ = ChildEntry::decode(manifest, &raw_value)?;
+                        if seen.insert(child) {
+                            stack.push(child);
                         }
                     }
                     child_cursor = next;

@@ -1,16 +1,13 @@
-//! Typed logical operations over backend transactions and canonical codecs.
+//! Unified logical storage transactions over backend primitives and canonical codecs.
 //!
-//! Only the storage module composes raw `LogicalKey` bytes. Algorithm modules
-//! interact through `ReadLogicalTxn`, `WriteLogicalTxn`, and [`LogicalRange`],
-//! which binds the `LogicalIndexId` and `TreeKeySchema` (or bootstrap scope)
-//! so scans and cursors stay inside authorized index bounds.
+//! Only the storage module composes raw logical keys. Callers construct typed
+//! keys and [`KeyRange`]s via [`crate::storage::keys`], encode and decode values
+//! directly on value structs in [`crate::storage::values`], and execute bounded
+//! snapshot reads and atomic writes through [`ReadLogicalTxn`],
+//! [`WriteLogicalTxn`], and [`MutationBuilder`].
 //!
-//! Includes raw slab metadata reads pipelined with body scans
-//! (`batch_get_and_scan_raw`), raw record batch reads
-//! (`batch_get_raw_records`), validated multi-range scans
-//! (`batch_scan_raw_validated`), `MutationBuilder` with `affected_bytes`
-//! tracking, and `apply_sorted_blind_puts` for pre-encoded Bulk Build serving
-//! KV batches.
+//! Transaction boundaries enforce Logical Index ID, Tree ID, and Tree Key
+//! schema scope on every key and range.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
@@ -18,532 +15,23 @@ use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result, TreeId};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 
 use super::backend::{
     AdmissionBudget, BulkRun, CommitStart, HardLimits, Mutation, MutationOp, ReadOps, ScanItem,
     ScanLimits, ScanPage, TransactionSize, WriteTxn, add_le,
 };
-use super::keys::{self, KeyRange, LogicalKey, TreeKey};
-use super::values::{
-    IndexManifest, LeafCounterDelta, OpaquePayload, PersistentValue, RecordLocation, ValueCodec,
-    VectorRecord,
-};
+use super::keys::{KeyRange, PartitionMetaKey, TreeKey};
+use super::logical_keys as keys;
+use super::values::{IndexManifest, LeafCounterDelta, OpaquePayload, RecordLocation, VectorRecord};
 
-/// The ordered Tree Key field types of one Logical Index.
-///
-/// The schema is the authority for splitting an encoded Tree Key from its
-/// trailing key components, so a range and its cursors carry it alongside the
-/// index ID rather than trusting a caller to re-derive it from the same
-/// Manifest. Ranges built under one schema cannot be reused under another.
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct TreeKeySchema {
-    types: [DataType; MAX_FIELDS],
-    count: usize,
-}
+/// One validated raw key/value scan page and optional `next_start` continuation.
+pub type RawScanPage = (Vec<(Bytes, Bytes)>, Option<Bytes>);
 
-impl TreeKeySchema {
-    /// The empty namespace schema for bootstrap metadata ranges.
-    const fn empty() -> Self {
-        Self {
-            types: [DataType::Bool; MAX_FIELDS],
-            count: 0,
-        }
-    }
-
-    /// The Tree Key schema declared by one Index Manifest.
-    fn for_index(manifest: &IndexManifest) -> Self {
-        let (types, count) = manifest.tree_key_types();
-        Self { types, count }
-    }
-
-    /// The ordered field types.
-    fn types(&self) -> &[DataType] {
-        &self.types[..self.count]
-    }
-}
-
-/// A typed half-open range over one Logical Index.
-///
-/// Raw range bounds remain private so algorithm modules cannot compose logical
-/// keys or resume a scan outside the range that produced its cursor. Every
-/// range binds both the Logical Index ID and the Tree Key schema required to
-/// decode its keys.
-#[derive(Clone, Eq, PartialEq)]
-pub struct LogicalRange {
-    index: LogicalIndexId,
-    schema: TreeKeySchema,
-    raw: KeyRange,
-}
-
-impl LogicalRange {
-    /// Selects every key owned by one Logical Index.
-    #[must_use]
-    pub fn index(manifest: &IndexManifest) -> Self {
-        Self::bind(manifest, keys::index_range(manifest.logical_index_id()))
-    }
-
-    /// Selects serving data (`RecordGroup`, `LeafCounter`, `TreeManifest`,
-    /// `TreeReverse`, and `Partition` keys `[0x01..0x06)`) owned by one Logical
-    /// Index, excluding `Manifest` (`0x00`), `BuildState` (`0x06`), and
-    /// `UnitAttempt` (`0x09`).
-    #[must_use]
-    pub(crate) fn serving_data(manifest: &IndexManifest) -> Self {
-        Self::bind(
-            manifest,
-            keys::serving_data_range(manifest.logical_index_id()),
-        )
-    }
-
-    /// Selects every per-unit Bulk Build attempt key (`0x09`) owned by one
-    /// Logical Index.
-    #[must_use]
-    pub(crate) fn unit_attempts(manifest: &IndexManifest) -> Self {
-        Self::bind(
-            manifest,
-            keys::unit_attempts_range(manifest.logical_index_id()),
-        )
-    }
-
-    /// Selects the half-open `RecordGroup` (`0x01`) range for Record IDs in
-    /// `[start, end)`.
-    pub(crate) fn record_group_slice(
-        manifest: &IndexManifest,
-        start: Option<&Bytes>,
-        end: Option<&Bytes>,
-    ) -> Result<Self> {
-        let raw = keys::record_group_slice(manifest.logical_index_id(), start, end)?;
-        Ok(Self::bind(manifest, raw))
-    }
-
-    /// Selects every `LeafCounter` (`0x02`) owned by one tree.
-    pub(crate) fn tree_leaf_counters(manifest: &IndexManifest, tree_id: TreeId) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::tree_leaf_counter_range(manifest.logical_index_id(), tree_id),
-        )
-    }
-
-    /// Selects every `Partition` (`0x05`) key owned by one tree.
-    pub(crate) fn tree_partitions(manifest: &IndexManifest, tree_id: TreeId) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::tree_partition_range(manifest.logical_index_id(), tree_id),
-        )
-    }
-
-    /// Selects the half-open `[start_pk, end_pk)` `LeafCounter` (`0x02`) slice
-    /// of one tree.
-    pub(crate) fn leaf_counter_pk_slice(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        start_pk: u64,
-        end_pk: Option<u64>,
-    ) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::leaf_counter_pk_slice_range(
-                manifest.logical_index_id(),
-                tree_id,
-                start_pk,
-                end_pk,
-            ),
-        )
-    }
-
-    /// Selects the half-open `[start_pk, end_pk)` `Partition` (`0x05`) slice
-    /// of one tree.
-    pub(crate) fn partition_pk_slice(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        start_pk: u64,
-        end_pk: Option<u64>,
-    ) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::partition_pk_slice_range(manifest.logical_index_id(), tree_id, start_pk, end_pk),
-        )
-    }
-
-    /// Selects the half-open `[start_tid, end_tid)` `LeafCounter` (`0x02`) slice
-    /// across a contiguous range of `TreeId`s on a keyed index.
-    pub(crate) fn tree_id_leaf_counters(
-        manifest: &IndexManifest,
-        start_tid: u64,
-        end_tid: u64,
-    ) -> Result<Self> {
-        Self::bind_tree_id_slice(
-            manifest,
-            start_tid,
-            end_tid,
-            keys::tree_id_leaf_counter_range,
-        )
-    }
-
-    /// Selects the half-open `[start_tid, end_tid)` `TreeReverse` (`0x04`) slice
-    /// across a contiguous range of `TreeId`s on a keyed index.
-    pub(crate) fn tree_id_reverses(
-        manifest: &IndexManifest,
-        start_tid: u64,
-        end_tid: u64,
-    ) -> Result<Self> {
-        Self::bind_tree_id_slice(manifest, start_tid, end_tid, keys::tree_id_reverse_range)
-    }
-
-    /// Selects the half-open `[start_tid, end_tid)` `Partition` (`0x05`) slice
-    /// across a contiguous range of `TreeId`s on a keyed index.
-    pub(crate) fn tree_id_partitions(
-        manifest: &IndexManifest,
-        start_tid: u64,
-        end_tid: u64,
-    ) -> Result<Self> {
-        Self::bind_tree_id_slice(manifest, start_tid, end_tid, keys::tree_id_partition_range)
-    }
-
-    fn bind_tree_id_slice(
-        manifest: &IndexManifest,
-        start_tid: u64,
-        end_tid: u64,
-        build: fn(LogicalIndexId, u64, u64) -> KeyRange,
-    ) -> Result<Self> {
-        if manifest.is_zero_tree_key() || start_tid >= end_tid {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self::bind(
-            manifest,
-            build(manifest.logical_index_id(), start_tid, end_tid),
-        ))
-    }
-
-    /// Selects the `TreeManifest` (`0x03`) sub-ranges covering `[lo, hi)` while
-    /// excluding every strictly ascending canonical Tree Key in `excluded`.
-    #[must_use]
-    pub(crate) fn tree_manifest_excluded(
-        manifest: &IndexManifest,
-        lo: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        excluded: &[&[u8]],
-    ) -> Vec<Self> {
-        keys::tree_manifest_excluded_ranges(manifest.logical_index_id(), lo, hi, excluded)
-            .into_iter()
-            .map(|raw| Self::bind(manifest, raw))
-            .collect()
-    }
-
-    /// Selects every Tree Manifest in one Logical Index.
-    #[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-    #[must_use]
-    pub fn tree_manifests(manifest: &IndexManifest) -> Self {
-        Self::bind(
-            manifest,
-            keys::tree_manifest_range(manifest.logical_index_id()),
-        )
-    }
-
-    /// Selects every persistent Structure Maintenance hint in one Logical Index.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn maintenance_hints(manifest: &IndexManifest) -> Self {
-        Self::bind(
-            manifest,
-            keys::maintenance_hint_range(manifest.logical_index_id()),
-        )
-    }
-
-    /// Selects persistent Structure Maintenance hints in hash-sharding buckets
-    /// `[start_bucket, end_bucket)` (or `[start_bucket, 0xFFFF]` inclusive when
-    /// `end_bucket` is `None`).
-    #[must_use]
-    pub(crate) fn maintenance_hints_bucket_range(
-        manifest: &IndexManifest,
-        start_bucket: u16,
-        end_bucket: Option<u16>,
-    ) -> Self {
-        Self::bind(
-            manifest,
-            keys::maintenance_hint_bucket_range(
-                manifest.logical_index_id(),
-                start_bucket,
-                end_bucket,
-            ),
-        )
-    }
-
-    /// Selects Tree Manifests within one planned raw directory range.
-    ///
-    /// The Tree Key planner owns the bytes of `raw`; this constructor only
-    /// binds them to the exact Logical Index ID and Tree Key schema needed to
-    /// decode the returned keys.
-    pub(crate) fn tree_manifest_plan(manifest: &IndexManifest, raw: KeyRange) -> Self {
-        Self::bind(manifest, raw)
-    }
-
-    /// Selects every value owned by one partition.
-    pub fn partition(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        partition: crate::api::PartitionKey,
-    ) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::partition_range(manifest.logical_index_id(), tree_id, partition),
-        )
-    }
-
-    /// Selects every Leaf Entry owned by one partition.
-    pub fn leaf_entries(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        partition: crate::api::PartitionKey,
-    ) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::leaf_entry_range(manifest.logical_index_id(), tree_id, partition),
-        )
-    }
-
-    /// Selects one leaf's `LeafCenter` and then every Leaf Entry, so a single
-    /// range read returns a complete leaf body.
-    pub(crate) fn leaf_body(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        partition: crate::api::PartitionKey,
-    ) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::leaf_body_range(manifest.logical_index_id(), tree_id, partition),
-        )
-    }
-
-    /// Selects every Child Entry owned by one partition.
-    pub fn child_entries(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        partition: crate::api::PartitionKey,
-    ) -> Result<Self> {
-        Self::bind_tree(
-            manifest,
-            tree_id,
-            keys::child_entry_range(manifest.logical_index_id(), tree_id, partition),
-        )
-    }
-
-    /// Selects the exact inclusive `ChildDelta` epoch window `from_epoch..=to_epoch`
-    /// owned by one internal partition.
-    pub(crate) fn child_deltas_window(
-        manifest: &IndexManifest,
-        tree_id: TreeId,
-        partition: crate::api::PartitionKey,
-        from_epoch: u64,
-        to_epoch: u64,
-    ) -> Result<Self> {
-        let raw = keys::child_delta_epoch_range(
-            manifest.logical_index_id(),
-            tree_id,
-            partition,
-            from_epoch,
-            to_epoch,
-        )
-        .ok_or_else(Error::invalid_argument)?;
-        Self::bind_tree(manifest, tree_id, raw)
-    }
-
-    /// Returns the effective raw range for scanning this logical range against
-    /// `manifest`, rejecting unbound or mismatched-index ranges and mismatched
-    /// cursors.
-    pub(crate) fn raw_with_cursor_for(
-        &self,
-        manifest: &IndexManifest,
-        cursor: Option<&LogicalScanCursor>,
-    ) -> Result<KeyRange> {
-        if self.index != manifest.logical_index_id() {
-            return Err(Error::invalid_argument());
-        }
-        self.raw_with_cursor(cursor)
-    }
-
-    /// Returns the effective raw range for scanning this logical range,
-    /// resuming from `cursor` when provided and rejecting mismatched cursors.
-    pub(crate) fn raw_with_cursor(&self, cursor: Option<&LogicalScanCursor>) -> Result<KeyRange> {
-        match cursor {
-            Some(cursor) if cursor.range == *self => Ok(KeyRange::new(
-                cursor.next_start.to_vec(),
-                self.raw.end().to_vec(),
-            )),
-            Some(_) => Err(Error::invalid_argument()),
-            None => Ok(self.raw.clone()),
-        }
-    }
-
-    /// Binds one raw range to the Manifest's Logical Index ID and Tree Key
-    /// schema.
-    fn bind(manifest: &IndexManifest, raw: KeyRange) -> Self {
-        Self {
-            index: manifest.logical_index_id(),
-            schema: TreeKeySchema::for_index(manifest),
-            raw,
-        }
-    }
-
-    /// Binds one tree-scoped raw range, rejecting non-initial `TreeId`s on a
-    /// zero-Tree-Key index.
-    fn bind_tree(manifest: &IndexManifest, tree_id: TreeId, raw: KeyRange) -> Result<Self> {
-        if !manifest.allows_tree_id(tree_id) {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self::bind(manifest, raw))
-    }
-
-    /// Returns the inclusive start prefix of this logical range for in-place
-    /// raw-key validation on prefix-scoped body scans.
-    #[must_use]
-    pub(crate) fn prefix(&self) -> &[u8] {
-        self.raw.start()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn raw(&self) -> &KeyRange {
-        &self.raw
-    }
-}
-
-impl fmt::Debug for LogicalRange {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LogicalRange")
-            .field("index", &self.index)
-            .field("bounds", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// An opaque continuation for one exact [`LogicalRange`].
-#[derive(Clone, Eq, PartialEq)]
-pub struct LogicalScanCursor {
-    range: LogicalRange,
-    next_start: Bytes,
-}
-
-impl fmt::Debug for LogicalScanCursor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LogicalScanCursor")
-            .field("index", &self.range.index)
-            .field("next_start", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// One decoded key/value item returned by a logical scan.
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-#[derive(Clone, PartialEq)]
-pub struct LogicalScanItem {
-    key: LogicalKey,
-    value: PersistentValue,
-}
-
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-impl LogicalScanItem {
-    /// Returns the decoded Logical Key.
-    #[must_use]
-    pub const fn key(&self) -> &LogicalKey {
-        &self.key
-    }
-
-    /// Returns the decoded persistent value.
-    #[must_use]
-    pub const fn value(&self) -> &PersistentValue {
-        &self.value
-    }
-
-    /// Consumes the item and returns the decoded persistent value.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn into_value(self) -> PersistentValue {
-        self.value
-    }
-}
-
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-impl fmt::Debug for LogicalScanItem {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LogicalScanItem")
-            .field("key", &self.key)
-            .field("value_kind", &self.value.kind())
-            .finish()
-    }
-}
-
-/// One bounded decoded page from a logical scan.
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-#[derive(Clone, PartialEq)]
-pub struct LogicalScanPage {
-    items: Vec<LogicalScanItem>,
-    next_cursor: Option<LogicalScanCursor>,
-}
-
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-impl LogicalScanPage {
-    /// Returns the ordered decoded items.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn items(&self) -> &[LogicalScanItem] {
-        &self.items
-    }
-
-    /// Returns the continuation for the same range, if more data remains.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn next_cursor(&self) -> Option<&LogicalScanCursor> {
-        self.next_cursor.as_ref()
-    }
-
-    /// Consumes the page and returns the ordered decoded items.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn into_items(self) -> Vec<LogicalScanItem> {
-        self.items
-    }
-
-    /// Consumes the page and returns its continuation, if any.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn into_next_cursor(self) -> Option<LogicalScanCursor> {
-        self.next_cursor
-    }
-
-    /// Consumes the page and returns its owned items and continuation.
-    #[must_use]
-    pub fn into_parts(self) -> (Vec<LogicalScanItem>, Option<LogicalScanCursor>) {
-        (self.items, self.next_cursor)
-    }
-}
-
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-impl fmt::Debug for LogicalScanPage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("LogicalScanPage")
-            .field("items", &self.items.len())
-            .field("has_next_cursor", &self.next_cursor.is_some())
-            .finish()
-    }
-}
-
-/// Codec state bound either to namespace bootstrap data or one Logical Index.
+/// Scope state bound either to namespace bootstrap data or one Logical Index.
 #[derive(Clone, Copy)]
 struct LogicalBinding<'manifest> {
     manifest: Option<&'manifest IndexManifest>,
-    schema: TreeKeySchema,
     allow_name_mapping: bool,
 }
 
@@ -551,8 +39,6 @@ impl LogicalBinding<'static> {
     fn bootstrap() -> Self {
         Self {
             manifest: None,
-            // The empty namespace schema; bootstrap keys carry no Tree Key.
-            schema: TreeKeySchema::empty(),
             allow_name_mapping: true,
         }
     }
@@ -562,7 +48,6 @@ impl<'manifest> LogicalBinding<'manifest> {
     fn for_index(manifest: &'manifest IndexManifest) -> Self {
         Self {
             manifest: Some(manifest),
-            schema: TreeKeySchema::for_index(manifest),
             allow_name_mapping: false,
         }
     }
@@ -573,70 +58,57 @@ impl<'manifest> LogicalBinding<'manifest> {
     fn for_drop(manifest: &'manifest IndexManifest) -> Self {
         Self {
             manifest: Some(manifest),
-            schema: TreeKeySchema::for_index(manifest),
             allow_name_mapping: true,
         }
     }
 
-    fn codec(&self) -> ValueCodec<'manifest> {
+    fn validate_key(&self, key: &[u8]) -> Result<()> {
         match self.manifest {
-            Some(manifest) => ValueCodec::for_index(manifest),
-            None => ValueCodec::bootstrap(),
+            None => {
+                if !keys::is_bootstrap_key(key) {
+                    return Err(Error::invalid_argument());
+                }
+            }
+            Some(manifest) => {
+                if keys::is_index_key(manifest.logical_index_id(), key) {
+                    if let Some(tree_id) = keys::key_tree_id(key)
+                        && !manifest.allows_tree_id(tree_id)
+                    {
+                        return Err(Error::invalid_argument());
+                    }
+                    if let Some(tk_bytes) = keys::key_tree_manifest_bytes(key) {
+                        let (types, count) = manifest.tree_key_types();
+                        TreeKey::validate_encoded(&types[..count], tk_bytes)
+                            .map_err(|_| Error::invalid_argument())?;
+                    }
+                } else if !(self.allow_name_mapping && keys::is_name_directory_key(key)) {
+                    return Err(Error::invalid_argument());
+                }
+            }
         }
+        Ok(())
     }
 
-    fn validate_input_key_scope(&self, key: &LogicalKey) -> Result<()> {
-        let valid = match (self.manifest, key.index()) {
-            (None, None) => true,
-            (None, Some(_)) => matches!(
-                key,
-                LogicalKey::Manifest(_)
-                    | LogicalKey::BuildState(_)
-                    | LogicalKey::KeyAllocator(_)
-                    | LogicalKey::UnitAttempt { .. }
-            ),
-            (Some(manifest), Some(index)) => {
-                index == manifest.logical_index_id()
-                    && key
-                        .tree_id()
-                        .is_none_or(|tree_id| manifest.allows_tree_id(tree_id))
-            }
-            (Some(_), None) => {
-                self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_))
-            }
+    fn validate_keys(&self, keys: &[Bytes]) -> Result<()> {
+        for key in keys {
+            self.validate_key(key)?;
+        }
+        Ok(())
+    }
+
+    fn validate_range(&self, range: &KeyRange) -> Result<()> {
+        let Some(manifest) = self.manifest else {
+            return Err(Error::invalid_argument());
         };
-        if !valid {
+        if !keys::range_in_index(manifest.logical_index_id(), range) {
+            return Err(Error::invalid_argument());
+        }
+        if let Some(tree_id) = keys::key_tree_id(range.start())
+            && !manifest.allows_tree_id(tree_id)
+        {
             return Err(Error::invalid_argument());
         }
         Ok(())
-    }
-
-    fn validate_input_key(&self, key: &LogicalKey) -> Result<()> {
-        self.validate_input_key_scope(key)?;
-        if let Some(tree_key) = key.tree_key() {
-            self.validate_tree_key(tree_key)?;
-        }
-        Ok(())
-    }
-
-    fn validate_tree_key(&self, tree_key: &TreeKey) -> Result<()> {
-        if self.manifest.is_none() {
-            return Err(Error::invalid_argument());
-        }
-        tree_key
-            .validate(self.schema.types())
-            .map_err(|_| Error::invalid_argument())
-    }
-
-    fn validate_range(&self, range: &LogicalRange) -> Result<()> {
-        match self.manifest {
-            Some(manifest)
-                if manifest.logical_index_id() == range.index && self.schema == range.schema =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::invalid_argument()),
-        }
     }
 
     fn compatible_with(&self, other: &LogicalBinding<'_>) -> bool {
@@ -644,65 +116,33 @@ impl<'manifest> LogicalBinding<'manifest> {
     }
 }
 
-fn encode_input_key(binding: &LogicalBinding<'_>, key: &LogicalKey) -> Result<Bytes> {
-    binding.validate_input_key(key)?;
-    keys::encode_key(key).map(Bytes::from)
-}
-
-/// Validates and encodes a batch of logical keys.
-fn encode_input_keys(binding: &LogicalBinding<'_>, keys: &[LogicalKey]) -> Result<Vec<Bytes>> {
-    keys.iter()
-        .map(|key| encode_input_key(binding, key))
-        .collect()
-}
-
-fn decode_value(
-    binding: &LogicalBinding<'_>,
-    key: &LogicalKey,
-    bytes: Option<Bytes>,
-) -> Result<Option<PersistentValue>> {
-    bytes
-        .map(|bytes| binding.codec().decode(key, bytes))
-        .transpose()
-}
-
-fn decode_batch(
-    binding: &LogicalBinding<'_>,
-    keys: &[LogicalKey],
-    values: Vec<Option<Bytes>>,
-) -> Result<Vec<Option<PersistentValue>>> {
-    if keys.len() != values.len() {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    keys.iter()
-        .zip(values)
-        .map(|(key, value)| decode_value(binding, key, value))
-        .collect()
-}
-
-/// Builds the effective raw range for one typed scan leg: the range is
-/// validated against the binding and the cursor must be bound to this exact
-/// range, resuming at its `next_start`.
+/// Computes the effective raw scan range for `(range, cursor)` after verifying
+/// index scope and cursor containment.
 fn scan_raw_range(
     binding: &LogicalBinding<'_>,
-    range: &LogicalRange,
-    cursor: Option<&LogicalScanCursor>,
+    range: &KeyRange,
+    cursor: Option<&Bytes>,
 ) -> Result<KeyRange> {
     binding.validate_range(range)?;
-    range.raw_with_cursor(cursor)
+    match cursor {
+        Some(next_start) => {
+            let next = next_start.as_ref();
+            if next < range.start() || next >= range.end() {
+                return Err(Error::invalid_argument());
+            }
+            Ok(KeyRange::new(next.to_vec(), range.end().to_vec()))
+        }
+        None => Ok(range.clone()),
+    }
 }
 
-/// One validated raw key/value scan page and optional continuation cursor.
-pub(crate) type RawScanPage = (Vec<(Bytes, Bytes)>, Option<LogicalScanCursor>);
-
 /// Validates one raw page's range bounds, strict key monotonicity, and
-/// continuation cursor fail-closed over borrowed `&[u8]` slices, then
-/// moves its owned items and optional cursor out without cloning [`Bytes`].
-fn take_validated_scan_page(
-    range: &LogicalRange,
+/// advancing `next_start` fail-closed over borrowed `&[u8]` slices, then moves
+/// its owned items and optional continuation out without cloning [`Bytes`].
+pub(crate) fn validate_raw_scan_page(
     raw_range: &KeyRange,
     raw_page: ScanPage,
-) -> Result<(Vec<ScanItem>, Option<LogicalScanCursor>)> {
+) -> Result<RawScanPage> {
     let mut previous: Option<&[u8]> = None;
     for (key, _) in raw_page.iter_slices() {
         if key < raw_range.start()
@@ -715,67 +155,29 @@ fn take_validated_scan_page(
     }
     if let Some(next_start) = raw_page.next_start() {
         let next_bytes = next_start.as_ref();
-        if !previous.is_some_and(|last| next_bytes > last) || next_bytes >= range.raw.end() {
+        if !previous.is_some_and(|last| next_bytes > last) || next_bytes >= raw_range.end() {
             return Err(Error::new(ErrorKind::Backend));
         }
     }
-    let (items, next_start) = raw_page.into_parts();
-    let next_cursor = next_start.map(|next_start| LogicalScanCursor {
-        range: range.clone(),
-        next_start,
-    });
-    Ok((items, next_cursor))
-}
-
-/// Decodes one raw page against its effective raw range and exact logical
-/// range, deriving the continuation fail-closed without cloning values.
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-fn decode_scan_page(
-    binding: &LogicalBinding<'_>,
-    range: &LogicalRange,
-    raw_range: &KeyRange,
-    raw_page: ScanPage,
-) -> Result<LogicalScanPage> {
-    let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
-    let mut items = Vec::with_capacity(raw_items.len());
-    let tree_key_types = binding.schema.types();
-    let codec = binding.codec();
-    for item in raw_items {
-        let (key_bytes, value_bytes) = item.into_parts();
-        let key = keys::decode_key(tree_key_types, &key_bytes)?;
-        let value = codec.decode(&key, value_bytes)?;
-        items.push(LogicalScanItem { key, value });
-    }
-    Ok(LogicalScanPage { items, next_cursor })
-}
-
-/// Validates one raw page against its effective range and logical range
-/// without decoding `LogicalKey` or `PersistentValue` wrappers and without
-/// cloning any [`Bytes`] items.
-pub(crate) fn validate_raw_scan_page(
-    range: &LogicalRange,
-    raw_range: &KeyRange,
-    raw_page: ScanPage,
-) -> Result<RawScanPage> {
-    let (raw_items, next_cursor) = take_validated_scan_page(range, raw_range, raw_page)?;
+    let (raw_items, next_start) = raw_page.into_parts();
     // `ScanItem` and `(Bytes, Bytes)` have identical size and alignment, so
     // `IntoIter::map(..).collect()` transfers items in place without cloning
     // any `Bytes` refcount or reallocating the backing buffer.
     let items = raw_items.into_iter().map(ScanItem::into_parts).collect();
-    Ok((items, next_cursor))
+    Ok((items, next_start))
 }
 
 async fn batch_get_and_scan_raw_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
     encoded_keys: Vec<Bytes>,
-    legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+    legs: &[(&KeyRange, Option<&Bytes>)],
     limits: ScanLimits,
 ) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
     let expected_keys = encoded_keys.len();
     let mut raw_ranges = Vec::with_capacity(legs.len());
-    for (range, cursor) in legs {
-        raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
+    for &(range, cursor) in legs {
+        raw_ranges.push(scan_raw_range(binding, range, cursor)?);
     }
     let (values, raw_pages) = raw
         .batch_get_and_scan(encoded_keys, &raw_ranges, limits)
@@ -783,71 +185,53 @@ async fn batch_get_and_scan_raw_logical<T: ReadOps>(
     if values.len() != expected_keys || raw_pages.len() != legs.len() {
         return Err(Error::new(ErrorKind::Backend));
     }
-    let pages = legs
+    let pages = raw_ranges
         .iter()
-        .zip(&raw_ranges)
         .zip(raw_pages)
-        .map(|((&(range, _), raw_range), raw_page)| {
-            validate_raw_scan_page(range, raw_range, raw_page)
-        })
+        .map(|(raw_range, raw_page)| validate_raw_scan_page(raw_range, raw_page))
         .collect::<Result<Vec<_>>>()?;
     Ok((values, pages))
 }
 
-async fn scan_raw_validated_logical<T: ReadOps>(
+async fn scan_raw_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
-    range: &LogicalRange,
-    cursor: Option<&LogicalScanCursor>,
+    range: &KeyRange,
+    cursor: Option<&Bytes>,
     limits: ScanLimits,
 ) -> Result<RawScanPage> {
     let raw_range = scan_raw_range(binding, range, cursor)?;
     let raw_page = raw.scan(&raw_range, limits).await?;
-    validate_raw_scan_page(range, &raw_range, raw_page)
+    validate_raw_scan_page(&raw_range, raw_page)
 }
 
-async fn batch_scan_raw_validated_logical<T: ReadOps>(
+async fn batch_scan_raw_logical<T: ReadOps>(
     raw: &mut T,
     binding: &LogicalBinding<'_>,
-    legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+    legs: &[(&KeyRange, Option<&Bytes>)],
     limits: ScanLimits,
 ) -> Result<Vec<RawScanPage>> {
     match legs {
         [] => Ok(Vec::new()),
         &[(range, cursor)] => Ok(vec![
-            scan_raw_validated_logical(raw, binding, range, cursor, limits).await?,
+            scan_raw_logical(raw, binding, range, cursor, limits).await?,
         ]),
         many => {
             let mut raw_ranges = Vec::with_capacity(many.len());
-            for (range, cursor) in many {
-                raw_ranges.push(scan_raw_range(binding, range, *cursor)?);
+            for &(range, cursor) in many {
+                raw_ranges.push(scan_raw_range(binding, range, cursor)?);
             }
             let raw_pages = raw.batch_scan(&raw_ranges, limits).await?;
             if raw_pages.len() != many.len() {
                 return Err(Error::new(ErrorKind::Backend));
             }
-            many.iter()
-                .zip(&raw_ranges)
+            raw_ranges
+                .iter()
                 .zip(raw_pages)
-                .map(|((&(range, _), raw_range), raw_page)| {
-                    validate_raw_scan_page(range, raw_range, raw_page)
-                })
+                .map(|(raw_range, raw_page)| validate_raw_scan_page(raw_range, raw_page))
                 .collect()
         }
     }
-}
-
-#[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-async fn scan_logical<T: ReadOps>(
-    raw: &mut T,
-    binding: &LogicalBinding<'_>,
-    range: &LogicalRange,
-    cursor: Option<&LogicalScanCursor>,
-    limits: ScanLimits,
-) -> Result<LogicalScanPage> {
-    let raw_range = scan_raw_range(binding, range, cursor)?;
-    let raw_page = raw.scan(&raw_range, limits).await?;
-    decode_scan_page(binding, range, &raw_range, raw_page)
 }
 
 /// The closed read of one existing Vector Record group.
@@ -894,35 +278,13 @@ impl RecordGroupRead {
     }
 }
 
-/// Builds and encodes the logical keys of every requested Record Group for
-/// `ids`, checking batch key count and total encoded bytes.
+/// Encodes every requested Record Group key for `ids` into one contiguous slab.
 pub(crate) fn encode_record_group_keys(
     manifest: &IndexManifest,
     ids: &[Bytes],
     include_payload: bool,
-) -> Result<(Vec<LogicalKey>, Vec<Bytes>)> {
-    let index = manifest.logical_index_id();
-    let encoded = keys::encode_record_group_keys_slab(index, ids, include_payload)?;
-    let mut keys = Vec::new();
-    keys.try_reserve_exact(encoded.len())
-        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    for id in ids {
-        keys.push(LogicalKey::Record {
-            index,
-            id: id.clone(),
-        });
-        keys.push(LogicalKey::Location {
-            index,
-            id: id.clone(),
-        });
-        if include_payload {
-            keys.push(LogicalKey::Payload {
-                index,
-                id: id.clone(),
-            });
-        }
-    }
-    Ok((keys, encoded))
+) -> Result<Vec<Bytes>> {
+    keys::encode_record_group_keys_slab(manifest.logical_index_id(), ids, include_payload)
 }
 
 /// Decodes and validates Record Groups from raw backend values matching
@@ -930,13 +292,14 @@ pub(crate) fn encode_record_group_keys(
 /// presence invariants fail-closed.
 pub(crate) fn decode_record_groups(
     manifest: &IndexManifest,
-    keys: &[LogicalKey],
     values: Vec<Option<Bytes>>,
     ids_len: usize,
     include_payload: bool,
 ) -> Result<Vec<Option<RecordGroupRead>>> {
-    let binding = LogicalBinding::for_index(manifest);
-    let values = decode_batch(&binding, keys, values)?;
+    let stride = 2 + usize::from(include_payload);
+    if values.len() != ids_len.saturating_mul(stride) {
+        return Err(Error::new(ErrorKind::Backend));
+    }
     let mut iter = values.into_iter();
     let mut groups = Vec::with_capacity(ids_len);
     for _ in 0..ids_len {
@@ -949,16 +312,12 @@ pub(crate) fn decode_record_groups(
         };
         groups.push(match (record, location, payload) {
             (None, None, None) => None,
-            (
-                Some(PersistentValue::VectorRecord(record)),
-                Some(PersistentValue::RecordLocation(location)),
-                payload,
-            ) => {
-                let payload = match payload {
-                    Some(PersistentValue::OpaquePayload(payload)) => Some(payload),
-                    None => None,
-                    Some(_) => return Err(Error::new(ErrorKind::Corruption)),
-                };
+            (Some(record_bytes), Some(location_bytes), payload_bytes) => {
+                let record = VectorRecord::decode(manifest, &record_bytes)?;
+                let location = RecordLocation::decode(manifest, &location_bytes)?;
+                let payload = payload_bytes
+                    .map(|bytes| OpaquePayload::decode(&bytes))
+                    .transpose()?;
                 Some(RecordGroupRead {
                     record,
                     location,
@@ -971,7 +330,7 @@ pub(crate) fn decode_record_groups(
     Ok(groups)
 }
 
-/// A read transaction that exposes only typed logical operations.
+/// A read transaction exposing scope-validated raw primitives.
 pub struct ReadLogicalTxn<'manifest, T> {
     raw: T,
     binding: LogicalBinding<'manifest>,
@@ -1000,13 +359,26 @@ impl<'manifest, T> ReadLogicalTxn<'manifest, T> {
     }
 
     /// Unwraps the raw transaction so a manifest-validated read can rebind it.
-    ///
-    /// The raw transaction retains its snapshot. Manifest validation reads the
-    /// Manifest with a bootstrap binding and then rebinds the same raw
-    /// transaction to the validated Manifest, so the Record Group reads that
-    /// follow share one consistent snapshot.
     pub(crate) fn into_raw(self) -> T {
         self.raw
+    }
+
+    /// Returns the Index Manifest this transaction is bound to, if any.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn bound_manifest(&self) -> Option<&'manifest IndexManifest> {
+        self.binding.manifest
+    }
+
+    /// Returns the Index Manifest this transaction is bound to, if any.
+    #[cfg(not(feature = "test-support"))]
+    pub(crate) fn bound_manifest(&self) -> Option<&'manifest IndexManifest> {
+        self.binding.manifest
+    }
+
+    /// Returns the bound Index Manifest, rejecting a bootstrap binding.
+    pub(crate) fn require_manifest(&self) -> Result<&'manifest IndexManifest> {
+        self.bound_manifest().ok_or_else(Error::invalid_argument)
     }
 }
 
@@ -1022,62 +394,39 @@ impl<T> fmt::Debug for ReadLogicalTxn<'_, T> {
     }
 }
 
-impl<'manifest, T> ReadLogicalTxn<'manifest, T> {
-    /// Returns the Index Manifest this transaction is bound to, if any.
-    pub(crate) fn bound_manifest(&self) -> Option<&'manifest IndexManifest> {
-        self.binding.manifest
-    }
-
-    /// Returns the bound Index Manifest, rejecting a bootstrap binding.
-    pub(crate) fn require_manifest(&self) -> Result<&'manifest IndexManifest> {
-        self.bound_manifest().ok_or_else(Error::invalid_argument)
-    }
-}
-
 impl<T: ReadOps> ReadLogicalTxn<'_, T> {
-    /// Reads one typed value, returning `None` when the key is absent.
-    pub async fn get(&mut self, key: LogicalKey) -> Result<Option<PersistentValue>> {
-        let encoded = encode_input_key(&self.binding, &key)?;
-        let value = self.raw.get(encoded).await?;
-        decode_value(&self.binding, &key, value)
+    /// Reads one raw value after validating key scope, returning `None` when absent.
+    pub async fn get_raw(&mut self, key: impl Into<Bytes>) -> Result<Option<Bytes>> {
+        let key = key.into();
+        self.binding.validate_key(&key)?;
+        self.raw.get(key).await
     }
 
-    /// Reads typed values in input order while preserving duplicates and gaps.
-    ///
-    /// Dispatches 0 keys as a no-op and 1 key to point `get`, so callers need
-    /// no single-key special case.
-    pub async fn batch_get(
-        &mut self,
-        mut keys: Vec<LogicalKey>,
-    ) -> Result<Vec<Option<PersistentValue>>> {
+    /// Reads raw values in input order after validating key scope, preserving
+    /// duplicates and gaps. Dispatches 0 keys as a no-op and 1 key to `get`.
+    pub async fn batch_get_raw(&mut self, mut keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
         match keys.len() {
             0 => Ok(Vec::new()),
-            1 => Ok(vec![self.get(keys.swap_remove(0)).await?]),
-            _ => {
-                let encoded = encode_input_keys(&self.binding, &keys)?;
-                let values = self.raw.batch_get(encoded).await?;
-                decode_batch(&self.binding, &keys, values)
+            1 => Ok(vec![self.get_raw(keys.swap_remove(0)).await?]),
+            expected => {
+                self.binding.validate_keys(&keys)?;
+                let values = self.raw.batch_get(keys).await?;
+                if values.len() != expected {
+                    return Err(Error::new(ErrorKind::Backend));
+                }
+                Ok(values)
             }
         }
     }
 
     /// Reads raw `VectorRecord` value bytes for `ids` in input order from this
-    /// transaction's snapshot, without reading `RecordLocation` or allocating
-    /// decoded `LogicalKey`/`PersistentValue` wrappers.
-    ///
-    /// Returns one `Option<Bytes>` per input ID, preserving input order and
-    /// duplicates. Rejects bootstrap bindings and invalid Record IDs with
-    /// `InvalidArgument`, and rejects a mismatched backend batch length with
-    /// `Backend`.
+    /// transaction's snapshot using one contiguous key slab.
     pub(crate) async fn batch_get_raw_records<I>(&mut self, ids: I) -> Result<Vec<Option<Bytes>>>
     where
         I: ExactSizeIterator + Clone,
         I::Item: AsRef<[u8]>,
     {
-        let index = match self.binding.manifest {
-            Some(manifest) => manifest.logical_index_id(),
-            None => return Err(Error::invalid_argument()),
-        };
+        let index = self.require_manifest()?.logical_index_id();
         let encoded = keys::encode_record_keys(index, ids)?;
         let expected_len = encoded.len();
         let values = self.raw.batch_get(encoded).await?;
@@ -1092,7 +441,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     fn encode_meta_keys_slab(
         &self,
         manifest: &IndexManifest,
-        meta_keys: &[keys::PartitionMetaKey],
+        meta_keys: &[PartitionMetaKey],
     ) -> Result<Vec<Bytes>> {
         let mut slab_bytes = 0_usize;
         for &meta in meta_keys {
@@ -1108,19 +457,15 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
 
     /// Reads raw partition-metadata values (`Header` or `LeafCounter`) in input
     /// order and scans one bounded raw page per `(range, cursor)` leg in a
-    /// single pipelined backend round trip, without allocating `LogicalKey` or
-    /// `PersistentValue` wrappers. Keys are packed into one contiguous slab; an
-    /// empty request issues no backend call.
+    /// single pipelined backend round trip. Keys are packed into one contiguous
+    /// slab; an empty request issues no backend call.
     pub(crate) async fn batch_get_and_scan_raw(
         &mut self,
-        meta_keys: &[keys::PartitionMetaKey],
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        meta_keys: &[PartitionMetaKey],
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
-        let manifest = match self.binding.manifest {
-            Some(manifest) => manifest,
-            None => return Err(Error::invalid_argument()),
-        };
+        let manifest = self.require_manifest()?;
         if meta_keys.is_empty() && legs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -1135,57 +480,39 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
 
     /// Reads Vector Record groups in input order while preserving duplicates.
     ///
-    /// The whole request reads from this transaction's one snapshot in a
-    /// single bounded batch. Every input Record ID yields one result: `None`
-    /// for a fully absent group, the validated group when the Vector Record
-    /// and Record Location exist (plus the Opaque Payload when requested), or
-    /// [`ErrorKind::Corruption`] for any partial group.
+    /// Every input Record ID yields `None` for a fully absent group, the
+    /// validated group when `VectorRecord` and `RecordLocation` exist (plus
+    /// `OpaquePayload` when requested), or [`ErrorKind::Corruption`] for any
+    /// partial group.
     pub async fn read_record_groups(
         &mut self,
         ids: &[Bytes],
         include_payload: bool,
     ) -> Result<Vec<Option<RecordGroupRead>>> {
-        let manifest = match self.binding.manifest {
-            Some(manifest) => manifest,
-            None => return Err(Error::invalid_argument()),
-        };
-        let (keys, encoded) = encode_record_group_keys(manifest, ids, include_payload)?;
+        let manifest = self.require_manifest()?;
+        let encoded = encode_record_group_keys(manifest, ids, include_payload)?;
         let values = self.raw.batch_get(encoded).await?;
-        decode_record_groups(manifest, &keys, values, ids.len(), include_payload)
+        decode_record_groups(manifest, values, ids.len(), include_payload)
     }
 
-    /// Scans one bounded typed page from an exact Logical Range.
-    #[cfg(any(test, feature = "test-support", feature = "benchmark"))]
-    pub async fn scan(
+    /// Scans one bounded raw page from `range`, enforcing index scope,
+    /// range-bound, strict-monotonicity, and advancing-cursor checks.
+    pub async fn scan_raw(
         &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
-        limits: ScanLimits,
-    ) -> Result<LogicalScanPage> {
-        scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
-    }
-
-    /// Scans one bounded raw page from `range`, enforcing range-bound,
-    /// strict-monotonicity, and advancing-cursor checks without allocating
-    /// `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) async fn scan_raw_validated(
-        &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
+        range: &KeyRange,
+        cursor: Option<&Bytes>,
         limits: ScanLimits,
     ) -> Result<RawScanPage> {
-        scan_raw_validated_logical(&mut self.raw, &self.binding, range, cursor, limits).await
+        scan_raw_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
-    /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
-    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) async fn batch_scan_raw_validated(
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order.
+    pub(crate) async fn batch_scan_raw(
         &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
     ) -> Result<Vec<RawScanPage>> {
-        batch_scan_raw_validated_logical(&mut self.raw, &self.binding, legs, limits).await
+        batch_scan_raw_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 }
 
@@ -1196,12 +523,13 @@ fn op_value(op: &MutationOp) -> Option<&Bytes> {
     }
 }
 
-/// A deterministic, bounded set of typed point mutations.
+/// A deterministic, bounded set of point mutations and optional range clears.
 pub struct MutationBuilder<'manifest> {
     binding: LogicalBinding<'manifest>,
     hard_limits: HardLimits,
     budget: AdmissionBudget,
     entries: BTreeMap<Bytes, MutationOp>,
+    clear_ranges: Vec<KeyRange>,
     size: TransactionSize,
 }
 
@@ -1237,11 +565,12 @@ impl<'manifest> MutationBuilder<'manifest> {
             hard_limits,
             budget,
             entries: BTreeMap::new(),
+            clear_ranges: Vec::new(),
             size: TransactionSize::default(),
         }
     }
 
-    /// Returns the exact final size of this builder's point mutations.
+    /// Returns the exact final size of this builder's queued mutations.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn size(&self) -> TransactionSize {
@@ -1254,11 +583,16 @@ impl<'manifest> MutationBuilder<'manifest> {
         self.hard_limits
     }
 
-    /// Conservative affected-data cost of these point writes, including physical
-    /// key prefixes, write-conflict endpoints and per-mutation framing. Protected
-    /// reads are charged separately by the operation that owns them.
+    /// Returns the bound Index Manifest, rejecting a bootstrap builder.
+    pub(crate) fn require_manifest(&self) -> Result<&'manifest IndexManifest> {
+        self.binding.manifest.ok_or_else(Error::invalid_argument)
+    }
+
+    /// Conservative affected-data cost of this builder's queued writes and range
+    /// clears, including physical key prefixes, conflict endpoints, and framing.
     pub(crate) fn affected_bytes(&self) -> Result<usize> {
-        self.entries
+        let mut total = self
+            .entries
             .iter()
             .try_fold(0_usize, |total, (key, write)| {
                 let item = mutation_affected_bytes(
@@ -1269,74 +603,82 @@ impl<'manifest> MutationBuilder<'manifest> {
                 total
                     .checked_add(item)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-            })
-    }
-
-    /// Validates key scope and schema, then encodes `key`.
-    fn encode_key(&self, key: &LogicalKey) -> Result<Bytes> {
-        encode_input_key(&self.binding, key)
-    }
-
-    /// Queues a typed put, superseding an earlier mutation to the same key.
-    pub fn put(&mut self, key: LogicalKey, value: PersistentValue) -> Result<()> {
-        let encoded_key = self.encode_key(&key)?;
-        let encoded_value = Bytes::from(self.binding.codec().encode_for_key(&key, &value)?);
-        self.queue(encoded_key, MutationOp::Put(encoded_value))
-    }
-
-    /// Queues pre-validated canonical value bytes verbatim for `key`,
-    /// superseding an earlier mutation to the same key without re-encoding.
-    ///
-    /// Callers must pass only canonical bytes already produced or validated by
-    /// [`ValueCodec`] for `key`'s value family and embedded identity under this
-    /// builder's bound [`IndexManifest`].
-    pub(crate) fn put_raw_validated(
-        &mut self,
-        key: LogicalKey,
-        encoded_value: Bytes,
-    ) -> Result<()> {
-        let encoded_key = self.encode_key(&key)?;
-        debug_assert!(
-            self.binding
-                .codec()
-                .decode(&key, encoded_value.clone())
-                .is_ok(),
-            "put_raw_validated requires canonical encoded value matching key and bound manifest"
-        );
-        self.queue(encoded_key, MutationOp::Put(encoded_value))
-    }
-
-    /// Queues a typed delete, superseding an earlier mutation to the same key.
-    pub fn delete(&mut self, key: LogicalKey) -> Result<()> {
-        let encoded_key = self.encode_key(&key)?;
-        self.queue(encoded_key, MutationOp::Delete)
-    }
-
-    /// Queues one commutative change to a leaf's `LeafCounter`, folding into an
-    /// earlier add or put of the same counter.
-    ///
-    /// The counter must exist when the add commits; adding to a counter this
-    /// builder deletes is Corruption.
-    pub(crate) fn add_leaf_counter(
-        &mut self,
-        key: LogicalKey,
-        delta: LeafCounterDelta,
-    ) -> Result<()> {
-        if !matches!(key, LogicalKey::LeafCounter { .. }) {
-            return Err(Error::invalid_argument());
+            })?;
+        for range in &self.clear_ranges {
+            let item = clear_range_affected_bytes(
+                range.start().len(),
+                range.end().len(),
+                self.budget.mutation_key_overhead_bytes,
+            )?;
+            total = total
+                .checked_add(item)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         }
-        if delta.is_empty() {
-            return Ok(());
-        }
-        let encoded_key = self.encode_key(&key)?;
-        let operand = delta.operand();
-        let write = match self.entries.get(&encoded_key) {
+        Ok(total)
+    }
+
+    /// Queues a scope-validated put of canonical bytes, superseding an earlier
+    /// mutation to the same key.
+    pub fn put_bytes(&mut self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<()> {
+        let key = key.into();
+        self.binding.validate_key(&key)?;
+        self.queue(key, MutationOp::Put(value.into()))
+    }
+
+    /// Queues a scope-validated delete, superseding an earlier mutation to the
+    /// same key.
+    pub fn delete_bytes(&mut self, key: impl Into<Bytes>) -> Result<()> {
+        let key = key.into();
+        self.binding.validate_key(&key)?;
+        self.queue(key, MutationOp::Delete)
+    }
+
+    /// Queues one scope-validated commutative little-endian add, folding into
+    /// an earlier add or put of the same key. Adding to a key this builder
+    /// deletes returns `Corruption`.
+    pub fn add_bytes(&mut self, key: impl Into<Bytes>, operand: Bytes) -> Result<()> {
+        let key = key.into();
+        self.binding.validate_key(&key)?;
+        let write = match self.entries.get(&key) {
             None => MutationOp::Add(operand),
             Some(MutationOp::Add(previous)) => MutationOp::Add(add_le(Some(previous), &operand)),
             Some(MutationOp::Put(previous)) => MutationOp::Put(add_le(Some(previous), &operand)),
             Some(MutationOp::Delete) => return Err(Error::new(ErrorKind::Corruption)),
         };
-        self.queue(encoded_key, write)
+        self.queue(key, write)
+    }
+
+    /// Queues one commutative change to a leaf's `LeafCounter`, folding into an
+    /// earlier add or put of the same counter.
+    pub(crate) fn add_leaf_counter(
+        &mut self,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+        delta: LeafCounterDelta,
+    ) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let key = keys::leaf_counter_key(index, tree_id, partition);
+        self.add_bytes(key, delta.operand())
+    }
+
+    /// Queues a scope-validated transactional range clear, charging its exact
+    /// endpoint bytes against the builder's hard limits and admission budget.
+    pub fn clear_range(&mut self, range: KeyRange) -> Result<()> {
+        self.binding.validate_range(&range)?;
+        check_hard_limits(self.hard_limits, range.start(), None)?;
+        check_hard_limits(self.hard_limits, range.end(), None)?;
+        let bytes = range
+            .start()
+            .len()
+            .checked_add(range.end().len())
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let next = self.size.with_charge(1, bytes, self.budget)?;
+        self.clear_ranges.push(range);
+        self.size = next;
+        Ok(())
     }
 
     /// Coalesces mutations by key while charging only their final buffered footprint.
@@ -1371,6 +713,7 @@ impl<'manifest> MutationBuilder<'manifest> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn into_backend_mutations(self) -> Vec<Mutation> {
         self.entries
             .into_iter()
@@ -1380,6 +723,20 @@ impl<'manifest> MutationBuilder<'manifest> {
                 MutationOp::Add(operand) => Mutation::Add { key, operand },
             })
             .collect()
+    }
+
+    fn into_parts(self) -> (Vec<Mutation>, Vec<KeyRange>) {
+        let clear_ranges = self.clear_ranges;
+        let mutations = self
+            .entries
+            .into_iter()
+            .map(|(key, write)| match write {
+                MutationOp::Put(value) => Mutation::Put { key, value },
+                MutationOp::Delete => Mutation::Delete { key },
+                MutationOp::Add(operand) => Mutation::Add { key, operand },
+            })
+            .collect();
+        (mutations, clear_ranges)
     }
 }
 
@@ -1449,21 +806,17 @@ fn check_hard_limits(limits: HardLimits, key: &[u8], value: Option<&Bytes>) -> R
     }
 }
 
-/// A write transaction that exposes typed logical reads and mutations.
+/// A write transaction exposing scope-validated raw reads, conflict protection,
+/// and terminal [`MutationBuilder`] application.
 ///
-/// Point reads are served through a transaction-local cache: the first read
-/// of a key goes to the backend, and later reads of the same key reuse the
-/// cached value, which is always consistent with this transaction's snapshot
-/// and pending writes. Conflict protection is tracked separately from reads:
-/// an update-protected read of a cached key only protects it, without a
-/// second backend read, and `protect` fences keys without
-/// reading them. Every put or delete of a key refreshes its cache entry with
-/// the written value, so reads after a write observe this transaction's own
-/// write without another backend call; an add invalidates the entry so a
-/// later read observes the backend's sum, and a range clear invalidates only
-/// cached entries inside the cleared range. The cache is bounded by the
-/// transaction's own read and write volume and is dropped when the
-/// transaction is.
+/// Point reads are served through a transaction-local snapshot cache: the first
+/// read of a key hits the backend, and later reads reuse the cached raw bytes.
+/// Conflict protection is tracked separately from reads, so an update-protected
+/// read of a cached key protects it locally without a second backend read.
+/// Applying writes via [`apply_final`](Self::apply_final) clears `read_cache`
+/// so any subsequent read falls through to the backend's native
+/// read-your-writes view; [`clear_range`](Self::clear_range) invalidates only
+/// cached entries inside the cleared range.
 pub struct WriteLogicalTxn<'manifest, T> {
     raw: T,
     binding: LogicalBinding<'manifest>,
@@ -1546,10 +899,6 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
 
     /// Seeds the transaction-local read cache with raw snapshot values fetched
     /// alongside Manifest validation in RTT 1.
-    ///
-    /// Seeded keys are not update-protected; later `for_update` reads serve
-    /// cached bytes and establish conflicts locally without another backend
-    /// round trip.
     pub(crate) fn seed_read_cache(&mut self, keys: Vec<Bytes>, values: Vec<Option<Bytes>>) {
         debug_assert_eq!(keys.len(), values.len());
         for (key, value) in keys.into_iter().zip(values) {
@@ -1564,8 +913,7 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
     }
 
     /// Conservative affected-data work already issued, including physical key
-    /// prefixes, protected-read conflict endpoints, and mutation framing. Repeated
-    /// native operations are charged again; cached reads add no native work.
+    /// prefixes, protected-read conflict endpoints, and mutation framing.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn affected_bytes(&self) -> usize {
@@ -1587,6 +935,14 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
     }
 
     /// Returns the Index Manifest this transaction is bound to, if any.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn bound_manifest(&self) -> Option<&'manifest IndexManifest> {
+        self.binding.manifest
+    }
+
+    /// Returns the Index Manifest this transaction is bound to, if any.
+    #[cfg(not(feature = "test-support"))]
     pub(crate) fn bound_manifest(&self) -> Option<&'manifest IndexManifest> {
         self.binding.manifest
     }
@@ -1619,13 +975,6 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         MutationBuilder::new(self.binding, self.hard_limits, remaining)
     }
 
-    /// Checks whether staging `extra_mutations` logical mutations occupying
-    /// `extra_logical_bytes`, `extra_key_endpoints` physical key prefixes, and
-    /// `extra_affected_bytes` conservative affected bytes fits within this
-    /// transaction's remaining mutation count, physical mutation bytes
-    /// (including adapter per-key overhead for both point mutations and both
-    /// endpoints of every range clear), and [`MAX_TXN_AFFECTED_BYTES`] ceiling
-    /// without mutating transaction state.
     fn can_stage(
         &self,
         extra_mutations: usize,
@@ -1658,9 +1007,9 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         check().unwrap_or(false)
     }
 
-    fn clear_range_cost(&self, range: &LogicalRange) -> Result<(usize, usize)> {
-        let start_len = range.raw.start().len();
-        let end_len = range.raw.end().len();
+    fn clear_range_cost(&self, range: &KeyRange) -> Result<(usize, usize)> {
+        let start_len = range.start().len();
+        let end_len = range.end().len();
         let bytes = start_len
             .checked_add(end_len)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -1679,7 +1028,7 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
     pub(crate) fn can_apply_with_clear(
         &self,
         builder: &MutationBuilder<'_>,
-        clear_range: Option<&LogicalRange>,
+        clear_range: Option<&KeyRange>,
     ) -> bool {
         let check = || -> Option<bool> {
             let clear_count = usize::from(clear_range.is_some());
@@ -1692,7 +1041,11 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
                 None => (0, 0, 0),
             };
             let extra_logical_bytes = builder.size.bytes.checked_add(clear_bytes)?;
-            let extra_key_endpoints = builder.size.mutations.checked_add(clear_endpoints)?;
+            let extra_key_endpoints = builder
+                .size
+                .mutations
+                .checked_add(builder.clear_ranges.len())?
+                .checked_add(clear_endpoints)?;
             let extra_affected = builder.affected_bytes().ok()?.checked_add(clear_affected)?;
             Some(self.can_stage(
                 extra_mutations,
@@ -1724,114 +1077,62 @@ impl<T> fmt::Debug for WriteLogicalTxn<'_, T> {
 }
 
 impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
-    /// Reads one typed value from the transaction snapshot and pending writes.
-    pub async fn get(&mut self, key: LogicalKey) -> Result<Option<PersistentValue>> {
-        let encoded = encode_input_key(&self.binding, &key)?;
-        let value = self.get_raw(encoded, false).await?;
-        decode_value(&self.binding, &key, value)
+    /// Reads one raw value from the transaction snapshot (serving repeats from
+    /// `read_cache`), without establishing a conflict.
+    pub async fn get_raw(&mut self, key: impl Into<Bytes>) -> Result<Option<Bytes>> {
+        let key = key.into();
+        self.binding.validate_key(&key)?;
+        self.get_raw_inner(key, false).await
     }
 
-    /// Reads typed values in input order from the transaction snapshot.
-    pub async fn batch_get(
+    /// Reads one raw value and establishes a point conflict on its key.
+    pub async fn get_raw_for_update(&mut self, key: impl Into<Bytes>) -> Result<Option<Bytes>> {
+        let key = key.into();
+        self.binding.validate_key(&key)?;
+        self.get_raw_inner(key, true).await
+    }
+
+    /// Reads raw values in input order without establishing conflicts, serving
+    /// cache hits locally and fetching only misses.
+    pub async fn batch_get_raw(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.binding.validate_keys(&keys)?;
+        self.batch_get_raw_inner(keys, false).await
+    }
+
+    /// Reads raw values and establishes point conflicts in input order.
+    pub async fn batch_get_raw_for_update(
         &mut self,
-        keys: Vec<LogicalKey>,
-    ) -> Result<Vec<Option<PersistentValue>>> {
-        let encoded = encode_input_keys(&self.binding, &keys)?;
-        let values = self.batch_get_raw(encoded, false).await?;
-        decode_batch(&self.binding, &keys, values)
-    }
-
-    /// Reads one typed value and establishes a point conflict on its key.
-    ///
-    /// A repeat read of an already conflict-established key is served from the
-    /// transaction-local cache without a second backend read; the conflict
-    /// from the first read still guards the commit.
-    pub async fn get_for_update(&mut self, key: LogicalKey) -> Result<Option<PersistentValue>> {
-        let encoded = encode_input_key(&self.binding, &key)?;
-        let value = self.get_raw(encoded, true).await?;
-        decode_value(&self.binding, &key, value)
-    }
-
-    /// Reads typed values and establishes point conflicts in input order.
-    pub async fn batch_get_for_update(
-        &mut self,
-        keys: Vec<LogicalKey>,
-    ) -> Result<Vec<Option<PersistentValue>>> {
-        let encoded = encode_input_keys(&self.binding, &keys)?;
-        let values = self.batch_get_raw(encoded, true).await?;
-        decode_batch(&self.binding, &keys, values)
-    }
-
-    /// Reads raw value bytes in input order without update protection,
-    /// populating `read_cache` without decoding `PersistentValue` wrappers.
-    pub(crate) async fn batch_get_raw_plain(
-        &mut self,
-        keys: Vec<LogicalKey>,
+        keys: Vec<Bytes>,
     ) -> Result<Vec<Option<Bytes>>> {
-        let encoded = encode_input_keys(&self.binding, &keys)?;
-        self.batch_get_raw(encoded, false).await
+        self.binding.validate_keys(&keys)?;
+        self.batch_get_raw_inner(keys, true).await
     }
 
-    /// Reads raw value bytes and establishes point conflicts in input order,
-    /// populating `read_cache` without decoding `PersistentValue` wrappers.
-    pub(crate) async fn batch_get_raw_for_update(
-        &mut self,
-        keys: Vec<LogicalKey>,
-    ) -> Result<Vec<Option<Bytes>>> {
-        let encoded = encode_input_keys(&self.binding, &keys)?;
-        self.batch_get_raw(encoded, true).await
+    /// Protects `keys` without reading them; already protected keys cost nothing.
+    pub fn protect(&mut self, keys: Vec<Bytes>) -> Result<()> {
+        self.binding.validate_keys(&keys)?;
+        self.protect_encoded(keys)
     }
 
-    /// Warms the read cache for `keys` with batched update-protected reads,
-    /// caching the raw bytes without decoding them.
-    ///
-    /// Each key's conflict is established exactly as the typed
-    /// [`batch_get_for_update`](Self::batch_get_for_update) establishes it; a
-    /// later typed read of a warmed key decodes the cached bytes. This serves
-    /// advisory prefetching, where the caller's checked path performs the
-    /// decode and validation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the backend's error; keys read before the failure stay cached.
-    pub(crate) async fn warm_for_update(&mut self, keys: Vec<LogicalKey>) -> Result<()> {
-        let encoded = encode_input_keys(&self.binding, &keys)?;
-        self.batch_get_raw(encoded, true).await?;
-        Ok(())
-    }
-
-    /// Protects `keys` without reading them: this transaction's commit aborts
-    /// if another transaction committed a write to any of them after its
-    /// snapshot. Already protected keys cost nothing.
-    pub(crate) fn protect(&mut self, keys: &[LogicalKey]) -> Result<()> {
-        let encoded = encode_input_keys(&self.binding, keys)?;
-        self.protect_encoded(encoded)
-    }
-
-    /// Protects every key in `range` without reading it: this transaction's
-    /// commit aborts if another transaction committed a write or range clear
-    /// overlapping `range` after its snapshot.
-    pub(crate) fn protect_range(&mut self, range: &LogicalRange) -> Result<()> {
+    /// Protects every key in `range` without reading it.
+    pub(crate) fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
         self.binding.validate_range(range)?;
-        if range.raw.is_empty() {
+        if range.is_empty() {
             return Ok(());
         }
         let range_affected = range
-            .raw
             .start()
             .len()
-            .checked_add(range.raw.end().len())
+            .checked_add(range.end().len())
             .and_then(|n| n.checked_add(self.budget.mutation_key_overhead_bytes.checked_mul(2)?))
             .and_then(|n| n.checked_add(64))
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let next_affected = self.add_affected(range_affected)?;
-        self.raw.protect_range(&range.raw)?;
+        self.raw.protect_range(range)?;
         self.affected_bytes = next_affected;
         Ok(())
     }
 
-    /// Protects not-yet-protected encoded keys, charging their conflict
-    /// ranges to the affected-data budget before touching the backend.
     fn protect_encoded(&mut self, keys: Vec<Bytes>) -> Result<()> {
         let mut fresh: Vec<Bytes> = keys
             .into_iter()
@@ -1853,9 +1154,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(())
     }
 
-    /// Reads one raw value, serving repeats from the transaction-local cache
-    /// and protecting the key when `for_update`.
-    async fn get_raw(&mut self, key: Bytes, for_update: bool) -> Result<Option<Bytes>> {
+    async fn get_raw_inner(&mut self, key: Bytes, for_update: bool) -> Result<Option<Bytes>> {
         let value = match self.read_cache.get(&key) {
             Some(value) => value.clone(),
             None => {
@@ -1870,10 +1169,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(value)
     }
 
-    /// Reads raw values in input order, fetching only keys the cache cannot
-    /// serve, merging cached and native values at their input positions, and
-    /// protecting every key when `for_update`.
-    async fn batch_get_raw(
+    async fn batch_get_raw_inner(
         &mut self,
         keys: Vec<Bytes>,
         for_update: bool,
@@ -1890,9 +1186,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             }
         }
         if !missing.is_empty() {
-            // Group repeated misses before the native read. Sorting the
-            // existing position buffer avoids a second lookup map and
-            // preserves caller order when the results are scattered back.
             missing.sort_unstable_by(|a, b| a.1.cmp(&b.1));
             let mut missing_keys: Vec<_> = missing.iter().map(|(_, key)| key.clone()).collect();
             missing_keys.dedup();
@@ -1915,77 +1208,78 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Scans one bounded typed page from this transaction's snapshot.
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn scan(
+    /// Scans one bounded raw page from `range`.
+    pub async fn scan_raw(
         &mut self,
-        range: &LogicalRange,
-        cursor: Option<&LogicalScanCursor>,
+        range: &KeyRange,
+        cursor: Option<&Bytes>,
         limits: ScanLimits,
-    ) -> Result<LogicalScanPage> {
-        scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
+    ) -> Result<RawScanPage> {
+        scan_raw_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
-    /// Warms the read cache with `keys` without protecting them and scans one
-    /// bounded raw page per `(range, cursor)` leg, in one pipelined backend
-    /// round trip. Already cached keys keep their cached values.
-    pub(crate) async fn warm_and_scan_raw(
+    /// Reads `keys` into `read_cache` (without protecting them) and scans one
+    /// bounded raw page per `(range, cursor)` leg in one pipelined backend round
+    /// trip. Already cached keys keep their cached values.
+    pub(crate) async fn batch_get_and_scan_raw(
         &mut self,
-        keys: &[LogicalKey],
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        keys: Vec<Bytes>,
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
-    ) -> Result<Vec<RawScanPage>> {
-        let encoded = encode_input_keys(&self.binding, keys)?;
+    ) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
+        self.binding.validate_keys(&keys)?;
         let (values, pages) = batch_get_and_scan_raw_logical(
             &mut self.raw,
             &self.binding,
-            encoded.clone(),
+            keys.clone(),
             legs,
             limits,
         )
         .await?;
-        for (key, value) in encoded.into_iter().zip(values) {
-            self.read_cache.entry(key).or_insert(value);
+        for (key, value) in keys.into_iter().zip(values.iter()) {
+            self.read_cache.entry(key).or_insert_with(|| value.clone());
         }
-        Ok(pages)
+        Ok((values, pages))
     }
 
-    /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
-    /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
-    /// without allocating `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) async fn batch_scan_raw_validated(
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order.
+    pub(crate) async fn batch_scan_raw(
         &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
     ) -> Result<Vec<RawScanPage>> {
-        batch_scan_raw_validated_logical(&mut self.raw, &self.binding, legs, limits).await
+        batch_scan_raw_logical(&mut self.raw, &self.binding, legs, limits).await
     }
 
-    /// Applies one typed put and charges its exact encoded size.
-    pub async fn put(&mut self, key: LogicalKey, value: PersistentValue) -> Result<()> {
+    /// Applies one scope-validated put via [`Self::apply_final`].
+    pub async fn put_bytes(
+        &mut self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+    ) -> Result<()> {
         let mut mutations = self.mutations();
-        mutations.put(key, value)?;
-        self.apply(mutations).await
+        mutations.put_bytes(key, value)?;
+        self.apply_final(mutations).await
     }
 
-    /// Applies one typed delete and charges its exact encoded size.
-    pub async fn delete(&mut self, key: LogicalKey) -> Result<()> {
+    /// Applies one scope-validated delete via [`Self::apply_final`].
+    pub async fn delete_bytes(&mut self, key: impl Into<Bytes>) -> Result<()> {
         let mut mutations = self.mutations();
-        mutations.delete(key)?;
-        self.apply(mutations).await
+        mutations.delete_bytes(key)?;
+        self.apply_final(mutations).await
     }
 
-    /// Checks whether staging one point `delete(key)` fits within this
+    /// Checks whether staging one point `delete_bytes(key)` fits within this
     /// transaction's remaining mutation, physical byte, hard-limit, and
     /// affected-data budgets without mutating transaction state.
-    pub(crate) fn can_delete(&self, key: &LogicalKey) -> bool {
+    pub(crate) fn can_delete(&self, key: &[u8]) -> bool {
         let check = || -> Option<bool> {
-            let encoded = encode_input_key(&self.binding, key).ok()?;
-            check_hard_limits(self.hard_limits, &encoded, None).ok()?;
+            self.binding.validate_key(key).ok()?;
+            check_hard_limits(self.hard_limits, key, None).ok()?;
             let affected =
-                mutation_affected_bytes(encoded.len(), 0, self.budget.mutation_key_overhead_bytes)
+                mutation_affected_bytes(key.len(), 0, self.budget.mutation_key_overhead_bytes)
                     .ok()?;
-            Some(self.can_stage(1, encoded.len(), 1, affected))
+            Some(self.can_stage(1, key.len(), 1, affected))
         };
         check().unwrap_or(false)
     }
@@ -1993,11 +1287,11 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     /// Checks whether staging `clear_range(range)` fits within this
     /// transaction's remaining mutation, physical byte, hard-limit, and
     /// affected-data budgets without mutating transaction state.
-    pub(crate) fn can_clear_range(&self, range: &LogicalRange) -> bool {
+    pub(crate) fn can_clear_range(&self, range: &KeyRange) -> bool {
         let check = || -> Option<bool> {
             self.binding.validate_range(range).ok()?;
-            check_hard_limits(self.hard_limits, range.raw.start(), None).ok()?;
-            check_hard_limits(self.hard_limits, range.raw.end(), None).ok()?;
+            check_hard_limits(self.hard_limits, range.start(), None).ok()?;
+            check_hard_limits(self.hard_limits, range.end(), None).ok()?;
             let (logical_bytes, affected) = self.clear_range_cost(range).ok()?;
             Some(self.can_stage(1, logical_bytes, 2, affected))
         };
@@ -2005,86 +1299,60 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 
     /// Validates `builder` against this transaction's binding, hard limits,
-    /// and remaining admission budget, returning the updated accounting when
-    /// `builder` is non-empty.
+    /// and remaining admission budget, returning `(next_size, next_affected,
+    /// extra_clear_ranges)` when non-empty.
     fn prepare_apply(
         &self,
         builder: &MutationBuilder<'_>,
-    ) -> Result<Option<(TransactionSize, usize)>> {
+    ) -> Result<Option<(TransactionSize, usize, usize)>> {
         if !self.binding.compatible_with(&builder.binding) {
             return Err(Error::invalid_argument());
         }
-        // An empty builder carries no writes; skip the native call.
-        if builder.entries.is_empty() {
+        if builder.entries.is_empty() && builder.clear_ranges.is_empty() {
             return Ok(None);
         }
-        // Every entry was already checked against `builder.hard_limits` inside
-        // `MutationBuilder::queue`; re-check only when a standalone builder
-        // used looser limits than this transaction.
         if builder.hard_limits.max_key_bytes > self.hard_limits.max_key_bytes
             || builder.hard_limits.max_value_bytes > self.hard_limits.max_value_bytes
         {
             for (key, write) in &builder.entries {
                 check_hard_limits(self.hard_limits, key, op_value(write))?;
             }
+            for range in &builder.clear_ranges {
+                check_hard_limits(self.hard_limits, range.start(), None)?;
+                check_hard_limits(self.hard_limits, range.end(), None)?;
+            }
         }
         let next =
             self.size
                 .with_charge(builder.size.mutations, builder.size.bytes, self.budget)?;
         let next_affected = self.add_affected(builder.affected_bytes()?)?;
-        Ok(Some((next, next_affected)))
+        Ok(Some((next, next_affected, builder.clear_ranges.len())))
     }
 
-    /// Applies a validated builder in canonical encoded-key order.
-    pub async fn apply(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
-        let Some((next, next_affected)) = self.prepare_apply(&builder)? else {
+    /// Applies a validated [`MutationBuilder`] in canonical encoded-key order,
+    /// executing any queued point mutations followed by any queued range clears,
+    /// and clears `read_cache` so any subsequent read falls through to the
+    /// backend's native read-your-writes view.
+    pub async fn apply_final(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
+        let Some((next, next_affected, clear_count)) = self.prepare_apply(&builder)? else {
             return Ok(());
         };
-        let written: Vec<(Bytes, MutationOp)> = builder
-            .entries
-            .iter()
-            .map(|(key, write)| (key.clone(), write.clone()))
-            .collect();
-        self.raw
-            .batch_mutate(builder.into_backend_mutations())
-            .await?;
-        for (key, write) in written {
-            self.cache_write(key, &write);
+        let (mutations, clear_ranges) = builder.into_parts();
+        if !mutations.is_empty() {
+            self.raw.batch_mutate(mutations).await?;
         }
-        self.size = next;
-        self.affected_bytes = next_affected;
-        Ok(())
-    }
-
-    /// Applies a terminal validated builder in canonical encoded-key order
-    /// right before commit, skipping cloning written payloads into `read_cache`.
-    ///
-    /// Clears `read_cache` after the backend write succeeds so any unexpected
-    /// subsequent read falls through to the backend's native read-your-writes
-    /// view rather than observing stale cached bytes.
-    pub(crate) async fn apply_final(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
-        let Some((next, next_affected)) = self.prepare_apply(&builder)? else {
-            return Ok(());
-        };
-        self.raw
-            .batch_mutate(builder.into_backend_mutations())
-            .await?;
+        for range in &clear_ranges {
+            self.raw.clear_range(range).await?;
+        }
         self.read_cache.clear();
         self.size = next;
+        self.clear_ranges = self.clear_ranges.saturating_add(clear_count);
         self.affected_bytes = next_affected;
         Ok(())
     }
 
     /// Applies a pre-encoded, strictly key-sorted batch of blind puts directly
-    /// without rebuilding a `BTreeMap` or populating `read_cache` for newly written keys.
-    ///
-    /// The batch is one [`WriteTxn::put_sorted_run`], so a backend may keep its
-    /// conflict evidence as one covering range. This method owns that range's
-    /// precondition: every key must lie in the bound index's serving-data
-    /// range, which sorts strictly between its `Manifest` and `BuildState` fence
-    /// keys, so the range never covers a key a fenced writer protects. Keys
-    /// outside it, or a transaction bound to no index, fail with
-    /// `InvalidArgument`.
+    /// without rebuilding a `BTreeMap` or populating `read_cache`.
     pub async fn apply_sorted_blind_puts(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
         let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
             return Ok(());
@@ -2092,7 +1360,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         let Some(manifest) = self.binding.manifest else {
             return Err(Error::invalid_argument());
         };
-        // Strict ascending order, checked below, puts every key between `first` and `last`.
         let serving = keys::serving_data_range(manifest.logical_index_id());
         if first.as_ref() < serving.start() || last.as_ref() >= serving.end() {
             return Err(Error::invalid_argument());
@@ -2131,12 +1398,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
 
     /// Stages a backend-built [`BulkRun`] for atomic, conflict-validated
     /// ingestion at commit time.
-    ///
-    /// Enforces the same `serving_data_range` boundary as
-    /// [`apply_sorted_blind_puts`](Self::apply_sorted_blind_puts): the run's
-    /// covering bounds must lie strictly inside the bound index's serving-data
-    /// range so its conflict evidence never covers `Manifest`, `BuildState`, or
-    /// `UnitAttempt` fence keys.
     pub async fn ingest_bulk_run(&mut self, run: &T::BulkRun) -> Result<()> {
         let Some((first, last)) = run.key_bounds() else {
             return Ok(());
@@ -2149,43 +1410,21 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             return Err(Error::invalid_argument());
         }
         self.raw.ingest_bulk_run(run).await?;
-        // Clear the entire read cache so any subsequent logical read hits
-        // `self.raw` and fails closed with `InvalidArgument` per the
-        // `WriteTxn::ingest_bulk_run` contract.
         self.read_cache.clear();
         Ok(())
     }
 
-    /// Records this transaction's own put or delete in the read cache, so a
-    /// later read observes exactly these bytes (read-your-writes) without
-    /// another backend call; an add drops the entry so a later read observes
-    /// the backend's sum.
-    fn cache_write(&mut self, key: Bytes, write: &MutationOp) {
-        match write {
-            MutationOp::Put(value) => {
-                self.read_cache.insert(key, Some(value.clone()));
-            }
-            MutationOp::Delete => {
-                self.read_cache.insert(key, None);
-            }
-            MutationOp::Add(_) => {
-                self.read_cache.remove(&key);
-            }
-        }
-    }
-
-    /// Clears one typed range transactionally.
-    pub async fn clear_range(&mut self, range: &LogicalRange) -> Result<()> {
+    /// Clears one scope-validated key range transactionally.
+    pub async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
         self.binding.validate_range(range)?;
+        check_hard_limits(self.hard_limits, range.start(), None)?;
+        check_hard_limits(self.hard_limits, range.end(), None)?;
         let (bytes, range_affected) = self.clear_range_cost(range)?;
         let next = self.size.with_charge(1, bytes, self.budget)?;
         let next_affected = self.add_affected(range_affected)?;
-        self.raw.clear_range(&range.raw).await?;
+        self.raw.clear_range(range).await?;
         self.affected_bytes = next_affected;
-        // Invalidate only cached entries inside `[start, end)` so
-        // conflict-established reads outside the cleared range remain cached.
-        self.read_cache
-            .retain(|k, _| !range.raw.contains(k.as_ref()));
+        self.read_cache.retain(|k, _| !range.contains(k.as_ref()));
         self.size = next;
         self.clear_ranges = self.clear_ranges.saturating_add(1);
         Ok(())
@@ -2197,10 +1436,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 
     /// Commits after coordinating the Runtime's native commit boundary.
-    ///
-    /// The first commit attempt of one foreground operation uses the
-    /// cancellation-guarded boundary; later attempts in a resumable lifecycle
-    /// operation commit without re-arming the already-consumed boundary.
     pub async fn commit_with(self, start: CommitStart) -> Result<()> {
         self.raw.commit_with(start).await
     }
@@ -2211,68 +1446,60 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     }
 }
 
-/// The typed read surface both logical transaction kinds expose.
-///
-/// Read-only and write logical transactions share typed `batch_get` and
-/// validated raw `batch_scan_raw_validated` operations; this trait lets
-/// algorithm modules write one read helper or traversal that serves both
-/// transaction kinds without duplicating the logic. It grants no update
-/// protection: write transactions establish conflicts only through the
-/// `for_update` operations, which stay `WriteLogicalTxn`-only.
+/// The raw read surface both logical transaction kinds expose.
 pub(crate) trait LogicalReader {
-    /// Reads typed values in input order while preserving duplicates and gaps.
-    fn batch_get(
+    /// Reads raw values in input order while preserving duplicates and gaps.
+    fn batch_get_raw(
         &mut self,
-        keys: Vec<LogicalKey>,
-    ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send;
+        keys: Vec<Bytes>,
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>>> + Send;
 
-    /// Scans one bounded raw page from each `(range, cursor)` leg in input order
-    /// without allocating decoded key/value wrappers.
-    fn batch_scan_raw_validated(
+    /// Scans one bounded raw page from each `(range, cursor)` leg in input order.
+    fn batch_scan_raw(
         &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send;
 }
 
 impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
-    fn batch_get(
+    fn batch_get_raw(
         &mut self,
-        keys: Vec<LogicalKey>,
-    ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send {
-        ReadLogicalTxn::batch_get(self, keys)
+        keys: Vec<Bytes>,
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>>> + Send {
+        ReadLogicalTxn::batch_get_raw(self, keys)
     }
 
-    fn batch_scan_raw_validated(
+    fn batch_scan_raw(
         &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send {
-        ReadLogicalTxn::batch_scan_raw_validated(self, legs, limits)
+        ReadLogicalTxn::batch_scan_raw(self, legs, limits)
     }
 }
 
 impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
-    fn batch_get(
+    fn batch_get_raw(
         &mut self,
-        keys: Vec<LogicalKey>,
-    ) -> impl Future<Output = Result<Vec<Option<PersistentValue>>>> + Send {
-        WriteLogicalTxn::batch_get(self, keys)
+        keys: Vec<Bytes>,
+    ) -> impl Future<Output = Result<Vec<Option<Bytes>>>> + Send {
+        WriteLogicalTxn::batch_get_raw(self, keys)
     }
 
-    fn batch_scan_raw_validated(
+    fn batch_scan_raw(
         &mut self,
-        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        legs: &[(&KeyRange, Option<&Bytes>)],
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<RawScanPage>>> + Send {
-        WriteLogicalTxn::batch_scan_raw_validated(self, legs, limits)
+        WriteLogicalTxn::batch_scan_raw(self, legs, limits)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::api::IndexName;
-    use crate::storage::values::IndexLifecycle;
+    use crate::storage::values::{IndexLifecycle, StoredHeader};
 
     use super::*;
 
@@ -2289,16 +1516,10 @@ mod tests {
                 mutation_key_overhead_bytes: 0,
             },
         );
-        builder
-            .delete(LogicalKey::IndexNameDirectory(
-                IndexName::new("z").expect("valid name"),
-            ))
-            .expect("queue z");
-        builder
-            .delete(LogicalKey::IndexNameDirectory(
-                IndexName::new("a").expect("valid name"),
-            ))
-            .expect("queue a");
+        let key_z = keys::name_directory_key(&IndexName::new("z").expect("valid name"));
+        let key_a = keys::name_directory_key(&IndexName::new("a").expect("valid name"));
+        builder.delete_bytes(key_z.clone()).expect("queue z");
+        builder.delete_bytes(key_a.clone()).expect("queue a");
 
         let keys = builder
             .into_backend_mutations()
@@ -2309,17 +1530,7 @@ mod tests {
                 | Mutation::Add { key, .. } => key,
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            keys,
-            vec![
-                Bytes::from(keys::name_directory_key(
-                    &IndexName::new("a").expect("valid name")
-                )),
-                Bytes::from(keys::name_directory_key(
-                    &IndexName::new("z").expect("valid name")
-                )),
-            ]
-        );
+        assert_eq!(keys, vec![Bytes::from(key_a), Bytes::from(key_z)]);
     }
 
     #[tokio::test]
@@ -2338,7 +1549,6 @@ mod tests {
         };
         let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [1; 32]);
         let serving = keys::serving_data_range(id(1));
-        // A key inside the serving-data range, suffixed by `suffix`.
         let k = |suffix: &[u8]| Bytes::from([serving.start(), suffix].concat());
         let b = Bytes::from_static;
 
@@ -2438,7 +1648,7 @@ mod tests {
                 .insert(key.clone(), Some(Bytes::from_static(b"cached")));
         }
 
-        let range = LogicalRange::partition(&manifest, tree_id, pk(2)).expect("partition range");
+        let range = keys::partition_range(id(1), tree_id, pk(2));
         txn.clear_range(&range).await.expect("clear range");
 
         assert!(txn.read_cache.contains_key(&before));
@@ -2468,7 +1678,6 @@ mod tests {
         let mut txn =
             WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
 
-        // Empty builder is a no-op and preserves existing read cache.
         let cached_key = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
         txn.read_cache
             .insert(cached_key.clone(), Some(Bytes::from_static(b"old")));
@@ -2477,7 +1686,6 @@ mod tests {
         assert_eq!(txn.size().mutations, 0);
         assert!(txn.read_cache.contains_key(&cached_key));
 
-        // Incompatible binding fails closed without clearing cache or writing.
         let wrong_builder = MutationBuilder::bootstrap(limits, budget);
         assert_eq!(
             txn.apply_final(wrong_builder).await.unwrap_err().kind(),
@@ -2485,19 +1693,11 @@ mod tests {
         );
 
         let header = PartitionHeader::new(1, 3, 2, None, PartitionTransition::Ready).unwrap();
-        let key = LogicalKey::Header {
-            index: id(1),
-            tree_id,
-            partition: pk(1),
-        };
+        let stored = StoredHeader::from(header);
+        let key = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
         let mut builder = txn.mutations();
         builder
-            .put(
-                key.clone(),
-                PersistentValue::PartitionHeader(crate::storage::values::StoredHeader::from(
-                    header,
-                )),
-            )
+            .put_bytes(key.clone(), stored.encode().expect("encode header"))
             .expect("stage header");
         let expected_size = builder.size();
         let expected_affected = builder.affected_bytes().unwrap();
@@ -2506,19 +1706,20 @@ mod tests {
         assert_eq!(txn.size(), expected_size);
         assert_eq!(txn.affected_bytes(), expected_affected);
         assert!(txn.read_cache.is_empty());
-        // Native read-your-writes still observes the written value on fallback.
-        assert_eq!(
-            txn.get(key).await.expect("read back"),
-            Some(PersistentValue::PartitionHeader(
-                crate::storage::values::StoredHeader::from(header)
-            ))
-        );
+        let back = txn
+            .get_raw(key)
+            .await
+            .expect("read back")
+            .map(|b| StoredHeader::decode_for_partition(pk(1), &b))
+            .transpose()
+            .expect("decode");
+        assert_eq!(back, Some(stored));
         txn.commit().await.expect("commit");
     }
 
     #[tokio::test]
-    async fn mutation_builder_validates_tree_keys_and_stages_raw_validated_values() {
-        use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
+    async fn mutation_builder_validates_tree_keys_and_stages_raw_bytes() {
+        use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric, Value};
         use crate::storage::test_support::{id, pk};
         use crate::storage::values::{LeafEntry, TreeManifest};
 
@@ -2532,10 +1733,8 @@ mod tests {
             .expect("tree key");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [4; 32]).unwrap();
         let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
-        let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
         let bad_tk = TreeKey::encode(&[], &[]).unwrap();
         let tid1 = TreeId::new(1).unwrap();
-        let tid2 = TreeId::new(2).unwrap();
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -2550,90 +1749,32 @@ mod tests {
             .unwrap()
             .into_bytes();
         let entry = LeafEntry::new(Vec::<Value>::new(), code);
-        let raw_entry = Bytes::from(
-            ValueCodec::for_index(&manifest)
-                .encode(&PersistentValue::LeafEntry(entry.clone()))
-                .unwrap(),
-        );
+        let raw_entry = Bytes::from(entry.encode(&manifest).unwrap());
 
-        let tm1 = LogicalKey::TreeManifest {
-            index: id(1),
-            tree_key: tk1.clone(),
-        };
-        let tm2 = LogicalKey::TreeManifest {
-            index: id(1),
-            tree_key: tk2.clone(),
-        };
-        let bad_tm = LogicalKey::TreeManifest {
-            index: id(1),
-            tree_key: bad_tk,
-        };
-        let key1 = LogicalKey::LeafEntry {
-            index: id(1),
-            tree_id: tid1,
-            partition: pk(2),
-            id: Bytes::from_static(b"rec-1"),
-        };
-        let key2 = LogicalKey::LeafEntry {
-            index: id(1),
-            tree_id: tid2,
-            partition: pk(2),
-            id: Bytes::from_static(b"rec-1"),
-        };
-
-        let mut raw_builder = MutationBuilder::for_index(&manifest, limits, budget);
-        raw_builder
-            .put(
-                tm1.clone(),
-                PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1))),
+        let mut builder = MutationBuilder::for_index(&manifest, limits, budget);
+        builder
+            .put_bytes(
+                keys::tree_manifest_key(id(1), &tk1),
+                TreeManifest::new(tid1, pk(1)).encode(),
             )
             .expect("first manifest put");
         assert_eq!(
-            raw_builder
-                .put(
-                    bad_tm,
-                    PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1)))
+            builder
+                .put_bytes(
+                    keys::tree_manifest_key(id(1), &bad_tk),
+                    TreeManifest::new(tid1, pk(1)).encode(),
                 )
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidArgument
         );
-        raw_builder
-            .put(
-                tm2.clone(),
-                PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
+        builder
+            .put_bytes(
+                keys::leaf_entry_key(id(1), tid1, pk(2), &Bytes::from_static(b"rec-1")).unwrap(),
+                raw_entry,
             )
-            .expect("second manifest put");
-        raw_builder
-            .put_raw_validated(key1.clone(), raw_entry.clone())
-            .expect("raw leaf put 1");
-        raw_builder
-            .put_raw_validated(key2.clone(), raw_entry)
-            .expect("raw leaf put 2");
-
-        let mut typed_builder = MutationBuilder::for_index(&manifest, limits, budget);
-        typed_builder
-            .put(
-                tm1,
-                PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1))),
-            )
-            .unwrap();
-        typed_builder
-            .put(
-                tm2,
-                PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
-            )
-            .unwrap();
-        for key in [key1, key2] {
-            typed_builder
-                .put(key, PersistentValue::LeafEntry(entry.clone()))
-                .expect("typed put");
-        }
-        assert_eq!(raw_builder.size(), typed_builder.size());
-        assert_eq!(
-            raw_builder.into_backend_mutations(),
-            typed_builder.into_backend_mutations()
-        );
+            .expect("raw leaf put");
+        assert_eq!(builder.size().mutations, 2);
     }
 
     #[tokio::test]
@@ -2666,7 +1807,6 @@ mod tests {
         assert_eq!(txn.raw.batch_sizes, vec![3]);
         assert_eq!(txn.raw.gets, 0);
 
-        // Rejects empty Record IDs and bootstrap bindings.
         let empty = [Bytes::new()];
         assert_eq!(
             txn.batch_get_raw_records(empty.iter())
@@ -2783,12 +1923,8 @@ mod tests {
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest =
             IndexManifest::new(IndexLifecycle::Building, id(1), config, [3; 32]).unwrap();
-        let manifest_key = Bytes::from(keys::encode_key(&LogicalKey::Manifest(id(1))).unwrap());
-        let manifest_val = Bytes::from(
-            ValueCodec::bootstrap()
-                .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
-                .unwrap(),
-        );
+        let manifest_key = Bytes::from(keys::manifest_key(id(1)));
+        let manifest_val = Bytes::from(manifest.encode().unwrap());
         let limits = HardLimits {
             max_key_bytes: 10_000,
             max_value_bytes: 100_000,
@@ -2805,16 +1941,11 @@ mod tests {
             manifest_val,
         };
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-        // Warm `Manifest` into `read_cache`.
-        let loaded = txn
-            .get_for_update(LogicalKey::Manifest(id(1)))
-            .await
-            .unwrap();
+        let loaded = txn.get_raw_for_update(manifest_key.clone()).await.unwrap();
         assert!(loaded.is_some());
 
         let k1 = Bytes::from(keys::record_key(id(1), &Bytes::from_static(b"a")).unwrap());
         let k2 = Bytes::from(keys::record_key(id(1), &Bytes::from_static(b"b")).unwrap());
-        // Inverted bounds must fail closed.
         assert_eq!(
             txn.ingest_bulk_run(&TestRun(k2.clone(), k1.clone()))
                 .await
@@ -2822,23 +1953,17 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidArgument
         );
-        // Out-of-serving-range bounds (e.g. manifest key) must fail closed.
         assert_eq!(
-            txn.ingest_bulk_run(&TestRun(manifest_key.clone(), manifest_key))
+            txn.ingest_bulk_run(&TestRun(manifest_key.clone(), manifest_key.clone()))
                 .await
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidArgument
         );
 
-        // Valid serving-range run succeeds and clears `read_cache`, so reading
-        // the previously cached manifest hits `self.raw` and fails closed.
         txn.ingest_bulk_run(&TestRun(k1, k2)).await.unwrap();
         assert_eq!(
-            txn.get(LogicalKey::Manifest(id(1)))
-                .await
-                .unwrap_err()
-                .kind(),
+            txn.get_raw(manifest_key).await.unwrap_err().kind(),
             ErrorKind::InvalidArgument
         );
     }
@@ -2855,21 +1980,14 @@ mod tests {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
         };
-        let r1 = LogicalRange::partition(&manifest, tree_id, pk(1)).unwrap();
-        let r2 = LogicalRange::partition(&manifest, tree_id, pk(2)).unwrap();
-        let del_key = LogicalKey::Header {
-            index: id(1),
-            tree_id,
-            partition: pk(3),
-        };
-        let del_len = keys::encode_key(&del_key).unwrap().len();
-        let r1_logical = r1.raw.start().len() + r1.raw.end().len();
-        let r2_logical = r2.raw.start().len() + r2.raw.end().len();
+        let r1 = keys::partition_range(id(1), tree_id, pk(1));
+        let r2 = keys::partition_range(id(1), tree_id, pk(2));
+        let del_key = keys::header_key(id(1), tree_id, pk(3));
+        let del_len = del_key.len();
+        let r1_logical = r1.start().len() + r1.end().len();
+        let r2_logical = r2.start().len() + r2.end().len();
         let overhead = 256_usize;
 
-        // Budget fits `r1` physically (`r1_logical + 2 * overhead`), fits `r1 + r2`
-        // logically, and would even fit `r1 + r2` if `r1` only counted `1 * overhead`,
-        // but does NOT fit `r1 + r2` with `2 * overhead` on both range clears.
         let r1_phys = r1_logical + 2 * overhead;
         let r2_phys = r2_logical + 2 * overhead;
         let budget = AdmissionBudget {
@@ -2881,11 +1999,8 @@ mod tests {
             WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
         assert!(txn.can_clear_range(&r1));
         txn.clear_range(&r1).await.unwrap();
-        // Second range clear exceeds physical budget because `r1` charged `2 * overhead`.
         assert!(!txn.can_clear_range(&r2));
 
-        // Tight physical budget for a single `delete` after one `clear_range`:
-        // `r1_phys + (del_len + overhead)` fits, `r1_phys + (del_len + overhead) - 1` does not.
         let del_phys = del_len + overhead;
         let exact_del_budget = AdmissionBudget {
             max_mutations: 16,
@@ -2914,8 +2029,6 @@ mod tests {
         tight_txn.clear_range(&r1).await.unwrap();
         assert!(!tight_txn.can_delete(&del_key));
 
-        // Both `can_clear_range` and `can_delete` enforce `MAX_TXN_AFFECTED_BYTES`
-        // even when `max_mutations` and `max_mutation_bytes` are generous.
         let generous = AdmissionBudget {
             max_mutations: 10_000,
             max_mutation_bytes: 64 * 1024 * 1024,

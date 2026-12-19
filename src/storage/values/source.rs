@@ -16,7 +16,7 @@ use super::data::{
 };
 use super::record::{OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_record_id};
 use super::wire::{Decoder, Encoder};
-use super::{IndexManifest, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD, ValueKind};
+use super::{IndexManifest, TAG_LEAF_ENTRY, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD};
 
 /// Projects the canonical `TreeKey` from positional `fields` using checked indexing.
 pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Result<TreeKey> {
@@ -111,7 +111,7 @@ pub(crate) fn encode_serving_parts(
     };
 
     let payload = if let Some(raw_payload) = record.payload() {
-        let mut enc = Encoder::new(ValueKind::OpaquePayload);
+        let mut enc = Encoder::new(TAG_OPAQUE_PAYLOAD);
         enc.sized_bytes(raw_payload, MAX_PAYLOAD_BYTES)?;
         Some(Bytes::from(enc.finish()?))
     } else {
@@ -291,7 +291,7 @@ pub(crate) fn encode_leaf_row_fields(
     if fields.len() != manifest.config().fields().len() {
         return Err(Error::invalid_argument());
     }
-    let mut encoder = Encoder::new(ValueKind::LeafEntry);
+    let mut encoder = Encoder::new(TAG_LEAF_ENTRY);
     for (&field_idx, schema) in manifest.leaf_field_indices().iter().zip(schemas) {
         encode_typed_value(
             &mut encoder,
@@ -312,7 +312,7 @@ pub(crate) fn encoded_leaf_row_fields_len(
     if fields.len() != manifest.config().fields().len() {
         return Err(Error::invalid_argument());
     }
-    let mut len = 1_usize; // `ValueKind::LeafEntry` tag byte.
+    let mut len = 1_usize; // `TAG_LEAF_ENTRY` tag byte.
     for (&field_idx, schema) in manifest.leaf_field_indices().iter().zip(schemas) {
         visit_typed_value_bytes(
             schema.data_type(),
@@ -329,7 +329,7 @@ pub(crate) fn encoded_leaf_row_fields_len(
 /// Validates untrusted scratch bytes as [`encode_leaf_row_fields`] output, failing closed
 /// with `Corruption`, so leaf emission can copy them into `LeafEntry` values undecoded.
 pub(crate) fn validate_leaf_row_fields(manifest: &IndexManifest, bytes: &[u8]) -> Result<()> {
-    let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
+    let mut decoder = Decoder::framed(TAG_LEAF_ENTRY, bytes)?;
     validate_fields(&mut decoder, manifest.leaf_field_schemas())?;
     decoder.finish()
 }
@@ -339,7 +339,7 @@ pub(crate) fn validate_leaf_row_fields(manifest: &IndexManifest, bytes: &[u8]) -
 /// the value's `[tag][fields]` prefix, and its RaBitQ code bytes.
 pub(crate) fn leaf_entry_value(row_fields: &[u8], rabitq: &[u8]) -> Result<Bytes> {
     let fields = row_fields.get(1..).unwrap_or_default();
-    let mut encoder = Encoder::new(ValueKind::LeafEntry);
+    let mut encoder = Encoder::new(TAG_LEAF_ENTRY);
     encoder.reserve(fields.len() + rabitq.len());
     encoder.bytes(fields);
     encoder.bytes(rabitq);

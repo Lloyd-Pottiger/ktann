@@ -12,16 +12,17 @@
 //!
 //! Hot foreground admission packs the lifecycle phase and active-operation
 //! count into one lock-free `AtomicUsize` (bounded running and waiting limits,
-//! returning `ErrorKind::LimitExceeded` when saturated). Non-blocking reads
-//! borrow `InlineAdmission`; mutations and offloaded blocking work hold
-//! `Arc<OwnedAdmission>` through backend commit or blocking task exit, even if
-//! the caller drops its future. Explicit [`Runtime::shutdown`] stops new
-//! admission, drains admitted operations and detached completions, stops
-//! maintenance workers, and awaits the backend's native shutdown hook.
+//! returning `ErrorKind::LimitExceeded` when saturated). Every foreground
+//! operation (reads and mutations) executes inline on the caller's task,
+//! borrowing `InlineAdmission` and lazily promoting to `Arc<OwnedAdmission>`
+//! only if it offloads blocking CPU work. Explicit [`Runtime::shutdown`] stops
+//! new admission, drains admitted operations (and any promoted blocking CPU
+//! tasks), stops maintenance workers, and awaits the backend's native shutdown
+//! hook.
 
 use std::fmt;
 use std::future::{Future, pending};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -30,7 +31,6 @@ use tokio::sync::{
     Notify, RwLock as AsyncRwLock, RwLockReadGuard as AsyncRwLockReadGuard, Semaphore,
     SemaphorePermit, TryAcquireError,
 };
-use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -92,21 +92,16 @@ impl<B: Backend> Runtime<B> {
         let request_name = name.clone();
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let created = self
-            .run_foreground(
-                Operation::StartBulkBuild,
-                None,
-                control,
-                move |mut context| async move {
-                    lifecycle::reserve_index(
-                        &mut context,
-                        request_name,
-                        config,
-                        crate::storage::values::IndexLifecycle::Building,
-                        retry,
-                    )
-                    .await
-                },
-            )
+            .run_foreground(Operation::StartBulkBuild, None, control, async |context| {
+                lifecycle::reserve_index(
+                    context,
+                    request_name,
+                    config,
+                    crate::storage::values::IndexLifecycle::Building,
+                    retry,
+                )
+                .await
+            })
             .await?;
         Ok(crate::api::BulkBuildJob::new(
             Arc::clone(&self.handle),
@@ -227,21 +222,16 @@ impl<B: Backend> Runtime<B> {
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let handle_name = name.clone();
         let created = self
-            .run_foreground(
-                Operation::CreateIndex,
-                None,
-                options,
-                move |mut context| async move {
-                    lifecycle::reserve_index(
-                        &mut context,
-                        name,
-                        config,
-                        crate::storage::values::IndexLifecycle::Active,
-                        retry,
-                    )
-                    .await
-                },
-            )
+            .run_foreground(Operation::CreateIndex, None, options, async |context| {
+                lifecycle::reserve_index(
+                    context,
+                    name,
+                    config,
+                    crate::storage::values::IndexLifecycle::Active,
+                    retry,
+                )
+                .await
+            })
             .await?;
         Index::new_with_maintenance_scan(
             Arc::clone(&self.handle),
@@ -282,24 +272,11 @@ impl<B: Backend> Runtime<B> {
     pub async fn drop_index(&self, name: &str) -> Result<()> {
         let options = self.operation.clone();
         let name = IndexName::new(name)?;
-        let (options, _drop_guard) = compute::drop_guarded_options(&options);
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let dropped_id = self
-            .run_foreground(
-                Operation::DropIndex,
-                None,
-                options,
-                move |mut context| async move {
-                    lifecycle::drop_index_bound(
-                        &mut context,
-                        name,
-                        retry,
-                        None,
-                        Operation::DropIndex,
-                    )
-                    .await
-                },
-            )
+            .run_foreground(Operation::DropIndex, None, options, async |context| {
+                lifecycle::drop_index_bound(context, name, retry, None, Operation::DropIndex).await
+            })
             .await?;
         if let Some(id) = dropped_id {
             self.handle.inner.unregister_index_for_maintenance(id);
@@ -311,11 +288,11 @@ impl<B: Backend> Runtime<B> {
     ///
     /// Shutdown is idempotent. It atomically stops new foreground and
     /// maintenance admission, cancels queued Fixups that have not begun, waits
-    /// for admitted foreground operations and detached commit completions,
-    /// then stops the maintenance workers and releases the backend. Operations
-    /// admitted before shutdown retain their real results; only later
-    /// admission returns [`ErrorKind::RuntimeClosed`]. A cancelled queued Fixup
-    /// loses no durable state: every committed topology state remains
+    /// for admitted foreground operations (and any offloaded blocking CPU
+    /// tasks), then stops the maintenance workers and releases the backend.
+    /// Operations admitted before shutdown retain their real results; only
+    /// later admission returns [`ErrorKind::RuntimeClosed`]. A cancelled queued
+    /// Fixup loses no durable state: every committed topology state remains
     /// searchable and a later relevant access rediscovers it.
     pub async fn shutdown(&self) -> Result<()> {
         self.handle.inner.begin_shutdown();
@@ -330,18 +307,13 @@ impl<B: Backend> Runtime<B> {
         }
     }
 
-    pub(crate) async fn run_foreground<T, F, Fut>(
+    pub(crate) async fn run_foreground<T>(
         &self,
         operation: Operation,
         index: Option<LogicalIndexId>,
         options: OperationOptions,
-        work: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(OperationContext<B>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
+        work: impl AsyncFnOnce(&mut OperationContext<B>) -> Result<T>,
+    ) -> Result<T> {
         self.handle
             .inner
             .run_foreground(operation, index, options, work)
@@ -415,24 +387,13 @@ impl<B: Backend> CpuAdmission<B> {
     }
 }
 
-/// Foreground admission ownership carried inside [`OperationContext`].
-enum ContextAdmission {
-    /// Inline read-only operation (`Search`, `Verify`) owned by
-    /// [`ReadContextGuard`]: allocates an `OwnedAdmission` inside `OnceLock`
-    /// only if blocking offload actually occurs, avoiding shared atomics on
-    /// warm inline paths.
-    LazySlot(OnceLock<AdmissionToken>),
-    /// Eagerly shared admission held by a spawned mutating operation.
-    Shared(AdmissionToken),
-}
-
 /// Commit-cancellation boundary attached to one [`OperationContext`].
 ///
-/// Read-only operations execute inline without a spawned task or commit
-/// cancellation pair and fail closed if [`OperationContext::commit`] is ever
+/// Read-only operations fail closed if [`OperationContext::commit`] is ever
 /// invoked. Mutating operations arm one one-shot [`CommitStart`] for their
-/// first native commit and switch to uncontrolled starts for later resumable
-/// steps once the caller cancellation race has already been decided.
+/// first native commit (uncontrolled when no cancellation token or deadline is
+/// configured) and switch to uncontrolled starts for later resumable steps once
+/// the caller cancellation race has already been decided.
 enum CommitBoundary {
     ReadOnly,
     Armed(CommitStart),
@@ -444,11 +405,11 @@ pub(crate) struct OperationContext<B: Backend> {
     backend: Arc<B>,
     pub(crate) options: OperationOptions,
     commit_boundary: CommitBoundary,
-    /// Admission handle for operations that may offload blocking CPU work.
-    /// Read-only operations keep `InlineAdmission` stack-resident and promote
-    /// lazily on first offload; the runner's own guard always retains admission
-    /// for the full future lifetime even if this context drops.
-    admission: ContextAdmission,
+    /// Stack-resident lazy slot that promotes [`InlineAdmission`] into an
+    /// `Arc<OwnedAdmission>` only when blocking CPU offload actually occurs;
+    /// the runner's [`InlineOperationGuard`] retains admission for the full
+    /// future lifetime.
+    admission: OnceLock<AdmissionToken>,
 }
 
 impl<B: Backend> OperationContext<B> {
@@ -490,25 +451,19 @@ impl<B: Backend> OperationContext<B> {
         check_control(&self.options)
     }
 
-    /// Returns a shared foreground admission token, lazily promoting a
+    /// Returns a shared foreground admission token, lazily promoting the
     /// stack-resident [`InlineAdmission`] on first blocking offload.
     fn admission_token(&self) -> Option<AdmissionToken> {
-        match &self.admission {
-            ContextAdmission::LazySlot(slot) => {
-                let token = slot.get_or_init(|| self.runtime.promote_slot_admission());
-                Some(Arc::clone(token))
-            }
-            ContextAdmission::Shared(token) => Some(Arc::clone(token)),
-        }
+        let token = self
+            .admission
+            .get_or_init(|| self.runtime.promote_slot_admission());
+        Some(Arc::clone(token))
     }
 
-    /// Takes any promoted admission token recorded in a `LazySlot`, returning
+    /// Takes any promoted admission token recorded in the lazy slot, returning
     /// `None` on warm inline operations that never offloaded.
     fn take_promoted_slot(&mut self) -> Option<AdmissionToken> {
-        match &mut self.admission {
-            ContextAdmission::LazySlot(slot) => slot.take(),
-            _ => None,
-        }
+        self.admission.take()
     }
 
     /// Returns a typed shared-admission handle for parallel worker tasks that outlive an async poll.
@@ -553,18 +508,18 @@ impl<B: Backend> OperationContext<B> {
     }
 }
 
-/// Observes one inline read-only operation on both normal completion and
+/// Observes one inline foreground operation on both normal completion and
 /// caller-initiated future drop. When `context` is `Some`, drops
 /// [`OperationContext`] (releasing `Arc<B>`) strictly before releasing or
 /// transferring foreground admission via `InlineAdmission::finish_with_promoted`.
-struct InlineReadGuard<'a, B: Backend> {
+struct InlineOperationGuard<'a, B: Backend> {
     context: Option<OperationContext<B>>,
     admission: Option<InlineAdmission<'a, B>>,
     operation: Operation,
     started: Instant,
 }
 
-impl<'a, B: Backend> InlineReadGuard<'a, B> {
+impl<'a, B: Backend> InlineOperationGuard<'a, B> {
     fn new(
         operation: Operation,
         started: Instant,
@@ -600,39 +555,12 @@ impl<'a, B: Backend> InlineReadGuard<'a, B> {
     }
 }
 
-impl<B: Backend> Drop for InlineReadGuard<'_, B> {
+impl<B: Backend> Drop for InlineOperationGuard<'_, B> {
     fn drop(&mut self) {
         if self.release() {
             observe_dropped_operation(self.operation, self.started);
         }
     }
-}
-
-/// Cancels owned work on caller drop only while commit has not started.
-struct CancelBeforeCommit {
-    task: Option<AbortHandle>,
-    commit_cancellation: CommitCancellation,
-}
-
-impl CancelBeforeCommit {
-    fn disarm(&mut self) {
-        self.task = None;
-    }
-}
-
-impl Drop for CancelBeforeCommit {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take()
-            && self.commit_cancellation.cancel()
-        {
-            task.abort();
-        }
-    }
-}
-
-async fn join_task<T>(task: &mut JoinHandle<Result<T>>) -> Result<T> {
-    task.await
-        .map_err(|source| Error::with_source(ErrorKind::Backend, source))?
 }
 
 /// Reports one foreground operation's outcome and, for failures, the
@@ -674,20 +602,6 @@ fn observe_result<T>(operation: Operation, result: &Result<T>, started: Instant)
         result.as_ref().err(),
         started,
     );
-}
-
-async fn cancel_task_before_commit<T>(
-    task: &mut JoinHandle<Result<T>>,
-    commit_cancellation: &CommitCancellation,
-    error_kind: ErrorKind,
-) -> Result<T> {
-    if commit_cancellation.cancel() {
-        task.abort();
-        let _cancelled = task.await;
-        Err(Error::new(error_kind))
-    } else {
-        join_task(task).await
-    }
 }
 
 /// Lifecycle bits packed into the top 3 bits of [`RuntimeInner::activity`].
@@ -821,13 +735,8 @@ impl<B: Backend> RuntimeInner<B> {
         };
         let span = trace::operation_span(operation, index);
         async move {
-            let context = self.build_context(
-                backend,
-                options,
-                CommitBoundary::ReadOnly,
-                ContextAdmission::LazySlot(OnceLock::new()),
-            );
-            let guard = InlineReadGuard::new(operation, started, Some(context), admission);
+            let context = self.build_context(backend, options, CommitBoundary::ReadOnly);
+            let guard = InlineOperationGuard::new(operation, started, Some(context), admission);
             let ctx = guard.context.as_ref().expect("guard owns context");
             let result = run_with_control(&ctx.options, work(ctx)).await;
             guard.finish(&result);
@@ -860,7 +769,7 @@ impl<B: Backend> RuntimeInner<B> {
         async move {
             // Declared before `backend` so LIFO drop always releases the
             // backend read guard before `InlineAdmission::drop` decrements `activity`.
-            let guard = InlineReadGuard::new(operation, started, None, admission);
+            let guard = InlineOperationGuard::new(operation, started, None, admission);
             let backend = backend;
             let result = run_with_control(&options, work(&*backend, &options)).await;
             drop(backend);
@@ -871,25 +780,24 @@ impl<B: Backend> RuntimeInner<B> {
         .await
     }
 
-    /// Admits one mutating foreground operation and runs it on a spawned task
-    /// behind a [`CommitCancellation`] boundary so an already-started
-    /// irreversible commit finishes cleanly even if the caller drops or cancels
-    /// its future.
+    /// Admits one mutating foreground operation and runs it inline on the
+    /// caller's task without spawning a background task.
     ///
-    /// Read-only operations execute inline via [`Self::run_borrowed_read_inline`]
-    /// or [`Self::run_context_read_inline`] instead of spawning a task.
-    pub(crate) async fn run_foreground<T, F, Fut>(
+    /// When `options` specifies a cancellation token or deadline, arms a
+    /// [`CommitCancellation`] boundary inline via `tokio::select!` so pre-commit
+    /// cancellation/deadline drops the uncommitted operation while an
+    /// already-started irreversible commit completes and returns its true
+    /// outcome. When neither is configured, avoids all cancellation-pair
+    /// allocations. Dropping the caller's future drops the operation inline and
+    /// releases foreground admission (unless blocking CPU offload promoted the
+    /// lazy slot).
+    pub(crate) async fn run_foreground<T>(
         self: &Arc<Self>,
         operation: Operation,
         index: Option<LogicalIndexId>,
         options: OperationOptions,
-        work: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(OperationContext<B>) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>> + Send + 'static,
-    {
+        work: impl AsyncFnOnce(&mut OperationContext<B>) -> Result<T>,
+    ) -> Result<T> {
         let started = Instant::now();
         let (admission, backend) = match self.admit(operation, &options).await {
             Ok(admitted) => admitted,
@@ -898,75 +806,57 @@ impl<B: Backend> RuntimeInner<B> {
                 return Err(error);
             }
         };
-        let shared: AdmissionToken = Arc::new(admission.into_owned());
         let cancellation = options.cancellation().cloned();
         let deadline = options.deadline();
-        let (commit_cancellation, commit_start) = CommitCancellation::pair();
-        let context = self.build_context(
-            backend,
-            options,
-            CommitBoundary::Armed(commit_start),
-            ContextAdmission::Shared(Arc::clone(&shared)),
-        );
-        // `observed` tracks whether the spawned task reported the operation's
-        // true outcome; the caller side reports only when it won the
-        // cancellation race and the aborted task never reported.
-        let observed = Arc::new(AtomicBool::new(false));
-        let task_observed = Arc::clone(&observed);
-        let span = trace::operation_span(operation, index);
-        let mut task = self.executor.spawn(
-            async move {
-                let mut guard_admission = Some(shared);
-                let result = match context.checkpoint() {
-                    Ok(()) => work(context).await,
-                    Err(error) => {
-                        drop(context);
-                        Err(error)
-                    }
-                };
-                drop(guard_admission.take());
-                observe_result(operation, &result, started);
-                task_observed.store(true, Ordering::Release);
-                result
-            }
-            .instrument(span),
-        );
-
-        let mut caller = CancelBeforeCommit {
-            task: Some(task.abort_handle()),
-            commit_cancellation,
-        };
-        let result = if cancellation.is_none() && deadline.is_none() {
-            join_task(&mut task).await
+        let (commit_cancellation, commit_start) = if cancellation.is_some() || deadline.is_some() {
+            let (cancel, start) = CommitCancellation::pair();
+            (Some(cancel), start)
         } else {
-            tokio::select! {
-                biased;
-                () = wait_for_cancellation(cancellation.as_ref()) => {
-                    cancel_task_before_commit(
-                        &mut task,
-                        &caller.commit_cancellation,
-                        ErrorKind::Cancelled,
-                    ).await
-                }
-                () = wait_for_deadline(deadline) => {
-                    cancel_task_before_commit(
-                        &mut task,
-                        &caller.commit_cancellation,
-                        ErrorKind::DeadlineExceeded,
-                    ).await
-                }
-                result = join_task(&mut task) => result,
-            }
+            (None, CommitStart::uncontrolled())
         };
-        caller.disarm();
-        if !observed.load(Ordering::Acquire) && result.is_err() {
-            observe_result(operation, &result, started);
+        let span = trace::operation_span(operation, index);
+        async move {
+            let context = self.build_context(backend, options, CommitBoundary::Armed(commit_start));
+            let mut guard = InlineOperationGuard::new(operation, started, Some(context), admission);
+            let ctx = guard.context.as_mut().expect("guard owns context");
+            let result = match ctx.checkpoint() {
+                Err(error) => Err(error),
+                Ok(()) => {
+                    if let Some(commit_cancellation) = commit_cancellation {
+                        let work_fut = work(ctx);
+                        tokio::pin!(work_fut);
+                        tokio::select! {
+                            biased;
+                            () = wait_for_cancellation(cancellation.as_ref()) => {
+                                if commit_cancellation.cancel() {
+                                    Err(Error::new(ErrorKind::Cancelled))
+                                } else {
+                                    work_fut.await
+                                }
+                            }
+                            () = wait_for_deadline(deadline) => {
+                                if commit_cancellation.cancel() {
+                                    Err(Error::new(ErrorKind::DeadlineExceeded))
+                                } else {
+                                    work_fut.await
+                                }
+                            }
+                            result = &mut work_fut => result,
+                        }
+                    } else {
+                        work(ctx).await
+                    }
+                }
+            };
+            guard.finish(&result);
+            result
         }
-        result
+        .instrument(span)
+        .await
     }
 
     /// Lazily allocates one shared `Arc<OwnedAdmission<B>>` for a stack-owned
-    /// `LazySlot` read-only operation when it first offloads blocking CPU work.
+    /// inline operation when it first offloads blocking CPU work.
     fn promote_slot_admission(self: &Arc<Self>) -> AdmissionToken {
         Arc::new(OwnedAdmission {
             inner: Arc::clone(self),
@@ -978,14 +868,13 @@ impl<B: Backend> RuntimeInner<B> {
         backend: Arc<B>,
         options: OperationOptions,
         commit_boundary: CommitBoundary,
-        admission: ContextAdmission,
     ) -> OperationContext<B> {
         OperationContext {
             runtime: Arc::clone(self),
             backend,
             options,
             commit_boundary,
-            admission,
+            admission: OnceLock::new(),
         }
     }
 
@@ -1198,28 +1087,19 @@ enum Phase {
     Closed,
 }
 
-/// Zero-allocation foreground admission guard for inline read-only operations.
+/// Zero-allocation foreground admission guard for inline operations.
 ///
-/// Releases its borrowed semaphore permit before decrementing `activity`. Can
-/// transfer both permit and activity ownership to [`OwnedAdmission`] eagerly
-/// for spawned mutating operations (`into_owned`) or lazily via a stack-owned
-/// `OnceLock` slot (`finish_with_promoted`) when blocking offload occurs.
+/// Releases its borrowed semaphore permit before decrementing `activity`.
+/// Transfers both permit and activity ownership to [`OwnedAdmission`] lazily
+/// via a stack-owned `OnceLock` slot (`finish_with_promoted`) only when
+/// blocking CPU offload occurs.
 pub(crate) struct InlineAdmission<'a, B: Backend> {
     inner: &'a Arc<RuntimeInner<B>>,
     permit: Option<SemaphorePermit<'a>>,
 }
 
 impl<B: Backend> InlineAdmission<'_, B> {
-    fn into_owned(mut self) -> OwnedAdmission<B> {
-        if let Some(permit) = self.permit.take() {
-            permit.forget();
-        }
-        OwnedAdmission {
-            inner: Arc::clone(self.inner),
-        }
-    }
-
-    /// Completes a stack-owned `LazySlot` admission: forgets the permit if a
+    /// Completes a stack-owned inline admission: forgets the permit if a
     /// blocking offload promoted it (transferring release to `OwnedAdmission`),
     /// or releases permit and activity directly on the warm inline path.
     fn finish_with_promoted(mut self, promoted: Option<AdmissionToken>) {
@@ -1759,33 +1639,28 @@ mod tests {
                 let passed = Arc::clone(&passed);
                 async move {
                     runtime
-                        .run_foreground(
-                            Operation::Insert,
-                            None,
-                            options,
-                            move |mut context| async move {
-                                match stage {
-                                    Stage::Checkpoint => {
-                                        entered.notify_one();
-                                        gate.notified().await;
-                                        context.checkpoint()?;
-                                        passed.store(true, Ordering::SeqCst);
-                                        Ok(())
-                                    }
-                                    Stage::BackendWait => {
-                                        context
-                                            .commit(move |commit_start| async move {
-                                                entered.notify_one();
-                                                gate.notified().await;
-                                                commit_start.begin()?;
-                                                passed.store(true, Ordering::SeqCst);
-                                                Ok(())
-                                            })
-                                            .await
-                                    }
+                        .run_foreground(Operation::Insert, None, options, async |context| {
+                            match stage {
+                                Stage::Checkpoint => {
+                                    entered.notify_one();
+                                    gate.notified().await;
+                                    context.checkpoint()?;
+                                    passed.store(true, Ordering::SeqCst);
+                                    Ok(())
                                 }
-                            },
-                        )
+                                Stage::BackendWait => {
+                                    context
+                                        .commit(move |commit_start| async move {
+                                            entered.notify_one();
+                                            gate.notified().await;
+                                            commit_start.begin()?;
+                                            passed.store(true, Ordering::SeqCst);
+                                            Ok(())
+                                        })
+                                        .await
+                                }
+                            }
+                        })
                         .await
                 }
             });
@@ -1851,21 +1726,16 @@ mod tests {
             let finish_commit = Arc::clone(&finish_commit);
             async move {
                 runtime
-                    .run_foreground(
-                        Operation::Insert,
-                        None,
-                        options,
-                        move |mut context| async move {
-                            context
-                                .commit(move |commit_start| async move {
-                                    commit_start.begin()?;
-                                    commit_started.notify_one();
-                                    finish_commit.notified().await;
-                                    Err::<(), _>(Error::new(ErrorKind::CommitOutcomeUnknown))
-                                })
-                                .await
-                        },
-                    )
+                    .run_foreground(Operation::Insert, None, options, async |context| {
+                        context
+                            .commit(move |commit_start| async move {
+                                commit_start.begin()?;
+                                commit_started.notify_one();
+                                finish_commit.notified().await;
+                                Err::<(), _>(Error::new(ErrorKind::CommitOutcomeUnknown))
+                            })
+                            .await
+                    })
                     .await
             }
         });
@@ -1882,7 +1752,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropped_caller_does_not_cancel_started_commit_or_shutdown_drain() {
+    async fn shutdown_waits_for_in_flight_foreground_mutation_and_drop_releases_admission() {
         let (runtime, drops) = test_runtime(1);
         let commit_started = Arc::new(Notify::new());
         let finish_commit = Arc::new(Notify::new());
@@ -1899,7 +1769,7 @@ mod tests {
                         Operation::Insert,
                         None,
                         OperationOptions::default(),
-                        move |mut context| async move {
+                        async |context| {
                             context
                                 .commit(move |commit_start| async move {
                                     commit_start.begin()?;
@@ -1915,8 +1785,6 @@ mod tests {
             }
         });
         commit_started.notified().await;
-        caller.abort();
-        caller.await.expect_err("caller task was aborted");
 
         let shutdown = tokio::spawn({
             let runtime = runtime.clone();
@@ -1928,17 +1796,62 @@ mod tests {
         assert!(!shutdown.is_finished());
         assert!(!commit_finished.load(Ordering::SeqCst));
 
+        // New mutations are rejected with RuntimeClosed while the admitted one completes.
+        let rejected = runtime
+            .run_foreground(
+                Operation::Insert,
+                None,
+                OperationOptions::default(),
+                async |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.kind(), ErrorKind::RuntimeClosed);
+
         finish_commit.notify_one();
+        caller
+            .await
+            .expect("caller task did not panic")
+            .expect("admitted mutation succeeds");
         shutdown
             .await
             .expect("shutdown task did not panic")
             .expect("shutdown succeeds");
         assert!(commit_finished.load(Ordering::SeqCst));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // Dropping an in-flight inline mutation future releases admission synchronously.
+        let (runtime, drops) = test_runtime(1);
+        let entered = Arc::new(Notify::new());
+        let never = Arc::new(Notify::new());
+        let mut mutation = Box::pin(runtime.run_foreground(
+            Operation::Insert,
+            None,
+            OperationOptions::default(),
+            {
+                let entered = Arc::clone(&entered);
+                let never = Arc::clone(&never);
+                async move |_ctx| {
+                    entered.notify_one();
+                    never.notified().await;
+                    Ok(())
+                }
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut mutation => panic!("mutation future should remain pending"),
+            () = entered.notified() => {}
+        }
+        assert_eq!(runtime.handle.inner.foreground.available_permits(), 0);
+        drop(mutation);
+        assert_eq!(runtime.handle.inner.foreground.available_permits(), 1);
+        runtime.shutdown().await.expect("shutdown succeeds");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_final_public_handle_finishes_owned_commit_cleanup() {
+    async fn dropping_final_public_handle_waits_for_admitted_mutation_cleanup() {
         let (runtime, drops) = test_runtime(1);
         let commit_started = Arc::new(Notify::new());
         let finish_commit = Arc::new(Notify::new());
@@ -1955,7 +1868,7 @@ mod tests {
                         Operation::Insert,
                         None,
                         OperationOptions::default(),
-                        move |mut context| async move {
+                        async |context| {
                             context
                                 .commit(move |commit_start| async move {
                                     commit_start.begin()?;
@@ -1972,13 +1885,15 @@ mod tests {
         });
         commit_started.notified().await;
         drop(runtime);
-        caller.abort();
-        caller.await.expect_err("caller task was aborted");
 
         finish_commit.notify_one();
         tokio::time::timeout(Duration::from_secs(1), commit_finished.notified())
             .await
-            .expect("owned commit completes after final handle drop");
+            .expect("admitted commit completes after final handle drop");
+        caller
+            .await
+            .expect("caller task did not panic")
+            .expect("admitted commit succeeds");
         tokio::time::timeout(Duration::from_secs(1), async {
             while drops.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
@@ -2181,7 +2096,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn read_only_operations_run_inline_while_mutating_spawn() {
+    async fn foreground_operations_run_inline_on_caller_task() {
         let (runtime, _drops) = test_runtime(2);
         let check = tokio::spawn({
             let runtime = runtime.clone();
@@ -2235,14 +2150,14 @@ mod tests {
                         Operation::Insert,
                         None,
                         OperationOptions::default(),
-                        |_context| async move { Ok(tokio::task::try_id()) },
+                        async |_context| Ok(tokio::task::try_id()),
                     )
                     .await
                     .expect("mutating operation succeeds");
-                assert_ne!(
+                assert_eq!(
                     mutating,
                     Some(caller),
-                    "mutating operations must run on a spawned commit-boundary task"
+                    "mutating operations must run inline on the caller task"
                 );
             }
         });
@@ -2262,7 +2177,6 @@ mod tests {
             backend,
             OperationOptions::default(),
             CommitBoundary::ReadOnly,
-            ContextAdmission::LazySlot(OnceLock::new()),
         );
         let called = Arc::new(AtomicBool::new(false));
         let called_inner = Arc::clone(&called);

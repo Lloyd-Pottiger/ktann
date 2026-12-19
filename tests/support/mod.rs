@@ -1,8 +1,9 @@
 //! Shared KTANN test fixtures. Transactions use the production memory adapter.
 
+use bytes::Bytes;
 use ktann::api::{LogicalIndexId, RuntimeConfig};
-use ktann::storage::keys::LogicalKey;
-use ktann::storage::values::{IndexManifest, PersistentValue};
+use ktann::storage::keys;
+use ktann::storage::values::IndexManifest;
 use ktann::storage::{ReadLogicalTxn, backend::Backend};
 
 #[allow(
@@ -43,12 +44,10 @@ pub use rng::Rng;
 pub async fn read_manifest<B: Backend>(backend: &B, index: LogicalIndexId) -> IndexManifest {
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::bootstrap(raw);
-    match txn
-        .get(LogicalKey::Manifest(index))
+    let raw = txn
+        .get_raw(Bytes::from(keys::manifest_key(index)))
         .await
         .expect("read manifest")
-    {
-        Some(PersistentValue::IndexManifest(manifest)) => *manifest,
-        _ => panic!("manifest must exist"),
-    }
+        .expect("manifest must exist");
+    IndexManifest::decode_for_id(index, &raw).expect("valid manifest")
 }

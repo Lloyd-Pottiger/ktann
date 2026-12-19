@@ -13,12 +13,13 @@ use ktann::maintenance::{merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::digest::MultisetDigest;
-use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey, VerifyKey};
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, child_entry_digest,
+    ChildEntry, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid, PartitionHeader,
+    PartitionState, PartitionTransition, RecordLocation, StoredHeader, child_entry_digest,
+    validate_maintenance_hint,
 };
-use ktann::storage::{LogicalRange, WriteLogicalTxn, topology};
+use ktann::storage::{WriteLogicalTxn, topology};
 
 use super::builders::{
     LeafMove, header_entries, pk, put_seed, read_txn, tree_id_of, tree_key, try_tree_id_of,
@@ -81,11 +82,14 @@ pub async fn header_of(
     let tree_id = try_tree_id_of(backend, manifest, key).await?;
     let mut values = read_txn(backend, manifest)
         .await
-        .batch_get(topology::header_keys(manifest.logical_index_id(), tree_id, partition).into())
+        .batch_get_raw(
+            topology::header_keys(manifest.logical_index_id(), tree_id, partition).into(),
+        )
         .await
         .expect("read header")
         .into_iter();
     topology::compose_header(
+        partition,
         values.next().expect("header"),
         values.next().expect("counter"),
     )
@@ -113,16 +117,22 @@ pub async fn hint_of(
     let Some(tree_id) = try_tree_id_of(backend, manifest, key).await else {
         return false;
     };
-    let hint = TreeKeys::new(manifest, tree_id).hint_key(partition);
+    let hint = Bytes::from(keys::maintenance_hint_key(
+        manifest.logical_index_id(),
+        tree_id,
+        partition,
+    ));
     match read_txn(backend, manifest)
         .await
-        .get(hint)
+        .get_raw(hint)
         .await
         .expect("read hint")
     {
-        Some(PersistentValue::MaintenanceHint) => true,
+        Some(raw) => {
+            validate_maintenance_hint(&raw).expect("valid maintenance hint");
+            true
+        }
         None => false,
-        Some(other) => panic!("unexpected hint value {other:?}"),
     }
 }
 
@@ -146,22 +156,18 @@ pub async fn leaf_center_of(
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
-) -> Option<ktann::storage::values::LeafCenterValue> {
+) -> Option<LeafCenterValue> {
     let tree_id = try_tree_id_of(backend, manifest, key).await?;
-    match read_txn(backend, manifest)
+    read_txn(backend, manifest)
         .await
-        .get(LogicalKey::LeafCenter {
-            index: manifest.logical_index_id(),
+        .get_raw(Bytes::from(keys::leaf_center_key(
+            manifest.logical_index_id(),
             tree_id,
             partition,
-        })
+        )))
         .await
         .expect("read leaf center")
-    {
-        Some(PersistentValue::LeafCenter(center)) => Some(center),
-        None => None,
-        other => panic!("wrong leaf center kind: {other:?}"),
-    }
+        .map(|raw| LeafCenterValue::decode(manifest, &raw).expect("decode leaf center"))
 }
 
 pub async fn location_of(
@@ -169,19 +175,14 @@ pub async fn location_of(
     manifest: &IndexManifest,
     id: &Bytes,
 ) -> Option<RecordLocation> {
-    match read_txn(backend, manifest)
+    read_txn(backend, manifest)
         .await
-        .get(LogicalKey::Location {
-            index: manifest.logical_index_id(),
-            id: id.clone(),
-        })
+        .get_raw(Bytes::from(
+            keys::location_key(manifest.logical_index_id(), id).expect("location key"),
+        ))
         .await
         .expect("read location")
-    {
-        Some(PersistentValue::RecordLocation(location)) => Some(location),
-        None => None,
-        other => panic!("wrong location kind: {other:?}"),
-    }
+        .map(|raw| RecordLocation::decode(manifest, &raw).expect("decode location"))
 }
 
 pub async fn leaf_entry_of(
@@ -192,21 +193,15 @@ pub async fn leaf_entry_of(
     id: &Bytes,
 ) -> Option<LeafEntry> {
     let tree_id = try_tree_id_of(backend, manifest, key).await?;
-    match read_txn(backend, manifest)
+    read_txn(backend, manifest)
         .await
-        .get(LogicalKey::LeafEntry {
-            index: manifest.logical_index_id(),
-            tree_id,
-            partition,
-            id: id.clone(),
-        })
+        .get_raw(Bytes::from(
+            keys::leaf_entry_key(manifest.logical_index_id(), tree_id, partition, id)
+                .expect("leaf entry key"),
+        ))
         .await
         .expect("read entry")
-    {
-        Some(PersistentValue::LeafEntry(entry)) => Some(entry),
-        None => None,
-        other => panic!("wrong entry kind: {other:?}"),
-    }
+        .map(|raw| LeafEntry::decode(manifest, &raw).expect("decode leaf entry"))
 }
 
 pub async fn edge_of(
@@ -217,21 +212,17 @@ pub async fn edge_of(
     child: PartitionKey,
 ) -> Option<ChildEntry> {
     let tree_id = try_tree_id_of(backend, manifest, key).await?;
-    match read_txn(backend, manifest)
+    read_txn(backend, manifest)
         .await
-        .get(LogicalKey::ChildEntry {
-            index: manifest.logical_index_id(),
+        .get_raw(Bytes::from(keys::child_entry_key(
+            manifest.logical_index_id(),
             tree_id,
-            partition: parent,
+            parent,
             child,
-        })
+        )))
         .await
         .expect("read edge")
-    {
-        Some(PersistentValue::ChildEntry(entry)) => Some(entry),
-        None => None,
-        other => panic!("wrong edge kind: {other:?}"),
-    }
+        .map(|raw| ChildEntry::decode(manifest, &raw).expect("decode child entry"))
 }
 
 pub async fn scan_child_entries(
@@ -241,13 +232,13 @@ pub async fn scan_child_entries(
     partition: PartitionKey,
 ) -> Vec<(PartitionKey, ChildEntry)> {
     let tree_id = tree_id_of(backend, manifest, key).await;
-    let range = LogicalRange::child_entries(manifest, tree_id, partition).expect("range");
+    let range = keys::child_entry_range(manifest.logical_index_id(), tree_id, partition);
     let mut txn = read_txn(backend, manifest).await;
     let mut entries = Vec::new();
     let mut cursor = None;
     loop {
-        let page = txn
-            .scan(
+        let (items, next) = txn
+            .scan_raw(
                 &range,
                 cursor.as_ref(),
                 ScanLimits {
@@ -257,15 +248,12 @@ pub async fn scan_child_entries(
             )
             .await
             .expect("scan children");
-        for item in page.items() {
-            match (item.key(), item.value()) {
-                (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(entry)) => {
-                    entries.push((*child, entry.clone()));
-                }
-                (_, other) => panic!("wrong child kind: {other:?}"),
-            }
+        for (raw_key, raw_value) in items {
+            let child = keys::parse_raw_child_key(range.start(), &raw_key).expect("child key");
+            let entry = ChildEntry::decode(manifest, &raw_value).expect("child entry");
+            entries.push((child, entry));
         }
-        cursor = page.into_next_cursor();
+        cursor = next;
         if cursor.is_none() {
             return entries;
         }
@@ -279,13 +267,13 @@ pub async fn scan_leaf_entries(
     partition: PartitionKey,
 ) -> Vec<(Bytes, LeafEntry)> {
     let tree_id = tree_id_of(backend, manifest, key).await;
-    let range = LogicalRange::leaf_entries(manifest, tree_id, partition).expect("range");
+    let range = keys::leaf_entry_range(manifest.logical_index_id(), tree_id, partition);
     let mut txn = read_txn(backend, manifest).await;
     let mut entries = Vec::new();
     let mut cursor = None;
     loop {
-        let page = txn
-            .scan(
+        let (items, next) = txn
+            .scan_raw(
                 &range,
                 cursor.as_ref(),
                 ScanLimits {
@@ -295,15 +283,12 @@ pub async fn scan_leaf_entries(
             )
             .await
             .expect("scan leaves");
-        for item in page.items() {
-            match (item.key(), item.value()) {
-                (LogicalKey::LeafEntry { id, .. }, PersistentValue::LeafEntry(entry)) => {
-                    entries.push((id.clone(), entry.clone()));
-                }
-                (_, other) => panic!("wrong leaf kind: {other:?}"),
-            }
+        for (raw_key, raw_value) in items {
+            let id = keys::parse_raw_leaf_entry_id(range.start(), &raw_key).expect("leaf id");
+            let entry = LeafEntry::decode(manifest, &raw_value).expect("leaf entry");
+            entries.push((id, entry));
         }
-        cursor = page.into_next_cursor();
+        cursor = next;
         if cursor.is_none() {
             return entries;
         }
@@ -713,45 +698,40 @@ pub async fn stage_drained_branch<T: WriteTxn>(
         entries.extend(header_entries(index, tree_id, partition, leaf));
     }
     for (entry_key, value) in entries {
-        txn.put(entry_key, value).await.unwrap();
+        txn.put_bytes(entry_key, value).await.unwrap();
     }
     for (child, centroid) in [(pk(2), 0.0), (pk(3), 10.0)] {
-        txn.put(
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: pk(1),
-                child,
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
+        txn.put_bytes(
+            Bytes::from(keys::child_entry_key(index, tree_id, pk(1), child)),
+            Bytes::from(ChildEntry::new(vec![centroid]).encode(manifest).unwrap()),
         )
         .await
         .unwrap();
     }
 }
 
-/// Typed `LogicalKey`/`PersistentValue` constructors scoped to one `(index, tree_id)`
+/// Typed raw key/value constructors scoped to one `(manifest, tree_id)`
 /// so hand-staged fixtures keep their topology and transaction boundaries explicit.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct TreeKeys {
-    index: LogicalIndexId,
+    manifest: IndexManifest,
     tree_id: TreeId,
 }
 
 impl TreeKeys {
     pub fn new(manifest: &IndexManifest, tree_id: TreeId) -> Self {
         Self {
-            index: manifest.logical_index_id(),
+            manifest: manifest.clone(),
             tree_id,
         }
     }
 
-    pub fn header_key(&self, partition: PartitionKey) -> LogicalKey {
-        LogicalKey::Header {
-            index: self.index,
-            tree_id: self.tree_id,
+    pub fn header_key(&self, partition: PartitionKey) -> Bytes {
+        Bytes::from(keys::header_key(
+            self.manifest.logical_index_id(),
+            self.tree_id,
             partition,
-        }
+        ))
     }
 
     pub fn header(
@@ -761,10 +741,10 @@ impl TreeKeys {
         count: u32,
         epoch: u64,
         transition: PartitionTransition,
-    ) -> Vec<(LogicalKey, PersistentValue)> {
+    ) -> Vec<(Bytes, Bytes)> {
         let parent_hint = (partition != pk(1)).then_some(pk(1));
         header_entries(
-            self.index,
+            self.manifest.logical_index_id(),
             self.tree_id,
             partition,
             PartitionHeader::new(level, count, epoch, parent_hint, transition).expect("header"),
@@ -776,25 +756,25 @@ impl TreeKeys {
         partition: PartitionKey,
         level: u32,
         count: u32,
-    ) -> Vec<(LogicalKey, PersistentValue)> {
+    ) -> Vec<(Bytes, Bytes)> {
         self.header(partition, level, count, 0, PartitionTransition::Ready)
     }
 
-    pub fn hint_key(&self, partition: PartitionKey) -> LogicalKey {
-        LogicalKey::MaintenanceHint {
-            index: self.index,
-            tree_id: self.tree_id,
+    pub fn hint_key(&self, partition: PartitionKey) -> Bytes {
+        Bytes::from(keys::maintenance_hint_key(
+            self.manifest.logical_index_id(),
+            self.tree_id,
             partition,
-        }
+        ))
     }
 
-    pub fn edge_key(&self, parent: PartitionKey, child: PartitionKey) -> LogicalKey {
-        LogicalKey::ChildEntry {
-            index: self.index,
-            tree_id: self.tree_id,
-            partition: parent,
+    pub fn edge_key(&self, parent: PartitionKey, child: PartitionKey) -> Bytes {
+        Bytes::from(keys::child_entry_key(
+            self.manifest.logical_index_id(),
+            self.tree_id,
+            parent,
             child,
-        }
+        ))
     }
 
     pub fn edge(
@@ -802,48 +782,48 @@ impl TreeKeys {
         parent: PartitionKey,
         child: PartitionKey,
         centroid: f32,
-    ) -> Vec<(LogicalKey, PersistentValue)> {
+    ) -> Vec<(Bytes, Bytes)> {
         vec![(
             self.edge_key(parent, child),
-            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
+            Bytes::from(
+                ChildEntry::new(vec![centroid])
+                    .encode(&self.manifest)
+                    .expect("encode child entry"),
+            ),
         )]
     }
 }
 
 /// Fills canonical `child_digest` values on synthetic internal `PartitionHeader`s
 /// whose digest is still zero when their `ChildEntry` rows are present in `entries`.
-pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) {
+pub fn populate_internal_digests(manifest: &IndexManifest, entries: &mut [(Bytes, Bytes)]) {
     let mut digests: BTreeMap<(LogicalIndexId, TreeId, PartitionKey), MultisetDigest> =
         BTreeMap::new();
     for (key, value) in entries.iter() {
-        if let (
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition,
-                child,
-            },
-            PersistentValue::ChildEntry(entry),
-        ) = (key, value)
+        if let Ok(VerifyKey::ChildEntry {
+            index,
+            tree_id,
+            partition,
+            child,
+        }) = keys::decode_for_verify(&[], key)
+            && let Ok(entry) = ChildEntry::decode(manifest, value)
         {
-            let sum = digests.entry((*index, *tree_id, *partition)).or_default();
-            *sum += child_entry_digest(*child, entry.model());
+            let sum = digests.entry((index, tree_id, partition)).or_default();
+            *sum += child_entry_digest(child, entry.model());
         }
     }
     for (key, value) in entries.iter_mut() {
-        if let (
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition,
-            },
-            PersistentValue::PartitionHeader(StoredHeader::Internal(hdr)),
-        ) = (key, value)
+        if let Ok(VerifyKey::Header {
+            index,
+            tree_id,
+            partition,
+        }) = keys::decode_for_verify(&[], key)
+            && let Ok(StoredHeader::Internal(hdr)) = StoredHeader::decode(value.as_ref())
             && hdr.level() > 1
             && hdr.child_digest() == [0; 16]
-            && let Some(&sum) = digests.get(&(*index, *tree_id, *partition))
+            && let Some(&sum) = digests.get(&(index, tree_id, partition))
         {
-            *hdr = PartitionHeader::new_internal(
+            let updated = PartitionHeader::new_internal(
                 hdr.level(),
                 hdr.entry_count(),
                 hdr.cache_epoch(),
@@ -852,6 +832,11 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
                 sum.to_be_bytes(),
             )
             .expect("valid internal header");
+            *value = Bytes::from(
+                StoredHeader::Internal(updated)
+                    .encode()
+                    .expect("encode updated header"),
+            );
         }
     }
 }
@@ -891,13 +876,17 @@ pub async fn sync_internal_digests(
             sum.to_be_bytes(),
         )
         .expect("internal header");
-        txn.put(
-            LogicalKey::Header {
-                index: manifest.logical_index_id(),
+        txn.put_bytes(
+            Bytes::from(keys::header_key(
+                manifest.logical_index_id(),
                 tree_id,
                 partition,
-            },
-            PersistentValue::PartitionHeader(StoredHeader::Internal(updated)),
+            )),
+            Bytes::from(
+                StoredHeader::Internal(updated)
+                    .encode()
+                    .expect("encode synced header"),
+            ),
         )
         .await
         .expect("put synced header");
@@ -909,10 +898,11 @@ pub async fn sync_internal_digests(
 /// populating canonical `child_digest` on staged internal headers.
 pub async fn put_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    entries: impl IntoIterator<Item = Vec<(LogicalKey, PersistentValue)>>,
+    entries: impl IntoIterator<Item = Vec<(Bytes, Bytes)>>,
 ) {
+    let manifest = txn.bound_manifest().expect("index-bound txn").clone();
     let mut entries: Vec<_> = entries.into_iter().flatten().collect();
-    populate_internal_digests(&mut entries);
+    populate_internal_digests(&manifest, &mut entries);
     for (key, value) in entries {
         put_seed(txn, key, value).await;
     }
@@ -941,7 +931,7 @@ pub async fn stage_foreground_write<'b>(
     write: StagedWrite,
 ) -> WriteLogicalTxn<'b, <MemoryBackend as Backend>::WriteTxn<'b>> {
     use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
-    use ktann::storage::values::{ValueCodec, VectorRecord};
+    use ktann::storage::values::VectorRecord;
 
     let bucket2 = super::builders::tree_key(2);
     let target = match write {
@@ -988,13 +978,12 @@ pub async fn stage_foreground_write<'b>(
             )
             .await
             .expect("target entry");
-            let codec = ValueCodec::for_index(manifest);
-            let encode = |value| Bytes::from(codec.encode(&value).expect("encode"));
-            let encoded_record = encode(PersistentValue::VectorRecord(VectorRecord::new(
-                vec![x],
-                vec![Value::I64(2), score],
-            )));
-            let encoded_entry = encode(PersistentValue::LeafEntry(entry));
+            let encoded_record = Bytes::from(
+                VectorRecord::new(vec![x], vec![Value::I64(2), score])
+                    .encode(manifest)
+                    .expect("encode record"),
+            );
+            let encoded_entry = Bytes::from(entry.encode(manifest).expect("encode entry"));
             let replaced = membership::upsert_prepared_record(
                 &mut txn,
                 &mut sinks,
@@ -1014,7 +1003,7 @@ pub async fn stage_foreground_write<'b>(
     leaves
         .flush_actionable(&txn, &mut deferred)
         .expect("flush leaves");
-    txn.apply(deferred).await.expect("apply deferred");
+    txn.apply_final(deferred).await.expect("apply deferred");
     txn
 }
 
@@ -1030,24 +1019,22 @@ pub async fn plant_orphan_record(
 ) {
     let index = manifest.logical_index_id();
     let mut txn = super::builders::write_txn(backend, manifest).await;
-    txn.put(
-        LogicalKey::Record {
-            index,
-            id: id.clone(),
-        },
-        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
-            vec![0.5],
-            vec![Value::I64(1), Value::I64(0)],
-        )),
+    txn.put_bytes(
+        Bytes::from(keys::record_key(index, id).expect("record key")),
+        Bytes::from(
+            ktann::storage::values::VectorRecord::new(
+                vec![0.5],
+                vec![Value::I64(1), Value::I64(0)],
+            )
+            .encode(manifest)
+            .expect("encode record"),
+        ),
     )
     .await
     .expect("plant record");
-    txn.put(
-        LogicalKey::Location {
-            index,
-            id: id.clone(),
-        },
-        PersistentValue::RecordLocation(location),
+    txn.put_bytes(
+        Bytes::from(keys::location_key(index, id).expect("location key")),
+        Bytes::from(location.encode()),
     )
     .await
     .expect("plant location");

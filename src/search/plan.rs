@@ -28,11 +28,9 @@ use crate::api::{
 };
 use crate::runtime::reads::{open_validated_read, validate_raw_active_manifest};
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PersistentValue, TreeManifest, TypedScalarRef};
-use crate::storage::{
-    LogicalRange, LogicalScanCursor, RawScanPage, ReadLogicalTxn, validate_raw_scan_page,
-};
+use crate::storage::keys::{self, KeyRange, TreeKey};
+use crate::storage::values::{IndexManifest, TreeManifest, TypedScalarRef};
+use crate::storage::{RawScanPage, ReadLogicalTxn, validate_raw_scan_page};
 
 use super::predicate::{
     CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral, tree_ordinal,
@@ -464,10 +462,9 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
             validate_raw_active_manifest(manifest_raw, manifest)?;
             let mut txn = ReadLogicalTxn::for_index(raw, manifest);
 
-            let decoded = values.into_iter().map(|raw| {
-                raw.map(|b| TreeManifest::decode_raw_for_index(manifest, b))
-                    .transpose()
-            });
+            let decoded = values
+                .into_iter()
+                .map(|raw| raw.map(|b| TreeManifest::decode(manifest, b)).transpose());
             if accept_exact_chunk(
                 &keys[..first_len],
                 decoded,
@@ -492,10 +489,6 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
         TreeKeyPlan::Ranges(ranges) => {
             check()?;
             let wave = &ranges[..ranges.len().min(DIRECTORY_BATCH_SCAN)];
-            let logical_ranges: Vec<LogicalRange> = wave
-                .iter()
-                .map(|raw| LogicalRange::tree_manifest_plan(manifest, raw.clone()))
-                .collect();
             let first_limits = ScanLimits {
                 item_limit: page_limits.item_limit.min(budget as usize),
                 byte_limit: page_limits.byte_limit,
@@ -511,18 +504,15 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
             validate_raw_active_manifest(manifest_values.remove(0), manifest)?;
             let mut txn = ReadLogicalTxn::for_index(raw, manifest);
 
-            let validated_pages = logical_ranges
+            let validated_pages = wave
                 .iter()
-                .zip(wave)
                 .zip(raw_pages)
-                .map(|((logical, raw_range), page)| {
-                    validate_raw_scan_page(logical, raw_range, page)
-                })
+                .map(|(raw_range, page)| validate_raw_scan_page(raw_range, page))
                 .collect::<Result<Vec<_>>>()?;
             if consume_range_wave(
                 &mut txn,
                 &mut acc,
-                &logical_ranges,
+                wave,
                 validated_pages,
                 page_limits,
                 check,
@@ -531,7 +521,6 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
             {
                 enumerate_ranges_rest(
                     &mut txn,
-                    manifest,
                     &ranges[wave.len()..],
                     &mut acc,
                     page_limits,
@@ -583,8 +572,7 @@ async fn enumerate_tree_keys<'a, T: ReadOps>(
             .await?;
         }
         TreeKeyPlan::Ranges(ranges) => {
-            enumerate_ranges_rest(txn, manifest, ranges, &mut acc, page_limits, true, check)
-                .await?;
+            enumerate_ranges_rest(txn, ranges, &mut acc, page_limits, true, check).await?;
         }
     }
     Ok(acc.finish())
@@ -631,17 +619,12 @@ async fn enumerate_exact_keys_rest<T: ReadOps>(
 
         let batch_keys = chunk
             .iter()
-            .map(|tree_key| LogicalKey::TreeManifest {
-                index,
-                tree_key: tree_key.clone(),
-            })
+            .map(|tree_key| Bytes::from(keys::tree_manifest_key(index, tree_key)))
             .collect();
-        let values = txn.batch_get(batch_keys).await?;
-        let decoded = values.into_iter().map(|value| match value {
-            None => Ok(None),
-            Some(PersistentValue::TreeManifest(tree_manifest)) => Ok(Some(tree_manifest)),
-            Some(_) => Err(Error::new(ErrorKind::Corruption)),
-        });
+        let values = txn.batch_get_raw(batch_keys).await?;
+        let decoded = values
+            .into_iter()
+            .map(|raw| raw.map(|b| TreeManifest::decode(manifest, b)).transpose());
         if !accept_exact_chunk(chunk, decoded, acc, &mut sparse_floor, batch_cap)? {
             break;
         }
@@ -681,7 +664,6 @@ fn accept_exact_chunk(
 /// Scans remaining disjoint Tree Manifest directory ranges in bounded waves.
 async fn enumerate_ranges_rest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
     ranges: &[KeyRange],
     acc: &mut EnumeratedTrees<'_, '_>,
     page_limits: ScanLimits,
@@ -700,14 +682,10 @@ async fn enumerate_ranges_rest<T: ReadOps>(
         }
         first_step = false;
 
-        let logical_ranges: Vec<LogicalRange> = wave
-            .iter()
-            .map(|raw| LogicalRange::tree_manifest_plan(manifest, raw.clone()))
-            .collect();
-        let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
-            logical_ranges.iter().map(|range| (range, None)).collect();
+        let legs: Vec<(&KeyRange, Option<&Bytes>)> =
+            wave.iter().map(|range| (range, None)).collect();
         let pages = txn
-            .batch_scan_raw_validated(
+            .batch_scan_raw(
                 &legs,
                 ScanLimits {
                     item_limit: page_limits.item_limit.min(acc.remaining as usize),
@@ -716,7 +694,7 @@ async fn enumerate_ranges_rest<T: ReadOps>(
             )
             .await?;
 
-        if !consume_range_wave(txn, acc, &logical_ranges, pages, page_limits, check).await? {
+        if !consume_range_wave(txn, acc, wave, pages, page_limits, check).await? {
             break;
         }
     }
@@ -728,14 +706,12 @@ async fn enumerate_ranges_rest<T: ReadOps>(
 async fn consume_range_wave<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     acc: &mut EnumeratedTrees<'_, '_>,
-    logical_ranges: &[LogicalRange],
+    ranges: &[KeyRange],
     pages: Vec<RawScanPage>,
     page_limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<bool> {
-    for (range_idx, (range, (items, mut next_cursor))) in
-        logical_ranges.iter().zip(pages).enumerate()
-    {
+    for (range_idx, (range, (items, mut next_cursor))) in ranges.iter().zip(pages).enumerate() {
         if range_idx > 0 {
             super::cooperate(check).await?;
         }
@@ -749,7 +725,7 @@ async fn consume_range_wave<T: ReadOps>(
             }
             super::cooperate(check).await?;
             let (cont_items, cont_cursor) = txn
-                .scan_raw_validated(
+                .scan_raw(
                     range,
                     Some(&cursor),
                     ScanLimits {
@@ -767,22 +743,16 @@ async fn consume_range_wave<T: ReadOps>(
     Ok(true)
 }
 
-/// Decodes and validates one raw `TreeManifest` key/value pair fail-closed
-/// without allocating intermediate `LogicalScanItem` wrappers.
+/// Decodes and validates one raw `TreeManifest` key/value pair fail-closed.
 fn decode_raw_tree_manifest(
     manifest: &IndexManifest,
     tree_types: &[DataType],
     raw_key: Bytes,
     raw_value: Bytes,
 ) -> Result<(TreeKey, TreeId, PartitionKey)> {
-    let LogicalKey::TreeManifest { index, tree_key } = keys::decode_key(tree_types, &raw_key)?
-    else {
-        return Err(Error::new(ErrorKind::Corruption));
-    };
-    if index != manifest.logical_index_id() {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let tree_manifest = TreeManifest::decode_raw_for_index(manifest, raw_value)?;
+    let tree_key =
+        keys::parse_tree_manifest_key(manifest.logical_index_id(), tree_types, &raw_key)?;
+    let tree_manifest = TreeManifest::decode(manifest, raw_value)?;
     Ok((tree_key, tree_manifest.tree_id(), tree_manifest.root()))
 }
 
@@ -1473,9 +1443,7 @@ mod tests {
     use crate::storage::backend::ScanLimits;
     use crate::storage::keys::{self, KeyRange, TreeKey};
     use crate::storage::test_support::{MockReadTxn, id, pk};
-    use crate::storage::values::{
-        IndexLifecycle, IndexManifest, PersistentValue, TreeManifest, ValueCodec,
-    };
+    use crate::storage::values::{IndexLifecycle, IndexManifest, TreeManifest};
 
     use super::*;
 
@@ -1918,12 +1886,7 @@ mod tests {
     ) -> (Vec<u8>, Vec<u8>) {
         let tree_key = TreeKey::encode(types, values).expect("canonical key");
         let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
-        let value = ValueCodec::for_index(manifest)
-            .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                fixture_tree_id(&tree_key),
-                pk(1),
-            )))
-            .expect("encode");
+        let value = TreeManifest::new(fixture_tree_id(&tree_key), pk(1)).encode();
         (key, value)
     }
 
@@ -2407,12 +2370,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Corruption);
 
         let bad_key = keys::tree_manifest_range(id(1)).start().to_vec();
-        let value = ValueCodec::for_index(&manifest)
-            .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                TreeId::INITIAL,
-                pk(1),
-            )))
-            .expect("encode");
+        let value = TreeManifest::new(TreeId::INITIAL, pk(1)).encode();
         let mut txn =
             ReadLogicalTxn::for_index(MockReadTxn::new(vec![(bad_key, value)]), &manifest);
         let error = enumerate_tree_keys(

@@ -318,6 +318,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use bytes::Bytes;
+
     use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, RuntimeConfig};
     use crate::observe::labels::Operation;
     use crate::runtime::Runtime;
@@ -325,10 +327,8 @@ mod tests {
     use crate::runtime::writes::test_backend::{Fault, MiniBackend};
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::Backend;
-    use crate::storage::keys::LogicalKey;
-    use crate::storage::values::{
-        IndexManifest, KeyAllocator, PersistentValue, expect_key_allocator,
-    };
+    use crate::storage::keys;
+    use crate::storage::values::{IndexManifest, KeyAllocator};
 
     use super::{KeyPool, RESERVATION_CHUNK};
 
@@ -355,14 +355,14 @@ mod tests {
             backend.begin_read().await.unwrap(),
             manifest,
         );
-        expect_key_allocator(
-            txn.get(LogicalKey::KeyAllocator(manifest.logical_index_id()))
-                .await
-                .unwrap(),
-        )
-        .unwrap()
-        .expect("allocator")
-        .high_water()
+        let raw = txn
+            .get_raw(Bytes::from(keys::key_allocator_key(
+                manifest.logical_index_id(),
+            )))
+            .await
+            .unwrap()
+            .expect("allocator");
+        KeyAllocator::decode(raw).unwrap().high_water()
     }
 
     async fn set_high_water(backend: &MiniBackend, manifest: &IndexManifest, high_water: u64) {
@@ -372,9 +372,9 @@ mod tests {
             backend.hard_limits(),
             backend.admission_budget(),
         );
-        txn.put(
-            LogicalKey::KeyAllocator(manifest.logical_index_id()),
-            PersistentValue::KeyAllocator(KeyAllocator::new(high_water).unwrap()),
+        txn.put_bytes(
+            keys::key_allocator_key(manifest.logical_index_id()),
+            KeyAllocator::new(high_water).unwrap().encode(),
         )
         .await
         .unwrap();

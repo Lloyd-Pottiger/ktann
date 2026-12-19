@@ -14,10 +14,10 @@ use ktann::api::{
     SearchRequest, Value,
 };
 use ktann::runtime::Runtime;
+use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, ScanLimits};
-use ktann::storage::keys::LogicalKey;
-use ktann::storage::values::PersistentValue;
-use ktann::storage::{LogicalRange, ReadLogicalTxn};
+use ktann::storage::keys::{self, VerifyKey};
+use ktann::storage::values::{ChildEntry, IndexManifest, StoredHeader, TreeManifest};
 use ktann_memory::MemoryBackend;
 use tokio_util::sync::CancellationToken;
 
@@ -295,18 +295,18 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
     let memory = MemoryBackend::new();
     let runtime = build(memory.clone(), Metric::L2, false, 129).await;
     let index = runtime.open_index("routing").await.unwrap();
+    let index_id = index.logical_index_id();
     let mut txn = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
-    let Some(PersistentValue::IndexManifest(manifest)) = txn
-        .get(LogicalKey::Manifest(index.logical_index_id()))
+    let raw_manifest = txn
+        .get_raw(Bytes::from(keys::manifest_key(index_id)))
         .await
         .unwrap()
-    else {
-        panic!("manifest")
-    };
+        .expect("manifest");
+    let manifest = IndexManifest::decode_for_id(index_id, &raw_manifest).unwrap();
     let mut txn = ReadLogicalTxn::for_index(memory.begin_read().await.unwrap(), &manifest);
-    let page = txn
-        .scan(
-            &LogicalRange::index(&manifest),
+    let (items, next) = txn
+        .scan_raw(
+            &keys::index_range(index_id),
             None,
             ScanLimits {
                 item_limit: 10_000,
@@ -315,38 +315,35 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
         )
         .await
         .unwrap();
-    assert!(page.next_cursor().is_none());
+    assert!(next.is_none());
     let mut children = BTreeMap::<PartitionKey, Vec<(PartitionKey, f64)>>::new();
     let mut levels = BTreeMap::new();
     let mut leaves = BTreeMap::<PartitionKey, Vec<u64>>::new();
     let mut root = None;
-    for item in page.into_items() {
-        match (item.key(), item.value()) {
-            (LogicalKey::TreeManifest { .. }, PersistentValue::TreeManifest(tree)) => {
+    for (raw_key, raw_value) in items {
+        match keys::decode_for_verify(&[], &raw_key).unwrap() {
+            VerifyKey::TreeManifest { .. } => {
+                let tree = TreeManifest::decode(&manifest, &raw_value).unwrap();
                 root = Some(tree.root());
             }
-            (LogicalKey::Header { partition, .. }, PersistentValue::PartitionHeader(header)) => {
-                levels.insert(*partition, header.level());
+            VerifyKey::Header { partition, .. } => {
+                let header = StoredHeader::decode_for_partition(partition, &raw_value).unwrap();
+                levels.insert(partition, header.level());
             }
-            (
-                LogicalKey::ChildEntry {
-                    partition: parent,
-                    child: child_pk,
-                    ..
-                },
-                PersistentValue::ChildEntry(child),
-            ) => {
+            VerifyKey::ChildEntry {
+                partition: parent,
+                child: child_pk,
+                ..
+            } => {
+                let child = ChildEntry::decode(&manifest, &raw_value).unwrap();
                 // Zero queries remain zero under rotation. This oracle evaluates stored
                 // centroid norms directly, independently of the engine routing kernel.
                 let score = child.centroid().iter().map(|&x| f64::from(x).powi(2)).sum();
-                children
-                    .entry(*parent)
-                    .or_default()
-                    .push((*child_pk, score));
+                children.entry(parent).or_default().push((child_pk, score));
             }
-            (LogicalKey::LeafEntry { partition, id, .. }, PersistentValue::LeafEntry(_)) => {
+            VerifyKey::LeafEntry { partition, id, .. } => {
                 leaves
-                    .entry(*partition)
+                    .entry(partition)
                     .or_default()
                     .push(u64::from_be_bytes(id.as_ref().try_into().unwrap()));
             }

@@ -11,6 +11,8 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
     LogicalIndexId, OperationOptions, Result,
@@ -18,9 +20,9 @@ use crate::api::{
 use crate::bulk::WriterGrant;
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, ReadTxn, WriteTxn};
-use crate::storage::keys::LogicalKey;
-use crate::storage::values::{BuildState, IndexLifecycle, IndexManifest, PersistentValue};
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::keys;
+use crate::storage::values::{BuildState, IndexLifecycle, IndexManifest};
+use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
 
@@ -189,23 +191,6 @@ where
 
 use super::reads::retry_read;
 
-/// Reads and conflict-protects the exact handle identity before lifecycle decisions.
-pub(crate) async fn manifest<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    expected: &IndexManifest,
-) -> Result<IndexManifest> {
-    match txn
-        .get_for_update(LogicalKey::Manifest(expected.logical_index_id()))
-        .await?
-    {
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
-            Ok(*m)
-        }
-        None => Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => Err(Error::corruption()),
-    }
-}
-
 /// Classifies a `Manifest` lifecycle for an in-flight worker (`Active` supersedes this attempt).
 fn require_building_lifecycle(lifecycle: IndexLifecycle) -> Result<()> {
     match lifecycle {
@@ -222,19 +207,22 @@ pub(crate) enum BuildView {
     Building(BuildState),
 }
 
-/// Reads `(IndexManifest, BuildState)` in one retried read-only snapshot.
+/// Reads raw `(IndexManifest, BuildState)` bytes in one retried read-only snapshot.
 pub(super) async fn read_build_pair<B: Backend>(
     backend: &Arc<B>,
     options: &OperationOptions,
     retry: RetryPolicy,
     id: LogicalIndexId,
-) -> Result<[Option<PersistentValue>; 2]> {
+) -> Result<[Option<Bytes>; 2]> {
     let fetched = retry_read(options, retry, || {
         let backend = Arc::clone(backend);
         async move {
             let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            txn.batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                .await
+            txn.batch_get_raw(vec![
+                Bytes::from(keys::manifest_key(id)),
+                Bytes::from(keys::build_state_key(id)),
+            ])
+            .await
         }
     })
     .await?;
@@ -259,18 +247,18 @@ pub(crate) async fn read_build_view<B: Backend>(
     )
     .await?;
     match manifest {
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+        Some(raw) => {
+            let m = IndexManifest::decode_matching(expected, &raw)?;
             match m.lifecycle() {
-                IndexLifecycle::Active => return Ok(BuildView::Active(*m)),
+                IndexLifecycle::Active => return Ok(BuildView::Active(m)),
                 IndexLifecycle::Building => {}
             }
         }
         None => return Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => return Err(Error::corruption()),
     }
     match state {
-        Some(PersistentValue::BuildState(s)) => Ok(BuildView::Building(*s)),
-        _ => Err(Error::corruption()),
+        Some(raw) => Ok(BuildView::Building(BuildState::decode(&raw)?)),
+        None => Err(Error::corruption()),
     }
 }
 
@@ -375,17 +363,17 @@ async fn read_active<T: ReadTxn>(
     expected: &IndexManifest,
 ) -> Result<Option<IndexManifest>> {
     match txn
-        .get(LogicalKey::Manifest(expected.logical_index_id()))
+        .get_raw(Bytes::from(keys::manifest_key(expected.logical_index_id())))
         .await?
     {
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+        Some(raw) => {
+            let m = IndexManifest::decode_matching(expected, &raw)?;
             match m.lifecycle() {
-                IndexLifecycle::Active => Ok(Some(*m)),
+                IndexLifecycle::Active => Ok(Some(m)),
                 IndexLifecycle::Building => Ok(None),
             }
         }
         None => Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => Err(Error::corruption()),
     }
 }
 
@@ -394,7 +382,7 @@ async fn read_active<T: ReadTxn>(
 /// Re-claiming the same `ShardMap` preserves `map_epoch`, existing serving data, and
 /// `UnitAttempt` rows so already-completed units remain publishable under the new grant.
 /// Switching to a different `ShardMap` bumps `map_epoch = epoch` and atomically clears
-/// `LogicalRange::serving_data` and `LogicalRange::unit_attempts` inside the claim
+/// `keys::serving_data_range` and `keys::unit_attempts_range` inside the claim
 /// transaction, preventing stale data or `M -> M' -> M` receipt reuse.
 ///
 /// The claim is not idempotent, so an unknown commit outcome is returned rather than
@@ -415,8 +403,8 @@ pub(crate) async fn claim_epoch<B: Backend>(
         u32::try_from(shard_map.units().len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
         shard_map.total_rows(),
     );
-    let serving_range = LogicalRange::serving_data(index);
-    let attempts_range = LogicalRange::unit_attempts(index);
+    let serving_range = keys::serving_data_range(id);
+    let attempts_range = keys::unit_attempts_range(id);
     let (serving_ref, attempts_ref) = (&serving_range, &attempts_range);
     retry_ctx_write(
         bulk,
@@ -426,12 +414,22 @@ pub(crate) async fn claim_epoch<B: Backend>(
         Operation::RunBulkBuild,
         UnknownCommit::Propagate,
         |mut txn| async move {
-            txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                .await?;
-            require_building_lifecycle(manifest(&mut txn, index).await?.lifecycle())?;
-            let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) => *s,
-                _ => return Err(Error::corruption()),
+            let [manifest_raw, state_raw]: [Option<Bytes>; 2] = txn
+                .batch_get_raw_for_update(vec![
+                    Bytes::from(keys::manifest_key(id)),
+                    Bytes::from(keys::build_state_key(id)),
+                ])
+                .await?
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::Backend))?;
+            let current_manifest = match manifest_raw {
+                Some(raw) => IndexManifest::decode_matching(index, &raw)?,
+                None => return Err(Error::new(ErrorKind::IndexNotFound)),
+            };
+            require_building_lifecycle(current_manifest.lifecycle())?;
+            let existing = match state_raw {
+                Some(raw) => BuildState::decode(&raw)?,
+                None => return Err(Error::corruption()),
             };
             let next_epoch = existing
                 .epoch
@@ -462,9 +460,9 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 units,
                 total_items,
             };
-            txn.put(
-                LogicalKey::BuildState(id),
-                PersistentValue::BuildState(Box::new(state)),
+            txn.put_bytes(
+                Bytes::from(keys::build_state_key(id)),
+                Bytes::from(state.encode()?),
             )
             .await?;
             Ok((Some(txn), grant))
@@ -486,28 +484,27 @@ pub(crate) fn effective_budget(
     Ok(budget)
 }
 
-/// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
+/// Authoritative in-flight fence check operating on raw `(IndexManifest, BuildState)` bytes.
 ///
 /// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
 /// is a valid `BuildState`, and its epoch, `map_epoch`, and bound Shard Map still match
 /// `grant`.
-pub(crate) fn check_in_flight_fence<'a>(
-    manifest_val: Option<&PersistentValue>,
-    state_val: Option<&'a PersistentValue>,
+pub(crate) fn check_in_flight_fence(
+    manifest_val: Option<&[u8]>,
+    state_val: Option<&[u8]>,
     expected: &IndexManifest,
     grant: WriterGrant,
-) -> Result<&'a BuildState> {
+) -> Result<BuildState> {
     match manifest_val {
         None => return Err(Error::new(ErrorKind::IndexNotFound)),
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+        Some(raw) => {
+            let m = IndexManifest::decode_matching(expected, raw)?;
             require_building_lifecycle(m.lifecycle())?;
         }
-        _ => return Err(Error::corruption()),
     }
     let state = match state_val {
-        Some(PersistentValue::BuildState(s)) => s,
+        Some(raw) => BuildState::decode(raw)?,
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
-        _ => return Err(Error::corruption()),
     };
     if state.epoch != grant.epoch
         || state.map_epoch != grant.map_epoch
@@ -519,13 +516,20 @@ pub(crate) fn check_in_flight_fence<'a>(
 }
 
 /// Conflict-protects `(Manifest, BuildState)` in `txn` and checks `grant`, returning the current `BuildState`.
+#[allow(dead_code)]
 pub(crate) async fn check_txn_fence<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
     grant: WriterGrant,
 ) -> Result<BuildState> {
     let id = expected.logical_index_id();
-    let m = txn.get_for_update(LogicalKey::Manifest(id)).await?;
-    let s = txn.get_for_update(LogicalKey::BuildState(id)).await?;
-    Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, grant)?.clone())
+    let [m, s]: [Option<Bytes>; 2] = txn
+        .batch_get_raw_for_update(vec![
+            Bytes::from(keys::manifest_key(id)),
+            Bytes::from(keys::build_state_key(id)),
+        ])
+        .await?
+        .try_into()
+        .map_err(|_| Error::new(ErrorKind::Backend))?;
+    check_in_flight_fence(m.as_deref(), s.as_deref(), expected, grant)
 }

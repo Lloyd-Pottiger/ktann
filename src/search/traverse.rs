@@ -23,13 +23,11 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, SearchBudgets, TreeId};
 use crate::storage::backend::ReadOps;
+use crate::storage::keys::{self, KeyRange};
 use crate::storage::values::{
     IndexManifest, LeafCounter, PartitionHeader, PartitionState, StoredHeader,
 };
-use crate::storage::{
-    LogicalRange, LogicalScanCursor, PartitionMetaKey, PartitionMetaKind, RawScanPage,
-    ReadLogicalTxn,
-};
+use crate::storage::{PartitionMetaKey, PartitionMetaKind, RawScanPage, ReadLogicalTxn};
 
 use super::CoopBudget;
 use super::cache::{
@@ -120,7 +118,7 @@ fn prepare_partition<'a>(
 /// aligned 1:1 with the wave's entries (or empty when the wave holds no leaves).
 #[derive(Default)]
 struct SpeculativeLeafPlan {
-    ranges: Vec<(usize, LogicalRange)>,
+    ranges: Vec<(usize, KeyRange)>,
     peeked: Vec<Option<(u64, Arc<LeafBody>)>>,
 }
 
@@ -178,7 +176,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
     context: &VisitContext<'_>,
     entries: &[FrontierEntry],
     prefetched_root_header: &mut Option<PartitionHeader>,
-    spec_ranges: &[(usize, LogicalRange)],
+    spec_ranges: &[(usize, KeyRange)],
 ) -> Result<(Vec<Result<PartitionHeader>>, Vec<Option<RawScanPage>>)> {
     // `Some` marks the one slot served by the startup-prefetched root Header.
     let mut prefetched_slot = None;
@@ -208,7 +206,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
         }
     }
 
-    let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
+    let legs: Vec<(&KeyRange, Option<&Bytes>)> =
         spec_ranges.iter().map(|(_, range)| (range, None)).collect();
     let limits = leg_scan_limits(BODY_SCAN_LIMITS, context.prefetch_byte_cap(), legs.len());
     let (raw_values, pages) = txn
@@ -231,7 +229,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
                 .next()
                 .flatten()
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))
-                .and_then(LeafCounter::decode_raw)
+                .and_then(LeafCounter::decode)
                 .and_then(LeafCounter::visit_view),
             None => {
                 let raw_header = raw_values.next().flatten();
@@ -256,8 +254,8 @@ fn decode_header_view(
     raw_counter: Option<Bytes>,
 ) -> Result<PartitionHeader> {
     let raw_header = raw_header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
-    StoredHeader::decode_raw_for_partition(partition, raw_header)?.with_counter(counter)
+    let counter = raw_counter.map(LeafCounter::decode).transpose()?;
+    StoredHeader::decode_for_partition(partition, raw_header)?.with_counter(counter)
 }
 
 /// One bounded traversal request over the enumerated trees of one snapshot.
@@ -787,14 +785,11 @@ impl Traversal<'_> {
         // Fast path for unfiltered all-leaf waves: peek `entries` directly
         // without allocating a candidate-slot index vector.
         let mut ranges = Vec::new();
-        let push_cold = |slot: usize, ranges: &mut Vec<(usize, LogicalRange)>| -> Result<()> {
+        let push_cold = |slot: usize, ranges: &mut Vec<(usize, KeyRange)>| -> Result<()> {
             if ranges.len() < max_legs {
                 let entry = entries[slot];
                 let tree_id = context.request.trees[entry.tree as usize];
-                ranges.push((
-                    slot,
-                    LogicalRange::leaf_body(context.manifest, tree_id, entry.partition)?,
-                ));
+                ranges.push((slot, keys::leaf_body_range(index, tree_id, entry.partition)));
             }
             Ok(())
         };

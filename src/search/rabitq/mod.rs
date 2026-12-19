@@ -75,6 +75,7 @@ impl ValidatedRaBitQ {
 
     /// Validates an owned persistent payload for `dimension` and wraps it as
     /// canonically valid for trusted re-encoding.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn validate_bytes(encoded: Bytes, dimension: usize) -> Result<Self> {
         sign::validate(&encoded, dimension)?;
         let dimension = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;

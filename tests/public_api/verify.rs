@@ -23,11 +23,10 @@ use ktann::maintenance::split::{self, Advance};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::digest::MultisetDigest;
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey, VerifyKey};
 use ktann::storage::values::{
     ChildEntry, IndexIdAllocator, IndexManifest, LeafCounter, LeafEntry, OpaquePayload,
-    PartitionHeader, PartitionState, PartitionTransition, PersistentValue, RecordLocation,
-    ValueCodec,
+    PartitionHeader, PartitionState, PartitionTransition, RecordLocation, StoredHeader,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -121,13 +120,12 @@ async fn two_record_setup() -> (
     (backend, runtime, index, manifest)
 }
 
-/// Writes one typed but semantically inconsistent value, bypassing the
-/// mutation protocol's invariants.
-async fn typed_put(
+/// Writes one raw canonical value, bypassing the mutation protocol's invariants.
+async fn put_index_bytes(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    key: LogicalKey,
-    value: PersistentValue,
+    key: impl Into<Bytes>,
+    value: impl Into<Bytes>,
 ) {
     let raw = backend.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
@@ -136,7 +134,7 @@ async fn typed_put(
         backend.hard_limits(),
         backend.admission_budget(),
     );
-    txn.put(key, value).await.expect("typed put");
+    txn.put_bytes(key, value).await.expect("put bytes");
     txn.commit().await.expect("commit");
 }
 
@@ -146,17 +144,17 @@ async fn raw_delete(backend: &MemoryBackend, key: Vec<u8>) {
     txn.commit().await.expect("commit");
 }
 
-async fn read_typed(
+async fn read_index_bytes(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    key: LogicalKey,
-) -> PersistentValue {
+    key: impl Into<Bytes>,
+) -> Bytes {
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, manifest);
-    txn.get(key)
+    txn.get_raw(key)
         .await
-        .expect("typed read")
-        .expect("typed value present")
+        .expect("read bytes")
+        .expect("value present")
 }
 
 async fn read_leaf_entry(
@@ -167,21 +165,14 @@ async fn read_leaf_entry(
     id: Bytes,
 ) -> LeafEntry {
     let tree_id = tree_id_of(backend, manifest, &tree_key(bucket)).await;
-    match read_typed(
+    let raw = read_index_bytes(
         backend,
         manifest,
-        LogicalKey::LeafEntry {
-            index: manifest.logical_index_id(),
-            tree_id,
-            partition,
-            id,
-        },
+        keys::leaf_entry_key(manifest.logical_index_id(), tree_id, partition, &id)
+            .expect("leaf entry key"),
     )
-    .await
-    {
-        PersistentValue::LeafEntry(entry) => entry,
-        other => panic!("leaf entry must exist, got {other:?}"),
-    }
+    .await;
+    LeafEntry::decode(manifest, &raw).expect("decode leaf entry")
 }
 
 async fn advance_split_to_completion(
@@ -209,15 +200,11 @@ async fn put_header(
     partition: PartitionKey,
     header: PartitionHeader,
 ) {
-    typed_put(
+    put_index_bytes(
         backend,
         manifest,
-        LogicalKey::Header {
-            index: manifest.logical_index_id(),
-            tree_id,
-            partition,
-        },
-        PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(header)),
+        keys::header_key(manifest.logical_index_id(), tree_id, partition),
+        StoredHeader::from(header).encode().expect("encode header"),
     )
     .await;
 }
@@ -228,14 +215,13 @@ async fn put_tree_reverse(
     tree_id: TreeId,
     tk: TreeKey,
 ) {
-    typed_put(
+    put_index_bytes(
         backend,
         manifest,
-        LogicalKey::TreeReverse {
-            index: manifest.logical_index_id(),
-            tree_id,
-        },
-        PersistentValue::TreeReverse(ktann::storage::values::TreeReverse::new(tk)),
+        keys::tree_reverse_key(manifest.logical_index_id(), tree_id),
+        ktann::storage::values::TreeReverse::new(tk)
+            .encode(manifest)
+            .expect("encode tree reverse"),
     )
     .await;
 }
@@ -248,16 +234,11 @@ async fn put_child_entry(
     child: PartitionKey,
     entry: ChildEntry,
 ) {
-    typed_put(
+    put_index_bytes(
         backend,
         manifest,
-        LogicalKey::ChildEntry {
-            index: manifest.logical_index_id(),
-            tree_id,
-            partition,
-            child,
-        },
-        PersistentValue::ChildEntry(entry),
+        keys::child_entry_key(manifest.logical_index_id(), tree_id, partition, child),
+        entry.encode(manifest).expect("encode child entry"),
     )
     .await;
 }
@@ -269,14 +250,13 @@ async fn put_record(
     vector: Vec<f32>,
     fields: Vec<Value>,
 ) {
-    typed_put(
+    put_index_bytes(
         backend,
         manifest,
-        LogicalKey::Record {
-            index: manifest.logical_index_id(),
-            id,
-        },
-        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(vector, fields)),
+        keys::record_key(manifest.logical_index_id(), &id).expect("record key"),
+        ktann::storage::values::VectorRecord::new(vector, fields)
+            .encode(manifest)
+            .expect("encode record"),
     )
     .await;
 }
@@ -590,11 +570,10 @@ async fn record_without_location_is_membership() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn orphan_payload_is_membership() {
-    let (backend, runtime, index, manifest) = two_record_setup().await;
-    let payload = ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::OpaquePayload(
-            OpaquePayload::new(Bytes::from_static(b"blob")).expect("payload"),
-        ))
+    let (backend, runtime, index, _manifest) = two_record_setup().await;
+    let payload = OpaquePayload::new(Bytes::from_static(b"blob"))
+        .expect("payload")
+        .encode()
         .expect("encode payload");
     raw_put(
         &backend,
@@ -616,14 +595,11 @@ async fn divergent_location_is_membership_on_both_sides() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
     let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     // The Location names a leaf that is not where the Leaf Entry lives.
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::Location {
-            index: index.logical_index_id(),
-            id: rid(0),
-        },
-        PersistentValue::RecordLocation(RecordLocation::new(tid, pk(99))),
+        keys::location_key(index.logical_index_id(), &rid(0)).expect("location key"),
+        RecordLocation::new(tid, pk(99)).encode(),
     )
     .await;
     let report = index
@@ -654,7 +630,7 @@ async fn wrong_header_count_is_count_mismatch() {
         pk(1),
         PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
     ) {
-        typed_put(&backend, &manifest, entry_key, value).await;
+        put_index_bytes(&backend, &manifest, entry_key, value).await;
     }
     let report = index
         .verify(VerifyOptions::default())
@@ -690,14 +666,11 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
     raw_delete(&backend, unknown_subkind_key).await;
 
     // Non-zero parent_hint on root reports a Membership issue.
-    let bad_root = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::PartitionHeader(
-            ktann::storage::values::StoredHeader::from(
-                PartitionHeader::new(1, 2, 1, Some(pk(2)), PartitionTransition::Ready)
-                    .expect("header"),
-            ),
-        ))
-        .expect("encode bad root header");
+    let bad_root = StoredHeader::from(
+        PartitionHeader::new(1, 2, 1, Some(pk(2)), PartitionTransition::Ready).expect("header"),
+    )
+    .encode()
+    .expect("encode bad root header");
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
         Bytes::from(keys::header_key(index.logical_index_id(), tid, pk(1))),
@@ -731,13 +704,11 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
     );
 
     // Unassigned PartitionTransition wire tag (3) on root fails closed as InvalidEncoding.
-    let mut bad_state_root = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::PartitionHeader(
-            ktann::storage::values::StoredHeader::from(
-                PartitionHeader::new(1, 2, 1, None, PartitionTransition::Ready).expect("header"),
-            ),
-        ))
-        .expect("encode root header");
+    let mut bad_state_root = StoredHeader::from(
+        PartitionHeader::new(1, 2, 1, None, PartitionTransition::Ready).expect("header"),
+    )
+    .encode()
+    .expect("encode root header");
     bad_state_root[13] = 3;
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
@@ -835,29 +806,26 @@ async fn duplicate_incoming_child_reference_is_membership() {
         .expect("scan index");
     for item in index_page.items() {
         if matches!(
-            keys::decode_key(&[DataType::I64], item.key()),
-            Ok(LogicalKey::ChildDelta { partition, .. }) if partition == root_pk
+            keys::decode_for_verify(&[DataType::I64], item.key()),
+            Ok(VerifyKey::ChildDelta { partition, .. }) if partition == root_pk
         ) {
             raw_delete(&backend, item.key().to_vec()).await;
         }
     }
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::KeyAllocator(id),
-        PersistentValue::KeyAllocator(
-            ktann::storage::values::KeyAllocator::new(mid_b.get()).expect("allocator"),
-        ),
+        keys::key_allocator_key(id),
+        ktann::storage::values::KeyAllocator::new(mid_b.get())
+            .expect("allocator")
+            .encode(),
     )
     .await;
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::TreeManifest {
-            index: id,
-            tree_key: tk.clone(),
-        },
-        PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(tid, root_pk)),
+        keys::tree_manifest_key(id, &tk),
+        ktann::storage::values::TreeManifest::new(tid, root_pk).encode(),
     )
     .await;
     for (p, h) in [
@@ -909,19 +877,14 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
     // Rewrite r0's Leaf Entry with a different non-key field so only the
     // projection check fires.
     let original = read_leaf_entry(&backend, &manifest, 1, pk(1), rid(0)).await;
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafEntry {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: pk(1),
-            id: rid(0),
-        },
-        PersistentValue::LeafEntry(LeafEntry::new(
-            vec![Value::I64(1)],
-            original.rabitq().clone(),
-        )),
+        keys::leaf_entry_key(index.logical_index_id(), tid, pk(1), &rid(0))
+            .expect("leaf entry key"),
+        LeafEntry::new(vec![Value::I64(1)], original.rabitq().clone())
+            .encode(&manifest)
+            .expect("encode leaf entry"),
     )
     .await;
     let report = index
@@ -951,9 +914,7 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn allocator_below_index_is_count_mismatch() {
     let (backend, runtime, index, _manifest) = two_record_setup().await;
-    let encoded = ValueCodec::bootstrap()
-        .encode(&PersistentValue::IndexIdAllocator(IndexIdAllocator::new(0)))
-        .expect("encode allocator");
+    let encoded = IndexIdAllocator::new(0).encode();
     raw_put(
         &backend,
         keys::index_id_allocator_key(),
@@ -1184,33 +1145,21 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     // its entries, fails closed.
     let (backend, runtime, index, manifest) = two_record_setup().await;
     let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
-    let counter_key = LogicalKey::LeafCounter {
-        index: index.logical_index_id(),
-        tree_id: tid,
-        partition: pk(1),
-    };
-    let orig_counter = match read_typed(&backend, &manifest, counter_key.clone()).await {
-        PersistentValue::LeafCounter(counter) => counter,
-        other => panic!("expected leaf counter, got {other:?}"),
-    };
-    raw_delete(
-        &backend,
-        keys::leaf_counter_key(index.logical_index_id(), tid, pk(1)),
-    )
-    .await;
+    let counter_key = keys::leaf_counter_key(index.logical_index_id(), tid, pk(1));
+    let orig_counter =
+        LeafCounter::decode(&read_index_bytes(&backend, &manifest, counter_key.clone()).await)
+            .expect("decode leaf counter");
+    raw_delete(&backend, counter_key.clone()).await;
     let report = index
         .verify(VerifyOptions::default())
         .await
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Reachability]);
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
         counter_key.clone(),
-        PersistentValue::LeafCounter(LeafCounter::new(
-            orig_counter.entry_count() + 1,
-            orig_counter.cache_epoch(),
-        )),
+        LeafCounter::new(orig_counter.entry_count() + 1, orig_counter.cache_epoch()).encode(),
     )
     .await;
     let report = index
@@ -1220,22 +1169,12 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
     // A counter without a partition, merged in from the separate counter
     // family, is unowned.
-    typed_put(
+    put_index_bytes(&backend, &manifest, counter_key, orig_counter.encode()).await;
+    put_index_bytes(
         &backend,
         &manifest,
-        counter_key.clone(),
-        PersistentValue::LeafCounter(orig_counter),
-    )
-    .await;
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::LeafCounter {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: pk(9),
-        },
-        PersistentValue::LeafCounter(LeafCounter::new(0, 1)),
+        keys::leaf_counter_key(index.logical_index_id(), tid, pk(9)),
+        LeafCounter::new(0, 1).encode(),
     )
     .await;
     let report = index
@@ -1407,18 +1346,16 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
         let (left_leaf, right_leaf) = (leaves[0], leaves[1]);
         let mut left_ids = Vec::new();
         for i in 0..6_u32 {
-            let PersistentValue::RecordLocation(loc) = read_typed(
-                &backend,
+            let loc = RecordLocation::decode(
                 &manifest,
-                LogicalKey::Location {
-                    index: index.logical_index_id(),
-                    id: rid(i),
-                },
+                &read_index_bytes(
+                    &backend,
+                    &manifest,
+                    keys::location_key(index.logical_index_id(), &rid(i)).expect("location key"),
+                )
+                .await,
             )
-            .await
-            else {
-                panic!("missing location for {i}");
-            };
+            .expect("decode location");
             if loc.leaf() == left_leaf {
                 left_ids.push(rid(i));
             }
@@ -1476,7 +1413,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
             .await
             .expect("scan index");
         for item in page.items() {
-            let _ = keys::decode_key(&tk_types, item.key()).expect("canonical key");
+            let _ = keys::decode_for_verify(&tk_types, item.key()).expect("canonical key");
         }
         drop(raw);
 
@@ -1597,17 +1534,12 @@ async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
     // (under `bucket = 1`) untouched. Verify must check the Tree Key bound to
     // the LeafEntry's `TreeId` against the VectorRecord's projection and flag
     // RecordProjectionMismatch.
-    typed_put(
+    put_record(
         &backend,
         &manifest,
-        LogicalKey::Record {
-            index: index.logical_index_id(),
-            id: rid(0),
-        },
-        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
-            vec![0.0_f32],
-            vec![Value::I64(99), Value::I64(0)],
-        )),
+        rid(0),
+        vec![0.0_f32],
+        vec![Value::I64(99), Value::I64(0)],
     )
     .await;
     let report = index
@@ -1748,19 +1680,14 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
     let mut flipped = original.rabitq().to_vec();
     let sign_byte = 20 + (42 / 8);
     flipped[sign_byte] ^= 1_u8 << (42 % 8);
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafEntry {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: pk(1),
-            id: rid(0),
-        },
-        PersistentValue::LeafEntry(LeafEntry::new(
-            original.fields().to_vec(),
-            Bytes::from(flipped),
-        )),
+        keys::leaf_entry_key(index.logical_index_id(), tid, pk(1), &rid(0))
+            .expect("leaf entry key"),
+        LeafEntry::new(original.fields().to_vec(), Bytes::from(flipped))
+            .encode(&manifest)
+            .expect("encode leaf entry"),
     )
     .await;
 
@@ -1829,21 +1756,16 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
         .find(|(tk, _, _)| *tk == tree_key(2))
         .map(|(_, pk, _)| pk)
         .expect("tree 2 partition");
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafCounter {
-            index: index.logical_index_id(),
-            tree_id: tid_2,
-            partition: tree2_leaf,
-        },
-        PersistentValue::LeafCounter(LeafCounter::new(99, 1)),
+        keys::leaf_counter_key(index.logical_index_id(), tid_2, tree2_leaf),
+        LeafCounter::new(99, 1).encode(),
     )
     .await;
-    let payload = ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::OpaquePayload(
-            OpaquePayload::new(Bytes::from_static(b"orphan")).expect("payload"),
-        ))
+    let payload = OpaquePayload::new(Bytes::from_static(b"orphan"))
+        .expect("payload")
+        .encode()
         .expect("encode payload");
     raw_put(
         &backend,
@@ -1965,62 +1887,43 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         .map(|(_, p, _)| p)
         .collect();
     assert_eq!(leaves.len(), 2);
-    let r0_loc = match read_typed(
-        &backend,
+    let r0_loc = RecordLocation::decode(
         &manifest,
-        LogicalKey::Location {
-            index: index.logical_index_id(),
-            id: rid(0),
-        },
+        &read_index_bytes(
+            &backend,
+            &manifest,
+            keys::location_key(index.logical_index_id(), &rid(0)).expect("location key"),
+        )
+        .await,
     )
-    .await
-    {
-        PersistentValue::RecordLocation(loc) => loc,
-        other => panic!("expected location, got {other:?}"),
-    };
+    .expect("decode location");
     let other_leaf = leaves
         .into_iter()
         .find(|&p| p != r0_loc.leaf())
         .expect("sibling leaf");
     let dup_entry = read_leaf_entry(&backend, &manifest, 1, r0_loc.leaf(), rid(0)).await;
-    let other_counter = match read_typed(
-        &backend,
-        &manifest,
-        LogicalKey::LeafCounter {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: other_leaf,
-        },
+    let other_counter = LeafCounter::decode(
+        &read_index_bytes(
+            &backend,
+            &manifest,
+            keys::leaf_counter_key(index.logical_index_id(), tid, other_leaf),
+        )
+        .await,
     )
-    .await
-    {
-        PersistentValue::LeafCounter(counter) => counter,
-        other => panic!("expected counter, got {other:?}"),
-    };
-    typed_put(
+    .expect("decode counter");
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafEntry {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: other_leaf,
-            id: rid(0),
-        },
-        PersistentValue::LeafEntry(dup_entry),
+        keys::leaf_entry_key(index.logical_index_id(), tid, other_leaf, &rid(0))
+            .expect("leaf entry key"),
+        dup_entry.encode(&manifest).expect("encode leaf entry"),
     )
     .await;
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafCounter {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: other_leaf,
-        },
-        PersistentValue::LeafCounter(LeafCounter::new(
-            other_counter.entry_count() + 1,
-            other_counter.cache_epoch(),
-        )),
+        keys::leaf_counter_key(index.logical_index_id(), tid, other_leaf),
+        LeafCounter::new(other_counter.entry_count() + 1, other_counter.cache_epoch()).encode(),
     )
     .await;
 
@@ -2037,15 +1940,11 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         keys::leaf_entry_key(index.logical_index_id(), tid, other_leaf, &rid(0)).expect("dup key"),
     )
     .await;
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafCounter {
-            index: index.logical_index_id(),
-            tree_id: tid,
-            partition: other_leaf,
-        },
-        PersistentValue::LeafCounter(other_counter),
+        keys::leaf_counter_key(index.logical_index_id(), tid, other_leaf),
+        other_counter.encode(),
     )
     .await;
     raw_put(
@@ -2148,14 +2047,11 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
     put_tree_reverse(&backend, &manifest, tid1, tk1.clone()).await;
 
     // 2. Duplicate TreeId across two TreeManifests.
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::TreeManifest {
-            index: index_id,
-            tree_key: tk2.clone(),
-        },
-        PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1))),
+        keys::tree_manifest_key(index_id, &tk2),
+        TreeManifest::new(tid1, pk(1)).encode(),
     )
     .await;
     let rep = index
@@ -2163,14 +2059,11 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         .await
         .expect("verify");
     assert!(rep.complete && kinds(&rep).contains(&VerifyIssueKind::Membership));
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::TreeManifest {
-            index: index_id,
-            tree_key: tk2.clone(),
-        },
-        PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
+        keys::tree_manifest_key(index_id, &tk2),
+        TreeManifest::new(tid2, pk(1)).encode(),
     )
     .await;
 
@@ -2282,16 +2175,8 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
     .await;
 
     // 7. verify_partition catches root-flag disagreement and missing root partition.
-    let saved_root_header = read_typed(
-        &backend,
-        &manifest,
-        LogicalKey::Header {
-            index: index_id,
-            tree_id: tid1,
-            partition: pk(1),
-        },
-    )
-    .await;
+    let saved_root_header =
+        read_index_bytes(&backend, &manifest, keys::header_key(index_id, tid1, pk(1))).await;
     put_header(
         &backend,
         &manifest,
@@ -2319,24 +2204,20 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         .await
         .expect("verify_partition missing root");
     assert!(missing_root.complete && kinds(&missing_root).contains(&VerifyIssueKind::Reachability));
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::Header {
-            index: index_id,
-            tree_id: tid1,
-            partition: pk(1),
-        },
+        keys::header_key(index_id, tid1, pk(1)),
         saved_root_header,
     )
     .await;
 
     // 8. KeyAllocator regressed below committed TreeIds.
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::KeyAllocator(index_id),
-        PersistentValue::KeyAllocator(KeyAllocator::new(1).expect("allocator")),
+        keys::key_allocator_key(index_id),
+        KeyAllocator::new(1).expect("allocator").encode(),
     )
     .await;
     let rep = index
@@ -2487,11 +2368,11 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
             .map(|(_, p, _)| *p)
             .expect("root");
         let orphan = pk(root_pk.get() + 50);
-        typed_put(
+        put_index_bytes(
             &backend,
             &manifest,
-            LogicalKey::KeyAllocator(id),
-            PersistentValue::KeyAllocator(KeyAllocator::new(orphan.get()).expect("hw")),
+            keys::key_allocator_key(id),
+            KeyAllocator::new(orphan.get()).expect("hw").encode(),
         )
         .await;
         for (k, v) in header_entries(
@@ -2500,17 +2381,16 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
             orphan,
             PartitionHeader::new(1, 0, 1, Some(root_pk), PartitionTransition::Ready).expect("hdr"),
         ) {
-            typed_put(&backend, &manifest, k, v).await;
+            put_index_bytes(&backend, &manifest, k, v).await;
         }
-        typed_put(
+        put_index_bytes(
             &backend,
             &manifest,
-            LogicalKey::LeafCenter {
-                index: id,
-                tree_id: tid,
-                partition: orphan,
-            },
-            PersistentValue::LeafCenter(LeafCenterValue::quantize(&[0.0]).expect("center")),
+            keys::leaf_center_key(id, tid, orphan),
+            LeafCenterValue::quantize(&[0.0])
+                .expect("center")
+                .encode(&manifest)
+                .expect("encode center"),
         )
         .await;
         assert_all_modes_detect(&index, VerifyIssueKind::Reachability, "orphan partition").await;
@@ -2534,11 +2414,11 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         let new_digest = (MultisetDigest::from_be_bytes(root_hdr.child_digest())
             + child_entry_digest(ghost, &centroid))
         .to_be_bytes();
-        typed_put(
+        put_index_bytes(
             &backend,
             &manifest,
-            LogicalKey::KeyAllocator(id),
-            PersistentValue::KeyAllocator(KeyAllocator::new(ghost.get()).expect("hw")),
+            keys::key_allocator_key(id),
+            KeyAllocator::new(ghost.get()).expect("hw").encode(),
         )
         .await;
         put_header(
@@ -2612,21 +2492,18 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
             .max()
             .expect("max");
         let bogus_root = pk(max_pk + 10);
-        typed_put(
+        put_index_bytes(
             &backend,
             &manifest,
-            LogicalKey::KeyAllocator(id),
-            PersistentValue::KeyAllocator(KeyAllocator::new(bogus_root.get()).expect("hw")),
+            keys::key_allocator_key(id),
+            KeyAllocator::new(bogus_root.get()).expect("hw").encode(),
         )
         .await;
-        typed_put(
+        put_index_bytes(
             &backend,
             &manifest,
-            LogicalKey::TreeManifest {
-                index: id,
-                tree_key: tree_key(1),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tid, bogus_root)),
+            keys::tree_manifest_key(id, &tree_key(1)),
+            TreeManifest::new(tid, bogus_root).encode(),
         )
         .await;
         assert_all_modes_detect(
@@ -2670,16 +2547,14 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         assert_all_modes_detect(&index, VerifyIssueKind::Membership, "child_digest mismatch").await;
 
         put_header(&backend, &manifest, tid, root_pk, root_hdr).await;
-        typed_put(
+        put_index_bytes(
             &backend,
             &manifest,
-            LogicalKey::ChildDelta {
-                index: id,
-                tree_id: tid,
-                partition: root_pk,
-                epoch: root_hdr.cache_epoch() + 5,
-            },
-            PersistentValue::ChildDelta(ChildDelta::new(vec![pk(1)], vec![]).expect("delta")),
+            keys::child_delta_key(id, tid, root_pk, root_hdr.cache_epoch() + 5),
+            ChildDelta::new(vec![pk(1)], vec![])
+                .expect("delta")
+                .encode(&manifest)
+                .expect("encode delta"),
         )
         .await;
         assert_all_modes_detect(
@@ -2948,13 +2823,13 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
     }
 
     // Cross-shard KeyAllocator regression is caught identically to Index::verify.
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::KeyAllocator(id),
-        PersistentValue::KeyAllocator(
-            ktann::storage::values::KeyAllocator::new(1).expect("low hw"),
-        ),
+        keys::key_allocator_key(id),
+        ktann::storage::values::KeyAllocator::new(1)
+            .expect("low hw")
+            .encode(),
     )
     .await;
     let plan = index
@@ -3195,15 +3070,11 @@ async fn tree_transition_preserves_closing_hash_and_bare_index_prefix_does_not_d
     //    follows immediately in `(tree_id, pk)` order. Advancing `TreeReverse`
     //    to Tree 2 before closing Tree 1's last partition must preserve Tree 1's
     //    non-zero `tree_key_hash` in both full `verify` and sharded `verify`.
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafCounter {
-            index: id,
-            tree_id: tid1,
-            partition: pk(1),
-        },
-        PersistentValue::LeafCounter(LeafCounter::new(99, 1)),
+        keys::leaf_counter_key(id, tid1, pk(1)),
+        LeafCounter::new(99, 1).encode(),
     )
     .await;
     let full = index
@@ -3227,15 +3098,11 @@ async fn tree_transition_preserves_closing_hash_and_bare_index_prefix_does_not_d
     // Restore LeafCounter and inject a corrupt bare 9-byte `index_prefix` key
     // (missing kind byte), which sorts before `0x00 Manifest`. Neither full
     // verify nor sharded verify may drain `LeafCounter`/`TreeReverse` early.
-    typed_put(
+    put_index_bytes(
         &backend,
         &manifest,
-        LogicalKey::LeafCounter {
-            index: id,
-            tree_id: tid1,
-            partition: pk(1),
-        },
-        PersistentValue::LeafCounter(LeafCounter::new(1, 1)),
+        keys::leaf_counter_key(id, tid1, pk(1)),
+        LeafCounter::new(1, 1).encode(),
     )
     .await;
     let bare_prefix = keys::index_range(id).start().to_vec();
@@ -3359,8 +3226,8 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
             let mut seen_centers = 0_usize;
             let mut first_l2_edge = None;
             for item in page.items() {
-                match keys::decode_key(&[], item.key()).expect("decode key") {
-                    LogicalKey::ChildEntry {
+                match keys::decode_for_verify(&[], item.key()).expect("decode key") {
+                    VerifyKey::ChildEntry {
                         partition, child, ..
                     } => {
                         let lvl = levels[&partition];
@@ -3383,7 +3250,7 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
                             seen_l3 += 1;
                         }
                     }
-                    LogicalKey::LeafCenter { .. } => {
+                    VerifyKey::LeafCenter { .. } => {
                         assert_eq!(
                             item.value().len(),
                             EXPECTED_LEAF_CENTER_LEN,
@@ -3468,20 +3335,8 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
     let index_id = index.logical_index_id();
     let tid = TreeId::new(1).unwrap();
     let manifest = crate::support::read_manifest(&backend, index_id).await;
-    let codec = ValueCodec::for_index(&manifest);
     let bad_i8 = PartitionCentroid::new(&make_vec(0)).unwrap();
     let bad_entry = ChildEntry::from_centroid(bad_i8.clone());
-    let edge_key = LogicalKey::ChildEntry {
-        index: index_id,
-        tree_id: tid,
-        partition: l2_parent,
-        child: l2_child,
-    };
-    let header_key = LogicalKey::Header {
-        index: index_id,
-        tree_id: tid,
-        partition: l2_parent,
-    };
     let raw_edge_key = keys::child_entry_key(index_id, tid, l2_parent, l2_child);
     let raw_header_key = keys::header_key(index_id, tid, l2_parent);
     let (old_raw, header_raw) = {
@@ -3498,12 +3353,8 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
             .expect("parent header");
         (e, h)
     };
-    let PersistentValue::ChildEntry(old_entry) = codec.decode(&edge_key, old_raw).unwrap() else {
-        panic!("expected ChildEntry");
-    };
-    let PersistentValue::PartitionHeader(StoredHeader::Internal(header)) =
-        codec.decode(&header_key, header_raw).unwrap()
-    else {
+    let old_entry = ChildEntry::decode(&manifest, &old_raw).unwrap();
+    let StoredHeader::Internal(header) = StoredHeader::decode(&header_raw).unwrap() else {
         panic!("expected internal header");
     };
     let mut digest_val = u128::from_be_bytes(header.child_digest());
@@ -3522,23 +3373,13 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
     raw_put(
         &backend,
         raw_edge_key,
-        Bytes::from(
-            codec
-                .encode(&PersistentValue::ChildEntry(bad_entry))
-                .unwrap(),
-        ),
+        Bytes::from(bad_entry.encode(&manifest).unwrap()),
     )
     .await;
     raw_put(
         &backend,
         raw_header_key,
-        Bytes::from(
-            codec
-                .encode(&PersistentValue::PartitionHeader(StoredHeader::Internal(
-                    updated_header,
-                )))
-                .unwrap(),
-        ),
+        Bytes::from(StoredHeader::Internal(updated_header).encode().unwrap()),
     )
     .await;
 

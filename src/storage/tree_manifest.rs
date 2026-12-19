@@ -9,25 +9,28 @@
 
 use std::num::NonZeroU64;
 
+use bytes::Bytes;
+
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::search::cache::PartitionCache;
 use crate::search::rabitq::LeafCenter;
 use crate::storage::LogicalReader;
+use crate::storage::MutationBuilder;
 #[cfg(any(test, feature = "test-support"))]
 use crate::storage::ReadLogicalTxn;
 use crate::storage::WriteLogicalTxn;
 #[cfg(any(test, feature = "test-support"))]
 use crate::storage::backend::ReadOps;
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::topology;
 use crate::storage::values::{
     IndexManifest, KeyAllocator, LeafCenterValue, PartitionHeader, PartitionTransition,
-    PersistentValue, TreeManifest, TreeReverse, expect_key_allocator, expect_tree_manifest,
-    expect_tree_reverse,
+    TreeManifest, TreeReverse,
 };
 
 /// The outcome of lazily creating one Tree Key's tree.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TreeCreation {
@@ -81,34 +84,37 @@ impl KeyReservation {
 /// Reads one Tree Manifest from any logical reader snapshot.
 pub(crate) async fn read_tree_manifest_with<R: LogicalReader>(
     reader: &mut R,
-    index: LogicalIndexId,
+    manifest: &IndexManifest,
     tree_key: &TreeKey,
 ) -> Result<Option<TreeManifest>> {
-    let key = LogicalKey::TreeManifest {
-        index,
-        tree_key: tree_key.clone(),
-    };
-    let mut values = reader.batch_get(vec![key]).await?.into_iter();
+    let key = Bytes::from(keys::tree_manifest_key(
+        manifest.logical_index_id(),
+        tree_key,
+    ));
+    let mut values = reader.batch_get_raw(vec![key]).await?.into_iter();
     let value = values
         .next()
         .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-    expect_tree_manifest(value)
+    value
+        .map(|bytes| TreeManifest::decode(manifest, &bytes))
+        .transpose()
 }
 
 /// Reads the immutable `TreeKey` bound to `tree_id` via `TreeReverse`, failing
 /// closed with `Corruption` if absent.
 pub(crate) async fn read_tree_key_by_id<R: LogicalReader>(
     reader: &mut R,
-    index: LogicalIndexId,
+    manifest: &IndexManifest,
     tree_id: TreeId,
 ) -> Result<TreeKey> {
-    let key = LogicalKey::TreeReverse { index, tree_id };
-    let mut values = reader.batch_get(vec![key]).await?.into_iter();
+    let key = Bytes::from(keys::tree_reverse_key(manifest.logical_index_id(), tree_id));
+    let mut values = reader.batch_get_raw(vec![key]).await?.into_iter();
     let value = values
         .next()
         .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-    expect_tree_reverse(value)?
-        .map(TreeReverse::into_tree_key)
+    value
+        .map(|bytes| TreeReverse::decode(manifest, &bytes).map(TreeReverse::into_tree_key))
+        .transpose()?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))
 }
 
@@ -133,9 +139,9 @@ pub(crate) async fn read_root_by_id<R: LogicalReader>(
     } else if let Some(tree_key) = cache.and_then(|cache| cache.tree_key(index, tree_id)) {
         (tree_key, false)
     } else {
-        (read_tree_key_by_id(reader, index, tree_id).await?, true)
+        (read_tree_key_by_id(reader, manifest, tree_id).await?, true)
     };
-    let tree_manifest = read_tree_manifest_with(reader, index, &tree_key)
+    let tree_manifest = read_tree_manifest_with(reader, manifest, &tree_key)
         .await?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     if tree_manifest.tree_id() != tree_id {
@@ -150,14 +156,14 @@ pub(crate) async fn read_root_by_id<R: LogicalReader>(
 /// Reads one Tree Manifest and update-protects its key.
 async fn read_tree_manifest_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    index: LogicalIndexId,
+    manifest: &IndexManifest,
     tree_key: &TreeKey,
 ) -> Result<Option<TreeManifest>> {
-    let key = LogicalKey::TreeManifest {
-        index,
-        tree_key: tree_key.clone(),
-    };
-    expect_tree_manifest(txn.get_for_update(key).await?)
+    let key = keys::tree_manifest_key(manifest.logical_index_id(), tree_key);
+    txn.get_raw_for_update(key)
+        .await?
+        .map(|bytes| TreeManifest::decode(manifest, &bytes))
+        .transpose()
 }
 
 /// Reads one Tree Manifest from the transaction snapshot.
@@ -166,8 +172,21 @@ pub async fn read_tree_manifest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     tree_key: &TreeKey,
 ) -> Result<Option<TreeManifest>> {
-    let index = txn.require_manifest()?.logical_index_id();
-    read_tree_manifest_with(txn, index, tree_key).await
+    let manifest = txn.require_manifest()?;
+    read_tree_manifest_with(txn, manifest, tree_key).await
+}
+
+/// Result of staging lazy tree creation into a caller's [`MutationBuilder`].
+pub(crate) enum StagedTreeCreation {
+    /// Staged a new tree with initial root `PartitionKey::INITIAL_ROOT`,
+    /// returning its `TreeId`, initial root header, and quantized leaf center.
+    Created {
+        tree_id: TreeId,
+        header: PartitionHeader,
+        center: LeafCenter,
+    },
+    /// Another committed transaction already created this tree.
+    AlreadyExists,
 }
 
 /// Lazily creates the tree for one Tree Key, reserving a `TreeId` inline from
@@ -180,8 +199,7 @@ pub async fn create_tree<T: WriteTxn>(
     center: &[f32],
 ) -> Result<TreeCreation> {
     let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    if let Some(existing) = read_tree_manifest_for_update(txn, index, tree_key).await? {
+    if let Some(existing) = read_tree_manifest_for_update(txn, manifest, tree_key).await? {
         return Ok(TreeCreation::AlreadyExists(existing));
     }
     let tree_id = if manifest.is_zero_tree_key() {
@@ -189,24 +207,33 @@ pub async fn create_tree<T: WriteTxn>(
     } else {
         reserve_keys(txn, 1).await?.next_tree_id()
     };
-    create_tree_with_id(txn, tree_key, center, tree_id).await
+    let mut mutations = txn.mutations();
+    match stage_create_tree_with_id(txn, &mut mutations, tree_key, center, tree_id).await? {
+        StagedTreeCreation::Created { tree_id, .. } => {
+            txn.apply_final(mutations).await?;
+            Ok(TreeCreation::Created(tree_id))
+        }
+        StagedTreeCreation::AlreadyExists => Err(Error::new(ErrorKind::Corruption)),
+    }
 }
 
-/// Lazily creates the tree for one Tree Key under a never-reused `tree_id`
-/// (`TreeId(1)` on zero-Tree-Key indexes).
+/// Stages lazy creation of one tree into `mutations` under a never-reused
+/// `tree_id` (`TreeId(1)` on zero-Tree-Key indexes) without flushing
+/// `txn.read_cache`.
 ///
-/// The commit atomically installs `TreeManifest(tree_key) = (tree_id, INITIAL_ROOT)`,
+/// The staged mutations atomically install `TreeManifest(tree_key) = (tree_id, INITIAL_ROOT)`,
 /// `TreeReverse(tree_id) = tree_key`, the root Header (level 1, zero entries,
 /// epoch zero, `parent_hint = None`, `Ready`), its `LeafCounter`, and its
 /// immutable `LeafCenter` quantized from `center`. When another transaction
-/// already created the tree this call returns [`TreeCreation::AlreadyExists`]
-/// without writing anything.
-pub(crate) async fn create_tree_with_id<T: WriteTxn>(
+/// already created the tree this call returns
+/// [`StagedTreeCreation::AlreadyExists`] without staging any mutation.
+pub(crate) async fn stage_create_tree_with_id<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
+    mutations: &mut MutationBuilder<'_>,
     tree_key: &TreeKey,
     center: &[f32],
     tree_id: TreeId,
-) -> Result<TreeCreation> {
+) -> Result<StagedTreeCreation> {
     let manifest = txn.require_manifest()?;
     if center.len() != manifest.config().dimension() {
         return Err(Error::invalid_argument());
@@ -217,40 +244,32 @@ pub(crate) async fn create_tree_with_id<T: WriteTxn>(
     let center = LeafCenter::quantize(center)?;
     let index = manifest.logical_index_id();
     let root = PartitionKey::INITIAL_ROOT;
-    if let Some(existing) = read_tree_manifest_for_update(txn, index, tree_key).await? {
-        return Ok(TreeCreation::AlreadyExists(existing));
+    if read_tree_manifest_for_update(txn, manifest, tree_key)
+        .await?
+        .is_some()
+    {
+        return Ok(StagedTreeCreation::AlreadyExists);
     }
-    let manifest_key = LogicalKey::TreeManifest {
-        index,
-        tree_key: tree_key.clone(),
-    };
 
-    let mut mutations = txn.mutations();
-    mutations.put(
-        manifest_key,
-        PersistentValue::TreeManifest(TreeManifest::new(tree_id, root)),
+    let header = PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready)?;
+    mutations.put_bytes(
+        keys::tree_manifest_key(index, tree_key),
+        TreeManifest::new(tree_id, root).encode(),
     )?;
-    mutations.put(
-        LogicalKey::TreeReverse { index, tree_id },
-        PersistentValue::TreeReverse(TreeReverse::new(tree_key.clone())),
+    mutations.put_bytes(
+        keys::tree_reverse_key(index, tree_id),
+        TreeReverse::new(tree_key.clone()).encode(manifest)?,
     )?;
-    topology::stage_created_header(
-        &mut mutations,
-        index,
+    topology::stage_created_header(mutations, index, tree_id, root, header)?;
+    mutations.put_bytes(
+        keys::leaf_center_key(index, tree_id, root),
+        LeafCenterValue::new(center.clone()).encode(manifest)?,
+    )?;
+    Ok(StagedTreeCreation::Created {
         tree_id,
-        root,
-        PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready)?,
-    )?;
-    mutations.put(
-        LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition: root,
-        },
-        PersistentValue::LeafCenter(LeafCenterValue::new(center)),
-    )?;
-    txn.apply(mutations).await?;
-    Ok(TreeCreation::Created(tree_id))
+        header,
+        center,
+    })
 }
 
 /// Reserves exactly the next `count` index-local IDs (`TreeId` /
@@ -270,8 +289,13 @@ pub async fn reserve_keys<T: WriteTxn>(
     if count == 0 {
         return Err(Error::invalid_argument());
     }
-    let key = LogicalKey::KeyAllocator(txn.require_manifest()?.logical_index_id());
-    let high_water = expect_key_allocator(txn.get_for_update(key.clone()).await?)?
+    let index: LogicalIndexId = txn.require_manifest()?.logical_index_id();
+    let key = Bytes::from(keys::key_allocator_key(index));
+    let high_water = txn
+        .get_raw_for_update(key.clone())
+        .await?
+        .map(|bytes| KeyAllocator::decode(&bytes))
+        .transpose()?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?
         .high_water();
     let last_raw = high_water
@@ -280,8 +304,7 @@ pub async fn reserve_keys<T: WriteTxn>(
     let next = NonZeroU64::new(high_water + 1).ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let last = NonZeroU64::new(last_raw).ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let allocator = KeyAllocator::new(last_raw).map_err(|_| Error::new(ErrorKind::Corruption))?;
-    txn.put(key, PersistentValue::KeyAllocator(allocator))
-        .await?;
+    txn.put_bytes(key, allocator.encode()).await?;
     Ok(KeyReservation { next, last })
 }
 
@@ -290,9 +313,7 @@ mod tests {
     use super::*;
     use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric};
     use crate::storage::ReadLogicalTxn;
-    use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, i64_tree_key, id, pk, test_manifest, tid};
-    use crate::storage::values::ValueCodec;
 
     #[tokio::test]
     async fn read_root_by_id_reuses_cached_tree_key_binding() {
@@ -301,27 +322,16 @@ mod tests {
             .and_then(|config| config.with_tree_key_fields(vec![FieldId(0)]))
             .expect("keyed config");
         let manifest = test_manifest(1, config, [0; 32]);
-        let codec = ValueCodec::for_index(&manifest);
         let tree_key = i64_tree_key(7);
-        let entry = |key: LogicalKey, value: PersistentValue| {
-            (
-                keys::encode_key(&key).expect("key"),
-                codec.encode(&value).expect("value"),
-            )
-        };
-        let tree_manifest = entry(
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tree_key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tid(3), pk(9))),
+        let tree_manifest = (
+            keys::tree_manifest_key(id(1), &tree_key),
+            TreeManifest::new(tid(3), pk(9)).encode(),
         );
-        let tree_reverse = entry(
-            LogicalKey::TreeReverse {
-                index: id(1),
-                tree_id: tid(3),
-            },
-            PersistentValue::TreeReverse(TreeReverse::new(tree_key.clone())),
+        let tree_reverse = (
+            keys::tree_reverse_key(id(1), tid(3)),
+            TreeReverse::new(tree_key.clone())
+                .encode(&manifest)
+                .expect("reverse"),
         );
         let cache = PartitionCache::new(1 << 20);
 
@@ -348,12 +358,9 @@ mod tests {
 
         // A `TreeReverse` whose `TreeManifest` names another tree fails closed
         // and leaves no cached binding behind.
-        let foreign_manifest = entry(
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key,
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tid(4), pk(9))),
+        let foreign_manifest = (
+            keys::tree_manifest_key(id(1), &tree_key),
+            TreeManifest::new(tid(4), pk(9)).encode(),
         );
         let mut txn = ReadLogicalTxn::for_index(
             MockReadTxn::new([foreign_manifest, tree_reverse]),

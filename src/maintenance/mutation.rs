@@ -62,9 +62,10 @@ use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::values::{
-    IndexManifest, RecordLocation, TreeManifest, ValueCodec, expect_leaf_center, source,
+    IndexManifest, LeafCenterValue, LeafEntry, OpaquePayload, RecordLocation, TreeManifest,
+    VectorRecord, source,
 };
 use crate::storage::{WriteLogicalTxn, membership, topology};
 
@@ -264,12 +265,17 @@ async fn apply_all<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
 
     let mut prefetch_timer = metrics::MutationStageAccumulator::new(MutationStage::Prefetch);
+    let mut deferred = txn.mutations();
 
     // Grouped tree descent per distinct Tree Key; every authority read stays
     // plain until the membership write protects each target leaf's Header.
+    // Newly created trees are staged into `deferred` without flushing
+    // `txn.read_cache`, so multi-tree creation shares one combined mutation
+    // batch and zero extra read round trips.
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
     let (targets, created_trees) = match route_all(
         txn,
+        &mut deferred,
         kernel,
         prepared,
         write_beam_size,
@@ -288,11 +294,23 @@ async fn apply_all<T: WriteTxn>(
                 needed,
             )));
         }
-        // Routing queued no writes (except possibly lazy tree creation which
-        // rolls back with the attempt); retry under the shared bounded policy.
+        // Routing staged only into `deferred` (dropped on retry); retry under
+        // the shared bounded policy.
         RouteAll::NoPopulatedPeer => return Ok(writes::StepControl::Retry),
     };
     drop(routing_timer);
+
+    let mut centers = LeafCenters::new();
+    let mut leaves = membership::LeafAccumulator::new();
+    let mut loaded_centers = LoadedLeafCenters::new();
+    let mut post_commit_trees = Vec::with_capacity(created_trees.len());
+    for created in created_trees {
+        let center = Arc::new(created.center);
+        leaves.note_created_leaf(created.tree_id, created.root, created.header);
+        centers.insert((created.tree_id, created.root), Arc::clone(&center));
+        loaded_centers.push((created.tree_id, created.root, center));
+        post_commit_trees.push((created.tree_key, created.tree_id, created.root));
+    }
 
     // One combined snapshot read of ALL remaining uncached membership keys
     // (target `Header` and `LeafCounter`, uncached target `LeafCenter`, and
@@ -300,13 +318,13 @@ async fn apply_all<T: WriteTxn>(
     // `LeafCenter`s satisfy every key from `read_cache` and issue zero backend
     // reads here; the membership write then checks and protects each target
     // `Header` from the cache.
-    let mut centers = LeafCenters::new();
     warm_combined(
         txn,
         manifest,
         cache,
         mutations,
         &targets,
+        &leaves,
         &mut centers,
         &mut prefetch_timer,
     )
@@ -314,14 +332,11 @@ async fn apply_all<T: WriteTxn>(
     drop(prefetch_timer);
 
     let _apply_timer = metrics::mutation_stage_started(MutationStage::Apply);
-    let mut deferred = txn.mutations();
-    let mut leaves = membership::LeafAccumulator::new();
     let mut writes = membership::WriteSinks {
         deferred: &mut deferred,
         leaves: &mut leaves,
     };
     let mut outcomes = Vec::with_capacity(mutations.len());
-    let mut loaded_centers = LoadedLeafCenters::new();
     for (position, mutation) in mutations.iter().enumerate() {
         let routed = prepared[position].as_ref().zip(targets[position]);
         let outcome = apply_one(
@@ -346,7 +361,7 @@ async fn apply_all<T: WriteTxn>(
         },
         PostCommitUpdates {
             loaded_centers,
-            created_trees,
+            created_trees: post_commit_trees,
         },
     )))
 }
@@ -359,13 +374,22 @@ struct RouteGroup<'a> {
     members: Vec<(usize, &'a PreparedRecord)>,
 }
 
+/// One lazily created tree staged into the attempt's `MutationBuilder`.
+struct CreatedTree {
+    tree_key: TreeKey,
+    tree_id: TreeId,
+    root: PartitionKey,
+    header: crate::storage::values::PartitionHeader,
+    center: LeafCenter,
+}
+
 /// The outcome of descending every Insert/Upsert item to its target leaf.
 enum RouteAll {
     /// Every item descended to the target locations aligned to the input
     /// positions.
     Routed {
         targets: Vec<Option<RecordLocation>>,
-        created_trees: Vec<(TreeKey, TreeId, PartitionKey)>,
+        created_trees: Vec<CreatedTree>,
     },
     /// Lazy multi-tree creation needs `usize` pre-reserved `TreeId`s from
     /// [`KeyPool`] outside this foreground attempt.
@@ -379,19 +403,24 @@ enum RouteAll {
 /// warming `txn.read_cache` in input order.
 async fn batch_get_raw_plain_chunked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    keys: Vec<LogicalKey>,
+    keys: Vec<Bytes>,
 ) -> Result<Vec<Option<Bytes>>> {
     let mut values = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(membership::MEMBERSHIP_READ_CHUNK) {
-        values.extend(txn.batch_get_raw_plain(chunk.to_vec()).await?);
+        values.extend(txn.batch_get_raw(chunk.to_vec()).await?);
     }
     Ok(values)
 }
 
 /// Descends every Insert/Upsert item to its target leaf with one grouped
 /// descent per distinct Tree Key, aligned to the input positions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grouped write routing binds txn, deferred builder, kernel, prepared records, beam, cache, and key pool"
+)]
 async fn route_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
+    deferred: &mut crate::storage::MutationBuilder<'_>,
     kernel: &VectorKernel,
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
@@ -438,10 +467,7 @@ async fn route_all<T: WriteTxn>(
                 continue;
             }
             manifest_slots.push((group_idx, warm_keys.len()));
-            warm_keys.push(LogicalKey::TreeManifest {
-                index,
-                tree_key: group.tree_key.clone(),
-            });
+            warm_keys.push(Bytes::from(keys::tree_manifest_key(index, group.tree_key)));
             if let Some((tree_id, root)) = *hint {
                 warm_keys.extend(topology::header_keys(index, tree_id, root));
             }
@@ -454,7 +480,7 @@ async fn route_all<T: WriteTxn>(
                 continue;
             };
             // Decode failures are left to the descent, which fails closed.
-            if let Ok(tree) = TreeManifest::decode_raw_for_index(manifest, raw.clone())
+            if let Ok(tree) = TreeManifest::decode(manifest, raw)
                 && hints[group_idx] != Some((tree.tree_id(), tree.root()))
             {
                 root_keys.extend(topology::header_keys(index, tree.tree_id(), tree.root()));
@@ -477,6 +503,7 @@ async fn route_all<T: WriteTxn>(
         let (tree_id, actual_root, created, routes) =
             match routing::descend_leaves_for_write_preprocessed(
                 txn,
+                deferred,
                 group.tree_key,
                 kernel,
                 &routings,
@@ -506,8 +533,14 @@ async fn route_all<T: WriteTxn>(
                     return Ok(RouteAll::NoPopulatedPeer);
                 }
             };
-        if created {
-            created_trees.push((group.tree_key.clone(), tree_id, actual_root));
+        if let Some((header, center)) = created {
+            created_trees.push(CreatedTree {
+                tree_key: group.tree_key.clone(),
+                tree_id,
+                root: actual_root,
+                header,
+                center,
+            });
         } else if hint != Some((tree_id, actual_root)) {
             cache.note_root(index, group.tree_key, tree_id, actual_root);
         }
@@ -525,12 +558,17 @@ async fn route_all<T: WriteTxn>(
 /// item into one combined snapshot read, warming `read_cache` without
 /// protecting any key. Source leaves of upserts and deletes contribute no key:
 /// membership follows the protected Record Location without reading them.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "combined membership warm-up binds txn, manifest, cache, mutations, targets, accumulator, centers, and stage timer"
+)]
 async fn warm_combined<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     cache: &crate::search::cache::PartitionCache,
     mutations: &[Mutation],
     targets: &[Option<RecordLocation>],
+    leaves: &membership::LeafAccumulator,
     centers: &mut LeafCenters,
     prefetch_timer: &mut metrics::MutationStageAccumulator,
 ) {
@@ -538,28 +576,34 @@ async fn warm_combined<T: WriteTxn>(
     let mut keys = Vec::with_capacity(mutations.len().saturating_mul(2));
 
     // Every item's `Location`; those prefetched in RTT 1 are cache hits.
-    keys.extend(mutations.iter().map(|mutation| LogicalKey::Location {
-        index,
-        id: mutation_id(mutation).clone(),
-    }));
+    for mutation in mutations {
+        if let Ok(key) = keys::location_key(index, mutation_id(mutation)) {
+            keys.push(Bytes::from(key));
+        }
+    }
     let target_leaves: BTreeSet<(TreeId, PartitionKey)> = targets
         .iter()
         .flatten()
         .map(|target| (target.tree_id(), target.leaf()))
         .collect();
     for &(tree_id, partition) in &target_leaves {
-        // The membership write checks and protects the target `Header`.
-        keys.extend(topology::header_keys(index, tree_id, partition));
+        // Newly created leaves are already staged in `deferred` and recorded
+        // in `leaves` and `centers`.
+        if !leaves.has_snapshot(tree_id, partition) {
+            // The membership write checks and protects the target `Header`.
+            keys.extend(topology::header_keys(index, tree_id, partition));
+        }
         // Written entries are encoded against the target's immutable center;
         // serve from `PartitionCache` when resident to avoid a KV read.
+        if centers.contains_key(&(tree_id, partition)) {
+            continue;
+        }
         if let Some(center) = cache.lookup_leaf_center(index, tree_id, partition) {
             centers.insert((tree_id, partition), center);
         } else {
-            keys.push(LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition,
-            });
+            keys.push(Bytes::from(keys::leaf_center_key(
+                index, tree_id, partition,
+            )));
         }
     }
 
@@ -600,15 +644,15 @@ async fn encode_routed_entry<T: WriteTxn>(
     let center = match centers.entry(slot) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            let center = expect_leaf_center(
-                txn.get(LogicalKey::LeafCenter {
-                    index: manifest.logical_index_id(),
-                    tree_id: slot.0,
-                    partition: slot.1,
-                })
-                .await?,
-            )?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let raw = txn
+                .get_raw(Bytes::from(keys::leaf_center_key(
+                    manifest.logical_index_id(),
+                    slot.0,
+                    slot.1,
+                )))
+                .await?
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let center = LeafCenterValue::decode(manifest, &raw)?;
             let center = Arc::new(center.into_center());
             loaded_centers.push((slot.0, slot.1, Arc::clone(&center)));
             entry.insert(center)
@@ -692,13 +736,14 @@ impl PreparedRecord {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
         let leaf_fields = manifest.project_leaf_fields(record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
-        let codec = ValueCodec::for_index(manifest);
-        let encoded_record = codec.encode_vector_record_parts(record.vector(), record.fields())?;
+        let encoded_record =
+            VectorRecord::encode_parts(manifest, record.vector(), record.fields())?;
         let encoded_payload = record
             .payload()
-            .map(|payload| codec.encode_opaque_payload_bytes(payload))
+            .map(|p| OpaquePayload::encode_bytes(p))
             .transpose()?;
-        let encoded_leaf_fields = codec.encode_leaf_fields(&leaf_fields)?.into_boxed_slice();
+        let encoded_leaf_fields =
+            LeafEntry::encode_fields(manifest, &leaf_fields)?.into_boxed_slice();
         Ok(Self {
             id: record.id().clone(),
             tree_key,
@@ -712,8 +757,7 @@ impl PreparedRecord {
     /// Encodes this record's Leaf Entry against the target leaf's center.
     fn encode_entry(&self, manifest: &IndexManifest, center: &LeafCenter) -> Result<Bytes> {
         let code = ValidatedRaBitQ::encode(&self.routing, center)?;
-        ValueCodec::for_index(manifest)
-            .encode_leaf_entry_from_fields(&self.encoded_leaf_fields, &code)
+        LeafEntry::encode_from_fields(manifest, &self.encoded_leaf_fields, &code)
     }
 
     fn as_write<'a>(&'a self, encoded_entry: &'a Bytes) -> membership::PreparedWrite<'a> {

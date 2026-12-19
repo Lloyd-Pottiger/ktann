@@ -21,9 +21,9 @@ use crate::api::{
 };
 use crate::observe::metrics;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, LogicalKey};
+use crate::storage::keys;
 use crate::storage::values::wire::{ChecksummedFrame, Decoder, Encoder};
-use crate::storage::values::{IndexManifest, PersistentValue, ValueCodec};
+use crate::storage::values::{IndexManifest, KeyAllocator};
 
 use super::super::OperationContext;
 use super::super::reads::open_validated_read;
@@ -188,10 +188,9 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
         let index = manifest.logical_index_id();
         let alloc_bytes = raw.get(Bytes::from(keys::key_allocator_key(index))).await?;
         let high_water = alloc_bytes.and_then(|bytes| {
-            match ValueCodec::bootstrap().decode(&LogicalKey::KeyAllocator(index), bytes) {
-                Ok(PersistentValue::KeyAllocator(alloc)) => Some(alloc.high_water()),
-                _ => None,
-            }
+            KeyAllocator::decode(&bytes)
+                .ok()
+                .map(KeyAllocator::high_water)
         });
         match high_water {
             // Fall back to one unsplit Partition shard when `KeyAllocator` is
@@ -293,8 +292,6 @@ async fn plan_keyed_partition_boundaries<T: ReadOps>(
     partition_shards: usize,
 ) -> Result<Vec<(TreeId, PartitionKey)>> {
     let index = manifest.logical_index_id();
-    let (types, count) = manifest.tree_key_types();
-    let tree_key_types = &types[..count];
     let page = raw
         .scan(
             &keys::tree_reverse_range(index),
@@ -308,9 +305,7 @@ async fn plan_keyed_partition_boundaries<T: ReadOps>(
     if page.is_terminal() {
         let mut tree_ids: Vec<TreeId> = Vec::with_capacity(page.items().len());
         for item in page.items() {
-            if let Ok(LogicalKey::TreeReverse { tree_id, .. }) =
-                keys::decode_key(tree_key_types, item.key())
-            {
+            if let Ok(tree_id) = keys::parse_tree_reverse_key(index, item.key()) {
                 tree_ids.push(tree_id);
             }
         }

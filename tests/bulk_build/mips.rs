@@ -12,10 +12,12 @@ use ktann::api::{
     PartitionKey, Record, RuntimeConfig, SearchOptions, SearchRequest,
 };
 use ktann::runtime::Runtime;
+use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, ScanLimits};
-use ktann::storage::keys::LogicalKey;
-use ktann::storage::values::{ChildEntry, PartitionHeader, PartitionState, PersistentValue};
-use ktann::storage::{LogicalRange, ReadLogicalTxn};
+use ktann::storage::keys::{self, VerifyKey};
+use ktann::storage::values::{
+    ChildEntry, IndexManifest, LeafCounter, PartitionHeader, PartitionState, StoredHeader,
+};
 use ktann_memory::MemoryBackend;
 
 use crate::common::{assert_verified, runtime};
@@ -77,21 +79,22 @@ struct PersistedTreeState {
 
 async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> PersistedTreeState {
     let mut boot = ReadLogicalTxn::bootstrap(memory.begin_read().await.unwrap());
-    let Some(PersistentValue::IndexManifest(manifest)) =
-        boot.get(LogicalKey::Manifest(index_id)).await.unwrap()
-    else {
-        panic!("expected index manifest");
-    };
+    let raw_manifest = boot
+        .get_raw(Bytes::from(keys::manifest_key(index_id)))
+        .await
+        .unwrap()
+        .expect("expected index manifest");
+    let manifest = IndexManifest::decode_for_id(index_id, &raw_manifest).unwrap();
     let mut txn = ReadLogicalTxn::for_index(memory.begin_read().await.unwrap(), &manifest);
-    let range = LogicalRange::index(&manifest);
+    let range = keys::index_range(index_id);
     let mut cursor = None;
     let mut stored_headers = BTreeMap::new();
     let mut counters = BTreeMap::new();
     let mut child_entries: BTreeMap<PartitionKey, Vec<_>> = BTreeMap::new();
     let mut leaf_members: BTreeMap<PartitionKey, Vec<u64>> = BTreeMap::new();
     loop {
-        let page = txn
-            .scan(
+        let (items, next) = txn
+            .scan_raw(
                 &range,
                 cursor.as_ref(),
                 ScanLimits {
@@ -101,25 +104,31 @@ async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> Pe
             )
             .await
             .unwrap();
-        for item in page.items() {
-            match (item.key(), item.value()) {
-                (LogicalKey::Header { partition, .. }, PersistentValue::PartitionHeader(h)) => {
-                    stored_headers.insert(*partition, *h);
+        for (raw_key, raw_value) in items {
+            match keys::decode_for_verify(&[], &raw_key).unwrap() {
+                VerifyKey::Header { partition, .. } => {
+                    stored_headers.insert(
+                        partition,
+                        StoredHeader::decode_for_partition(partition, &raw_value).unwrap(),
+                    );
                 }
-                (LogicalKey::LeafCounter { partition, .. }, PersistentValue::LeafCounter(c)) => {
-                    counters.insert(*partition, *c);
+                VerifyKey::LeafCounter { partition, .. } => {
+                    counters.insert(partition, LeafCounter::decode(&raw_value).unwrap());
                 }
-                (LogicalKey::ChildEntry { partition, .. }, PersistentValue::ChildEntry(c)) => {
-                    child_entries.entry(*partition).or_default().push(c.clone());
+                VerifyKey::ChildEntry { partition, .. } => {
+                    child_entries
+                        .entry(partition)
+                        .or_default()
+                        .push(ChildEntry::decode(&manifest, &raw_value).unwrap());
                 }
-                (LogicalKey::LeafEntry { partition, id, .. }, PersistentValue::LeafEntry(_)) => {
+                VerifyKey::LeafEntry { partition, id, .. } => {
                     let numeric_id = u64::from_be_bytes(id.as_ref().try_into().unwrap());
-                    leaf_members.entry(*partition).or_default().push(numeric_id);
+                    leaf_members.entry(partition).or_default().push(numeric_id);
                 }
                 _ => {}
             }
         }
-        cursor = page.into_next_cursor();
+        cursor = next;
         if cursor.is_none() {
             break;
         }

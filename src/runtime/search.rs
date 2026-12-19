@@ -441,9 +441,9 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
             let counter_bytes = values.next().flatten();
             let saw_hint_data = header_bytes.is_some() || counter_bytes.is_some();
             if let Some(header_bytes) = header_bytes {
-                let stored = StoredHeader::decode_raw_for_partition(hint_root, header_bytes)?;
+                let stored = StoredHeader::decode_for_partition(hint_root, header_bytes)?;
                 if stored.is_root() {
-                    let counter = counter_bytes.map(LeafCounter::decode_raw).transpose()?;
+                    let counter = counter_bytes.map(LeafCounter::decode).transpose()?;
                     let header = stored.with_counter(counter)?;
                     let enumeration = TreeKeyEnumeration::from_present_tree(
                         handle_manifest,
@@ -459,7 +459,7 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
             // Same-snapshot fallback: empty index, absent exact Tree Key, or a
             // stale hint (root split or a hint observed by an older snapshot).
             let tree_manifest =
-                tree_manifest::read_tree_manifest_with(&mut txn, index, tree_key).await?;
+                tree_manifest::read_tree_manifest_with(&mut txn, handle_manifest, tree_key).await?;
             // Partitions under the hinted identity contradict an absent
             // `TreeManifest`, and a `TreeManifest` naming the hint contradicts
             // its missing or non-root Header.
@@ -475,7 +475,7 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
         None => values
             .next()
             .flatten()
-            .map(|raw| TreeManifest::decode_raw_for_index(handle_manifest, raw))
+            .map(|raw| TreeManifest::decode(handle_manifest, raw))
             .transpose()?,
     };
     let Some(tree_manifest) = tree_manifest else {

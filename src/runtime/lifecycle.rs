@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
@@ -21,11 +22,11 @@ use crate::api::{
 use crate::observe::labels::Operation;
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ReadOps, WriteTxn};
-use crate::storage::keys::LogicalKey;
+use crate::storage::keys;
 use crate::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, PersistentValue,
+    BuildState, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator,
 };
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
 use super::OperationContext;
 use super::reads::retry_read;
@@ -258,21 +259,23 @@ pub(crate) async fn reserve_index<B: Backend>(
             let raw = backend.begin_write().await?;
             let mut txn = WriteLogicalTxn::bootstrap(raw, hard_limits, budget);
 
-            let allocator = match txn.get_for_update(LogicalKey::IndexIdAllocator).await? {
+            let allocator = match txn
+                .get_raw_for_update(Bytes::from(keys::index_id_allocator_key()))
+                .await?
+            {
                 None => IndexIdAllocator::new(0),
-                Some(PersistentValue::IndexIdAllocator(allocator)) => allocator,
-                Some(_) => return Err(Error::new(ErrorKind::Corruption)),
+                Some(raw) => IndexIdAllocator::decode(raw)?,
             };
-            let name_key = LogicalKey::IndexNameDirectory(name.clone());
-            let existing = txn.get_for_update(name_key.clone()).await?;
+            let name_key = Bytes::from(keys::name_directory_key(&name));
+            let existing = txn.get_raw_for_update(name_key.clone()).await?;
             if let Some(existing) = existing {
-                let PersistentValue::IndexNameEntry(entry) = existing else {
-                    return Err(Error::new(ErrorKind::Corruption));
-                };
+                let entry = IndexNameEntry::decode(existing)?;
                 let manifest = read_manifest_for_update(&mut txn, entry.logical_index_id()).await?;
                 if is_building {
                     let stored = txn
-                        .get_for_update(LogicalKey::BuildState(entry.logical_index_id()))
+                        .get_raw_for_update(Bytes::from(keys::build_state_key(
+                            entry.logical_index_id(),
+                        )))
                         .await?;
                     txn.rollback().await;
                     return classify_build(manifest, &config, stored).map(|manifest| {
@@ -305,29 +308,21 @@ pub(crate) async fn reserve_index<B: Backend>(
             )?;
 
             let mut mutations = txn.mutations();
-            mutations.put(
-                name_key,
-                PersistentValue::IndexNameEntry(IndexNameEntry::new(logical_index_id)),
+            mutations.put_bytes(name_key, IndexNameEntry::new(logical_index_id).encode())?;
+            mutations.put_bytes(
+                keys::index_id_allocator_key(),
+                IndexIdAllocator::new(next_high_water).encode(),
             )?;
-            mutations.put(
-                LogicalKey::IndexIdAllocator,
-                PersistentValue::IndexIdAllocator(IndexIdAllocator::new(next_high_water)),
-            )?;
-            mutations.put(
-                LogicalKey::Manifest(logical_index_id),
-                PersistentValue::IndexManifest(Box::new(manifest.clone())),
-            )?;
+            mutations.put_bytes(keys::manifest_key(logical_index_id), manifest.encode()?)?;
             if is_building {
-                mutations.put(
-                    LogicalKey::BuildState(logical_index_id),
-                    PersistentValue::BuildState(Box::new(
-                        crate::storage::values::BuildState::reserved(),
-                    )),
+                mutations.put_bytes(
+                    keys::build_state_key(logical_index_id),
+                    BuildState::reserved().encode()?,
                 )?;
             } else {
-                mutations.put(
-                    LogicalKey::KeyAllocator(logical_index_id),
-                    PersistentValue::KeyAllocator(KeyAllocator::INITIAL),
+                mutations.put_bytes(
+                    keys::key_allocator_key(logical_index_id),
+                    KeyAllocator::INITIAL.encode(),
                 )?;
             }
             txn.apply_final(mutations).await?;
@@ -387,14 +382,11 @@ async fn read_named_manifest<T: ReadOps>(
     missing_kind: ErrorKind,
     expected_id: Option<LogicalIndexId>,
 ) -> Result<IndexManifest> {
-    let entry = match txn
-        .get(LogicalKey::IndexNameDirectory(name.clone()))
+    let raw = txn
+        .get_raw(Bytes::from(keys::name_directory_key(name)))
         .await?
-    {
-        Some(PersistentValue::IndexNameEntry(entry)) => entry,
-        None => return Err(Error::new(missing_kind)),
-        Some(_) => return Err(Error::new(ErrorKind::Corruption)),
-    };
+        .ok_or_else(|| Error::new(missing_kind))?;
+    let entry = IndexNameEntry::decode(raw)?;
     if expected_id.is_some_and(|id| id != entry.logical_index_id()) {
         return Err(Error::new(missing_kind));
     }
@@ -411,7 +403,7 @@ async fn recover_create<B: Backend>(
     let manifest =
         read_named_manifest(&mut txn, name, ErrorKind::CommitOutcomeUnknown, build_id).await?;
     if let Some(id) = build_id {
-        let stored = txn.get(LogicalKey::BuildState(id)).await?;
+        let stored = txn.get_raw(Bytes::from(keys::build_state_key(id))).await?;
         return classify_build(manifest, config, stored);
     }
     classify_existing(manifest, config)
@@ -421,15 +413,19 @@ async fn recover_create<B: Backend>(
 fn classify_build(
     manifest: IndexManifest,
     config: &IndexConfig,
-    stored: Option<PersistentValue>,
+    stored: Option<Bytes>,
 ) -> Result<IndexManifest> {
     match manifest.lifecycle() {
         IndexLifecycle::Active => Err(Error::new(ErrorKind::IndexAlreadyExists)),
-        IndexLifecycle::Building => match stored {
-            Some(PersistentValue::BuildState(_)) if manifest.config() == config => Ok(manifest),
-            Some(PersistentValue::BuildState(_)) => Err(Error::new(ErrorKind::IndexAlreadyExists)),
-            _ => Err(Error::new(ErrorKind::Corruption)),
-        },
+        IndexLifecycle::Building => {
+            let raw = stored.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let _ = BuildState::decode(raw)?;
+            if manifest.config() == config {
+                Ok(manifest)
+            } else {
+                Err(Error::new(ErrorKind::IndexAlreadyExists))
+            }
+        }
     }
 }
 
@@ -477,7 +473,7 @@ pub(crate) async fn drop_index_bound<B: Backend>(
     build_id: Option<LogicalIndexId>,
     operation: Operation,
 ) -> Result<Option<LogicalIndexId>> {
-    let name_key = LogicalKey::IndexNameDirectory(name);
+    let name_key = Bytes::from(keys::name_directory_key(&name));
     let mut failed_attempts = 0_u32;
     let mut unknown_attempts = 0_u32;
     // Bind before the first commit attempt, including attempts that abort or
@@ -493,13 +489,11 @@ pub(crate) async fn drop_index_bound<B: Backend>(
 
             let raw = backend.begin_write().await?;
             let mut txn = WriteLogicalTxn::bootstrap(raw, hard_limits, budget);
-            let Some(existing) = txn.get_for_update(name_key.clone()).await? else {
+            let Some(existing) = txn.get_raw_for_update(name_key.clone()).await? else {
                 txn.rollback().await;
                 return Ok(DropAttempt::Complete);
             };
-            let PersistentValue::IndexNameEntry(entry) = existing else {
-                return Err(Error::new(ErrorKind::Corruption));
-            };
+            let entry = IndexNameEntry::decode(existing)?;
             let id = *target_id.get_or_insert(entry.logical_index_id());
             if id != entry.logical_index_id() {
                 txn.rollback().await;
@@ -510,8 +504,8 @@ pub(crate) async fn drop_index_bound<B: Backend>(
                 return Err(Error::invalid_argument());
             }
             let mut txn = txn.rebind_for_drop(&manifest);
-            txn.clear_range(&LogicalRange::index(&manifest)).await?;
-            txn.delete(name_key.clone()).await?;
+            txn.clear_range(&keys::index_range(id)).await?;
+            txn.delete_bytes(name_key.clone()).await?;
             match context.commit(move |start| txn.commit_with(start)).await {
                 Ok(()) => Ok(DropAttempt::Complete),
                 Err(error) if error.kind() == ErrorKind::CommitOutcomeUnknown => {
@@ -550,17 +544,15 @@ enum DropAttempt {
 /// A missing or replaced name proves completion because IDs are never reused.
 async fn recover_drop_after_unknown<B: Backend>(
     backend: &B,
-    name_key: &LogicalKey,
+    name_key: &Bytes,
     target_id: LogicalIndexId,
 ) -> Result<()> {
     let raw = backend.begin_read().await?;
     let mut txn = ReadLogicalTxn::bootstrap(raw);
-    let Some(existing) = txn.get(name_key.clone()).await? else {
+    let Some(existing) = txn.get_raw(name_key.clone()).await? else {
         return Ok(());
     };
-    let PersistentValue::IndexNameEntry(entry) = existing else {
-        return Err(Error::new(ErrorKind::Corruption));
-    };
+    let entry = IndexNameEntry::decode(existing)?;
     if target_id != entry.logical_index_id() {
         return Ok(());
     }
@@ -572,23 +564,22 @@ async fn read_manifest<T: crate::storage::backend::ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     logical_index_id: LogicalIndexId,
 ) -> Result<IndexManifest> {
-    match txn.get(LogicalKey::Manifest(logical_index_id)).await? {
-        Some(PersistentValue::IndexManifest(manifest)) => Ok(*manifest),
-        _ => Err(Error::new(ErrorKind::Corruption)),
-    }
+    let raw = txn
+        .get_raw(Bytes::from(keys::manifest_key(logical_index_id)))
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    IndexManifest::decode_for_id(logical_index_id, raw)
 }
 
 async fn read_manifest_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     logical_index_id: LogicalIndexId,
 ) -> Result<IndexManifest> {
-    match txn
-        .get_for_update(LogicalKey::Manifest(logical_index_id))
+    let raw = txn
+        .get_raw_for_update(Bytes::from(keys::manifest_key(logical_index_id)))
         .await?
-    {
-        Some(PersistentValue::IndexManifest(manifest)) => Ok(*manifest),
-        _ => Err(Error::new(ErrorKind::Corruption)),
-    }
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    IndexManifest::decode_for_id(logical_index_id, raw)
 }
 
 fn derive_rotation_seed(logical_index_id: LogicalIndexId) -> [u8; 32] {
@@ -621,13 +612,14 @@ pub(crate) async fn open_build<B: Backend>(
             IndexLifecycle::Active => return Err(Error::invalid_argument()),
             IndexLifecycle::Building => {}
         }
-        match txn
-            .get(LogicalKey::BuildState(manifest.logical_index_id()))
+        let raw = txn
+            .get_raw(Bytes::from(keys::build_state_key(
+                manifest.logical_index_id(),
+            )))
             .await?
-        {
-            Some(PersistentValue::BuildState(_)) => Ok(manifest),
-            _ => Err(Error::new(ErrorKind::Corruption)),
-        }
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let _ = BuildState::decode(raw)?;
+        Ok(manifest)
     })
     .await
 }
@@ -643,11 +635,10 @@ pub(crate) async fn build_status<B: Backend>(
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let id = expected.logical_index_id();
-        let manifest = match txn.get(LogicalKey::Manifest(id)).await? {
-            None => return Ok(BulkBuildStatus::Aborted),
-            Some(PersistentValue::IndexManifest(manifest)) => manifest,
-            _ => return Err(Error::new(ErrorKind::Corruption)),
+        let Some(raw) = txn.get_raw(Bytes::from(keys::manifest_key(id))).await? else {
+            return Ok(BulkBuildStatus::Aborted);
         };
+        let manifest = IndexManifest::decode_for_id(id, raw)?;
         if !manifest.has_same_immutable_identity(expected) {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -655,10 +646,12 @@ pub(crate) async fn build_status<B: Backend>(
             IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
             IndexLifecycle::Building => {}
         }
-        match txn.get(LogicalKey::BuildState(id)).await? {
-            Some(PersistentValue::BuildState(_)) => Ok(BulkBuildStatus::Building),
-            _ => Err(Error::new(ErrorKind::Corruption)),
-        }
+        let raw = txn
+            .get_raw(Bytes::from(keys::build_state_key(id)))
+            .await?
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let _ = BuildState::decode(raw)?;
+        Ok(BulkBuildStatus::Building)
     })
     .await
 }

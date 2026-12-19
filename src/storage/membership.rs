@@ -34,12 +34,11 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::LogicalKey;
+use crate::storage::keys;
 use crate::storage::maintenance_hints;
 use crate::storage::topology;
 use crate::storage::values::{
-    LeafCounterDelta, PartitionHeader, PartitionState, PersistentValue, RecordLocation,
-    expect_location,
+    IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState, RecordLocation,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -93,6 +92,26 @@ impl LeafAccumulator {
         Self::default()
     }
 
+    /// Records the initial snapshot header of a leaf newly staged in the same
+    /// [`MutationBuilder`] (e.g. lazy tree creation) so `target()` does not
+    /// re-read the uncommitted header before `apply_final`.
+    pub(crate) fn note_created_leaf(
+        &mut self,
+        tree_id: TreeId,
+        leaf: PartitionKey,
+        header: PartitionHeader,
+    ) {
+        self.leaves.entry((tree_id, leaf)).or_default().snapshot = Some(header);
+    }
+
+    /// Returns whether this accumulator already holds a snapshot header for
+    /// `(tree_id, leaf)`.
+    pub(crate) fn has_snapshot(&self, tree_id: TreeId, leaf: PartitionKey) -> bool {
+        self.leaves
+            .get(&(tree_id, leaf))
+            .is_some_and(|update| update.snapshot.is_some())
+    }
+
     /// Returns one write target's accumulated state, reading its snapshot view
     /// on first target access and protecting its structural `Header`. A
     /// missing, non-leaf, or non-write-accepting target is
@@ -119,7 +138,9 @@ impl LeafAccumulator {
             if snapshot.level() != 1 || !snapshot.state().accepts_writes() {
                 return Err(Error::corruption());
             }
-            txn.protect(&[header_key(index, target)])?;
+            txn.protect(vec![
+                keys::header_key(index, target.tree_id(), target.leaf()).into(),
+            ])?;
             update.snapshot = Some(snapshot);
         }
         Ok(update)
@@ -225,10 +246,14 @@ pub struct WriteSinks<'a, 'manifest> {
 /// leaf. Malformed bytes are [`ErrorKind::Corruption`].
 async fn location_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    index: LogicalIndexId,
+    manifest: &IndexManifest,
     id: &Bytes,
 ) -> Result<Option<RecordLocation>> {
-    expect_location(txn.get_for_update(location_key(index, id)).await?)
+    let key = keys::location_key(manifest.logical_index_id(), id)?;
+    txn.get_raw_for_update(key)
+        .await?
+        .map(|bytes| RecordLocation::decode(manifest, &bytes))
+        .transpose()
 }
 
 /// Inserts one pre-encoded record into `target`, queueing raw validated wire
@@ -246,14 +271,22 @@ pub async fn insert_prepared_record<T: WriteTxn>(
     prepared: PreparedWrite<'_>,
     target: RecordLocation,
 ) -> Result<()> {
-    let index = txn.require_manifest()?.logical_index_id();
-    if location_for_update(txn, index, prepared.id)
+    let manifest = txn.require_manifest()?;
+    if location_for_update(txn, manifest, prepared.id)
         .await?
         .is_some()
     {
         return Err(Error::new(ErrorKind::RecordAlreadyExists));
     }
-    stage_record_write(txn, writes, index, prepared, None, target).await
+    stage_record_write(
+        txn,
+        writes,
+        manifest.logical_index_id(),
+        prepared,
+        None,
+        target,
+    )
+    .await
 }
 
 /// Inserts or replaces one pre-encoded record, returning whether a record was
@@ -271,9 +304,17 @@ pub async fn upsert_prepared_record<T: WriteTxn>(
     prepared: PreparedWrite<'_>,
     target: RecordLocation,
 ) -> Result<bool> {
-    let index = txn.require_manifest()?.logical_index_id();
-    let source = location_for_update(txn, index, prepared.id).await?;
-    stage_record_write(txn, writes, index, prepared, source, target).await?;
+    let manifest = txn.require_manifest()?;
+    let source = location_for_update(txn, manifest, prepared.id).await?;
+    stage_record_write(
+        txn,
+        writes,
+        manifest.logical_index_id(),
+        prepared,
+        source,
+        target,
+    )
+    .await?;
     Ok(source.is_some())
 }
 
@@ -289,35 +330,41 @@ async fn stage_record_write<T: WriteTxn>(
     target: RecordLocation,
 ) -> Result<()> {
     let id = prepared.id;
-    writes
-        .deferred
-        .put_raw_validated(record_key(index, id), prepared.encoded_record.clone())?;
+    writes.deferred.put_bytes(
+        keys::record_key(index, id)?,
+        prepared.encoded_record.clone(),
+    )?;
     // Written even when unchanged: the Record Location is the record's
     // conflict anchor (see the module docs).
-    writes.deferred.put(
-        location_key(index, id),
-        PersistentValue::RecordLocation(target),
-    )?;
-    let payload_key = payload_key(index, id);
+    writes
+        .deferred
+        .put_bytes(keys::location_key(index, id)?, target.encode())?;
+    let payload_key = keys::payload_key(index, id)?;
     match (prepared.encoded_payload, source) {
         (Some(encoded_payload), _) => writes
             .deferred
-            .put_raw_validated(payload_key, encoded_payload.clone())?,
-        (None, Some(_)) => writes.deferred.delete(payload_key)?,
+            .put_bytes(payload_key, encoded_payload.clone())?,
+        (None, Some(_)) => writes.deferred.delete_bytes(payload_key)?,
         (None, None) => {}
     }
     match source {
         Some(source) if source == target => writes.leaves.touch_entry(txn, index, target).await?,
         Some(source) => {
-            writes.deferred.delete(entry_key(index, source, id))?;
+            writes.deferred.delete_bytes(keys::leaf_entry_key(
+                index,
+                source.tree_id(),
+                source.leaf(),
+                id,
+            )?)?;
             writes.leaves.remove_entry(source)?;
             writes.leaves.add_entry(txn, index, target).await?;
         }
         None => writes.leaves.add_entry(txn, index, target).await?,
     }
-    writes
-        .deferred
-        .put_raw_validated(entry_key(index, target, id), prepared.encoded_entry.clone())
+    writes.deferred.put_bytes(
+        keys::leaf_entry_key(index, target.tree_id(), target.leaf(), id)?,
+        prepared.encoded_entry.clone(),
+    )
 }
 
 /// Deletes one record inside a foreground mutation batch, returning its
@@ -331,14 +378,24 @@ pub async fn delete_record<T: WriteTxn>(
     writes: &mut WriteSinks<'_, '_>,
     id: &Bytes,
 ) -> Result<Option<RecordLocation>> {
-    let index = txn.require_manifest()?.logical_index_id();
-    let Some(location) = location_for_update(txn, index, id).await? else {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let Some(location) = location_for_update(txn, manifest, id).await? else {
         return Ok(None);
     };
-    writes.deferred.delete(record_key(index, id))?;
-    writes.deferred.delete(location_key(index, id))?;
-    writes.deferred.delete(entry_key(index, location, id))?;
-    writes.deferred.delete(payload_key(index, id))?;
+    writes.deferred.delete_bytes(keys::record_key(index, id)?)?;
+    writes
+        .deferred
+        .delete_bytes(keys::location_key(index, id)?)?;
+    writes.deferred.delete_bytes(keys::leaf_entry_key(
+        index,
+        location.tree_id(),
+        location.leaf(),
+        id,
+    )?)?;
+    writes
+        .deferred
+        .delete_bytes(keys::payload_key(index, id)?)?;
     writes.leaves.remove_entry(location)?;
     Ok(Some(location))
 }
@@ -354,49 +411,11 @@ pub(crate) const MEMBERSHIP_READ_CHUNK: usize = 1_024;
 /// the keys its outcome depends on, served from the cache. Advisory only: any
 /// error leaves remaining keys unwarmed so that path reproduces the error with
 /// exact input-position attribution.
-pub(crate) async fn warm_keys<T: WriteTxn>(txn: &mut WriteLogicalTxn<'_, T>, keys: &[LogicalKey]) {
+pub(crate) async fn warm_keys<T: WriteTxn>(txn: &mut WriteLogicalTxn<'_, T>, keys: &[Bytes]) {
     for chunk in keys.chunks(MEMBERSHIP_READ_CHUNK) {
-        if txn.batch_get_raw_plain(chunk.to_vec()).await.is_err() {
+        if txn.batch_get_raw(chunk.to_vec()).await.is_err() {
             return;
         }
-    }
-}
-
-fn record_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
-    LogicalKey::Record {
-        index,
-        id: id.clone(),
-    }
-}
-
-fn location_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
-    LogicalKey::Location {
-        index,
-        id: id.clone(),
-    }
-}
-
-fn payload_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
-    LogicalKey::Payload {
-        index,
-        id: id.clone(),
-    }
-}
-
-fn header_key(index: LogicalIndexId, location: RecordLocation) -> LogicalKey {
-    LogicalKey::Header {
-        index,
-        tree_id: location.tree_id(),
-        partition: location.leaf(),
-    }
-}
-
-fn entry_key(index: LogicalIndexId, location: RecordLocation, id: &Bytes) -> LogicalKey {
-    LogicalKey::LeafEntry {
-        index,
-        tree_id: location.tree_id(),
-        partition: location.leaf(),
-        id: id.clone(),
     }
 }
 

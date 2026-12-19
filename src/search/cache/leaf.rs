@@ -18,9 +18,7 @@ use crate::api::Value;
 use crate::api::{DataType, Error, ErrorKind, FieldSchema, Result};
 use crate::search::grow_within;
 use crate::search::rabitq::{LeafCenter, SignBlocks, SignBlocksBuilder};
-#[cfg(test)]
-use crate::storage::values::LeafEntry;
-use crate::storage::values::{IndexManifest, ValueCodec};
+use crate::storage::values::{IndexManifest, LeafCenterValue, LeafEntry};
 
 use super::loader::parse_raw_leaf_entry_key;
 
@@ -537,7 +535,7 @@ impl LeafBodyBuilder {
     pub(super) fn push_raw_page(
         &mut self,
         center_key: &[u8],
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
         expected_count: usize,
         items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
@@ -562,7 +560,7 @@ impl LeafBodyBuilder {
                 if raw_key.as_ref() != center_key {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
-                let center = codec.decode_leaf_center(raw_value)?;
+                let center = LeafCenterValue::decode_center(manifest, &raw_value)?;
                 if center.dimension() != self.dimension {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
@@ -575,7 +573,13 @@ impl LeafBodyBuilder {
             }
             self.ids
                 .push(parse_raw_leaf_entry_key(center_key, &raw_key)?)?;
-            codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)?;
+            LeafEntry::decode_into(
+                manifest,
+                &raw_value,
+                row,
+                &mut self.columns,
+                &mut self.codes,
+            )?;
         }
         Ok(())
     }

@@ -481,7 +481,6 @@ impl<B: Backend> Index<B> {
         mutations: Vec<Mutation>,
     ) -> Result<Vec<MutationOutcome>> {
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        let manifest = Arc::clone(&self.manifest);
         let report = self
             .runtime
             .inner
@@ -489,11 +488,8 @@ impl<B: Backend> Index<B> {
                 operation,
                 Some(self.manifest.logical_index_id()),
                 self.operation.clone(),
-                move |mut context| async move {
-                    let report =
-                        mutation::mutate(&mut context, &manifest, &mutations, retry, operation)
-                            .await?;
-                    Ok(report)
+                async |context| {
+                    mutation::mutate(context, &self.manifest, &mutations, retry, operation).await
                 },
             )
             .await

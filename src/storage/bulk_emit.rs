@@ -1,6 +1,6 @@
 //! Canonical serving KV encoders and budget-sized streaming chunk buffers for Bulk Build.
 //!
-//! Owns every raw serving [`LogicalKey`] composition, serving value codec,
+//! Owns every raw serving logical key composition, serving value codec,
 //! `LeafCounter` family ordering, `PartitionHeader::child_digest` computation,
 //! transaction-budget KV chunking, and Bulk Build [`MultisetDigest`] calculation so
 //! `src/bulk/` never imports raw logical keys or serving header/counter/digest layouts.
@@ -11,7 +11,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId};
 use crate::search::rabitq::{CentroidFormat, CodeRef, LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{AdmissionBudget, Backend, BulkRunWriter, HardLimits};
 use crate::storage::digest::{Domain, MultisetDigest};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::logical_keys::{
     KIND_LEAF_COUNTER, KIND_PARTITION, KIND_RECORD_GROUP, KIND_TREE_MANIFEST, KIND_TREE_REVERSE,
     RECORD_LOCATION, RECORD_PAYLOAD, index_key_family,
@@ -19,19 +19,11 @@ use crate::storage::logical_keys::{
 use crate::storage::operations::{MAX_TXN_AFFECTED_BYTES, mutation_affected_bytes};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafHeader, OPAQUE_PAYLOAD_HEADER_LEN,
-    PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue,
-    RECORD_LOCATION_ENCODED_LEN, StoredHeader, TAG_RECORD_LOCATION, TreeManifest, TreeReverse,
-    ValueCodec, child_entries_digest, source,
+    PartitionCentroid, PartitionHeader, PartitionTransition, RECORD_LOCATION_ENCODED_LEN,
+    StoredHeader, TAG_RECORD_LOCATION, TreeManifest, TreeReverse, child_entries_digest, source,
 };
 
-fn encode_kv(
-    codec: ValueCodec<'_>,
-    limits: HardLimits,
-    key: LogicalKey,
-    value: PersistentValue,
-) -> Result<(Bytes, Bytes)> {
-    let k = keys::encode_key(&key)?;
-    let v = codec.encode_for_key(&key, &value)?;
+fn bounded_kv(limits: HardLimits, k: Vec<u8>, v: Vec<u8>) -> Result<(Bytes, Bytes)> {
     if k.len() > limits.max_key_bytes || v.len() > limits.max_value_bytes {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
@@ -666,10 +658,8 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
         );
         debug_assert_eq!(
             loc_val.as_ref(),
-            ValueCodec::for_index(self.manifest)
-                .encode(&PersistentValue::RecordLocation(
-                    crate::storage::values::RecordLocation::new(tree_id, leaf),
-                ))?
+            crate::storage::values::RecordLocation::new(tree_id, leaf)
+                .encode()
                 .as_slice()
         );
 
@@ -731,7 +721,6 @@ pub(crate) struct LeafTarget<'a> {
 #[must_use]
 pub(crate) struct TreeBatchEmitter<'a, 'b, B: Backend> {
     manifest: &'a IndexManifest,
-    codec: ValueCodec<'a>,
     hard_limits: HardLimits,
     summary: PartitionEmitSummary,
     counters: ChunkBuffer<'b, B>,
@@ -750,7 +739,6 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
     ) -> Result<Self> {
         Ok(Self {
             manifest,
-            codec: ValueCodec::for_index(manifest),
             hard_limits,
             summary: PartitionEmitSummary::default(),
             counters: ChunkBuffer::for_family(budget, KIND_LEAF_COUNTER, bulk_backend)?,
@@ -770,21 +758,19 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
         root: PartitionKey,
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
+        if !self.manifest.allows_tree_id(tree_id) {
+            return Err(Error::invalid_argument());
+        }
         let index = self.manifest.logical_index_id();
-        let (mk, mv) = encode_kv(
-            self.codec,
+        let (mk, mv) = bounded_kv(
             self.hard_limits,
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: tree_key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tree_id, root)),
+            keys::tree_manifest_key(index, tree_key),
+            TreeManifest::new(tree_id, root).encode(),
         )?;
-        let (rk, rv) = encode_kv(
-            self.codec,
+        let (rk, rv) = bounded_kv(
             self.hard_limits,
-            LogicalKey::TreeReverse { index, tree_id },
-            PersistentValue::TreeReverse(TreeReverse::new(tree_key.clone())),
+            keys::tree_reverse_key(index, tree_id),
+            TreeReverse::new(tree_key.clone()).encode(self.manifest)?,
         )?;
         let (m_bytes, m_aff) = self.manifests.validate_and_measure(&mk, &mv)?;
         let (r_bytes, r_aff) = self.reverses.validate_and_measure(&rk, &rv)?;
@@ -840,28 +826,22 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
             return Err(Error::corruption());
         }
 
-        let (header_k, header_v) = encode_kv(
-            self.codec,
+        if !self.manifest.allows_tree_id(target.tree_id) {
+            return Err(Error::invalid_argument());
+        }
+        let header = StoredHeader::Leaf(LeafHeader::new(parent_hint, PartitionTransition::Ready)?);
+        header
+            .validate_for_partition(target.partition_key)
+            .map_err(|_| Error::invalid_argument())?;
+        let (header_k, header_v) = bounded_kv(
             self.hard_limits,
-            LogicalKey::Header {
-                index: index_id,
-                tree_id: target.tree_id,
-                partition: target.partition_key,
-            },
-            PersistentValue::PartitionHeader(StoredHeader::Leaf(LeafHeader::new(
-                parent_hint,
-                PartitionTransition::Ready,
-            )?)),
+            keys::header_key(index_id, target.tree_id, target.partition_key),
+            header.encode()?,
         )?;
-        let (center_k, center_v) = encode_kv(
-            self.codec,
+        let (center_k, center_v) = bounded_kv(
             self.hard_limits,
-            LogicalKey::LeafCenter {
-                index: index_id,
-                tree_id: target.tree_id,
-                partition: target.partition_key,
-            },
-            PersistentValue::LeafCenter(LeafCenterValue::new(center.clone())),
+            keys::leaf_center_key(index_id, target.tree_id, target.partition_key),
+            LeafCenterValue::new(center.clone()).encode(self.manifest)?,
         )?;
         self.bodies.push(header_k, header_v, flush)?;
         self.bodies.push(center_k, center_v, flush)?;
@@ -898,15 +878,10 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
                 membership_digest(target.tree_id, target.partition_key, id, fields_bytes);
         }
 
-        let (counter_k, counter_v) = encode_kv(
-            self.codec,
+        let (counter_k, counter_v) = bounded_kv(
             self.hard_limits,
-            LogicalKey::LeafCounter {
-                index: index_id,
-                tree_id: target.tree_id,
-                partition: target.partition_key,
-            },
-            PersistentValue::LeafCounter(LeafCounter::new(u64::from(count), 1)),
+            keys::leaf_counter_key(index_id, target.tree_id, target.partition_key),
+            LeafCounter::new(u64::from(count), 1).encode(),
         )?;
         self.counters.push(counter_k, counter_v, flush)?;
 
@@ -994,7 +969,9 @@ pub(crate) fn encode_internal_partition(
     {
         return Err(Error::invalid_argument());
     }
-    let codec = ValueCodec::for_index(manifest);
+    if !manifest.allows_tree_id(tree_id) {
+        return Err(Error::invalid_argument());
+    }
     let count = u32::try_from(children.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let child_digest =
         child_entries_digest(children.iter().map(|(child_pk, model)| (*child_pk, model)))
@@ -1007,17 +984,15 @@ pub(crate) fn encode_internal_partition(
         PartitionTransition::Ready,
         child_digest,
     )?;
+    header
+        .validate_for_partition(partition)
+        .map_err(|_| Error::invalid_argument())?;
 
     let mut kvs = Vec::with_capacity(children.len().saturating_add(1));
-    kvs.push(encode_kv(
-        codec,
+    kvs.push(bounded_kv(
         hard_limits,
-        LogicalKey::Header {
-            index: index_id,
-            tree_id,
-            partition,
-        },
-        PersistentValue::PartitionHeader(StoredHeader::Internal(header)),
+        keys::header_key(index_id, tree_id, partition),
+        StoredHeader::Internal(header).encode()?,
     )?);
 
     let mut summary = PartitionEmitSummary::default();
@@ -1030,16 +1005,10 @@ pub(crate) fn encode_internal_partition(
             child_centroid.code().code_ref(),
             child_centroid.dispersion(),
         );
-        kvs.push(encode_kv(
-            codec,
+        kvs.push(bounded_kv(
             hard_limits,
-            LogicalKey::ChildEntry {
-                index: index_id,
-                tree_id,
-                partition,
-                child: child_pk,
-            },
-            PersistentValue::ChildEntry(ChildEntry::from_centroid(child_centroid)),
+            keys::child_entry_key(index_id, tree_id, partition, child_pk),
+            ChildEntry::from_centroid(child_centroid).encode(manifest)?,
         )?);
     }
 
@@ -1531,22 +1500,16 @@ mod tests {
         )
         .unwrap();
         let mut flushed = Vec::new();
-        let k1 = Bytes::from(
-            keys::encode_key(&LogicalKey::LeafCounter {
-                index: idx,
-                tree_id: tid,
-                partition: PartitionKey::new(2).unwrap(),
-            })
-            .unwrap(),
-        );
-        let k2 = Bytes::from(
-            keys::encode_key(&LogicalKey::LeafCounter {
-                index: idx,
-                tree_id: tid,
-                partition: PartitionKey::new(3).unwrap(),
-            })
-            .unwrap(),
-        );
+        let k1 = Bytes::from(keys::leaf_counter_key(
+            idx,
+            tid,
+            PartitionKey::new(2).unwrap(),
+        ));
+        let k2 = Bytes::from(keys::leaf_counter_key(
+            idx,
+            tid,
+            PartitionKey::new(3).unwrap(),
+        ));
         let v = Bytes::from_static(&[0_u8; 16]);
         buf.push(k1.clone(), v.clone(), &mut |c| {
             flushed.push(c);
@@ -1569,14 +1532,7 @@ mod tests {
             buf.push(k2, v.clone(), &mut |_| Ok(())).unwrap_err().kind(),
             ErrorKind::Corruption
         );
-        let wrong_family = Bytes::from(
-            keys::encode_key(&LogicalKey::Header {
-                index: idx,
-                tree_id: tid,
-                partition: PartitionKey::new(4).unwrap(),
-            })
-            .unwrap(),
-        );
+        let wrong_family = Bytes::from(keys::header_key(idx, tid, PartitionKey::new(4).unwrap()));
         assert_eq!(
             buf.push(wrong_family, v.clone(), &mut |_| Ok(()))
                 .unwrap_err()
@@ -1584,14 +1540,11 @@ mod tests {
             ErrorKind::Corruption
         );
         // Single KV larger than `max_mutation_bytes` fails closed with `LimitExceeded`.
-        let k_big = Bytes::from(
-            keys::encode_key(&LogicalKey::LeafCounter {
-                index: idx,
-                tree_id: tid,
-                partition: PartitionKey::new(5).unwrap(),
-            })
-            .unwrap(),
-        );
+        let k_big = Bytes::from(keys::leaf_counter_key(
+            idx,
+            tid,
+            PartitionKey::new(5).unwrap(),
+        ));
         assert_eq!(
             buf.push(k_big, Bytes::from(vec![0_u8; 80]), &mut |_| Ok(()))
                 .unwrap_err()
@@ -1713,14 +1666,11 @@ mod tests {
             None::<&FailingBackend>,
         )
         .unwrap();
-        let k3 = Bytes::from(
-            keys::encode_key(&LogicalKey::LeafCounter {
-                index: idx,
-                tree_id: tid,
-                partition: PartitionKey::new(6).unwrap(),
-            })
-            .unwrap(),
-        );
+        let k3 = Bytes::from(keys::leaf_counter_key(
+            idx,
+            tid,
+            PartitionKey::new(6).unwrap(),
+        ));
         empty_after_err
             .push(k1.clone(), v.clone(), &mut |_| Ok(()))
             .unwrap();

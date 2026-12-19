@@ -311,31 +311,29 @@ async fn exercise_child_delta_updates<B: Backend>(
     use ktann::maintenance::fixup;
     use ktann::runtime::RetryPolicy;
     use ktann::storage::ReadLogicalTxn;
-    use ktann::storage::keys::{LogicalKey, TreeKey};
+    use ktann::storage::keys::{self, TreeKey};
     use ktann::storage::topology;
-    use ktann::storage::values::{PartitionState, PersistentValue};
+    use ktann::storage::values::{IndexManifest, PartitionState, RecordLocation, TreeManifest};
 
     let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-    let Some(PersistentValue::IndexManifest(manifest)) =
-        read.get(LogicalKey::Manifest(index_id)).await.unwrap()
-    else {
-        panic!("missing manifest");
-    };
+    let manifest_bytes = read
+        .get_raw(keys::manifest_key(index_id))
+        .await
+        .unwrap()
+        .expect("missing manifest");
+    let manifest = IndexManifest::decode(&manifest_bytes).unwrap();
     drop(read);
     let tree = TreeKey::encode(&[DataType::I64], &[Value::I64(0)]).unwrap();
     let tree_id = {
         let mut read = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
-        match read
-            .get(LogicalKey::TreeManifest {
-                index: index_id,
-                tree_key: tree.clone(),
-            })
+        let tm_bytes = read
+            .get_raw(keys::tree_manifest_key(index_id, &tree))
             .await
             .unwrap()
-        {
-            Some(PersistentValue::TreeManifest(tm)) => tm.tree_id(),
-            other => panic!("missing tree manifest: {other:?}"),
-        }
+            .expect("missing tree manifest");
+        TreeManifest::decode(&manifest, &tm_bytes)
+            .unwrap()
+            .tree_id()
     };
     let root = PartitionKey::new(1).unwrap();
     let dim = manifest.config().dimension();
@@ -346,9 +344,9 @@ async fn exercise_child_delta_updates<B: Backend>(
             let mut read =
                 ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
             let [header_key, counter_key] = topology::header_keys(index_id, tree_id, pk);
-            let header = read.get(header_key).await.unwrap();
-            let counter = read.get(counter_key).await.unwrap();
-            topology::compose_header(header, counter).unwrap()
+            let header = read.get_raw(header_key).await.unwrap();
+            let counter = read.get_raw(counter_key).await.unwrap();
+            topology::compose_header(pk, header, counter).unwrap()
         }
     };
     let root_before = header_of(root).await.expect("root header");
@@ -414,16 +412,12 @@ async fn exercise_child_delta_updates<B: Backend>(
         }
         // Find the overfull leaf owning `batch_ids[0]` via RecordLocation.
         let mut read = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
-        let Some(PersistentValue::RecordLocation(loc)) = read
-            .get(LogicalKey::Location {
-                index: index_id,
-                id: batch_ids[0].clone(),
-            })
+        let loc_bytes = read
+            .get_raw(keys::location_key(index_id, &batch_ids[0]).unwrap())
             .await
             .unwrap()
-        else {
-            panic!("missing location");
-        };
+            .expect("missing location");
+        let loc = RecordLocation::decode(&manifest, &loc_bytes).unwrap();
         drop(read);
         let leaf = loc.leaf();
         temp_ids.extend(batch_ids);

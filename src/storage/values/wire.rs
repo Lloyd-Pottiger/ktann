@@ -14,7 +14,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::FORMAT_VERSION;
 
-use super::{MAX_VALUE_BYTES, ValueKind};
+use super::MAX_VALUE_BYTES;
 
 /// Magic-tagged, [`FORMAT_VERSION`]-checked, `xxh3_64`-checksummed boundary frame codec.
 ///
@@ -112,10 +112,7 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    pub(super) fn new(kind: ValueKind) -> Self {
-        let tag = kind
-            .tag()
-            .expect("Encoder is only constructed for tagged persistent value kinds");
+    pub(super) fn new(tag: u8) -> Self {
         Self { bytes: vec![tag] }
     }
 
@@ -267,10 +264,7 @@ pub(crate) struct Decoder<B = Bytes> {
 }
 
 impl<B: AsRef<[u8]>> Decoder<B> {
-    pub(super) fn framed(expected: ValueKind, bytes: B) -> Result<Self> {
-        let Some(tag) = expected.tag() else {
-            return Err(Error::corruption());
-        };
+    pub(super) fn framed(tag: u8, bytes: B) -> Result<Self> {
         let raw = bytes.as_ref();
         if raw.is_empty() || raw.len() > MAX_VALUE_BYTES || raw[0] != tag {
             return Err(Error::corruption());
@@ -476,10 +470,6 @@ impl Decoder<Bytes> {
     pub(super) fn take_bytes(&mut self, length: usize) -> Result<Bytes> {
         let (start, end) = self.take_range(length)?;
         Ok(self.bytes.slice(start..end))
-    }
-
-    pub(super) fn sized_bytes(&mut self, maximum: usize) -> Result<Bytes> {
-        self.slice_sized_bytes(0, maximum)
     }
 
     /// Reads a `u32`-length-prefixed byte string in `[minimum, maximum]` as a zero-copy [`Bytes`] slice.

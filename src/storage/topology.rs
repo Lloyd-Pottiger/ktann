@@ -52,12 +52,13 @@ pub use transitions::{
     split_or_expose,
 };
 
+use bytes::Bytes;
+
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::LogicalKey;
+use crate::storage::keys;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildDelta, LeafCounterDelta, PartitionHeader, PersistentValue,
-    expect_leaf_counter, expect_stored_header,
+    CHILD_DELTA_WINDOW, ChildDelta, LeafCounter, LeafCounterDelta, PartitionHeader, StoredHeader,
 };
 use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn};
 
@@ -75,37 +76,12 @@ pub enum Fence {
     Exact,
 }
 
-/// The `Header` and `LeafCounter` keys of one partition, in key order.
-pub fn header_keys(
-    index: LogicalIndexId,
-    tree_id: TreeId,
-    partition: PartitionKey,
-) -> [LogicalKey; 2] {
+/// The encoded `Header` and `LeafCounter` keys of one partition, in key order.
+pub fn header_keys(index: LogicalIndexId, tree_id: TreeId, partition: PartitionKey) -> [Bytes; 2] {
     [
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::LeafCounter {
-            index,
-            tree_id,
-            partition,
-        },
+        Bytes::from(keys::header_key(index, tree_id, partition)),
+        Bytes::from(keys::leaf_counter_key(index, tree_id, partition)),
     ]
-}
-
-/// The `LeafCounter` key of one leaf.
-pub(crate) fn leaf_counter_key(
-    index: LogicalIndexId,
-    tree_id: TreeId,
-    partition: PartitionKey,
-) -> LogicalKey {
-    LogicalKey::LeafCounter {
-        index,
-        tree_id,
-        partition,
-    }
 }
 
 /// Fixture rows persisting `header` as one partition's complete authority
@@ -116,27 +92,34 @@ pub fn header_entries(
     tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
-) -> Vec<(LogicalKey, PersistentValue)> {
+) -> Vec<(Bytes, Bytes)> {
     let [header_key, counter_key] = header_keys(index, tree_id, partition);
     let (stored, counter) = header.into_stored();
-    let mut entries = vec![(header_key, PersistentValue::PartitionHeader(stored))];
+    let mut entries = vec![(
+        header_key,
+        Bytes::from(stored.encode().expect("canonical header")),
+    )];
     if let Some(counter) = counter {
-        entries.push((counter_key, PersistentValue::LeafCounter(counter)));
+        entries.push((counter_key, Bytes::from(counter.encode())));
     }
     entries
 }
 
-/// Combines one partition's typed `Header` and `LeafCounter` reads into its
+/// Combines one partition's raw `Header` and `LeafCounter` reads into its
 /// complete authority view, `None` when the partition does not exist.
 ///
 /// A leaf without its counter, a counter without a leaf `Header`, or an
 /// internal partition with a counter is Corruption.
 pub fn compose_header(
-    header: Option<PersistentValue>,
-    counter: Option<PersistentValue>,
+    partition: PartitionKey,
+    header: Option<Bytes>,
+    counter: Option<Bytes>,
 ) -> Result<Option<PartitionHeader>> {
-    let counter = expect_leaf_counter(counter)?;
-    match expect_stored_header(header)? {
+    let counter = counter.map(|b| LeafCounter::decode(&b)).transpose()?;
+    match header
+        .map(|b| StoredHeader::decode_for_partition(partition, &b))
+        .transpose()?
+    {
         Some(header) => header.with_counter(counter).map(Some),
         None if counter.is_none() => Ok(None),
         None => Err(Error::corruption()),
@@ -152,13 +135,13 @@ pub(crate) async fn read_header_opt<R: LogicalReader>(
     partition: PartitionKey,
 ) -> Result<Option<PartitionHeader>> {
     let mut values = reader
-        .batch_get(header_keys(index, tree_id, partition).into())
+        .batch_get_raw(header_keys(index, tree_id, partition).into())
         .await?
         .into_iter();
     let (Some(header), Some(counter)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    compose_header(header, counter)
+    compose_header(partition, header, counter)
 }
 
 /// Reads the complete [`PartitionHeader`] views of `partitions` in one tree
@@ -185,19 +168,22 @@ pub(crate) async fn read_views<R: LogicalReader>(
     index: LogicalIndexId,
     partitions: impl IntoIterator<Item = (TreeId, PartitionKey)>,
 ) -> Result<Vec<Option<PartitionHeader>>> {
-    let keys: Vec<LogicalKey> = partitions
-        .into_iter()
-        .flat_map(|(tree_id, partition)| header_keys(index, tree_id, partition))
+    let refs: Vec<(TreeId, PartitionKey)> = partitions.into_iter().collect();
+    let keys: Vec<Bytes> = refs
+        .iter()
+        .flat_map(|&(tree_id, partition)| header_keys(index, tree_id, partition))
         .collect();
-    let expected = keys.len() / 2;
-    let values = reader.batch_get(keys).await?;
-    if values.len() != expected * 2 {
+    let values = reader.batch_get_raw(keys).await?;
+    if values.len() != refs.len() * 2 {
         return Err(Error::new(ErrorKind::Backend));
     }
     let mut values = values.into_iter();
-    let mut views = Vec::with_capacity(expected);
-    while let (Some(header), Some(counter)) = (values.next(), values.next()) {
-        views.push(compose_header(header, counter)?);
+    let mut views = Vec::with_capacity(refs.len());
+    for (_, partition) in refs {
+        let (Some(header), Some(counter)) = (values.next(), values.next()) else {
+            return Err(Error::new(ErrorKind::Backend));
+        };
+        views.push(compose_header(partition, header, counter)?);
     }
     Ok(views)
 }
@@ -227,18 +213,18 @@ pub async fn header_for_update<T: WriteTxn>(
 ) -> Result<Option<PartitionHeader>> {
     let [header_key, counter_key] = header_keys(index, tree_id, partition);
     let mut values = txn
-        .batch_get(vec![header_key.clone(), counter_key.clone()])
+        .batch_get_raw(vec![header_key.clone(), counter_key.clone()])
         .await?
         .into_iter();
     let (Some(header), Some(counter)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let header = compose_header(header, counter)?;
+    let header = compose_header(partition, header, counter)?;
     let exact_leaf = fence == Fence::Exact && header.is_some_and(|header| header.level() == 1);
     if exact_leaf {
-        txn.protect(&[header_key, counter_key])?;
+        txn.protect(vec![header_key, counter_key])?;
     } else {
-        txn.protect(&[header_key])?;
+        txn.protect(vec![header_key])?;
     }
     Ok(header)
 }
@@ -252,11 +238,14 @@ pub(crate) fn stage_created_header(
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Result<()> {
+    header
+        .validate_for_partition(partition)
+        .map_err(|_| Error::invalid_argument())?;
     let (stored, counter) = header.into_stored();
     let [header_key, counter_key] = header_keys(index, tree_id, partition);
-    mutations.put(header_key, PersistentValue::PartitionHeader(stored))?;
+    mutations.put_bytes(header_key, stored.encode()?)?;
     if let Some(counter) = counter {
-        mutations.put(counter_key, PersistentValue::LeafCounter(counter))?;
+        mutations.put_bytes(counter_key, counter.encode())?;
     }
     Ok(())
 }
@@ -273,24 +262,18 @@ pub(crate) fn stage_header(
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Result<()> {
+    header
+        .validate_for_partition(partition)
+        .map_err(|_| Error::invalid_argument())?;
     let (stored, _) = header.into_stored();
-    mutations.put(
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        },
-        PersistentValue::PartitionHeader(stored),
+    mutations.put_bytes(
+        keys::header_key(index, tree_id, partition),
+        stored.encode()?,
     )
 }
 
 /// Stages one commutative membership change of a leaf's `LeafCounter`
 /// without marking its `MaintenanceHint`.
-///
-/// Only for leaves whose actionability no concurrent writer can hide: a
-/// draining-split source (hinted for its whole transition) and a split target
-/// (whose promotion fences the source count every drain batch changes).
-/// Every other counter change uses [`stage_marked_leaf_delta`].
 pub(crate) fn stage_leaf_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
@@ -298,19 +281,11 @@ pub(crate) fn stage_leaf_delta(
     partition: PartitionKey,
     delta: LeafCounterDelta,
 ) -> Result<()> {
-    mutations.add_leaf_counter(leaf_counter_key(index, tree_id, partition), delta)
+    mutations.add_leaf_counter(index, tree_id, partition, delta)
 }
 
 /// Stages one commutative membership change of a leaf's `LeafCounter`
 /// together with, when it changes the count, the leaf's `MaintenanceHint`.
-///
-/// The writer does not protect the counter, so concurrent changes may make
-/// the leaf actionable without any writer observing it. Marking every count
-/// change keeps the hint set a superset of the actionable leaves at every
-/// commit; hint scans confirm marked leaves against their exact counts and
-/// clear stale hints in batches. A delta that leaves the count unchanged
-/// (in-place replacements, or balanced adds and removes) cannot move the leaf
-/// across a threshold, so it needs no mark.
 pub(crate) fn stage_marked_leaf_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
@@ -338,24 +313,19 @@ pub(super) fn stage_child_delta(
     epoch: u64,
     delta: ChildDelta,
 ) -> Result<()> {
+    if epoch == 0 {
+        return Err(Error::invalid_argument());
+    }
+    let manifest = mutations.require_manifest()?;
+    let encoded = delta.encode(manifest)?;
     if let Some(expired) = epoch.checked_sub(CHILD_DELTA_WINDOW)
         && expired > 0
     {
-        mutations.delete(LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition,
-            epoch: expired,
-        })?;
+        mutations.delete_bytes(keys::child_delta_key(index, tree_id, partition, expired))?;
     }
-    mutations.put(
-        LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition,
-            epoch,
-        },
-        PersistentValue::ChildDelta(delta),
+    mutations.put_bytes(
+        keys::child_delta_key(index, tree_id, partition, epoch),
+        encoded,
     )
 }
 

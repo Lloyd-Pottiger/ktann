@@ -10,10 +10,9 @@ use crate::search::grow_within;
 use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::parse_raw_child_key;
-#[cfg(test)]
-use crate::storage::values::ChildEntry;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, PartitionHeader, ValueCodec, child_code_digest, child_entry_digest_from_raw,
+    CHILD_DELTA_WINDOW, ChildEntry, IndexManifest, PartitionHeader, child_code_digest,
+    child_entry_digest_from_raw,
 };
 
 /// Contiguous packed centroid codes owned by an [`InternalBody`], matching the
@@ -113,12 +112,12 @@ impl SoaCodes {
 
     fn decode_child_entry(
         &mut self,
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
         raw_value: &[u8],
     ) -> Result<(f32, u32, f64)> {
         match self {
-            Self::I8(codes) => codec.decode_child_entry_i8_into(raw_value, codes),
-            Self::U4(packed) => codec.decode_child_entry_u4_into(raw_value, packed),
+            Self::I8(codes) => ChildEntry::decode_i8_into(manifest, raw_value, codes),
+            Self::U4(packed) => ChildEntry::decode_u4_into(manifest, raw_value, packed),
         }
     }
 
@@ -582,7 +581,7 @@ impl InternalBodyBuilder {
     pub(crate) fn push_raw_page(
         &mut self,
         prefix: &[u8],
-        codec: ValueCodec<'_>,
+        manifest: &IndexManifest,
         expected_count: usize,
         items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
@@ -608,7 +607,7 @@ impl InternalBodyBuilder {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             let (scale, code_norm, dispersion) =
-                buffers.codes.decode_child_entry(codec, &raw_value)?;
+                buffers.codes.decode_child_entry(manifest, &raw_value)?;
             self.digest_sum += child_entry_digest_from_raw(child, &raw_value);
             push_lazy_dispersion(&mut buffers.dispersions, buffers.keys.len(), dispersion);
             buffers.keys.push(child);

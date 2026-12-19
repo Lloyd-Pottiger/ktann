@@ -2,13 +2,12 @@
 
 use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric};
-use ktann::storage::LogicalRange;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::tree_manifest::{self, KeyReservation, TreeCreation};
 use ktann::storage::values::{
     IndexLifecycle, IndexManifest, KeyAllocator, PartitionHeader, PartitionTransition,
-    PersistentValue, StoredHeader, TreeManifest, TreeReverse,
+    StoredHeader, TreeManifest, TreeReverse,
 };
 
 use crate::support::MemoryBackend;
@@ -44,26 +43,23 @@ async fn reserve_on(
 }
 
 async fn read_allocator(backend: &MemoryBackend, manifest: &IndexManifest) -> KeyAllocator {
-    match read_value(
+    let raw = read_raw(
         backend,
         manifest,
-        LogicalKey::KeyAllocator(manifest.logical_index_id()),
+        keys::key_allocator_key(manifest.logical_index_id()),
     )
     .await
-    .expect("allocator exists")
-    {
-        PersistentValue::KeyAllocator(allocator) => allocator,
-        other => panic!("expected KeyAllocator, got {other:?}"),
-    }
+    .expect("allocator exists");
+    KeyAllocator::decode(&raw).expect("valid KeyAllocator")
 }
 
-async fn read_value(
+async fn read_raw(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    key: LogicalKey,
-) -> Option<PersistentValue> {
+    key: Vec<u8>,
+) -> Option<Bytes> {
     let mut txn = read_txn(backend, manifest).await;
-    txn.get(key).await.expect("typed read")
+    txn.get_raw(Bytes::from(key)).await.expect("raw read")
 }
 
 #[tokio::test]
@@ -91,42 +87,29 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         Some(TreeManifest::new(tree_id, pk(1)))
     );
     assert_eq!(
-        read_value(
-            &backend,
-            &manifest,
-            LogicalKey::TreeReverse {
-                index: id(7),
-                tree_id,
-            },
-        )
-        .await,
-        Some(PersistentValue::TreeReverse(TreeReverse::new(key.clone())))
+        read_raw(&backend, &manifest, keys::tree_reverse_key(id(7), tree_id))
+            .await
+            .map(|raw| TreeReverse::decode(&manifest, &raw).expect("decode reverse")),
+        Some(TreeReverse::new(key.clone()))
     );
 
-    let header = read_value(
-        &backend,
-        &manifest,
-        LogicalKey::Header {
-            index: id(7),
-            tree_id,
-            partition: pk(1),
-        },
-    )
-    .await
-    .expect("root header");
+    let header_raw = read_raw(&backend, &manifest, keys::header_key(id(7), tree_id, pk(1)))
+        .await
+        .expect("root header");
+    let header = StoredHeader::decode_for_partition(pk(1), &header_raw).expect("decode header");
     assert_eq!(
         header,
-        PersistentValue::PartitionHeader(StoredHeader::from(
+        StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
-        ))
+        )
     );
 
     // The directory holds exactly one entry, the root prefix holds only the
     // Header and LeafCenter, and the Leaf Counter lives in its own family.
     let mut txn = read_txn(&backend, &manifest).await;
-    let directory = txn
-        .scan(
-            &LogicalRange::tree_manifests(&manifest),
+    let (directory, _) = txn
+        .scan_raw(
+            &keys::tree_manifest_range(manifest.logical_index_id()),
             None,
             ScanLimits {
                 item_limit: 16,
@@ -135,10 +118,10 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan directory");
-    assert_eq!(directory.items().len(), 1);
-    let root = txn
-        .scan(
-            &LogicalRange::partition(&manifest, tree_id, pk(1)).expect("partition range"),
+    assert_eq!(directory.len(), 1);
+    let (root, _) = txn
+        .scan_raw(
+            &keys::partition_range(manifest.logical_index_id(), tree_id, pk(1)),
             None,
             ScanLimits {
                 item_limit: 16,
@@ -147,16 +130,12 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 2);
+    assert_eq!(root.len(), 2);
     assert!(
-        read_value(
+        read_raw(
             &backend,
             &manifest,
-            LogicalKey::LeafCounter {
-                index: manifest.logical_index_id(),
-                tree_id,
-                partition: pk(1),
-            },
+            keys::leaf_counter_key(manifest.logical_index_id(), tree_id, pk(1)),
         )
         .await
         .is_some()
@@ -188,9 +167,9 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
     };
     txn.commit().await.expect("commit");
     let mut txn = read_txn(&backend, &with_non_tk).await;
-    let root = txn
-        .scan(
-            &LogicalRange::partition(&with_non_tk, non_tk_tid, pk(1)).expect("partition range"),
+    let (root, _) = txn
+        .scan_raw(
+            &keys::partition_range(with_non_tk.logical_index_id(), non_tk_tid, pk(1)),
             None,
             ScanLimits {
                 item_limit: 16,
@@ -199,7 +178,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 2);
+    assert_eq!(root.len(), 2);
 }
 
 #[tokio::test]
@@ -217,21 +196,14 @@ async fn duplicate_creation_is_idempotent_and_changes_nothing() {
         TreeCreation::AlreadyExists(TreeManifest::new(tree_id, pk(1)))
     );
 
-    assert_eq!(
-        read_value(
-            &backend,
-            &manifest,
-            LogicalKey::Header {
-                index: id(7),
-                tree_id,
-                partition: pk(1),
-            },
-        )
+    let header_raw = read_raw(&backend, &manifest, keys::header_key(id(7), tree_id, pk(1)))
         .await
-        .expect("root header"),
-        PersistentValue::PartitionHeader(StoredHeader::from(
+        .expect("root header");
+    assert_eq!(
+        StoredHeader::decode_for_partition(pk(1), &header_raw).expect("decode header"),
+        StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
-        ))
+        )
     );
 }
 
@@ -280,9 +252,9 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
         tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create");
-        txn.put(
-            LogicalKey::KeyAllocator(id(7)),
-            PersistentValue::KeyAllocator(KeyAllocator::new(u64::MAX - 5).expect("allocator")),
+        txn.put_bytes(
+            Bytes::from(keys::key_allocator_key(id(7))),
+            Bytes::from(KeyAllocator::new(u64::MAX - 5).expect("allocator").encode()),
         )
         .await
         .expect("raise high water");
@@ -428,11 +400,11 @@ async fn corruption_and_wrong_value_kind_fail_closed_on_directory_reads() {
     let key = tree_key(1);
     create_tree_on(&backend, &manifest, &key).await;
 
-    let wrong_kind = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
-            PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header"),
-        )))
-        .expect("encode header");
+    let wrong_kind = StoredHeader::from(
+        PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header"),
+    )
+    .encode()
+    .expect("encode header");
     for bad in [vec![0xde, 0xad, 0xbe, 0xef], wrong_kind] {
         let mut raw = backend.begin_write().await.expect("begin write");
         raw.put(
@@ -511,16 +483,14 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
         .expect("read manifest")
         .expect("tree 10 created");
     assert_eq!(
-        read_value(
+        read_raw(
             &backend,
             &manifest,
-            LogicalKey::TreeReverse {
-                index: manifest.logical_index_id(),
-                tree_id: tm10.tree_id(),
-            },
+            keys::tree_reverse_key(manifest.logical_index_id(), tm10.tree_id()),
         )
-        .await,
-        Some(PersistentValue::TreeReverse(TreeReverse::new(tk10)))
+        .await
+        .map(|raw| TreeReverse::decode(&manifest, &raw).expect("decode reverse")),
+        Some(TreeReverse::new(tk10))
     );
 
     // 2. Definite abort on cold tree creation retries cleanly without leaking

@@ -7,13 +7,13 @@ use std::cmp::Ordering;
 
 use crate::api::{DataType, ErrorKind, IndexName, Value};
 use crate::storage::keys::{
-    LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
-    build_state_key, child_delta_key, child_entry_key, decode_key, encode_key, header_key,
-    index_id_allocator_key, index_range, key_allocator_key, leaf_center_key, leaf_counter_key,
-    leaf_counter_precedes, leaf_counter_range, leaf_entry_key, location_key,
-    maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
-    maintenance_hint_range, manifest_key, name_directory_key, partition_range, payload_key,
-    record_key, tree_manifest_key, tree_partition_range, tree_reverse_key, unit_attempt_key,
+    MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey, VerifyKey, build_state_key,
+    child_delta_key, child_entry_key, decode_for_verify, header_key, index_id_allocator_key,
+    index_range, key_allocator_key, leaf_center_key, leaf_counter_key, leaf_counter_precedes,
+    leaf_counter_range, leaf_entry_key, location_key, maintenance_hint_bucket,
+    maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
+    name_directory_key, partition_range, payload_key, record_key, tree_manifest_key,
+    tree_partition_range, tree_reverse_key, unit_attempt_key,
 };
 use crate::storage::test_support::{id, pk, tid};
 use bytes::Bytes;
@@ -26,7 +26,7 @@ fn tk(types: &[DataType], values: &[Value]) -> Vec<u8> {
 }
 
 fn is_corrupt(types: &[DataType], bytes: &[u8]) -> bool {
-    matches!(decode_key(types, &Bytes::copy_from_slice(bytes)), Err(error) if error.kind() == ErrorKind::Corruption)
+    matches!(decode_for_verify(types, &Bytes::copy_from_slice(bytes)), Err(error) if error.kind() == ErrorKind::Corruption)
 }
 
 // ---------------------------------------------------------------------------
@@ -76,12 +76,12 @@ fn record_group_golden_bytes_escape_embedded_nul() {
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x01a\x00\xffb\x00\x00\x00"
     );
     assert_eq!(
-        decode_key(
+        decode_for_verify(
             &[],
             &Bytes::from(record_key(id(1), &record_id).expect("valid id"))
         )
         .expect("decode"),
-        LogicalKey::Record {
+        VerifyKey::Record {
             index: id(1),
             id: record_id,
         }
@@ -111,16 +111,16 @@ fn record_values_are_adjacent_and_ordered_by_record_id() {
 
     for (record_id, group) in record_ids.iter().zip(keys.as_chunks::<3>().0.iter()) {
         assert!(matches!(
-            decode_key(&[], &Bytes::copy_from_slice(&group[0])).expect("decode Record"),
-            LogicalKey::Record { id, .. } if id == *record_id
+            decode_for_verify(&[], &Bytes::copy_from_slice(&group[0])).expect("decode Record"),
+            VerifyKey::Record { id, .. } if id == *record_id
         ));
         assert!(matches!(
-            decode_key(&[], &Bytes::copy_from_slice(&group[1])).expect("decode Location"),
-            LogicalKey::Location { id, .. } if id == *record_id
+            decode_for_verify(&[], &Bytes::copy_from_slice(&group[1])).expect("decode Location"),
+            VerifyKey::Location { id, .. } if id == *record_id
         ));
         assert!(matches!(
-            decode_key(&[], &Bytes::copy_from_slice(&group[2])).expect("decode Payload"),
-            LogicalKey::Payload { id, .. } if id == *record_id
+            decode_for_verify(&[], &Bytes::copy_from_slice(&group[2])).expect("decode Payload"),
+            VerifyKey::Payload { id, .. } if id == *record_id
         ));
     }
 }
@@ -148,8 +148,8 @@ fn partition_family_golden_bytes() {
     let reverse = tree_reverse_key(id(1), tree_id);
     assert_eq!(reverse, expected_reverse);
     assert_eq!(
-        decode_key(&types, &Bytes::from(reverse.clone())).expect("decode tree reverse"),
-        LogicalKey::TreeReverse {
+        decode_for_verify(&types, &Bytes::from(reverse.clone())).expect("decode tree reverse"),
+        VerifyKey::TreeReverse {
             index: id(1),
             tree_id,
         }
@@ -171,12 +171,12 @@ fn partition_family_golden_bytes() {
     counter.extend_from_slice(partition);
     assert_eq!(leaf_counter_key(id(1), tree_id, pk(1)), counter);
     assert_eq!(
-        decode_key(
+        decode_for_verify(
             &types,
             &Bytes::from(leaf_counter_key(id(1), tree_id, pk(1)))
         )
         .expect("decode leaf counter"),
-        LogicalKey::LeafCounter {
+        VerifyKey::LeafCounter {
             index: id(1),
             tree_id,
             partition: pk(1),
@@ -405,7 +405,7 @@ fn tree_key_byte_order_matches_typed_order() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn every_key_family_round_trips() {
+fn every_index_key_family_round_trips() {
     let types = [DataType::String, DataType::I64];
     let tree_key = TreeKey::encode(
         &types,
@@ -416,71 +416,108 @@ fn every_key_family_round_trips() {
     let tree_id = tid(42);
     let partition = pk(9);
 
-    let keys = [
-        LogicalKey::IndexIdAllocator,
-        LogicalKey::IndexNameDirectory(IndexName::new("name").expect("valid")),
-        LogicalKey::Manifest(index),
-        LogicalKey::BuildState(index),
-        LogicalKey::KeyAllocator(index),
-        LogicalKey::Record {
-            index,
-            id: Bytes::from_static(b"rec"),
-        },
-        LogicalKey::Location {
-            index,
-            id: Bytes::from_static(b"rec"),
-        },
-        LogicalKey::Payload {
-            index,
-            id: Bytes::from_static(b"rec"),
-        },
-        LogicalKey::TreeManifest { index, tree_key },
-        LogicalKey::TreeReverse { index, tree_id },
-        LogicalKey::LeafCounter {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::LeafEntry {
-            index,
-            tree_id,
-            partition,
-            id: Bytes::from_static(b"leaf"),
-        },
-        LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition,
-            child: pk(10),
-        },
-        LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition,
-            epoch: 3,
-        },
-        LogicalKey::MaintenanceHint {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::UnitAttempt { index, unit: 5 },
+    let pairs = [
+        (manifest_key(index), VerifyKey::Manifest(index)),
+        (build_state_key(index), VerifyKey::BuildState(index)),
+        (key_allocator_key(index), VerifyKey::KeyAllocator(index)),
+        (
+            record_key(index, &Bytes::from_static(b"rec")).expect("valid id"),
+            VerifyKey::Record {
+                index,
+                id: Bytes::from_static(b"rec"),
+            },
+        ),
+        (
+            location_key(index, &Bytes::from_static(b"rec")).expect("valid id"),
+            VerifyKey::Location {
+                index,
+                id: Bytes::from_static(b"rec"),
+            },
+        ),
+        (
+            payload_key(index, &Bytes::from_static(b"rec")).expect("valid id"),
+            VerifyKey::Payload {
+                index,
+                id: Bytes::from_static(b"rec"),
+            },
+        ),
+        (
+            tree_manifest_key(index, &tree_key),
+            VerifyKey::TreeManifest { index, tree_key },
+        ),
+        (
+            tree_reverse_key(index, tree_id),
+            VerifyKey::TreeReverse { index, tree_id },
+        ),
+        (
+            leaf_counter_key(index, tree_id, partition),
+            VerifyKey::LeafCounter {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            header_key(index, tree_id, partition),
+            VerifyKey::Header {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            leaf_center_key(index, tree_id, partition),
+            VerifyKey::LeafCenter {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            leaf_entry_key(index, tree_id, partition, &Bytes::from_static(b"leaf"))
+                .expect("valid id"),
+            VerifyKey::LeafEntry {
+                index,
+                tree_id,
+                partition,
+                id: Bytes::from_static(b"leaf"),
+            },
+        ),
+        (
+            child_entry_key(index, tree_id, partition, pk(10)),
+            VerifyKey::ChildEntry {
+                index,
+                tree_id,
+                partition,
+                child: pk(10),
+            },
+        ),
+        (
+            child_delta_key(index, tree_id, partition, 3),
+            VerifyKey::ChildDelta {
+                index,
+                tree_id,
+                partition,
+                epoch: 3,
+            },
+        ),
+        (
+            maintenance_hint_key(index, tree_id, partition),
+            VerifyKey::MaintenanceHint {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            unit_attempt_key(index, 5),
+            VerifyKey::UnitAttempt { index, unit: 5 },
+        ),
     ];
 
-    for key in &keys {
-        let encoded = encode_key(key).expect("encode key");
-        let decoded = decode_key(&types, &Bytes::from(encoded)).expect("key decodes");
-        assert_eq!(&decoded, key, "round trip of {key:?}");
+    for (encoded, expected) in &pairs {
+        let decoded = decode_for_verify(&types, &Bytes::from(encoded.clone())).expect("decodes");
+        assert_eq!(&decoded, expected, "round trip of {expected:?}");
     }
 }
 
@@ -531,57 +568,85 @@ fn tree_manifest_and_partition_keys_round_trip_at_ceiling() {
     let long_id = Bytes::from(vec![b'y'; MAX_RECORD_ID_BYTES]);
     for len in [7927, 7928, 8175, 8176, 8183, 8184, MAX_TREE_KEY_BYTES] {
         let (types, tree_key) = tree_key_of_len(len);
-        let key = LogicalKey::TreeManifest { index, tree_key };
-        let decoded = decode_key(&types, &Bytes::from(encode_key(&key).expect("encode key")))
+        let encoded = tree_manifest_key(index, &tree_key);
+        let decoded = decode_for_verify(&types, &Bytes::from(encoded))
             .unwrap_or_else(|error| panic!("tree key length {len} decodes: {error:?}"));
-        assert_eq!(decoded, key, "round trip at tree key length {len}");
+        assert_eq!(
+            decoded,
+            VerifyKey::TreeManifest { index, tree_key },
+            "round trip at tree key length {len}"
+        );
     }
     let partition_keys = [
-        LogicalKey::TreeReverse { index, tree_id },
-        LogicalKey::LeafCounter {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition,
-        },
-        LogicalKey::LeafEntry {
-            index,
-            tree_id,
-            partition,
-            id: short_id,
-        },
-        LogicalKey::LeafEntry {
-            index,
-            tree_id,
-            partition,
-            id: long_id,
-        },
-        LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition,
-            child: pk(2),
-        },
-        LogicalKey::MaintenanceHint {
-            index,
-            tree_id,
-            partition,
-        },
+        (
+            tree_reverse_key(index, tree_id),
+            VerifyKey::TreeReverse { index, tree_id },
+        ),
+        (
+            leaf_counter_key(index, tree_id, partition),
+            VerifyKey::LeafCounter {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            header_key(index, tree_id, partition),
+            VerifyKey::Header {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            leaf_center_key(index, tree_id, partition),
+            VerifyKey::LeafCenter {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
+        (
+            leaf_entry_key(index, tree_id, partition, &short_id).expect("valid id"),
+            VerifyKey::LeafEntry {
+                index,
+                tree_id,
+                partition,
+                id: short_id,
+            },
+        ),
+        (
+            leaf_entry_key(index, tree_id, partition, &long_id).expect("valid id"),
+            VerifyKey::LeafEntry {
+                index,
+                tree_id,
+                partition,
+                id: long_id,
+            },
+        ),
+        (
+            child_entry_key(index, tree_id, partition, pk(2)),
+            VerifyKey::ChildEntry {
+                index,
+                tree_id,
+                partition,
+                child: pk(2),
+            },
+        ),
+        (
+            maintenance_hint_key(index, tree_id, partition),
+            VerifyKey::MaintenanceHint {
+                index,
+                tree_id,
+                partition,
+            },
+        ),
     ];
-    for key in &partition_keys {
-        let encoded = encode_key(key).expect("encode key");
+    for (encoded, expected) in &partition_keys {
         assert!(encoded.len() <= 27 + MAX_RECORD_ID_BYTES);
-        let decoded = decode_key(&[DataType::String; 8], &Bytes::from(encoded)).expect("decode");
-        assert_eq!(&decoded, key);
+        let decoded = decode_for_verify(&[DataType::String; 8], &Bytes::from(encoded.clone()))
+            .expect("decode");
+        assert_eq!(&decoded, expected);
     }
 }
 
@@ -619,8 +684,6 @@ fn decode_rejects_every_truncation_of_every_valid_key() {
     let partition = pk(1);
 
     let valid = [
-        index_id_allocator_key(),
-        name_directory_key(&IndexName::new("n").expect("valid")),
         manifest_key(index),
         key_allocator_key(index),
         record_key(index, &Bytes::from_static(b"r")).expect("valid id"),
@@ -655,7 +718,6 @@ fn decode_rejects_trailing_bytes_on_fixed_terminal_keys() {
     let partition = pk(1);
 
     let fixed = [
-        index_id_allocator_key(),
         manifest_key(index),
         build_state_key(index),
         key_allocator_key(index),
@@ -914,8 +976,8 @@ fn compound_string_numeric_boundaries_round_trip_and_order() {
                 }
                 let encoded = Bytes::from(tree_manifest_key(id(1), &tree));
                 assert_eq!(
-                    decode_key(&types, &encoded).unwrap(),
-                    LogicalKey::TreeManifest {
+                    decode_for_verify(&types, &encoded).unwrap(),
+                    VerifyKey::TreeManifest {
                         index: id(1),
                         tree_key: tree,
                     }
@@ -933,8 +995,8 @@ fn string_terminator_delimits_exact_field_prefix() {
         let tree = TreeKey::encode(&types, std::slice::from_ref(&value)).unwrap();
         let key = Bytes::from(tree_manifest_key(id(1), &tree));
         assert_eq!(
-            decode_key(&types, &key).unwrap(),
-            LogicalKey::TreeManifest {
+            decode_for_verify(&types, &key).unwrap(),
+            VerifyKey::TreeManifest {
                 index: id(1),
                 tree_key: tree.clone(),
             }

@@ -14,9 +14,9 @@ use ktann::maintenance::{merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, HardLimits, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::values::{
-    IndexLifecycle, IndexManifest, LeafEntry, PersistentValue, ValueCodec,
+    IndexLifecycle, IndexManifest, LeafEntry, RecordLocation, TreeManifest,
 };
 use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::TestConfig;
@@ -27,11 +27,7 @@ async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
     let mut txn = backend.begin_write().await.unwrap();
     txn.put(
         Bytes::from(keys::manifest_key(manifest.logical_index_id())),
-        Bytes::from(
-            ValueCodec::bootstrap()
-                .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
-                .unwrap(),
-        ),
+        Bytes::from(manifest.encode().unwrap()),
     )
     .await
     .unwrap();
@@ -42,29 +38,28 @@ async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
 async fn stored_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64) -> LeafEntry {
     let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), manifest);
     let record_id = record(id).id().clone();
-    let Some(PersistentValue::RecordLocation(location)) = txn
-        .get(LogicalKey::Location {
-            index: manifest.logical_index_id(),
-            id: record_id.clone(),
-        })
+    let loc_raw = txn
+        .get_raw(Bytes::from(
+            keys::location_key(manifest.logical_index_id(), &record_id).unwrap(),
+        ))
         .await
         .unwrap()
-    else {
-        panic!("location")
-    };
-    let Some(PersistentValue::LeafEntry(entry)) = txn
-        .get(LogicalKey::LeafEntry {
-            index: manifest.logical_index_id(),
-            tree_id: location.tree_id(),
-            partition: location.leaf(),
-            id: record_id,
-        })
+        .expect("location");
+    let location = RecordLocation::decode(manifest, &loc_raw).unwrap();
+    let entry_raw = txn
+        .get_raw(Bytes::from(
+            keys::leaf_entry_key(
+                manifest.logical_index_id(),
+                location.tree_id(),
+                location.leaf(),
+                &record_id,
+            )
+            .unwrap(),
+        ))
         .await
         .unwrap()
-    else {
-        panic!("entry")
-    };
-    entry
+        .expect("entry");
+    LeafEntry::decode(manifest, &entry_raw).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -238,19 +233,16 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             let lid = idx.logical_index_id();
             let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
             assert!(
-                rtxn.get(LogicalKey::BuildState(lid))
+                rtxn.get_raw(Bytes::from(keys::build_state_key(lid)))
                     .await
                     .unwrap()
                     .is_none()
             );
             assert!(
-                rtxn.get(LogicalKey::UnitAttempt {
-                    index: lid,
-                    unit: 0
-                })
-                .await
-                .unwrap()
-                .is_none()
+                rtxn.get_raw(Bytes::from(keys::unit_attempt_key(lid, 0)))
+                    .await
+                    .unwrap()
+                    .is_none()
             );
         }
 
@@ -272,13 +264,13 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         // rotation_seed; codes differ because Bulk Build centers each leaf on
         // its centroid while an online root leaf centers on its first vector.
         let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-        let Some(PersistentValue::IndexManifest(manifest)) = rtxn
-            .get(LogicalKey::Manifest(idx_mem.logical_index_id()))
+        let raw_manifest = rtxn
+            .get_raw(Bytes::from(keys::manifest_key(idx_mem.logical_index_id())))
             .await
             .unwrap()
-        else {
-            panic!("manifest")
-        };
+            .expect("manifest");
+        let manifest =
+            IndexManifest::decode_for_id(idx_mem.logical_index_id(), &raw_manifest).unwrap();
         drop(rtxn);
         let online = rt.create_index("online", cfg.clone()).await.unwrap();
         let online_manifest = IndexManifest::new(
@@ -675,30 +667,24 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
     }
     let manifest = {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-        match txn
-            .get(LogicalKey::Manifest(online.logical_index_id()))
+        let raw = txn
+            .get_raw(Bytes::from(keys::manifest_key(online.logical_index_id())))
             .await
             .unwrap()
-            .unwrap()
-        {
-            PersistentValue::IndexManifest(m) => *m,
-            other => panic!("expected manifest, got {other:?}"),
-        }
+            .unwrap();
+        IndexManifest::decode_for_id(online.logical_index_id(), &raw).unwrap()
     };
     let tree_id = {
         let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
-        match txn
-            .get(LogicalKey::TreeManifest {
-                index: online.logical_index_id(),
-                tree_key: tk_a.clone(),
-            })
+        let raw = txn
+            .get_raw(Bytes::from(keys::tree_manifest_key(
+                online.logical_index_id(),
+                &tk_a,
+            )))
             .await
             .unwrap()
-            .unwrap()
-        {
-            PersistentValue::TreeManifest(tm) => tm.tree_id(),
-            other => panic!("expected TreeManifest, got {other:?}"),
-        }
+            .unwrap();
+        TreeManifest::decode(&manifest, &raw).unwrap().tree_id()
     };
     let retry = RetryPolicy::for_fixup(rt.config());
     let split::Advance::Completed { left, right, .. } = split::advance_in_runtime(

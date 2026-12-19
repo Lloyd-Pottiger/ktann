@@ -55,11 +55,10 @@ use crate::search::numeric::{
     TrainedCentroid, VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
 use crate::search::rabitq::CentroidQuery;
+use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{ReadOps, ScanLimits};
-use crate::storage::values::{
-    IndexManifest, LeafCenterValue, PartitionCentroid, PartitionHeader, ValueCodec,
-};
-use crate::storage::{LogicalRange, ReadLogicalTxn};
+use crate::storage::keys;
+use crate::storage::values::{IndexManifest, LeafCenterValue, PartitionCentroid, PartitionHeader};
 
 use super::drain;
 
@@ -446,22 +445,21 @@ async fn load_leaf_rows<T: ReadOps>(
     let total = u64::from(header.entry_count());
     let sample = u64::from(sample);
     debug_assert!(sample <= total, "a stride sample never exceeds the source");
-    let range = LogicalRange::leaf_entries(manifest, tree_id, source)?;
-    let prefix = range.prefix();
-    let codec = ValueCodec::for_index(manifest);
+    let range = keys::leaf_entry_range(manifest.logical_index_id(), tree_id, source);
+    let prefix = range.start();
     let mut entries = Vec::with_capacity(sample as usize);
     // The scan position and the next kept position `kept * total / sample`;
     // `total < 2^32` and `sample <= total`, so the product cannot overflow.
     let mut position = 0_u64;
     let mut next_pick = 0_u64;
-    let mut cursor = None;
+    let mut cursor: Option<Bytes> = None;
     loop {
         check_cancel(cancel)?;
         let (items, next_cursor) = txn
-            .scan_raw_validated(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
+            .scan_raw(&range, cursor.as_ref(), ENTRY_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
-            let record_id = drain::parse_raw_leaf_id(prefix, raw_key, &raw_value, codec)?;
+            let record_id = drain::parse_raw_leaf_id(prefix, raw_key, &raw_value, manifest)?;
             // The length bound keeps a corrupt zero count from dividing by
             // zero; the count check below rejects it.
             if position == next_pick && (entries.len() as u64) < sample {
@@ -792,9 +790,7 @@ mod tests {
     use crate::search::cache::InternalBody;
     use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, id, pk};
-    use crate::storage::values::{
-        ChildEntry, IndexLifecycle, PartitionTransition, PersistentValue,
-    };
+    use crate::storage::values::{ChildEntry, IndexLifecycle, PartitionTransition};
 
     const SEED: [u8; 32] = [7; 32];
 
@@ -1300,15 +1296,12 @@ mod tests {
         assert_eq!(xs, [0.5, 10.5]);
 
         // Epoch mismatch falls back to raw KV scan and produces identical centroids.
-        let codec = ValueCodec::for_index(&manifest);
         let rows: Vec<(Vec<u8>, Vec<u8>)> = entries
             .iter()
             .map(|(child, entry)| {
                 (
                     keys::child_entry_key(index, tree, pk(1), *child),
-                    codec
-                        .encode(&PersistentValue::ChildEntry(entry.clone()))
-                        .unwrap(),
+                    entry.encode(&manifest).unwrap(),
                 )
             })
             .collect();
@@ -1399,7 +1392,6 @@ mod tests {
                 .expect("leaf bounds");
             let manifest =
                 IndexManifest::new(IndexLifecycle::Active, id(5), config, SEED).expect("manifest");
-            let codec = ValueCodec::for_index(&manifest);
             let tree = TreeId::INITIAL;
             let header =
                 PartitionHeader::new(1, 6, 9, None, PartitionTransition::Ready).expect("header");
@@ -1415,12 +1407,7 @@ mod tests {
             let mut rows: Vec<_> =
                 crate::storage::topology::header_entries(id(5), tree, pk(1), header)
                     .into_iter()
-                    .map(|(key, value)| {
-                        (
-                            keys::encode_key(&key).unwrap(),
-                            codec.encode(&value).unwrap(),
-                        )
-                    })
+                    .map(|(key, value)| (key.to_vec(), value.to_vec()))
                     .collect();
             for (idx, vector) in raw_vectors.iter().enumerate() {
                 let rec_id = Bytes::from(format!("id-{idx}"));
@@ -1428,16 +1415,12 @@ mod tests {
                 let leaf_entry = LeafEntry::new(Vec::new(), code);
                 rows.push((
                     keys::leaf_entry_key(id(5), tree, pk(1), &rec_id).unwrap(),
-                    codec
-                        .encode(&PersistentValue::LeafEntry(leaf_entry))
-                        .unwrap(),
+                    leaf_entry.encode(&manifest).unwrap(),
                 ));
                 let record = VectorRecord::new(vector.to_vec(), Vec::new());
                 rows.push((
                     keys::record_key(id(5), &rec_id).unwrap(),
-                    codec
-                        .encode(&PersistentValue::VectorRecord(record))
-                        .unwrap(),
+                    record.encode(&manifest).unwrap(),
                 ));
             }
             rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1477,7 +1460,6 @@ mod tests {
             SEED,
         )
         .expect("manifest");
-        let codec = ValueCodec::for_index(&manifest);
         let kernel = manifest.vector_kernel().expect("kernel");
         let tree = TreeId::INITIAL;
         let header =
@@ -1497,12 +1479,7 @@ mod tests {
             .collect();
         let mut rows: Vec<_> = crate::storage::topology::header_entries(id(6), tree, pk(1), header)
             .into_iter()
-            .map(|(key, value)| {
-                (
-                    keys::encode_key(&key).unwrap(),
-                    codec.encode(&value).unwrap(),
-                )
-            })
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
             .collect();
         for i in 0..TOTAL {
             let code = ValidatedRaBitQ::encode_origin(&vector(i))
@@ -1510,22 +1487,14 @@ mod tests {
                 .into_bytes();
             rows.push((
                 keys::leaf_entry_key(id(6), tree, pk(1), &rec_id(i)).unwrap(),
-                codec
-                    .encode(&PersistentValue::LeafEntry(LeafEntry::new(
-                        Vec::new(),
-                        code,
-                    )))
-                    .unwrap(),
+                LeafEntry::new(Vec::new(), code).encode(&manifest).unwrap(),
             ));
         }
         for &i in &picked {
             rows.push((
                 keys::record_key(id(6), &rec_id(i)).unwrap(),
-                codec
-                    .encode(&PersistentValue::VectorRecord(VectorRecord::new(
-                        vector(i).to_vec(),
-                        Vec::new(),
-                    )))
+                VectorRecord::new(vector(i).to_vec(), Vec::new())
+                    .encode(&manifest)
                     .unwrap(),
             ));
         }

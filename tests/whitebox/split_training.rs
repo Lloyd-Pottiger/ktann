@@ -7,10 +7,10 @@ use ktann::api::{
 use ktann::maintenance::training::{SplitCentroids, train_split_centroids};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-    PartitionTransition, PersistentValue, StoredHeader, VectorRecord,
+    ChildEntry, IndexLifecycle, IndexManifest, LeafCounter, LeafEntry, PartitionCentroid,
+    PartitionHeader, PartitionTransition, StoredHeader, VectorRecord,
 };
 
 use crate::support::MemoryBackend;
@@ -59,12 +59,13 @@ async fn train(
 }
 
 /// A dimension-1 Vector Record holding `vector`.
-fn record(record_id: &Bytes, vector: f32) -> (LogicalKey, PersistentValue) {
-    let key = LogicalKey::Record {
-        index: id(7),
-        id: record_id.clone(),
-    };
-    let value = PersistentValue::VectorRecord(VectorRecord::new(vec![vector], vec![Value::I64(0)]));
+fn record(manifest: &IndexManifest, record_id: &Bytes, vector: f32) -> (Bytes, Bytes) {
+    let key = Bytes::from(keys::record_key(id(7), record_id).expect("record key"));
+    let value = Bytes::from(
+        VectorRecord::new(vec![vector], vec![Value::I64(0)])
+            .encode(manifest)
+            .expect("encode record"),
+    );
     (key, value)
 }
 
@@ -72,27 +73,28 @@ fn record(record_id: &Bytes, vector: f32) -> (LogicalKey, PersistentValue) {
 /// encoding of the zero vector, matching the established membership fixture.
 /// Training reads only the Record ID from the key, not the code.
 fn leaf_entry(
+    manifest: &IndexManifest,
     tree_id: TreeId,
     partition: PartitionKey,
     record_id: &Bytes,
-) -> (LogicalKey, PersistentValue) {
-    let key = LogicalKey::LeafEntry {
-        index: id(7),
-        tree_id,
-        partition,
-        id: record_id.clone(),
-    };
-    let value =
-        PersistentValue::LeafEntry(LeafEntry::new(Vec::new(), Bytes::from_static(&[0; 36])));
+) -> (Bytes, Bytes) {
+    let key = Bytes::from(
+        keys::leaf_entry_key(id(7), tree_id, partition, record_id).expect("leaf entry key"),
+    );
+    let value = Bytes::from(
+        LeafEntry::new(Vec::new(), Bytes::from_static(&[0; 36]))
+            .encode(manifest)
+            .expect("encode leaf entry"),
+    );
     (key, value)
 }
 
-/// Commits typed values in chunks that stay inside the test backend's
+/// Commits raw encoded values in chunks that stay inside the test backend's
 /// admission budget.
 async fn write_values(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    values: Vec<(LogicalKey, PersistentValue)>,
+    values: Vec<(Bytes, Bytes)>,
 ) {
     for chunk in values.chunks(800) {
         let mut txn = write_txn(backend, manifest).await;
@@ -114,8 +116,8 @@ async fn seed_leaf_source(
     let tree_id = create_committed_tree(backend, manifest, key).await;
     let mut values = Vec::new();
     for (record_id, vector) in records {
-        values.push(record(record_id, *vector));
-        values.push(leaf_entry(tree_id, pk(1), record_id));
+        values.push(record(manifest, record_id, *vector));
+        values.push(leaf_entry(manifest, tree_id, pk(1), record_id));
     }
     values.push(leaf_counter(tree_id, records.len()));
     write_values(backend, manifest, values).await;
@@ -123,14 +125,10 @@ async fn seed_leaf_source(
 }
 
 /// The exact `LeafCounter` of the seeded leaf source on Partition Key 1.
-fn leaf_counter(tree_id: TreeId, count: usize) -> (LogicalKey, PersistentValue) {
+fn leaf_counter(tree_id: TreeId, count: usize) -> (Bytes, Bytes) {
     (
-        LogicalKey::LeafCounter {
-            index: id(7),
-            tree_id,
-            partition: pk(1),
-        },
-        PersistentValue::LeafCounter(ktann::storage::values::LeafCounter::new(count as u64, 0)),
+        Bytes::from(keys::leaf_counter_key(id(7), tree_id, pk(1))),
+        Bytes::from(LeafCounter::new(count as u64, 0).encode()),
     )
 }
 
@@ -191,29 +189,28 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
     let key = tree_key(1);
     let tree_id = create_committed_tree(&backend, &manifest, &key).await;
     let mut values = vec![(
-        LogicalKey::Header {
-            index: id(7),
-            tree_id,
-            partition: pk(1),
-        },
-        PersistentValue::PartitionHeader(StoredHeader::from(
-            PartitionHeader::new(2, 3, 0, None, PartitionTransition::Ready).expect("header"),
-        )),
+        Bytes::from(keys::header_key(id(7), tree_id, pk(1))),
+        Bytes::from(
+            StoredHeader::from(
+                PartitionHeader::new(2, 3, 0, None, PartitionTransition::Ready).expect("header"),
+            )
+            .encode()
+            .expect("encode header"),
+        ),
     )];
     // No Vector Records exist at all: internal training must read only the
     // Child Entry centroids.
     for (child, centroid) in [(pk(2), 0.0), (pk(3), 2.0), (pk(4), 10.0)] {
         values.push((
-            LogicalKey::ChildEntry {
-                index: id(7),
-                tree_id,
-                partition: pk(1),
-                child,
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
+            Bytes::from(keys::child_entry_key(id(7), tree_id, pk(1), child)),
+            Bytes::from(
+                ChildEntry::new(vec![centroid])
+                    .encode(&manifest)
+                    .expect("encode child"),
+            ),
         ));
     }
-    populate_internal_digests(&mut values);
+    populate_internal_digests(&manifest, &mut values);
     write_values(&backend, &manifest, values).await;
 
     // Source mean 4.0 seeds 10.0, whose farthest partner is 0.0; the balanced
@@ -234,9 +231,9 @@ async fn an_absent_source_vector_record_is_corruption() {
     let mut values = Vec::new();
     for (record_id, vector) in [(rid(0), 0.0), (rid(1), 1.0), (rid(2), 2.0)] {
         if record_id != rid(1) {
-            values.push(record(&record_id, vector));
+            values.push(record(&manifest, &record_id, vector));
         }
-        values.push(leaf_entry(tree_id, pk(1), &record_id));
+        values.push(leaf_entry(&manifest, tree_id, pk(1), &record_id));
     }
     values.push(leaf_counter(tree_id, 3));
     write_values(&backend, &manifest, values).await;
@@ -248,7 +245,7 @@ async fn an_absent_source_vector_record_is_corruption() {
 
     // Training holds no locks and changes nothing: adding the missing record
     // makes the same source trainable without any repair.
-    write_values(&backend, &manifest, vec![record(&rid(1), 1.0)]).await;
+    write_values(&backend, &manifest, vec![record(&manifest, &rid(1), 1.0)]).await;
     let trained = train(&backend, &manifest, &key, pk(1))
         .await
         .expect("trained after the record appears");
@@ -305,24 +302,23 @@ async fn undersized_leaf_or_internal_source_fails_closed_as_corruption() {
         &manifest,
         vec![
             (
-                LogicalKey::Header {
-                    index: id(7),
-                    tree_id,
-                    partition: pk(1),
-                },
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new(2, 1, 0, None, PartitionTransition::Ready)
-                        .expect("header"),
-                )),
+                Bytes::from(keys::header_key(id(7), tree_id, pk(1))),
+                Bytes::from(
+                    StoredHeader::from(
+                        PartitionHeader::new(2, 1, 0, None, PartitionTransition::Ready)
+                            .expect("header"),
+                    )
+                    .encode()
+                    .expect("encode header"),
+                ),
             ),
             (
-                LogicalKey::ChildEntry {
-                    index: id(7),
-                    tree_id,
-                    partition: pk(1),
-                    child: pk(2),
-                },
-                PersistentValue::ChildEntry(ChildEntry::new(vec![7.0])),
+                Bytes::from(keys::child_entry_key(id(7), tree_id, pk(1), pk(2))),
+                Bytes::from(
+                    ChildEntry::new(vec![7.0])
+                        .encode(&manifest)
+                        .expect("encode child"),
+                ),
             ),
         ],
     )

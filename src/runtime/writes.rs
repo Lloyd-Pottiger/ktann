@@ -720,9 +720,9 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, OperationOptions, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::keys::TreeKey;
+    use crate::storage::keys::{self, TreeKey};
     use crate::storage::tree_manifest;
-    use crate::storage::values::{IndexLifecycle, PersistentValue};
+    use crate::storage::values::IndexLifecycle;
 
     async fn setup_index() -> (MiniBackend, Runtime<MiniBackend>, IndexManifest) {
         let backend = MiniBackend::new();
@@ -793,9 +793,9 @@ mod tests {
             backend.admission_budget(),
         );
         let building = manifest.clone().with_lifecycle(IndexLifecycle::Building);
-        boot.put(
-            crate::storage::keys::LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(Box::new(building)),
+        boot.put_bytes(
+            keys::manifest_key(manifest.logical_index_id()),
+            building.encode().unwrap(),
         )
         .await
         .expect("put building");
@@ -864,12 +864,12 @@ mod tests {
                 Operation::Insert,
                 Some(manifest.logical_index_id()),
                 OperationOptions::default(),
-                move |mut ctx| async move {
+                async |ctx| {
                     let backend = ctx.backend();
                     // First call stages 0 mutations (simulating NoPopulatedPeer) -> must NOT consume Armed boundary.
                     let skipped = run_write_step(
                         backend.as_ref(),
-                        WriteControl::Foreground(&mut ctx),
+                        WriteControl::Foreground(ctx),
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,
@@ -887,7 +887,7 @@ mod tests {
                     // Second call mutates and commits cleanly through the still-Armed boundary.
                     let committed = run_write_step(
                         backend.as_ref(),
-                        WriteControl::Foreground(&mut ctx),
+                        WriteControl::Foreground(ctx),
                         &manifest_for_fg,
                         &retry,
                         Operation::Insert,

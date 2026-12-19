@@ -15,6 +15,8 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
+
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
@@ -32,19 +34,17 @@ use crate::bulk::stage::{
 };
 use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
+use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::{
     AdmissionBudget, Backend, BulkRun, HardLimits, TxnPriority, WriteMode, WriteTxn,
 };
 use crate::storage::bulk_emit::{EmittedBatch, RecordBatchEmitter, TreeBatchEmitter};
-use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    IndexManifest, PersistentValue, UnitAttempt, expect_unit_attempt, source,
-};
-use crate::storage::{LogicalRange, WriteLogicalTxn};
+use crate::storage::keys::{self, KeyRange, TreeKey};
+use crate::storage::values::{IndexManifest, UnitAttempt, source};
 
 use super::{
     BulkContext, BulkWriteCommit, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit,
-    check_in_flight_fence, check_txn_fence, effective_budget, read_build_pair, retry_write_loop,
+    check_in_flight_fence, effective_budget, read_build_pair, retry_write_loop,
 };
 
 /// Maximum internal nodes encoded together in one upper-tree batch.
@@ -130,7 +130,6 @@ impl<B: Backend> StageEnv<B> {
         write_mode: WriteMode,
     ) -> Result<(WriteLogicalTxn<'_, B::WriteTxn<'_>>, Option<UnitAttempt>)> {
         let id = self.manifest.logical_index_id();
-        let attempt_key = LogicalKey::UnitAttempt { index: id, unit };
         let raw = self
             .backend
             .begin_write_with(TxnPriority::Background, write_mode)
@@ -141,14 +140,20 @@ impl<B: Backend> StageEnv<B> {
             self.backend.hard_limits(),
             self.budget,
         );
-        txn.warm_for_update(vec![
-            LogicalKey::Manifest(id),
-            LogicalKey::BuildState(id),
-            attempt_key.clone(),
-        ])
-        .await?;
-        check_txn_fence(&mut txn, &self.manifest, self.fence).await?;
-        let current = expect_unit_attempt(txn.get_for_update(attempt_key).await?)?;
+        let [m, s, attempt_raw]: [Option<Bytes>; 3] = txn
+            .batch_get_raw_for_update(vec![
+                Bytes::from(keys::manifest_key(id)),
+                Bytes::from(keys::build_state_key(id)),
+                Bytes::from(keys::unit_attempt_key(id, unit)),
+            ])
+            .await?
+            .try_into()
+            .map_err(|_| Error::new(ErrorKind::Backend))?;
+        check_in_flight_fence(m.as_deref(), s.as_deref(), &self.manifest, self.fence)?;
+        let current = attempt_raw
+            .as_deref()
+            .map(UnitAttempt::decode)
+            .transpose()?;
         Ok((txn, current))
     }
 
@@ -262,8 +267,8 @@ impl<B: Backend> StageEnv<B> {
         )
         .await?;
         check_in_flight_fence(
-            manifest_val.as_ref(),
-            state_val.as_ref(),
+            manifest_val.as_deref(),
+            state_val.as_deref(),
             &self.manifest,
             self.fence,
         )?;
@@ -286,7 +291,7 @@ impl<B: Backend> StageEnv<B> {
     ) -> Result<UnitAttempt> {
         let spec = map.unit(unit)?;
         let id = self.manifest.logical_index_id();
-        let attempt_key = LogicalKey::UnitAttempt { index: id, unit };
+        let attempt_key = Bytes::from(keys::unit_attempt_key(id, unit));
         let attempt_key_ref = &attempt_key;
         let clear_ops: OnceLock<Vec<UnitClearOp>> = OnceLock::new();
         let clear_ops_ref = &clear_ops;
@@ -300,7 +305,7 @@ impl<B: Backend> StageEnv<B> {
                     None => UnitAttempt::FIRST,
                     Some(cur) => cur.next()?,
                 };
-                txn.put(attempt_key_ref.clone(), PersistentValue::UnitAttempt(next))
+                txn.put_bytes(attempt_key_ref.clone(), Bytes::from(next.encode()))
                     .await?;
                 let mut idx = 0_usize;
                 if next > UnitAttempt::FIRST {
@@ -359,8 +364,8 @@ impl<B: Backend> StageEnv<B> {
 
 /// One disjoint key or range clear operation belonging to a Build Unit's retry cleanup.
 enum UnitClearOp {
-    Delete(LogicalKey),
-    ClearRange(LogicalRange),
+    Delete(Bytes),
+    ClearRange(KeyRange),
 }
 
 fn can_apply_clear_op<T: WriteTxn>(txn: &WriteLogicalTxn<'_, T>, op: &UnitClearOp) -> bool {
@@ -375,7 +380,7 @@ async fn apply_clear_op<T: WriteTxn>(
     op: &UnitClearOp,
 ) -> Result<()> {
     match op {
-        UnitClearOp::Delete(key) => txn.delete(key.clone()).await,
+        UnitClearOp::Delete(key) => txn.delete_bytes(key.clone()).await,
         UnitClearOp::ClearRange(range) => txn.clear_range(range).await,
     }
 }
@@ -385,14 +390,17 @@ async fn apply_clear_op<T: WriteTxn>(
 fn single_tree_clear_ops(
     manifest: &IndexManifest,
     tree_id: TreeId,
-    tree_key: TreeKey,
+    tree_key: &TreeKey,
 ) -> Result<Vec<UnitClearOp>> {
     let index = manifest.logical_index_id();
+    if !manifest.allows_tree_id(tree_id) {
+        return Err(Error::invalid_argument());
+    }
     Ok(vec![
-        UnitClearOp::ClearRange(LogicalRange::tree_leaf_counters(manifest, tree_id)?),
-        UnitClearOp::Delete(LogicalKey::TreeManifest { index, tree_key }),
-        UnitClearOp::Delete(LogicalKey::TreeReverse { index, tree_id }),
-        UnitClearOp::ClearRange(LogicalRange::tree_partitions(manifest, tree_id)?),
+        UnitClearOp::ClearRange(keys::tree_leaf_counter_range(index, tree_id)),
+        UnitClearOp::Delete(Bytes::from(keys::tree_manifest_key(index, tree_key))),
+        UnitClearOp::Delete(Bytes::from(keys::tree_reverse_key(index, tree_id))),
+        UnitClearOp::ClearRange(keys::tree_partition_range(index, tree_id)),
     ])
 }
 
@@ -409,23 +417,26 @@ fn unit_clear_ops(
         UnitKind::EmitShard { shard } => match map.shard_role(shard)? {
             ShardRole::MultiShardHeavy { tree, .. } => {
                 let tid = heavy_tree_id(tree)?;
+                if !manifest.allows_tree_id(tid) {
+                    return Err(Error::invalid_argument());
+                }
                 let base = shard_key_base(shard);
                 let end = base
                     .checked_add(SHARD_KEY_STRIDE)
                     .ok_or_else(Error::corruption)?;
                 Ok(vec![
-                    UnitClearOp::ClearRange(LogicalRange::leaf_counter_pk_slice(
-                        manifest,
+                    UnitClearOp::ClearRange(keys::leaf_counter_pk_slice_range(
+                        index,
                         tid,
                         base,
                         Some(end),
-                    )?),
-                    UnitClearOp::ClearRange(LogicalRange::partition_pk_slice(
-                        manifest,
+                    )),
+                    UnitClearOp::ClearRange(keys::partition_pk_slice_range(
+                        index,
                         tid,
                         base,
                         Some(end),
-                    )?),
+                    )),
                 ])
             }
             ShardRole::HeavySingleShard { tree } => {
@@ -433,12 +444,12 @@ fn unit_clear_ops(
                 let tk = heavy_trees
                     .get(tree as usize)
                     .ok_or_else(Error::corruption)?;
-                single_tree_clear_ops(manifest, tid, tk.clone())
+                single_tree_clear_ops(manifest, tid, tk)
             }
             ShardRole::Light => {
                 if manifest.is_zero_tree_key() {
                     let empty = TreeKey::encode(&[], &[]).map_err(|_| Error::corruption())?;
-                    return single_tree_clear_ops(manifest, TreeId::INITIAL, empty);
+                    return single_tree_clear_ops(manifest, TreeId::INITIAL, &empty);
                 }
                 let start_tid = light_tree_id(shard, 0)?.get();
                 let end_tid = start_tid
@@ -451,17 +462,17 @@ fn unit_clear_ops(
                     .map(|h| h.tree_key.as_ref())
                     .collect();
                 let mut ops = Vec::with_capacity(3 + excluded.len() + 1);
-                ops.push(UnitClearOp::ClearRange(
-                    LogicalRange::tree_id_leaf_counters(manifest, start_tid, end_tid)?,
-                ));
-                ops.push(UnitClearOp::ClearRange(LogicalRange::tree_id_reverses(
-                    manifest, start_tid, end_tid,
-                )?));
-                ops.push(UnitClearOp::ClearRange(LogicalRange::tree_id_partitions(
-                    manifest, start_tid, end_tid,
-                )?));
+                ops.push(UnitClearOp::ClearRange(keys::tree_id_leaf_counter_range(
+                    index, start_tid, end_tid,
+                )));
+                ops.push(UnitClearOp::ClearRange(keys::tree_id_reverse_range(
+                    index, start_tid, end_tid,
+                )));
+                ops.push(UnitClearOp::ClearRange(keys::tree_id_partition_range(
+                    index, start_tid, end_tid,
+                )));
                 for range in
-                    LogicalRange::tree_manifest_excluded(manifest, bounds.lo, bounds.hi, &excluded)
+                    keys::tree_manifest_excluded_ranges(index, bounds.lo, bounds.hi, &excluded)
                 {
                     ops.push(UnitClearOp::ClearRange(range));
                 }
@@ -470,29 +481,26 @@ fn unit_clear_ops(
         },
         UnitKind::EmitTreeTop { tree } => {
             let tid = heavy_tree_id(tree)?;
+            if !manifest.allows_tree_id(tid) {
+                return Err(Error::invalid_argument());
+            }
             let tk = heavy_trees
                 .get(tree as usize)
                 .ok_or_else(Error::corruption)?;
             Ok(vec![
-                UnitClearOp::Delete(LogicalKey::TreeManifest {
+                UnitClearOp::Delete(Bytes::from(keys::tree_manifest_key(index, tk))),
+                UnitClearOp::Delete(Bytes::from(keys::tree_reverse_key(index, tid))),
+                UnitClearOp::ClearRange(keys::partition_range(
                     index,
-                    tree_key: tk.clone(),
-                }),
-                UnitClearOp::Delete(LogicalKey::TreeReverse {
-                    index,
-                    tree_id: tid,
-                }),
-                UnitClearOp::ClearRange(LogicalRange::partition(
-                    manifest,
                     tid,
                     PartitionKey::INITIAL_ROOT,
-                )?),
-                UnitClearOp::ClearRange(LogicalRange::partition_pk_slice(
-                    manifest,
+                )),
+                UnitClearOp::ClearRange(keys::partition_pk_slice_range(
+                    index,
                     tid,
                     TREE_TOP_KEY_BASE,
                     None,
-                )?),
+                )),
             ])
         }
         UnitKind::EmitRecords { bucket } => {
@@ -503,9 +511,9 @@ fn unit_clear_ops(
             let id_bounds = map.id_bounds();
             let start = bucket.checked_sub(1).and_then(|i| id_bounds.get(i));
             let end = id_bounds.get(bucket);
-            Ok(vec![UnitClearOp::ClearRange(
-                LogicalRange::record_group_slice(manifest, start, end)?,
-            )])
+            Ok(vec![UnitClearOp::ClearRange(keys::record_group_slice(
+                index, start, end,
+            )?)])
         }
     }
 }
@@ -1515,7 +1523,7 @@ mod tests {
             CommitStart, Mutation, NoBulkRun, ReadOps, ScanLimits, ScanPage, TransactionSize,
         };
         use crate::storage::keys::{self, KeyRange};
-        use crate::storage::values::{BuildState, IndexLifecycle, ValueCodec};
+        use crate::storage::values::{BuildState, IndexLifecycle};
 
         struct PhysicalBudgetState {
             data: BTreeMap<Bytes, Bytes>,
@@ -1713,14 +1721,9 @@ mod tests {
         };
         let id = manifest.logical_index_id();
         let mut seed = BTreeMap::new();
-        let codec = ValueCodec::bootstrap();
         seed.insert(
-            Bytes::from(keys::encode_key(&LogicalKey::Manifest(id)).unwrap()),
-            Bytes::from(
-                codec
-                    .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
-                    .unwrap(),
-            ),
+            Bytes::from(keys::manifest_key(id)),
+            Bytes::from(manifest.encode().unwrap()),
         );
         let state = BuildState {
             epoch: 1,
@@ -1730,26 +1733,12 @@ mod tests {
             total_items: map.total_rows(),
         };
         seed.insert(
-            Bytes::from(keys::encode_key(&LogicalKey::BuildState(id)).unwrap()),
-            Bytes::from(
-                codec
-                    .encode(&PersistentValue::BuildState(Box::new(state)))
-                    .unwrap(),
-            ),
+            Bytes::from(keys::build_state_key(id)),
+            Bytes::from(state.encode().unwrap()),
         );
         seed.insert(
-            Bytes::from(
-                keys::encode_key(&LogicalKey::UnitAttempt {
-                    index: id,
-                    unit: light_unit,
-                })
-                .unwrap(),
-            ),
-            Bytes::from(
-                codec
-                    .encode(&PersistentValue::UnitAttempt(UnitAttempt::FIRST))
-                    .unwrap(),
-            ),
+            Bytes::from(keys::unit_attempt_key(id, light_unit)),
+            Bytes::from(UnitAttempt::FIRST.encode()),
         );
         // Seed one orphan TreeManifest in each of the 3 light intervals plus one heavy TreeManifest.
         let orphan_keys: Vec<Bytes> = ["a", "g", "z"]

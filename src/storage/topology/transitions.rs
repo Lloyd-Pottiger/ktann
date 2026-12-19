@@ -7,14 +7,14 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::{CentroidFormat, LeafCenter};
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::digest::MultisetDigest;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{self, KeyRange, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry, IndexManifest, LeafCenterValue,
-    PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
-    TreeManifest, child_entries_digest, child_entry_digest, expect_tree_manifest,
+    PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition, TreeManifest,
+    child_entries_digest, child_entry_digest,
 };
-use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn, tree_manifest};
+use crate::storage::{MutationBuilder, WriteLogicalTxn, tree_manifest};
 
 use super::discovery::{
     incoming_edge_keys, lock_incoming_edge_and_ready_witness, parse_raw_child_key,
@@ -25,8 +25,7 @@ use super::relocation::{
     stage_raw_leaf_move,
 };
 use super::{
-    Fence, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
-    stage_created_header, stage_header,
+    Fence, header_for_update, header_keys, stage_child_delta, stage_created_header, stage_header,
 };
 
 /// Never-reused Partition Keys reserved for one split (ADR 0013).
@@ -245,18 +244,16 @@ pub async fn split_or_expose<T: WriteTxn>(
     {
         let manifest = txn.require_manifest()?;
         match stage_atomic_leaf_split(txn, manifest, tree_id, &split, plan) {
-            Ok((mutations, clear_range, outcome))
+            Ok((mut mutations, clear_range, outcome))
                 if txn.can_apply_with_clear(&mutations, Some(&clear_range)) =>
             {
                 // The atomic split moves exactly the snapshot entries, so it fences the
                 // source's counter: any concurrent membership change aborts it.
-                txn.protect(&[leaf_counter_key(
-                    manifest.logical_index_id(),
-                    tree_id,
-                    source,
-                )])?;
+                txn.protect(vec![
+                    keys::leaf_counter_key(manifest.logical_index_id(), tree_id, source).into(),
+                ])?;
+                mutations.clear_range(clear_range)?;
                 txn.apply_final(mutations).await?;
-                txn.clear_range(&clear_range).await?;
                 return Ok(outcome);
             }
             Ok(_) => {}
@@ -333,7 +330,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
         let [header_key, counter_key] = header_keys(index, tree_id, source);
         let third_key = root_warm_key(manifest, tree_id)?;
         let _ = txn
-            .batch_get_raw_plain(vec![header_key, counter_key, third_key])
+            .batch_get_raw(vec![header_key, counter_key, third_key])
             .await?;
     }
 
@@ -462,7 +459,7 @@ fn stage_membership_edit<T: WriteTxn>(
     after: PartitionHeader,
     added: &[(PartitionKey, &PartitionCentroid)],
     removed: Option<PartitionKey>,
-    clear_range: Option<&LogicalRange>,
+    clear_range: Option<&KeyRange>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
     let dim = manifest.config().dimension();
@@ -471,23 +468,13 @@ fn stage_membership_edit<T: WriteTxn>(
         if centroid.dimension() != dim || centroid.format() != expected_format {
             return Err(Error::invalid_argument());
         }
-        mutations.put(
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: parent,
-                child: *child,
-            },
-            PersistentValue::ChildEntry(ChildEntry::from_centroid((*centroid).clone())),
+        mutations.put_bytes(
+            keys::child_entry_key(index, tree_id, parent, *child),
+            ChildEntry::from_centroid((*centroid).clone()).encode(manifest)?,
         )?;
     }
     if let Some(child) = removed {
-        mutations.delete(LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition: parent,
-            child,
-        })?;
+        mutations.delete_bytes(keys::child_entry_key(index, tree_id, parent, child))?;
     }
     stage_header(mutations, index, tree_id, parent, after)?;
     maintenance_hints::stage_transition(
@@ -570,23 +557,15 @@ fn stage_new_root(
     )
     .map_err(|_| Error::corruption())?;
     for &(child, centroid) in children {
-        mutations.put(
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: new_root,
-                child,
-            },
-            PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone())),
+        mutations.put_bytes(
+            keys::child_entry_key(index, tree_id, new_root, child),
+            ChildEntry::from_centroid(centroid.clone()).encode(manifest)?,
         )?;
     }
     stage_created_header(mutations, index, tree_id, new_root, header)?;
-    mutations.put(
-        LogicalKey::TreeManifest {
-            index,
-            tree_key: tree_key.clone(),
-        },
-        PersistentValue::TreeManifest(TreeManifest::new(tree_id, new_root)),
+    mutations.put_bytes(
+        keys::tree_manifest_key(index, tree_key),
+        TreeManifest::new(tree_id, new_root).encode(),
     )?;
     maintenance_hints::stage_new_partition(
         mutations,
@@ -610,7 +589,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     tree_id: TreeId,
     split: &SplitTargets<'_>,
     plan: &AtomicLeafSplitPlan<'_>,
-) -> Result<(MutationBuilder<'manifest>, LogicalRange, SplitStart)> {
+) -> Result<(MutationBuilder<'manifest>, KeyRange, SplitStart)> {
     let index = manifest.logical_index_id();
     let SplitTargets {
         source,
@@ -649,13 +628,9 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             PartitionHeader::new(1, count, 1, target_parent_hint, PartitionTransition::Ready)
                 .map_err(|_| Error::corruption())?;
         stage_created_header(&mut mutations, index, tree_id, target, target_header)?;
-        mutations.put(
-            LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition: target,
-            },
-            PersistentValue::LeafCenter(LeafCenterValue::new(centers[slot].clone())),
+        mutations.put_bytes(
+            keys::leaf_center_key(index, tree_id, target),
+            LeafCenterValue::new(centers[slot].clone()).encode(manifest)?,
         )?;
         maintenance_hints::stage_new_partition(
             &mut mutations,
@@ -797,15 +772,10 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             .map_err(|_| Error::corruption())?,
         )?;
         if level == 1 {
-            mutations.put(
-                LogicalKey::LeafCenter {
-                    index,
-                    tree_id,
-                    partition: target,
-                },
-                PersistentValue::LeafCenter(LeafCenterValue::new(
-                    centers.as_ref().ok_or_else(Error::corruption)?[slot].clone(),
-                )),
+            mutations.put_bytes(
+                keys::leaf_center_key(index, tree_id, target),
+                LeafCenterValue::new(centers.as_ref().ok_or_else(Error::corruption)?[slot].clone())
+                    .encode(manifest)?,
             )?;
         }
     }
@@ -943,7 +913,7 @@ pub async fn finalize_split<T: WriteTxn>(
     if let Some(hint) = header.parent_hint() {
         warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
     }
-    txn.batch_get_raw_plain(warm_keys).await?;
+    txn.batch_get_raw(warm_keys).await?;
 
     // Promote both targets; a target in any other state contradicts the
     // committed DrainingSplit source and is Corruption. Only their structure
@@ -1150,27 +1120,19 @@ pub async fn atomic_merge<T: WriteTxn>(
         for &partition in &targets {
             if is_leaf {
                 warm_keys.extend(header_keys(index, tree_id, partition));
-                warm_keys.push(LogicalKey::LeafCenter {
-                    index,
-                    tree_id,
-                    partition,
-                });
+                warm_keys.push(keys::leaf_center_key(index, tree_id, partition).into());
             } else {
-                warm_keys.push(LogicalKey::Header {
-                    index,
-                    tree_id,
-                    partition,
-                });
+                warm_keys.push(keys::header_key(index, tree_id, partition).into());
             }
         }
-        txn.batch_get_raw_plain(warm_keys).await?;
+        txn.batch_get_raw(warm_keys).await?;
         let Some(ready_targets) =
             read_ready_targets(txn, manifest, tree_id, source, header, &targets).await?
         else {
             return Ok(AtomicMergeOutcome::TargetChanged);
         };
-        let target_fence: Vec<LogicalKey> = ready_targets.header_keys(index, tree_id).collect();
-        txn.protect(&target_fence)?;
+        let target_fence: Vec<Bytes> = ready_targets.header_keys(index, tree_id).collect();
+        txn.protect(target_fence)?;
         let incoming =
             resolve_and_lock_parent(txn, tree_id, source, header, parent_candidates).await?;
 
@@ -1237,12 +1199,8 @@ pub async fn collapse_root<T: WriteTxn>(
     // (keyed) into RTT 1.
     let third_key = root_warm_key(manifest, tree_id)?;
     let _ = txn
-        .batch_get_raw_plain(vec![
-            LogicalKey::Header {
-                index,
-                tree_id,
-                partition: root,
-            },
+        .batch_get_raw(vec![
+            keys::header_key(index, tree_id, root).into(),
             third_key,
         ])
         .await?;
@@ -1260,9 +1218,9 @@ pub async fn collapse_root<T: WriteTxn>(
 
     let tree_key = lock_root_tree_manifest(txn, manifest, tree_id, root).await?;
 
-    let child_range = LogicalRange::child_entries(manifest, tree_id, root)?;
+    let child_range = keys::child_entry_range(index, tree_id, root);
     let mut pages = txn
-        .batch_scan_raw_validated(
+        .batch_scan_raw(
             &[(&child_range, None)],
             ScanLimits {
                 item_limit: 2,
@@ -1278,7 +1236,7 @@ pub async fn collapse_root<T: WriteTxn>(
     }
     let (raw_child_key, raw_child_val) = &items[0];
     let child = parse_raw_child_key(
-        child_range.prefix(),
+        child_range.start(),
         manifest.config().dimension(),
         header.level(),
         raw_child_key,
@@ -1305,12 +1263,9 @@ pub async fn collapse_root<T: WriteTxn>(
 
     let mut mutations = txn.mutations();
     stage_header(&mut mutations, index, tree_id, child, new_root_header)?;
-    mutations.put(
-        LogicalKey::TreeManifest {
-            index,
-            tree_key: tree_key.clone(),
-        },
-        PersistentValue::TreeManifest(TreeManifest::new(tree_id, child)),
+    mutations.put_bytes(
+        keys::tree_manifest_key(index, &tree_key),
+        TreeManifest::new(tree_id, child).encode(),
     )?;
     if maintenance_hints::is_actionable(manifest.config(), new_root_header) {
         maintenance_hints::stage_put(&mut mutations, index, tree_id, child)?;
@@ -1327,15 +1282,12 @@ pub async fn collapse_root<T: WriteTxn>(
 
 /// Returns the RTT-1 prefetch key for a root transition (`TreeManifest` on a
 /// zero-Tree-Key index, otherwise `TreeReverse`).
-fn root_warm_key(manifest: &IndexManifest, tree_id: TreeId) -> Result<LogicalKey> {
+fn root_warm_key(manifest: &IndexManifest, tree_id: TreeId) -> Result<Bytes> {
     let index = manifest.logical_index_id();
     if manifest.is_zero_tree_key() {
-        Ok(LogicalKey::TreeManifest {
-            index,
-            tree_key: TreeKey::encode(&[], &[])?,
-        })
+        Ok(keys::tree_manifest_key(index, &TreeKey::encode(&[], &[])?).into())
     } else {
-        Ok(LogicalKey::TreeReverse { index, tree_id })
+        Ok(keys::tree_reverse_key(index, tree_id).into())
     }
 }
 
@@ -1354,16 +1306,14 @@ async fn lock_root_tree_manifest<T: WriteTxn>(
         }
         TreeKey::encode(&[], &[])?
     } else {
-        tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?
+        tree_manifest::read_tree_key_by_id(txn, manifest, tree_id).await?
     };
-    let tree_manifest = expect_tree_manifest(
-        txn.get_for_update(LogicalKey::TreeManifest {
-            index,
-            tree_key: tree_key.clone(),
-        })
-        .await?,
-    )?
-    .ok_or_else(Error::corruption)?;
+    let tree_manifest = txn
+        .get_raw_for_update(keys::tree_manifest_key(index, &tree_key))
+        .await?
+        .map(|bytes| TreeManifest::decode(manifest, &bytes))
+        .transpose()?
+        .ok_or_else(Error::corruption)?;
     if tree_manifest.tree_id() != tree_id || tree_manifest.root() != expected_root {
         return Err(Error::corruption());
     }
@@ -1419,16 +1369,17 @@ async fn warm_and_probe_entries<T: WriteTxn>(
     tree_id: TreeId,
     source: PartitionKey,
     is_leaf: bool,
-    keys: &[LogicalKey],
+    keys: &[Bytes],
 ) -> Result<bool> {
+    let index = manifest.logical_index_id();
     let entries = if is_leaf {
-        LogicalRange::leaf_entries(manifest, tree_id, source)?
+        keys::leaf_entry_range(index, tree_id, source)
     } else {
-        LogicalRange::child_entries(manifest, tree_id, source)?
+        keys::child_entry_range(index, tree_id, source)
     };
-    let pages = txn
-        .warm_and_scan_raw(
-            keys,
+    let (_, pages) = txn
+        .batch_get_and_scan_raw(
+            keys.to_vec(),
             &[(&entries, None)],
             ScanLimits {
                 item_limit: 1,
@@ -1488,8 +1439,8 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     if check_budget && !txn.can_apply_with_clear(&mutations, Some(&clear_range)) {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
+    mutations.clear_range(clear_range)?;
     txn.apply_final(mutations).await?;
-    txn.clear_range(&clear_range).await?;
     Ok(())
 }
 
@@ -1503,14 +1454,14 @@ fn stage_source_retirement(
     tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
-) -> Result<LogicalRange> {
+) -> Result<KeyRange> {
     let index = manifest.logical_index_id();
     maintenance_hints::stage_delete(mutations, index, tree_id, source)?;
     // The leaf's `LeafCounter` lives outside the partition prefix.
     if header.level() == 1 {
-        mutations.delete(leaf_counter_key(index, tree_id, source))?;
+        mutations.delete_bytes(keys::leaf_counter_key(index, tree_id, source))?;
     }
-    LogicalRange::partition(manifest, tree_id, source)
+    Ok(keys::partition_range(index, tree_id, source))
 }
 
 #[cfg(test)]
@@ -1522,12 +1473,12 @@ mod tests {
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::digest::MultisetDigest;
-    use crate::storage::keys::{self, LogicalKey, TreeKey};
+    use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk};
     use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
-        PartitionHeader, PartitionTransition, PersistentValue, RecordLocation, TreeReverse,
-        ValueCodec, child_entry_digest,
+        ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafCounter,
+        LeafEntry, MAINTENANCE_HINT_VALUE, PartitionCentroid, PartitionHeader, PartitionTransition,
+        RecordLocation, StoredHeader, TreeManifest, TreeReverse, child_entry_digest,
     };
 
     use super::{
@@ -1559,21 +1510,17 @@ mod tests {
         tree_id: TreeId,
         partitions: &[crate::api::PartitionKey],
     ) {
-        let codec = ValueCodec::for_index(manifest);
         let center =
             crate::search::rabitq::LeafCenter::origin(manifest.config().dimension()).unwrap();
+        let encoded = Bytes::from(LeafCenterValue::new(center).encode(manifest).unwrap());
         for &partition in partitions {
-            let key = LogicalKey::LeafCenter {
-                index: manifest.logical_index_id(),
-                tree_id,
-                partition,
-            };
-            let value = PersistentValue::LeafCenter(crate::storage::values::LeafCenterValue::new(
-                center.clone(),
-            ));
             raw.insert(
-                Bytes::from(keys::encode_key(&key).unwrap()),
-                Bytes::from(codec.encode(&value).unwrap()),
+                Bytes::from(keys::leaf_center_key(
+                    manifest.logical_index_id(),
+                    tree_id,
+                    partition,
+                )),
+                encoded.clone(),
             );
         }
     }
@@ -1585,7 +1532,6 @@ mod tests {
             .with_leaf_partition_entries(1, 4)
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
         let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
@@ -1602,21 +1548,13 @@ mod tests {
         let mut raw = RecordingWriteTxn::default();
         raw.insert(
             Bytes::from(keys::tree_manifest_key(id(1), &tree_key)),
-            Bytes::from(
-                codec
-                    .encode(&PersistentValue::TreeManifest(
-                        crate::storage::values::TreeManifest::new(tree_id, pk(1)),
-                    ))
-                    .unwrap(),
-            ),
+            Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
         );
         raw.insert(
             Bytes::from(keys::tree_reverse_key(id(1), tree_id)),
             Bytes::from(
-                codec
-                    .encode(&PersistentValue::TreeReverse(TreeReverse::new(
-                        tree_key.clone(),
-                    )))
+                TreeReverse::new(tree_key.clone())
+                    .encode(&manifest)
                     .unwrap(),
             ),
         );
@@ -1626,10 +1564,7 @@ mod tests {
             pk(1),
             PartitionHeader::new(1, 5, 1, None, PartitionTransition::Ready).unwrap(),
         ) {
-            raw.insert(
-                Bytes::from(keys::encode_key(&key).unwrap()),
-                Bytes::from(codec.encode(&value).unwrap()),
-            );
+            raw.insert(key, value);
         }
 
         seed_origin_centers(&mut raw, &manifest, tree_id, &[pk(1)]);
@@ -1670,7 +1605,7 @@ mod tests {
 
         // First call installs `new_root` (pk 9, level 2, Ready, 3 children),
         // updates `TreeManifest.root = pk(9)`, transitions `pk(1)` to non-root
-        // `DrainingSplit { left: 10, right: 11 }`, and writes no `LogicalKey::Centroid`.
+        // `DrainingSplit { left: 10, right: 11 }`, and writes no separate centroid key.
         let exposed = split_or_expose(
             &mut txn,
             tree_id,
@@ -1761,7 +1696,6 @@ mod tests {
             .with_leaf_partition_entries(2, 4)
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
         let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
@@ -1789,7 +1723,7 @@ mod tests {
                 .unwrap()
                 .into_bytes();
             let entry = LeafEntry::new(field, code);
-            let raw_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry)).unwrap());
+            let raw_entry = Bytes::from(entry.encode(&manifest).unwrap());
             entries.push((rec_id, raw_entry));
         }
         let assign_left = [true, true, true, false, false];
@@ -1797,13 +1731,6 @@ mod tests {
         {
             let build_raw = || {
                 let mut raw = RecordingWriteTxn::default();
-                let put_kv =
-                    |raw: &mut RecordingWriteTxn, key: &LogicalKey, value: &PersistentValue| {
-                        raw.insert(
-                            Bytes::from(keys::encode_key(key).unwrap()),
-                            Bytes::from(codec.encode(value).unwrap()),
-                        );
-                    };
                 let parent_digest = (child_entry_digest(pk(2), source_edge.model())
                     + child_entry_digest(pk(3), peer_edge.model()))
                 .to_be_bytes();
@@ -1819,27 +1746,15 @@ mod tests {
                 for (key, value) in
                     crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
                 {
-                    put_kv(&mut raw, &key, &value);
+                    raw.insert(key, value);
                 }
-                put_kv(
-                    &mut raw,
-                    &LogicalKey::ChildEntry {
-                        index: id(1),
-                        tree_id,
-                        partition: pk(1),
-                        child: pk(2),
-                    },
-                    &PersistentValue::ChildEntry(source_edge.clone()),
+                raw.insert(
+                    Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(2))),
+                    Bytes::from(source_edge.encode(&manifest).unwrap()),
                 );
-                put_kv(
-                    &mut raw,
-                    &LogicalKey::ChildEntry {
-                        index: id(1),
-                        tree_id,
-                        partition: pk(1),
-                        child: pk(3),
-                    },
-                    &PersistentValue::ChildEntry(peer_edge.clone()),
+                raw.insert(
+                    Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(3))),
+                    Bytes::from(peer_edge.encode(&manifest).unwrap()),
                 );
                 for (key, value) in crate::storage::topology::header_entries(
                     id(1),
@@ -1847,30 +1762,21 @@ mod tests {
                     pk(2),
                     PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
                 ) {
-                    put_kv(&mut raw, &key, &value);
+                    raw.insert(key, value);
                 }
                 seed_origin_centers(&mut raw, &manifest, tree_id, &[pk(2)]);
-                put_kv(
-                    &mut raw,
-                    &LogicalKey::MaintenanceHint {
-                        index: id(1),
-                        tree_id,
-                        partition: pk(2),
-                    },
-                    &PersistentValue::MaintenanceHint,
+                raw.insert(
+                    Bytes::from(keys::maintenance_hint_key(id(1), tree_id, pk(2))),
+                    Bytes::from_static(MAINTENANCE_HINT_VALUE),
                 );
                 for (rec_id, raw_entry) in &entries {
                     raw.insert(
                         Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
                         raw_entry.clone(),
                     );
-                    put_kv(
-                        &mut raw,
-                        &LogicalKey::Location {
-                            index: id(1),
-                            id: rec_id.clone(),
-                        },
-                        &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
+                    raw.insert(
+                        Bytes::from(keys::location_key(id(1), rec_id).unwrap()),
+                        Bytes::from(RecordLocation::new(tree_id, pk(2)).encode()),
                     );
                 }
                 raw
@@ -1942,20 +1848,9 @@ mod tests {
             ));
             assert!(!after.contains(&(keys::maintenance_hint_key(id(1), tree_id, pk(2)))));
             // Single +2/-1 ChildDelta persisted at parent epoch 5.
-            let delta_key = LogicalKey::ChildDelta {
-                index: id(1),
-                tree_id,
-                partition: pk(1),
-                epoch: 5,
-            };
-            let delta_raw = after
-                .value(&(keys::encode_key(&delta_key).unwrap()))
-                .expect("child delta")
-                .clone();
-            let PersistentValue::ChildDelta(delta) = codec.decode(&delta_key, delta_raw).unwrap()
-            else {
-                panic!("expected ChildDelta");
-            };
+            let delta_key = keys::child_delta_key(id(1), tree_id, pk(1), 5);
+            let delta_raw = after.value(&delta_key).expect("child delta");
+            let delta = ChildDelta::decode(&manifest, &delta_raw).unwrap();
             assert!(
                 delta.is_inline(),
                 "leaf split +2/-1 ChildDelta must inline added ChildEntry projections"
@@ -1971,13 +1866,8 @@ mod tests {
             // ChildDelta (34 B) but not the inline delta, the atomic leaf split
             // must fall back to key-only rather than failing with LimitExceeded.
             {
-                let inline_len = crate::storage::values::ChildDelta::inline_encoded_len(
-                    2,
-                    1,
-                    2,
-                    CentroidFormat::I8,
-                )
-                .unwrap();
+                let inline_len =
+                    ChildDelta::inline_encoded_len(2, 1, 2, CentroidFormat::I8).unwrap();
                 let key_only_len = crate::storage::values::EMPTY_CHILD_DELTA_ENCODED_LEN
                     + 3 * crate::storage::values::CHILD_DELTA_CHILD_ENCODED_LEN;
                 let tight_budget = AdmissionBudget {
@@ -2002,15 +1892,8 @@ mod tests {
                 .unwrap();
                 assert!(matches!(tight_outcome, SplitStart::CompletedAtomic { .. }));
                 let tight_after = tight_txn.into_raw();
-                let tight_delta_raw = tight_after
-                    .value(&(keys::encode_key(&delta_key).unwrap()))
-                    .expect("tight child delta")
-                    .clone();
-                let PersistentValue::ChildDelta(tight_delta) =
-                    codec.decode(&delta_key, tight_delta_raw).unwrap()
-                else {
-                    panic!("expected ChildDelta");
-                };
+                let tight_delta_raw = tight_after.value(&delta_key).expect("tight child delta");
+                let tight_delta = ChildDelta::decode(&manifest, &tight_delta_raw).unwrap();
                 assert!(
                     !tight_delta.is_inline(),
                     "tight transaction byte budget must fall back to key-only ChildDelta"
@@ -2030,7 +1913,6 @@ mod tests {
         peer_count: u32,
         peer_transition: PartitionTransition,
     ) -> (RecordingWriteTxn, PartitionHeader, MultisetDigest) {
-        let codec = ValueCodec::for_index(manifest);
         let source_edge =
             ChildEntry::from_centroid(PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap());
         let peer_edge =
@@ -2048,55 +1930,26 @@ mod tests {
         .unwrap();
 
         let mut raw = RecordingWriteTxn::default();
-        let put_kv = |raw: &mut RecordingWriteTxn, key: &LogicalKey, value: &PersistentValue| {
-            raw.insert(
-                Bytes::from(keys::encode_key(key).unwrap()),
-                Bytes::from(codec.encode(value).unwrap()),
-            );
-        };
-        put_kv(
-            &mut raw,
-            &LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tree_key.clone(),
-            },
-            &PersistentValue::TreeManifest(crate::storage::values::TreeManifest::new(
-                tree_id,
-                pk(1),
-            )),
+        raw.insert(
+            Bytes::from(keys::tree_manifest_key(id(1), tree_key)),
+            Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
         );
-        put_kv(
-            &mut raw,
-            &LogicalKey::TreeReverse {
-                index: id(1),
-                tree_id,
-            },
-            &PersistentValue::TreeReverse(TreeReverse::new(tree_key.clone())),
+        raw.insert(
+            Bytes::from(keys::tree_reverse_key(id(1), tree_id)),
+            Bytes::from(TreeReverse::new(tree_key.clone()).encode(manifest).unwrap()),
         );
         for (key, value) in
             crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
         {
-            put_kv(&mut raw, &key, &value);
+            raw.insert(key, value);
         }
-        put_kv(
-            &mut raw,
-            &LogicalKey::ChildEntry {
-                index: id(1),
-                tree_id,
-                partition: pk(1),
-                child: pk(2),
-            },
-            &PersistentValue::ChildEntry(source_edge),
+        raw.insert(
+            Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(2))),
+            Bytes::from(source_edge.encode(manifest).unwrap()),
         );
-        put_kv(
-            &mut raw,
-            &LogicalKey::ChildEntry {
-                index: id(1),
-                tree_id,
-                partition: pk(1),
-                child: pk(3),
-            },
-            &PersistentValue::ChildEntry(peer_edge),
+        raw.insert(
+            Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(3))),
+            Bytes::from(peer_edge.encode(manifest).unwrap()),
         );
         for (key, value) in crate::storage::topology::header_entries(
             id(1),
@@ -2111,7 +1964,7 @@ mod tests {
             )
             .unwrap(),
         ) {
-            put_kv(&mut raw, &key, &value);
+            raw.insert(key, value);
         }
         for (key, value) in crate::storage::topology::header_entries(
             id(1),
@@ -2119,30 +1972,21 @@ mod tests {
             pk(3),
             PartitionHeader::new(1, peer_count, 2, Some(pk(1)), peer_transition).unwrap(),
         ) {
-            put_kv(&mut raw, &key, &value);
+            raw.insert(key, value);
         }
         seed_origin_centers(&mut raw, manifest, tree_id, &[pk(2), pk(3)]);
-        put_kv(
-            &mut raw,
-            &LogicalKey::MaintenanceHint {
-                index: id(1),
-                tree_id,
-                partition: pk(2),
-            },
-            &PersistentValue::MaintenanceHint,
+        raw.insert(
+            Bytes::from(keys::maintenance_hint_key(id(1), tree_id, pk(2))),
+            Bytes::from_static(MAINTENANCE_HINT_VALUE),
         );
         for (rec_id, raw_entry) in source_entries {
             raw.insert(
                 Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
                 raw_entry.clone(),
             );
-            put_kv(
-                &mut raw,
-                &LogicalKey::Location {
-                    index: id(1),
-                    id: rec_id.clone(),
-                },
-                &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
+            raw.insert(
+                Bytes::from(keys::location_key(id(1), rec_id).unwrap()),
+                Bytes::from(RecordLocation::new(tree_id, pk(2)).encode()),
             );
         }
         (raw, parent_before, peer_digest)
@@ -2157,7 +2001,6 @@ mod tests {
             .with_leaf_partition_entries(3, 6)
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
         let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
@@ -2178,7 +2021,7 @@ mod tests {
                 .unwrap()
                 .into_bytes();
             let entry = LeafEntry::new(field, code);
-            let raw_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry)).unwrap());
+            let raw_entry = Bytes::from(entry.encode(&manifest).unwrap());
             entries.push((rec_id, raw_entry));
         }
 
@@ -2228,11 +2071,10 @@ mod tests {
             assert!(!after.contains(&(keys::maintenance_hint_key(id(1), tree_id, pk(2)))));
             // Peer pk(3) crossed max_leaf=4 so it now has a MaintenanceHint and count=5.
             assert!(after.contains(&(keys::maintenance_hint_key(id(1), tree_id, pk(3)))));
-            let peer_counter = crate::storage::values::LeafCounter::decode_raw(
+            let peer_counter = LeafCounter::decode(
                 after
                     .value(&(keys::leaf_counter_key(id(1), tree_id, pk(3))))
-                    .unwrap()
-                    .clone(),
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(peer_counter.entry_count(), 7);
@@ -2257,44 +2099,24 @@ mod tests {
                     &moved[moved.len() - code_len..],
                     reencoded.as_bytes().as_ref()
                 );
-                let loc_key = LogicalKey::Location {
-                    index: id(1),
-                    id: rec_id.clone(),
-                };
-                let PersistentValue::RecordLocation(loc) = codec
-                    .decode(
-                        &loc_key,
-                        after
-                            .value(&(keys::encode_key(&loc_key).unwrap()))
-                            .unwrap()
-                            .clone(),
-                    )
-                    .unwrap()
-                else {
-                    panic!("expected location");
-                };
+                let loc = RecordLocation::decode(
+                    &manifest,
+                    after
+                        .value(&(keys::location_key(id(1), rec_id).unwrap()))
+                        .unwrap(),
+                )
+                .unwrap();
                 assert_eq!(loc.tree_id(), tree_id);
                 assert_eq!(loc.leaf(), pk(3));
             }
             // Single -pk(2) ChildDelta persisted at parent epoch 5.
-            let delta_key = LogicalKey::ChildDelta {
-                index: id(1),
-                tree_id,
-                partition: pk(1),
-                epoch: 5,
-            };
-            let PersistentValue::ChildDelta(delta) = codec
-                .decode(
-                    &delta_key,
-                    after
-                        .value(&(keys::encode_key(&delta_key).unwrap()))
-                        .unwrap()
-                        .clone(),
-                )
-                .unwrap()
-            else {
-                panic!("expected ChildDelta");
-            };
+            let delta = ChildDelta::decode(
+                &manifest,
+                after
+                    .value(&keys::child_delta_key(id(1), tree_id, pk(1), 5))
+                    .unwrap(),
+            )
+            .unwrap();
             assert!(!delta.is_inline());
             assert!(delta.added().is_empty());
             assert_eq!(delta.removed(), &[pk(2)]);
@@ -2348,7 +2170,6 @@ mod tests {
             .with_leaf_partition_entries(3, 6)
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
         let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
@@ -2363,11 +2184,7 @@ mod tests {
         let code = ValidatedRaBitQ::encode_origin(&[0.0_f32, 0.5])
             .unwrap()
             .into_bytes();
-        let raw_entry = Bytes::from(
-            codec
-                .encode(&PersistentValue::LeafEntry(LeafEntry::new(vec![], code)))
-                .unwrap(),
-        );
+        let raw_entry = Bytes::from(LeafEntry::new(vec![], code).encode(&manifest).unwrap());
         let entries = [(Bytes::from_static(b"r0"), raw_entry)];
         let targets = [pk(3)];
         let moves = merge_moves(&entries, &targets);
@@ -2467,8 +2284,6 @@ mod tests {
 
     #[tokio::test]
     async fn atomic_internal_merge_and_collapse_root_commit_atomically() {
-        use crate::storage::values::{StoredHeader, TreeManifest};
-
         let config = IndexConfig::new(2, Metric::L2)
             .unwrap()
             .with_leaf_partition_entries(2, 4)
@@ -2476,7 +2291,6 @@ mod tests {
             .with_internal_partition_entries(2, 4)
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
         let (tree_key, tree_id) = (empty_tree_key(), TreeId::INITIAL);
         let limits = HardLimits {
             max_key_bytes: 1_024,
@@ -2487,24 +2301,22 @@ mod tests {
             max_mutation_bytes: 32_768,
             mutation_key_overhead_bytes: 0,
         };
-        let put = |raw: &mut RecordingWriteTxn, key: LogicalKey, value: PersistentValue| {
-            raw.insert(
-                Bytes::from(keys::encode_key(&key).unwrap()),
-                Bytes::from(codec.encode_for_key(&key, &value).unwrap()),
-            );
-        };
         let header = |lvl, cnt, ep, parent, digest: MultisetDigest| {
-            PersistentValue::PartitionHeader(StoredHeader::from(
-                PartitionHeader::new_internal(
-                    lvl,
-                    cnt,
-                    ep,
-                    parent,
-                    PartitionTransition::Ready,
-                    digest.to_be_bytes(),
+            Bytes::from(
+                StoredHeader::from(
+                    PartitionHeader::new_internal(
+                        lvl,
+                        cnt,
+                        ep,
+                        parent,
+                        PartitionTransition::Ready,
+                        digest.to_be_bytes(),
+                    )
+                    .unwrap(),
                 )
+                .encode()
                 .unwrap(),
-            ))
+            )
         };
 
         let c0 = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
@@ -2515,26 +2327,17 @@ mod tests {
         );
         let d_root = child_entry_digest(pk(2), &c0) + child_entry_digest(pk(3), &c1);
         let mut raw = RecordingWriteTxn::default();
-        put(
-            &mut raw,
-            LogicalKey::TreeManifest {
-                index: id(1),
-                tree_key: tree_key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        raw.insert(
+            Bytes::from(keys::tree_manifest_key(id(1), &tree_key)),
+            Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
         );
         for (p, lvl, cnt, ep, parent, d) in [
             (pk(1), 3, 2, 1, None, d_root),
             (pk(2), 2, 1, 3, Some(pk(1)), d2),
             (pk(3), 2, 1, 2, Some(pk(1)), d3),
         ] {
-            put(
-                &mut raw,
-                LogicalKey::Header {
-                    index: id(1),
-                    tree_id,
-                    partition: p,
-                },
+            raw.insert(
+                Bytes::from(keys::header_key(id(1), tree_id, p)),
                 header(lvl, cnt, ep, parent, d),
             );
         }
@@ -2544,26 +2347,15 @@ mod tests {
             (pk(2), pk(4), c0.clone()),
             (pk(3), pk(5), c1),
         ] {
-            put(
-                &mut raw,
-                LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: p,
-                    child,
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(c)),
+            raw.insert(
+                Bytes::from(keys::child_entry_key(id(1), tree_id, p, child)),
+                Bytes::from(ChildEntry::from_centroid(c).encode(&manifest).unwrap()),
             );
         }
         for p in [pk(2), pk(3)] {
-            put(
-                &mut raw,
-                LogicalKey::MaintenanceHint {
-                    index: id(1),
-                    tree_id,
-                    partition: p,
-                },
-                PersistentValue::MaintenanceHint,
+            raw.insert(
+                Bytes::from(keys::maintenance_hint_key(id(1), tree_id, p)),
+                Bytes::from_static(MAINTENANCE_HINT_VALUE),
             );
         }
 

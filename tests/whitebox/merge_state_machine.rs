@@ -1465,7 +1465,7 @@ async fn atomic_merge_fails_closed_on_missing_edge_and_resolves_stale_parent_hin
 
     // Missing incoming edge: delete `ChildEntry(root, left)`.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.delete(k.edge_key(root, left))
+    txn.delete_bytes(k.edge_key(root, left))
         .await
         .expect("delete edge");
     txn.commit().await.expect("commit");

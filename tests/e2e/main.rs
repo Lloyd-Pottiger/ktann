@@ -25,8 +25,8 @@ use ktann::api::{
 use ktann::maintenance::merge::{self, Advance as MergeAdvance};
 use ktann::maintenance::split::{self, Advance as SplitAdvance, TargetExposure};
 use ktann::runtime::Runtime;
-use ktann::storage::LogicalRange;
 use ktann::storage::backend::HardLimits;
+use ktann::storage::keys;
 use ktann::storage::keys::TreeKey;
 use ktann::storage::values::PartitionState;
 
@@ -1626,7 +1626,7 @@ fn describe_merge(outcome: &MergeAdvance) -> String {
 async fn maintenance_hint_count(backend: &MemoryBackend, index_id: LogicalIndexId) -> usize {
     let manifest = support::read_manifest(backend, index_id).await;
     let mut txn = support::builders::read_txn(backend, &manifest).await;
-    support::audit::scan_all(&mut txn, &LogicalRange::maintenance_hints(&manifest))
+    support::audit::scan_all_raw(&mut txn, &keys::maintenance_hint_range(index_id))
         .await
         .expect("scan maintenance hints")
         .len()

@@ -16,7 +16,9 @@ use crate::storage::FORMAT_VERSION;
 use crate::storage::keys;
 
 use super::wire::{Decoder, Encoder};
-use super::{ROTATION_SEED_BYTES, ValueKind};
+use super::{
+    ROTATION_SEED_BYTES, TAG_INDEX_ID_ALLOCATOR, TAG_INDEX_MANIFEST, TAG_INDEX_NAME_ENTRY,
+};
 
 /// The lifecycle state persisted in an Index Manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,7 +115,7 @@ impl IndexManifest {
                 *slot = NonZeroU8::new(ordinal as u8 + 1);
             }
         }
-        let mut active_encoder = Encoder::new(ValueKind::IndexManifest);
+        let mut active_encoder = Encoder::new(TAG_INDEX_MANIFEST);
         encode_index_manifest_parts(
             &mut active_encoder,
             IndexLifecycle::Active,
@@ -287,6 +289,41 @@ impl IndexManifest {
             && self.config == other.config
             && self.rotation_seed == other.rotation_seed
     }
+
+    /// Encodes this Manifest into its canonical framed wire bytes.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_INDEX_MANIFEST);
+        encode_index_manifest(&mut encoder, self)?;
+        encoder.finish()
+    }
+
+    /// Decodes a canonical framed `IndexManifest` from raw wire bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_INDEX_MANIFEST, bytes.as_ref())?;
+        let manifest = decode_index_manifest(&mut decoder)?;
+        decoder.finish()?;
+        Ok(manifest)
+    }
+
+    /// Decodes a canonical framed `IndexManifest` and rejects a Logical Index
+    /// ID mismatch against `expected_id` as `Corruption`.
+    pub fn decode_for_id(expected_id: LogicalIndexId, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let manifest = Self::decode(bytes)?;
+        if manifest.logical_index_id != expected_id {
+            return Err(Error::corruption());
+        }
+        Ok(manifest)
+    }
+
+    /// Decodes a canonical framed `IndexManifest` and rejects any immutable
+    /// identity mismatch against `expected` as `Corruption`.
+    pub fn decode_matching(expected: &Self, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let manifest = Self::decode(bytes)?;
+        if !expected.has_same_immutable_identity(&manifest) {
+            return Err(Error::corruption());
+        }
+        Ok(manifest)
+    }
 }
 
 /// A namespace allocator high-water mark; zero means no ID has been issued.
@@ -306,6 +343,22 @@ impl IndexIdAllocator {
     #[must_use]
     pub const fn high_water(self) -> u64 {
         self.high_water
+    }
+
+    /// Encodes this allocator into its canonical 9-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_INDEX_ID_ALLOCATOR);
+        encoder.u64(self.high_water);
+        encoder.into_bytes()
+    }
+
+    /// Decodes a canonical framed `IndexIdAllocator` from raw wire bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_INDEX_ID_ALLOCATOR, bytes.as_ref())?;
+        let value = Self::new(decoder.u64()?);
+        decoder.finish()?;
+        Ok(value)
     }
 }
 
@@ -327,22 +380,22 @@ impl IndexNameEntry {
     pub const fn logical_index_id(self) -> LogicalIndexId {
         self.logical_index_id
     }
-}
 
-pub(super) fn encode_index_id_allocator(encoder: &mut Encoder, value: IndexIdAllocator) {
-    encoder.u64(value.high_water);
-}
+    /// Encodes this name mapping into its canonical 9-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_INDEX_NAME_ENTRY);
+        encoder.u64(self.logical_index_id.get());
+        encoder.into_bytes()
+    }
 
-pub(super) fn decode_index_id_allocator(decoder: &mut Decoder) -> Result<IndexIdAllocator> {
-    Ok(IndexIdAllocator::new(decoder.u64()?))
-}
-
-pub(super) fn encode_index_name_entry(encoder: &mut Encoder, value: IndexNameEntry) {
-    encoder.u64(value.logical_index_id.get());
-}
-
-pub(super) fn decode_index_name_entry(decoder: &mut Decoder) -> Result<IndexNameEntry> {
-    Ok(IndexNameEntry::new(decoder.logical_index_id()?))
+    /// Decodes a canonical framed `IndexNameEntry` from raw wire bytes.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_INDEX_NAME_ENTRY, bytes.as_ref())?;
+        let value = Self::new(decoder.logical_index_id()?);
+        decoder.finish()?;
+        Ok(value)
+    }
 }
 
 /// Serializes the index configuration in canonical field order.
@@ -489,8 +542,6 @@ mod tests {
     use std::num::NonZeroU8;
 
     use super::*;
-    use crate::storage::keys::LogicalKey;
-    use crate::storage::values::{PersistentValue, ValueCodec};
 
     #[test]
     fn expected_active_manifest_bytes_and_ordinals_survive_lifecycle_and_roundtrip() {
@@ -514,9 +565,7 @@ mod tests {
             IndexManifest::new(IndexLifecycle::Active, id, config, seed).expect("active manifest");
         let building = active.with_lifecycle(IndexLifecycle::Building);
 
-        let encoded_active = ValueCodec::bootstrap()
-            .encode(&PersistentValue::IndexManifest(Box::new(active.clone())))
-            .expect("encode active");
+        let encoded_active = active.encode().expect("encode active");
         assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(active.manifest_key().as_ref(), keys::manifest_key(id));
@@ -532,13 +581,7 @@ mod tests {
         assert!(zero_tree.is_zero_tree_key());
         assert!(!active.is_zero_tree_key());
 
-        let decoded = match ValueCodec::bootstrap()
-            .decode(&LogicalKey::Manifest(id), Bytes::from(encoded_active))
-            .expect("decode active")
-        {
-            PersistentValue::IndexManifest(m) => *m,
-            other => panic!("expected IndexManifest, got {other:?}"),
-        };
+        let decoded = IndexManifest::decode_for_id(id, &encoded_active).expect("decode active");
         assert_eq!(decoded, active);
 
         // Tree Key ordinals: FieldId(3) -> 1, FieldId(1) -> 2, others -> None.

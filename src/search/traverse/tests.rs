@@ -21,8 +21,7 @@ use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, id, pk, tid};
 use crate::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
-    PartitionHeader, PartitionState, PartitionTransition, PersistentValue, StoredHeader,
-    TreeManifest, TreeReverse, ValueCodec,
+    PartitionHeader, PartitionState, PartitionTransition, StoredHeader, TreeManifest, TreeReverse,
 };
 
 use super::{
@@ -69,12 +68,6 @@ fn tree_key(value: i64) -> TreeKey {
 
 fn budgets(partitions: u32) -> SearchBudgets {
     SearchBudgets::new(1_024, partitions).expect("valid budgets")
-}
-
-fn encode(manifest: &IndexManifest, value: &PersistentValue) -> Vec<u8> {
-    ValueCodec::for_index(manifest)
-        .encode(value)
-        .expect("encode value")
 }
 
 fn compile_expr(predicate: Predicate, manifest: &IndexManifest) -> CompiledPredicate {
@@ -168,12 +161,11 @@ impl Fixture {
         )
     }
 
-    fn push(&mut self, key: Vec<u8>, value: PersistentValue) {
-        self.items.push((key, encode(&self.manifest, &value)));
+    fn push(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.items.push((key, value));
     }
 
-    fn upsert(&mut self, key: Vec<u8>, value: PersistentValue) {
-        let encoded = encode(&self.manifest, &value);
+    fn upsert(&mut self, key: Vec<u8>, encoded: Vec<u8>) {
         if let Some((_, slot)) = self.items.iter_mut().find(|(k, _)| *k == key) {
             *slot = encoded;
         } else {
@@ -187,11 +179,13 @@ impl Fixture {
         let tree_id = tid(u64::try_from(value + 1).expect("test tree value >= 0"));
         self.push(
             keys::tree_manifest_key(self.index(), &key),
-            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+            TreeManifest::new(tree_id, pk(1)).encode(),
         );
         self.push(
             keys::tree_reverse_key(self.index(), tree_id),
-            PersistentValue::TreeReverse(TreeReverse::new(key)),
+            TreeReverse::new(key)
+                .encode(&self.manifest)
+                .expect("encode tree reverse"),
         );
         tree_id
     }
@@ -213,19 +207,19 @@ impl Fixture {
             .into_stored();
         self.upsert(
             keys::header_key(self.index(), *tree, pk(partition)),
-            PersistentValue::PartitionHeader(stored),
+            stored.encode().expect("encode header"),
         );
         if let Some(counter) = counter {
             self.upsert(
                 keys::leaf_counter_key(self.index(), *tree, pk(partition)),
-                PersistentValue::LeafCounter(counter),
+                counter.encode(),
             );
             let dimension = self.manifest.config().dimension();
             self.upsert(
                 keys::leaf_center_key(self.index(), *tree, pk(partition)),
-                PersistentValue::LeafCenter(LeafCenterValue::new(
-                    LeafCenter::origin(dimension).expect("origin center"),
-                )),
+                LeafCenterValue::new(LeafCenter::origin(dimension).expect("origin center"))
+                    .encode(&self.manifest)
+                    .expect("encode leaf center"),
             );
         }
     }
@@ -278,48 +272,45 @@ impl Fixture {
         self.upsert(
             keys::leaf_entry_key(self.index(), *tree, pk(partition), &record_id)
                 .expect("leaf entry key"),
-            PersistentValue::LeafEntry(entry),
+            entry.encode(&self.manifest).expect("encode leaf entry"),
         );
     }
 
     fn child(&mut self, tree: &TreeId, parent: u64, child: u64, centroid: [f32; DIMENSION]) {
         self.push(
             keys::child_entry_key(self.index(), *tree, pk(parent), pk(child)),
-            PersistentValue::ChildEntry(ChildEntry::new(centroid)),
+            ChildEntry::new(centroid)
+                .encode(&self.manifest)
+                .expect("encode child entry"),
         );
         // Keep synthetic internal Header's homomorphic `child_digest` consistent
         // with every inserted ChildEntry.
         let hkey = keys::header_key(self.index(), *tree, pk(parent));
-        if let Some((_, raw_val)) = self.items.iter().find(|(k, _)| *k == hkey) {
-            let codec = ValueCodec::for_index(&self.manifest);
-            let lkey = crate::storage::keys::LogicalKey::Header {
-                index: self.index(),
-                tree_id: *tree,
-                partition: pk(parent),
-            };
-            if let Ok(PersistentValue::PartitionHeader(StoredHeader::Internal(header))) =
-                codec.decode(&lkey, Bytes::copy_from_slice(raw_val))
-            {
-                let digest = (MultisetDigest::from_be_bytes(header.child_digest())
-                    + crate::storage::values::child_entry_digest(
-                        pk(child),
-                        &PartitionCentroid::new(&centroid).unwrap(),
-                    ))
-                .to_be_bytes();
-                let updated = PartitionHeader::new_internal(
-                    header.level(),
-                    header.entry_count(),
-                    header.cache_epoch(),
-                    header.parent_hint(),
-                    header.transition(),
-                    digest,
-                )
-                .expect("valid updated internal header");
-                self.upsert(
-                    hkey,
-                    PersistentValue::PartitionHeader(StoredHeader::from(updated)),
-                );
-            }
+        if let Some((_, raw_val)) = self.items.iter().find(|(k, _)| *k == hkey)
+            && let Ok(StoredHeader::Internal(header)) =
+                StoredHeader::decode_for_partition(pk(parent), raw_val)
+        {
+            let digest = (MultisetDigest::from_be_bytes(header.child_digest())
+                + crate::storage::values::child_entry_digest(
+                    pk(child),
+                    &PartitionCentroid::new(&centroid).unwrap(),
+                ))
+            .to_be_bytes();
+            let updated = PartitionHeader::new_internal(
+                header.level(),
+                header.entry_count(),
+                header.cache_epoch(),
+                header.parent_hint(),
+                header.transition(),
+                digest,
+            )
+            .expect("valid updated internal header");
+            self.upsert(
+                hkey,
+                StoredHeader::from(updated)
+                    .encode()
+                    .expect("encode updated header"),
+            );
         }
     }
 
@@ -1078,9 +1069,11 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         let tree = f.tree(1);
         f.upsert(
             keys::header_key(f.index(), tree, pk(1)),
-            PersistentValue::PartitionHeader(StoredHeader::from(
+            StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready).unwrap(),
-            )),
+            )
+            .encode()
+            .unwrap(),
         );
         f.assert_corrupt(&[tree]).await;
     }
@@ -1091,9 +1084,11 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         f.child(&tree, 1, 2, [0.0, 0.0]);
         f.upsert(
             keys::header_key(f.index(), tree, pk(2)),
-            PersistentValue::PartitionHeader(StoredHeader::from(
+            StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).unwrap(),
-            )),
+            )
+            .encode()
+            .unwrap(),
         );
         f.assert_corrupt(&[tree]).await;
     }
@@ -1103,10 +1098,9 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 1, 1, PartitionState::Ready);
-        let mut value = encode(
-            &f.manifest,
-            &PersistentValue::LeafEntry(LeafEntry::new(vec![Value::I64(0)], quantize([1.0, 0.0]))),
-        );
+        let mut value = LeafEntry::new(vec![Value::I64(0)], quantize([1.0, 0.0]))
+            .encode(&f.manifest)
+            .expect("encode leaf entry");
         value.pop();
         f.raw_entry(&tree, 1, "x", value);
         let trees = [tree];
@@ -1117,10 +1111,9 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         let mut cf = Fixture::new();
         let tree = cf.tree(1);
         cf.header(&tree, 1, 2, 1, PartitionState::Ready);
-        let mut value = encode(
-            &cf.manifest,
-            &PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
-        );
+        let mut value = ChildEntry::new(vec![0.0, 0.0])
+            .encode(&cf.manifest)
+            .expect("encode child entry");
         value.pop();
         cf.raw_child(&tree, 1, 2, value);
         cf.assert_corrupt(&[tree]).await;
@@ -1481,9 +1474,10 @@ impl Fixture {
                     quantize([dist, j as f32 * 0.01]),
                 );
                 let record_id = Bytes::from(format!("l{leaf}e{j}"));
+                let encoded = entry.encode(&self.manifest).expect("encode leaf entry");
                 self.upsert(
                     keys::leaf_entry_key(self.index(), tree, pk(leaf), &record_id).expect("key"),
-                    PersistentValue::LeafEntry(entry),
+                    encoded,
                 );
             }
         }
@@ -1687,9 +1681,10 @@ async fn early_heavy_leaf_does_not_throttle_later_cold_speculation() {
             quantize([0.5, j as f32 * 0.01]),
         );
         let record_id = Bytes::from(format!("h{j}"));
+        let encoded = entry.encode(&f.manifest).expect("encode leaf entry");
         f.upsert(
             keys::leaf_entry_key(f.index(), heavy, pk(1), &record_id).expect("key"),
-            PersistentValue::LeafEntry(entry),
+            encoded,
         );
     }
     let (light, _) = f.string_tree(1, light_leaves, entries, 0, 0.0);
@@ -2059,12 +2054,12 @@ async fn filtered_leaf_scan_handles_nullable_64_row_chunk_boundaries() {
     let (t_internal, t_leaf_root) = (f.tree(1), f.tree(2));
     let push_row =
         |f: &mut Fixture, tree: &TreeId, part: u64, rid: Bytes, extra: Value, dist: f32| {
+            let encoded = LeafEntry::new(vec![Value::I64(10), extra], quantize([dist, 0.0]))
+                .encode(&f.manifest)
+                .expect("encode leaf entry");
             f.push(
                 keys::leaf_entry_key(id(1), *tree, pk(part), &rid).unwrap(),
-                PersistentValue::LeafEntry(LeafEntry::new(
-                    vec![Value::I64(10), extra],
-                    quantize([dist, 0.0]),
-                )),
+                encoded,
             );
         };
 
@@ -2182,11 +2177,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     let stale_counter = crate::storage::values::LeafCounter::new(1, 99);
     f.items.push((
         crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), tree, pk(2)),
-        crate::storage::values::ValueCodec::for_index(&f.manifest)
-            .encode(&crate::storage::values::PersistentValue::LeafCounter(
-                stale_counter,
-            ))
-            .expect("encode counter"),
+        stale_counter.encode(),
     ));
     let (stale, stale_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
     let stale = stale.expect("stale-warm fallback");

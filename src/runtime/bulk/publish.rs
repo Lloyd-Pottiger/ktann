@@ -11,18 +11,19 @@
 
 use std::cmp::Ordering;
 
+use bytes::Bytes;
+
 use crate::api::{Error, ErrorKind, Result};
 use crate::bulk::UnitReceipt;
 use crate::bulk::receipt::{ReceiptBinding, ReceiptTotals, verify_receipts};
 use crate::observe::labels::Operation;
-use crate::storage::LogicalRange;
 use crate::storage::backend::{Backend, ScanLimits};
-use crate::storage::keys::{self, LogicalKey};
+use crate::storage::keys;
 use crate::storage::values::{
-    IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue, ValueCodec,
+    BuildState, IndexLifecycle, IndexManifest, KeyAllocator, UnitAttempt,
 };
 
-use super::{BuildView, BulkContext, UnknownCommit, manifest, read_build_view, retry_ctx_write};
+use super::{BuildView, BulkContext, UnknownCommit, read_build_view, retry_ctx_write};
 
 /// Bounded scan page for the `0x09` `UnitAttempt` verification sweep inside publication.
 const UNIT_ATTEMPT_SCAN_LIMITS: ScanLimits = ScanLimits {
@@ -60,7 +61,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
     let id = index.logical_index_id();
     let backend = bulk.backend();
     let active = index.clone().with_lifecycle(IndexLifecycle::Active);
-    let attempts_range = LogicalRange::unit_attempts(index);
+    let attempts_range = keys::unit_attempts_range(id);
     let (index_ref, active_ref, attempts_range_ref, expected_ref) = (
         index,
         &active,
@@ -76,9 +77,18 @@ pub(crate) async fn publish_receipts<B: Backend>(
         Operation::PublishBulkBuild,
         UnknownCommit::Retry,
         |mut txn| async move {
-            txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                .await?;
-            let current = manifest(&mut txn, index_ref).await?;
+            let [manifest_raw, state_raw]: [Option<Bytes>; 2] = txn
+                .batch_get_raw_for_update(vec![
+                    Bytes::from(keys::manifest_key(id)),
+                    Bytes::from(keys::build_state_key(id)),
+                ])
+                .await?
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::Backend))?;
+            let current = match manifest_raw {
+                Some(raw) => IndexManifest::decode_matching(index_ref, &raw)?,
+                None => return Err(Error::new(ErrorKind::IndexNotFound)),
+            };
             match current.lifecycle() {
                 IndexLifecycle::Active => {
                     txn.rollback().await;
@@ -86,9 +96,9 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 }
                 IndexLifecycle::Building => {}
             }
-            let current = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) => *s,
-                _ => return Err(Error::corruption()),
+            let current = match state_raw {
+                Some(raw) => BuildState::decode(&raw)?,
+                None => return Err(Error::corruption()),
             };
             if current.map_epoch != binding.map_epoch || current.shard_map != binding.shard_map {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
@@ -102,28 +112,17 @@ pub(crate) async fn publish_receipts<B: Backend>(
             txn.protect_range(attempts_range_ref)?;
             let mut expected_unit = 0_u32;
             let mut cursor = None;
-            let codec = ValueCodec::bootstrap();
             loop {
-                let Some((items, next_cursor)) = txn
-                    .batch_scan_raw_validated(
-                        &[(attempts_range_ref, cursor.as_ref())],
+                let (items, next_cursor) = txn
+                    .scan_raw(
+                        attempts_range_ref,
+                        cursor.as_ref(),
                         UNIT_ATTEMPT_SCAN_LIMITS,
                     )
-                    .await?
-                    .pop()
-                else {
-                    return Err(Error::new(ErrorKind::Backend));
-                };
+                    .await?;
                 for (raw_key, raw_value) in items {
-                    let key = keys::decode_key(&[], &raw_key)?;
-                    let value = codec.decode(&key, raw_value)?;
-                    let (
-                        LogicalKey::UnitAttempt { unit, .. },
-                        PersistentValue::UnitAttempt(actual),
-                    ) = (key, value)
-                    else {
-                        return Err(Error::corruption());
-                    };
+                    let unit = keys::parse_unit_attempt_key(id, &raw_key)?;
+                    let actual = UnitAttempt::decode(&raw_value)?;
                     if unit >= binding.units || unit < expected_unit {
                         return Err(Error::corruption());
                     }
@@ -148,16 +147,17 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 return Err(Error::invalid_argument());
             }
 
-            txn.delete(LogicalKey::BuildState(id)).await?;
+            txn.delete_bytes(Bytes::from(keys::build_state_key(id)))
+                .await?;
             txn.clear_range(attempts_range_ref).await?;
-            txn.put(
-                LogicalKey::KeyAllocator(id),
-                PersistentValue::KeyAllocator(KeyAllocator::new(totals.max_key_id.get())?),
+            txn.put_bytes(
+                Bytes::from(keys::key_allocator_key(id)),
+                Bytes::from(KeyAllocator::new(totals.max_key_id.get())?.encode()),
             )
             .await?;
-            txn.put(
-                LogicalKey::Manifest(id),
-                PersistentValue::IndexManifest(Box::new(active_ref.clone())),
+            txn.put_bytes(
+                Bytes::from(keys::manifest_key(id)),
+                Bytes::from(active_ref.encode()?),
             )
             .await?;
             Ok((Some(txn), active_ref.clone()))

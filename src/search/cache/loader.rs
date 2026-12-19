@@ -10,12 +10,12 @@ use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId}
 use crate::search::rabitq::{CentroidFormat, CodeRef};
 use crate::storage::backend::ScanLimits;
 use crate::storage::digest::MultisetDigest;
-use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES};
+use crate::storage::keys::{self, KeyRange, MAX_RECORD_ID_BYTES};
 use crate::storage::values::{
-    CHILD_DELTA_INLINE_MAX_BYTES, CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionCentroid,
-    PartitionHeader, ValueCodec, child_code_digest, expect_child_entry,
+    CHILD_DELTA_INLINE_MAX_BYTES, CHILD_DELTA_WINDOW, ChildDelta, ChildEntry, IndexManifest,
+    PartitionCentroid, PartitionHeader, child_code_digest,
 };
-use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
+use crate::storage::{LogicalReader, RawScanPage};
 
 use super::flight::{FlightFollower, FlightLeader};
 use super::internal::{
@@ -160,7 +160,7 @@ pub(crate) struct BodyScan {
     tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
-    range: LogicalRange,
+    range: KeyRange,
     /// An older cached internal body that can catch up to `header` through
     /// its `ChildDelta` window instead of a full scan.
     stale: Option<CachedInternal>,
@@ -182,13 +182,14 @@ impl BodyScan {
     ) -> Result<Self> {
         let header = *request.header;
         let is_leaf = header.level() == 1;
+        let index = manifest.logical_index_id();
         let range = if is_leaf {
-            LogicalRange::leaf_body(manifest, request.tree_id, request.partition)?
+            keys::leaf_body_range(index, request.tree_id, request.partition)
         } else {
-            LogicalRange::child_entries(manifest, request.tree_id, request.partition)?
+            keys::child_entry_range(index, request.tree_id, request.partition)
         };
         Ok(Self {
-            index: manifest.logical_index_id(),
+            index,
             tree_id: request.tree_id,
             partition: request.partition,
             header,
@@ -269,8 +270,8 @@ struct BodyDecoder {
     tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
-    range: LogicalRange,
-    cursor: Option<LogicalScanCursor>,
+    range: KeyRange,
+    cursor: Option<Bytes>,
     done: bool,
     raw_bytes_decoded: usize,
     carried_entry_bytes: Option<usize>,
@@ -361,7 +362,7 @@ impl BodyDecoder {
     fn push_page(
         &mut self,
         items: Vec<(Bytes, Bytes)>,
-        next_cursor: Option<LogicalScanCursor>,
+        next_cursor: Option<Bytes>,
         manifest: &IndexManifest,
     ) -> Result<()> {
         self.done = next_cursor.is_none();
@@ -370,14 +371,13 @@ impl BodyDecoder {
             acc.saturating_add(k.len()).saturating_add(v.len())
         });
         self.raw_bytes_decoded = self.raw_bytes_decoded.saturating_add(page_raw);
-        let codec = ValueCodec::for_index(manifest);
         let expected_count = self.header.entry_count() as usize;
         match &mut self.body {
             DecoderBody::Leaf(builder) => {
-                builder.push_raw_page(self.range.prefix(), codec, expected_count, items)
+                builder.push_raw_page(self.range.start(), manifest, expected_count, items)
             }
             DecoderBody::Internal(builder) => {
-                builder.push_raw_page(self.range.prefix(), codec, expected_count, items)
+                builder.push_raw_page(self.range.start(), manifest, expected_count, items)
             }
         }
     }
@@ -890,7 +890,7 @@ impl BodyWave {
             .collect();
         let limits = leg_scan_limits(self.limits, self.cap, ranges.len());
         let (pages, resolved_immediately) =
-            await_observing_readiness(reader.batch_scan_raw_validated(&ranges, limits)).await;
+            await_observing_readiness(reader.batch_scan_raw(&ranges, limits)).await;
         drop(ranges);
         let pages = pages?;
         if pages.len() != active.len() {
@@ -1083,9 +1083,9 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     let page_limits = child_delta_page_limits();
 
     struct DeltaLeg {
-        range: LogicalRange,
+        range: KeyRange,
         prefix: Vec<u8>,
-        cursor: Option<LogicalScanCursor>,
+        cursor: Option<Bytes>,
         fold: ChildDeltaFold,
     }
 
@@ -1101,13 +1101,14 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             .saturating_mul(2)
             .saturating_add(CHILD_DELTA_INLINE_MAX_BYTES.saturating_mul(2));
         legs.push(DeltaLeg {
-            range: LogicalRange::child_deltas_window(
-                manifest,
+            range: keys::child_delta_epoch_range(
+                index,
                 item.tree_id,
                 item.partition,
                 from_epoch,
                 snap_epoch,
-            )?,
+            )
+            .ok_or_else(Error::corruption)?,
             prefix: keys::child_delta_prefix(index, item.tree_id, item.partition),
             cursor: None,
             fold: ChildDeltaFold::new(
@@ -1130,7 +1131,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             .collect();
         let limits = leg_scan_limits(page_limits, cap, active.len());
         let (pages, resolved_immediately) =
-            await_observing_readiness(reader.batch_scan_raw_validated(&scan_legs, limits)).await;
+            await_observing_readiness(reader.batch_scan_raw(&scan_legs, limits)).await;
         let pages = pages?;
         if pages.len() != active.len() {
             return Err(Error::new(ErrorKind::Backend));
@@ -1140,7 +1141,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             let leg = &mut legs[idx];
             for (raw_key, raw_value) in page {
                 let epoch = keys::parse_raw_child_delta_key(&leg.prefix, &raw_key)?;
-                let delta = ChildDelta::decode_raw(&raw_value, manifest)?;
+                let delta = ChildDelta::decode(manifest, &raw_value)?;
                 leg.fold.push(epoch, delta)?;
             }
             leg.cursor = next_cursor;
@@ -1156,7 +1157,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
 
     let mut net_added_maps = Vec::with_capacity(legs.len());
     let mut net_removed = Vec::with_capacity(legs.len());
-    let mut flat_keys: Vec<(usize, PartitionKey, LogicalKey)> = Vec::new();
+    let mut flat_keys: Vec<(usize, PartitionKey, Bytes)> = Vec::new();
     for (idx, leg) in legs.into_iter().enumerate() {
         let (added, removed) = leg.fold.finish()?;
         for (&child, inline) in &added {
@@ -1164,12 +1165,12 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
                 flat_keys.push((
                     idx,
                     child,
-                    LogicalKey::ChildEntry {
+                    Bytes::from(keys::child_entry_key(
                         index,
-                        tree_id: items[idx].tree_id,
-                        partition: items[idx].partition,
+                        items[idx].tree_id,
+                        items[idx].partition,
                         child,
-                    },
+                    )),
                 ));
             }
         }
@@ -1180,14 +1181,14 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     const FETCH_CHUNK: usize = 256;
     for chunk in flat_keys.chunks(FETCH_CHUNK) {
         check()?;
-        let keys: Vec<LogicalKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
-        let values = reader.batch_get(keys).await?;
+        let keys: Vec<Bytes> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
+        let values = reader.batch_get_raw(keys).await?;
         if values.len() != chunk.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
         for ((idx, child, _), value) in chunk.iter().zip(values) {
-            let entry =
-                expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let raw = value.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let entry = ChildEntry::decode(manifest, &raw)?;
             net_added_maps[*idx].insert(*child, Some(entry.into_model()));
         }
     }

@@ -13,8 +13,8 @@ use ktann::api::{
 use ktann::bulk::{BuildSpec, ShardMap, UnitKind, UnitReceipt, WriterGrant};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use ktann::storage::values::{PersistentValue, ValueCodec};
+use ktann::storage::keys::{self, KeyRange, TreeKey, VerifyKey};
+use ktann::storage::values::TreeManifest;
 use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitOutcome, TestConfig};
 
@@ -106,13 +106,13 @@ impl Cluster {
                 .await
                 .unwrap();
             for item in page.items() {
-                let key = keys::decode_key(types, item.key()).unwrap();
+                let key = keys::decode_for_verify(types, item.key()).unwrap();
                 if !matches!(
                     key,
-                    LogicalKey::Manifest(_)
-                        | LogicalKey::BuildState(_)
-                        | LogicalKey::KeyAllocator(_)
-                        | LogicalKey::UnitAttempt { .. }
+                    VerifyKey::Manifest(_)
+                        | VerifyKey::BuildState(_)
+                        | VerifyKey::KeyAllocator(_)
+                        | VerifyKey::UnitAttempt { .. }
                 ) {
                     out.push((item.key().clone(), item.value().clone()));
                 }
@@ -1099,7 +1099,6 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
         let job = rt.start_bulk_build("all-roles-mixed", cfg).await.unwrap();
         let idx = job.logical_index_id();
         let manifest = job.index_manifest().clone();
-        let codec = ValueCodec::for_index(&manifest);
         let engine = Engine {
             workers: vec![job.clone()],
             records: Arc::new(records),
@@ -1198,20 +1197,8 @@ async fn unit_retry_clears_orphans_across_all_roles_without_touching_siblings() 
         );
 
         // 1c. Keyed Light shard enclosing interior heavy key `"tenant-1000"`.
-        let decode_tid = |raw: Bytes, tk: &TreeKey| -> TreeId {
-            let PersistentValue::TreeManifest(tm) = codec
-                .decode(
-                    &LogicalKey::TreeManifest {
-                        index: idx,
-                        tree_key: tk.clone(),
-                    },
-                    raw,
-                )
-                .unwrap()
-            else {
-                unreachable!()
-            };
-            tm.tree_id()
+        let decode_tid = |raw: Bytes, _tk: &TreeKey| -> TreeId {
+            TreeManifest::decode(&manifest, &raw).unwrap().tree_id()
         };
         let tk_before = enc_str_tk("tenant-0999");
         let tk_after = enc_str_tk("tenant-1001");

@@ -9,12 +9,13 @@ use crate::api::{Error, MAX_FIELDS, PartitionKey, Result, TreeId, Value};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::tree_key::tree_key_hash_bytes;
 
-use super::MAX_PAYLOAD_BYTES;
 use super::data::{
     decode_field_scalar, decode_fields, decode_vector, encode_fields, encode_vector,
+    validate_fields,
 };
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
+use super::{MAX_PAYLOAD_BYTES, TAG_OPAQUE_PAYLOAD, TAG_RECORD_LOCATION, TAG_VECTOR_RECORD};
 
 /// A persistent Vector Record body, excluding its key-carried Record ID and
 /// separately stored payload.
@@ -52,6 +53,80 @@ impl VectorRecord {
     pub fn into_parts(self) -> (Box<[f32]>, Box<[Value]>) {
         (self.vector, self.fields)
     }
+
+    /// Encodes this Vector Record into canonical framed wire bytes for `manifest`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn encode(&self, manifest: &IndexManifest) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_VECTOR_RECORD);
+        encode_vector_record_parts(&mut encoder, manifest, &self.vector, &self.fields)?;
+        encoder.finish()
+    }
+
+    /// Encodes a canonical `VectorRecord` directly from borrowed slices without
+    /// allocating an intermediate owned [`VectorRecord`].
+    pub(crate) fn encode_parts(
+        manifest: &IndexManifest,
+        vector: &[f32],
+        fields: &[Value],
+    ) -> Result<Bytes> {
+        let mut encoder = Encoder::new(TAG_VECTOR_RECORD);
+        encode_vector_record_parts(&mut encoder, manifest, vector, fields)?;
+        Ok(Bytes::from(encoder.finish()?))
+    }
+
+    /// Decodes a canonical framed `VectorRecord` for `manifest`.
+    pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes.as_ref())?;
+        let vector = decode_vector(&mut decoder, manifest.config().dimension())?;
+        let fields = decode_fields(&mut decoder, manifest.config().fields())?;
+        decoder.finish()?;
+        Ok(Self::new(vector, fields))
+    }
+
+    /// Validates a canonical `VectorRecord` frame, vector byte length, trailing
+    /// filter fields, and exact byte exhaustion over a borrowed slice, then
+    /// invokes `f` on the raw little-endian `f32` vector byte slice.
+    pub(crate) fn decode_with<R>(
+        manifest: &IndexManifest,
+        bytes: impl AsRef<[u8]>,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<R> {
+        let bytes = bytes.as_ref();
+        let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes)?;
+        let byte_count = manifest
+            .config()
+            .dimension()
+            .checked_mul(4)
+            .ok_or_else(Error::corruption)?;
+        let vec_start = decoder.position();
+        let _ = decoder.take(byte_count)?;
+        let vec_end = decoder.position();
+        validate_fields(&mut decoder, manifest.config().fields())?;
+        decoder.finish()?;
+        f(&bytes[vec_start..vec_end])
+    }
+
+    /// Validates a canonical `VectorRecord` value in place without allocating
+    /// `Box<[f32]>` or `Box<[Value]>`, writing canonical non-Tree-Key leaf
+    /// field bytes into `leaf_fields_out` and projected Tree Key bytes into
+    /// `tree_key_out`.
+    pub(crate) fn validate_and_project(
+        manifest: &IndexManifest,
+        bytes: &[u8],
+        leaf_fields_out: &mut Encoder,
+        tree_key_out: &mut Vec<u8>,
+    ) -> Result<std::result::Result<[u8; 32], ()>> {
+        let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes)?;
+        let projected = validate_and_project_vector_record(
+            &mut decoder,
+            bytes,
+            manifest,
+            leaf_fields_out,
+            tree_key_out,
+        )?;
+        decoder.finish()?;
+        Ok(projected)
+    }
 }
 
 impl fmt::Debug for VectorRecord {
@@ -75,6 +150,7 @@ impl OpaquePayload {
     }
 
     /// Returns the opaque bytes.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub const fn as_bytes(&self) -> &Bytes {
         &self.0
@@ -84,6 +160,39 @@ impl OpaquePayload {
     #[must_use]
     pub fn into_bytes(self) -> Bytes {
         self.0
+    }
+
+    /// Encodes this Opaque Payload into canonical framed wire bytes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut encoder = Encoder::new(TAG_OPAQUE_PAYLOAD);
+        encoder.sized_bytes(self.as_bytes(), MAX_PAYLOAD_BYTES)?;
+        encoder.finish()
+    }
+
+    /// Encodes a canonical `OpaquePayload` directly from a borrowed byte slice.
+    pub(crate) fn encode_bytes(payload: &[u8]) -> Result<Bytes> {
+        let mut encoder = Encoder::new(TAG_OPAQUE_PAYLOAD);
+        encoder.sized_bytes(payload, MAX_PAYLOAD_BYTES)?;
+        Ok(Bytes::from(encoder.finish()?))
+    }
+
+    /// Decodes a canonical framed `OpaquePayload` from raw wire bytes, copying
+    /// the payload out of backend slabs.
+    pub fn decode(bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_OPAQUE_PAYLOAD, bytes.as_ref())?;
+        let slice = decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
+        let payload = Self(Bytes::copy_from_slice(slice));
+        decoder.finish()?;
+        Ok(payload)
+    }
+
+    /// Validates a canonical `OpaquePayload` wire frame in place without
+    /// copying its payload bytes.
+    pub(crate) fn validate(bytes: &[u8]) -> Result<()> {
+        let mut decoder = Decoder::framed(TAG_OPAQUE_PAYLOAD, bytes)?;
+        let _ = decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
+        decoder.finish()
     }
 }
 
@@ -132,6 +241,28 @@ impl RecordLocation {
     pub const fn into_parts(self) -> (TreeId, PartitionKey) {
         (self.tree_id, self.leaf)
     }
+
+    /// Encodes this Record Location into its canonical 17-byte framed wire value.
+    #[must_use]
+    pub fn encode(self) -> Vec<u8> {
+        let mut encoder = Encoder::new(TAG_RECORD_LOCATION);
+        encoder.u64(self.tree_id.get());
+        encoder.u64(self.leaf.get());
+        encoder.into_bytes()
+    }
+
+    /// Decodes a canonical framed `RecordLocation` and validates its `TreeId`
+    /// against `manifest`.
+    pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
+        let mut decoder = Decoder::framed(TAG_RECORD_LOCATION, bytes.as_ref())?;
+        let tree_id = decoder.tree_id()?;
+        let leaf = decoder.partition_key()?;
+        decoder.finish()?;
+        if !manifest.allows_tree_id(tree_id) {
+            return Err(Error::corruption());
+        }
+        Ok(Self::new(tree_id, leaf))
+    }
 }
 
 pub(super) fn encode_record_id(encoder: &mut Encoder, record_id: &[u8]) -> Result<()> {
@@ -149,15 +280,7 @@ pub(super) fn decode_record_id(decoder: &mut Decoder) -> Result<Bytes> {
     Ok(record_id)
 }
 
-pub(super) fn encode_vector_record(
-    encoder: &mut Encoder,
-    manifest: &IndexManifest,
-    record: &VectorRecord,
-) -> Result<()> {
-    encode_vector_record_parts(encoder, manifest, &record.vector, &record.fields)
-}
-
-pub(super) fn encode_vector_record_parts(
+fn encode_vector_record_parts(
     encoder: &mut Encoder,
     manifest: &IndexManifest,
     vector: &[f32],
@@ -165,15 +288,6 @@ pub(super) fn encode_vector_record_parts(
 ) -> Result<()> {
     encode_vector(encoder, manifest.config().dimension(), vector)?;
     encode_fields(encoder, manifest.config().fields(), fields)
-}
-
-pub(super) fn decode_vector_record(
-    decoder: &mut Decoder,
-    manifest: &IndexManifest,
-) -> Result<VectorRecord> {
-    let vector = decode_vector(decoder, manifest.config().dimension())?;
-    let fields = decode_fields(decoder, manifest.config().fields())?;
-    Ok(VectorRecord::new(vector, fields))
 }
 
 /// Validates a canonical `VectorRecord` body in place without allocating
@@ -228,26 +342,4 @@ pub(super) fn validate_and_project_vector_record(
         return Ok(Err(()));
     }
     Ok(Ok(tree_key_hash_bytes(tree_key_out)))
-}
-
-pub(super) fn encode_opaque_payload(encoder: &mut Encoder, payload: &OpaquePayload) -> Result<()> {
-    encoder.sized_bytes(payload.as_bytes(), MAX_PAYLOAD_BYTES)
-}
-
-pub(super) fn decode_opaque_payload(decoder: &mut Decoder) -> Result<OpaquePayload> {
-    // Copy out of the decoder buffer so callers retaining a returned payload
-    // cannot pin a larger backend batch slab; `sized_bytes` enforces the bound.
-    let bytes = decoder.sized_bytes(MAX_PAYLOAD_BYTES)?;
-    Ok(OpaquePayload(Bytes::copy_from_slice(&bytes)))
-}
-
-pub(super) fn encode_record_location(encoder: &mut Encoder, location: RecordLocation) {
-    encoder.u64(location.tree_id.get());
-    encoder.u64(location.leaf.get());
-}
-
-pub(super) fn decode_record_location(decoder: &mut Decoder) -> Result<RecordLocation> {
-    let tree_id = decoder.tree_id()?;
-    let leaf = decoder.partition_key()?;
-    Ok(RecordLocation::new(tree_id, leaf))
 }

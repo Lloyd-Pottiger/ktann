@@ -28,13 +28,11 @@ use crate::runtime::{reads, writes};
 use crate::search::numeric::{add_to_centroid_sum, finish_centroid_mean_raw};
 use crate::search::rabitq::CentroidFormat;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, LogicalKey};
+use crate::storage::keys;
 use crate::storage::maintenance_hints;
 use crate::storage::topology::TargetUse;
-use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionHeader, PartitionTransition, ValueCodec, expect_child_entry,
-};
-use crate::storage::{LogicalRange, ReadLogicalTxn, topology};
+use crate::storage::values::{ChildEntry, IndexManifest, PartitionHeader, PartitionTransition};
+use crate::storage::{ReadLogicalTxn, topology};
 
 use super::fixup::{StepContext, StepOutcome, StepResult, StepStatus};
 use super::routing;
@@ -562,27 +560,19 @@ async fn load_internal_source<T: ReadOps>(
     let index = manifest.logical_index_id();
     let expected = header.entry_count() as usize;
     let dim = manifest.config().dimension();
-    let range = LogicalRange::child_entries(manifest, tree_id, source)?;
-    let prefix = range.prefix();
-    let codec = ValueCodec::for_index(manifest);
+    let range = keys::child_entry_range(index, tree_id, source);
+    let prefix = range.start();
     let expected_format = CentroidFormat::for_child_level(dim, header.level());
     let mut children = Vec::with_capacity(expected);
     let mut flat_centroids = Vec::with_capacity(expected.saturating_mul(dim));
-    let mut cursor = None;
+    let mut cursor: Option<Bytes> = None;
     loop {
         let (items, next_cursor) = txn
-            .scan_raw_validated(&range, cursor.as_ref(), INTERNAL_MERGE_SCAN_LIMITS)
+            .scan_raw(&range, cursor.as_ref(), INTERNAL_MERGE_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
             let child = keys::parse_raw_child_key(prefix, &raw_key)?;
-            let key = LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: source,
-                child,
-            };
-            let entry = expect_child_entry(Some(codec.decode(&key, raw_value)?))?
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let entry = ChildEntry::decode(manifest, &raw_value)?;
             if entry.model().format() != expected_format {
                 return Err(Error::new(ErrorKind::Corruption));
             }

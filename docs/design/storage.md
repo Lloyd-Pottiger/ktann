@@ -225,10 +225,10 @@ returns `UnsupportedFormat`.
 Every stored value in [`src/storage/values.rs`](../../src/storage/values.rs)
 begins with a one-byte type tag followed by its payload, except
 `MaintenanceHint`, which encodes canonically as the tagless 0-byte empty slice
-`b""` (any non-empty payload is `Corruption`). Large `PersistentValue` variants
-(`BuildState`, `IndexManifest`) are heap-boxed (`Box<...>`) to keep
-the stack enum compact. Wrong key/value pairings and malformed or noncanonical
-encodings return `Corruption`.
+`b""` (any non-empty payload is `Corruption`). Each persistent value struct
+exposes direct typed `encode`/`decode` methods (taking `&IndexManifest` where
+the schema fixes dimension or field layout). Wrong type tags and malformed or
+noncanonical encodings return `Corruption`.
 
 | Tag | Value type | Key layout highlights |
 | --- | --- | --- |
@@ -247,7 +247,7 @@ encodings return `Corruption`.
 | `0x0c` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added `i8`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`; `0x02` inline-added `u4`, rejected at `dim <= 256`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + ceil(dim / 2)] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; inline format must match parent level) |
 | `0x0d` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x0e` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
-| `0x0f` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` `TreeKeySchema`; immutable once installed) |
+| `0x0f` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` Tree Key field types; immutable once installed) |
 | `0x10` | `UnitAttempt` | `u64 BE` nonzero monotonic attempt counter (`>= 1`, 9B total with tag) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
 
@@ -409,17 +409,27 @@ Canonical codecs live in
 
 ## 7. Typed atomic operations
 
-Only this module may compose raw logical keys. [`LogicalRange`](../../src/storage/operations.rs)
-binds the Logical Index ID and `TreeKeySchema` (for serving scans) or bootstrap
-scope so algorithm modules cannot scan outside authorized bounds. It exposes
-typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
+Only this module may compose raw logical keys via per-family builders in
+[`src/storage/keys.rs`](../../src/storage/keys.rs) (with `VerifyKey` and
+`decode_for_verify` scoped to offline verification).
+[`ReadLogicalTxn`](../../src/storage/operations.rs) and
+[`WriteLogicalTxn`](../../src/storage/operations.rs) bind either a single
+supported `IndexManifest` or the bootstrap scope and validate every raw key
+and [`KeyRange`](../../src/storage/backend.rs) at the transaction boundary so
+algorithm modules cannot read, scan, or mutate outside authorized bounds. All
+reads and scans flow through the four raw primitives (`get_raw`,
+`batch_get_raw`, `scan_raw`, `batch_get_and_scan_raw`) paired with each value
+type's direct `decode` method, and all writes flow through a
+[`MutationBuilder`](../../src/storage/operations.rs) (`put_bytes`, `add_bytes`,
+`delete_bytes`, `clear_range`) committed via terminal `apply_final()`. On top
+of those primitives, the storage module exposes typed domain operations for:
 
 - validating/opening manifests (including zero-allocation `expected_active_manifest_bytes`
   `memcmp` on hot reads) and tree directory pages;
 - reserving persistent IDs;
 - reading records, locations, single-key headers, and entries (including
   raw slab batched reads `batch_get_and_scan_raw` / `batch_get_raw_records`
-  and validated multi-range scans `batch_scan_raw_validated`);
+  and validated multi-range scans `batch_scan_raw`);
 - atomically changing record membership with commutative `LeafCounter` adds and
   their `MaintenanceHint` marks;
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and

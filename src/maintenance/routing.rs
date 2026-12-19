@@ -67,6 +67,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, Metric, PartitionKey, Result, TreeId};
@@ -78,13 +79,13 @@ use crate::storage::ReadLogicalTxn;
 #[cfg(any(test, feature = "test-support"))]
 use crate::storage::backend::ReadOps;
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::topology::TargetUse;
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PartitionTransition, expect_leaf_center,
-    expect_stored_header,
+    IndexManifest, LeafCenterValue, PartitionHeader, PartitionState, PartitionTransition,
+    StoredHeader,
 };
-use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
+use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn, topology, tree_manifest};
 
 /// Supplies a never-reused `TreeId` for lazily creating a keyed tree, or
 /// `None` when the caller must reserve more IDs outside this transaction.
@@ -214,20 +215,48 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     let root_hint = manifest
         .is_zero_tree_key()
         .then_some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT));
-    let (tree_id, root) =
-        match ensure_tree(txn, tree_key, &routing, root_hint, &mut || None).await? {
-            EnsureTree::Ready { tree_id, root, .. } => (tree_id, root),
-            EnsureTree::NeedsTreeId => {
-                let reserved = tree_manifest::reserve_keys(txn, 1).await?.next_tree_id();
-                let mut next = Some(reserved);
-                let EnsureTree::Ready { tree_id, root, .. } =
-                    ensure_tree(txn, tree_key, &routing, root_hint, &mut || next.take()).await?
-                else {
-                    return Err(Error::new(ErrorKind::Backend));
-                };
-                (tree_id, root)
-            }
-        };
+    let mut deferred = txn.mutations();
+    let (tree_id, root, created) = match ensure_tree(
+        txn,
+        &mut deferred,
+        tree_key,
+        &routing,
+        root_hint,
+        &mut || None,
+    )
+    .await?
+    {
+        EnsureTree::Ready {
+            tree_id,
+            root,
+            created,
+        } => (tree_id, root, created),
+        EnsureTree::NeedsTreeId => {
+            let reserved = tree_manifest::reserve_keys(txn, 1).await?.next_tree_id();
+            let mut next = Some(reserved);
+            deferred = txn.mutations();
+            let EnsureTree::Ready {
+                tree_id,
+                root,
+                created,
+            } = ensure_tree(
+                txn,
+                &mut deferred,
+                tree_key,
+                &routing,
+                root_hint,
+                &mut || next.take(),
+            )
+            .await?
+            else {
+                return Err(Error::new(ErrorKind::Backend));
+            };
+            (tree_id, root, created)
+        }
+    };
+    if created.is_some() {
+        txn.apply_final(deferred).await?;
+    }
     let route = descend_one(
         txn,
         manifest,
@@ -238,11 +267,11 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
         write_beam_size,
     )
     .await?;
-    txn.protect(&[LogicalKey::Header {
-        index: manifest.logical_index_id(),
+    txn.protect(vec![Bytes::from(keys::header_key(
+        manifest.logical_index_id(),
         tree_id,
-        partition: route.leaf,
-    }])?;
+        route.leaf,
+    ))])?;
     Ok(route)
 }
 
@@ -252,7 +281,7 @@ pub(crate) enum GroupedDescent {
     Routed {
         tree_id: TreeId,
         root: PartitionKey,
-        created: bool,
+        created: Option<(PartitionHeader, LeafCenter)>,
         routes: Vec<Route>,
     },
     /// Lazy multi-tree creation needs a `KeyPool` refill outside this
@@ -275,7 +304,7 @@ enum EnsureTree {
     Ready {
         tree_id: TreeId,
         root: PartitionKey,
-        created: bool,
+        created: Option<(PartitionHeader, LeafCenter)>,
     },
     NeedsTreeId,
 }
@@ -284,22 +313,26 @@ enum EnsureTree {
 /// foreground write without protecting anything.
 ///
 /// Every returned route names a level-1 write-accepting leaf in this
-/// snapshot. The caller prefetches the target leaves' `Header`s with its
-/// membership keys in one plain snapshot read, and the membership write
-/// (`membership::LeafAccumulator`) re-checks and protects each target
-/// `Header` from `txn.read_cache` with zero additional backend round trips.
+/// snapshot. When the tree did not exist yet, its creation is staged into
+/// `mutations` without flushing `txn.read_cache`, and all vectors route
+/// directly to the new initial root leaf. For existing trees, the caller
+/// prefetches the target leaves' `Header`s with its membership keys in one
+/// plain snapshot read, and the membership write (`membership::LeafAccumulator`)
+/// re-checks and protects each target `Header` from `txn.read_cache` with zero
+/// additional backend round trips.
 ///
 /// Every routing vector must be the exact output of
 /// [`VectorKernel::preprocess`] under `kernel` for the bound Logical Index.
 /// This is the foreground pre-mutation phase: internal bodies must still be
-/// committed snapshot data. Only lazy creation of a new leaf root may have
-/// staged writes. Never use this entry point after staging internal changes.
+/// committed snapshot data. Never use this entry point after applying internal
+/// changes.
 #[expect(
     clippy::too_many_arguments,
-    reason = "grouped write descent binds txn, tree key, kernel, routing vectors, beam, root hint, partition cache, and TreeId source"
+    reason = "grouped write descent binds txn, deferred mutations, tree key, kernel, routing vectors, beam, root hint, partition cache, and TreeId source"
 )]
 pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
+    mutations: &mut MutationBuilder<'_>,
     tree_key: &TreeKey,
     kernel: &VectorKernel,
     routings: &[&[f32]],
@@ -322,10 +355,26 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
         tree_id,
         root,
         created,
-    } = ensure_tree(txn, tree_key, routings[0], root_hint, next_tree_id).await?
+    } = ensure_tree(
+        txn,
+        mutations,
+        tree_key,
+        routings[0],
+        root_hint,
+        next_tree_id,
+    )
+    .await?
     else {
         return Ok(GroupedDescent::NeedsTreeId);
     };
+    if let Some((header, center)) = created {
+        return Ok(GroupedDescent::Routed {
+            tree_id,
+            root,
+            created: Some((header, center)),
+            routes: vec![Route { leaf: root }; routings.len()],
+        });
+    }
     match descend_grouped_with_beam(
         txn,
         manifest,
@@ -341,26 +390,28 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
         BeamDescent::Routed(routes) => Ok(GroupedDescent::Routed {
             tree_id,
             root,
-            created,
+            created: None,
             routes,
         }),
         BeamDescent::NoPopulatedPeer => Ok(GroupedDescent::NoPopulatedPeer),
     }
 }
 
-/// Returns `(tree_id, root, created)` for `tree_key`'s tree, lazily installing
-/// the tree when the first foreground write discovers its absence.
+/// Returns `(tree_id, root, created)` for `tree_key`'s tree, lazily staging
+/// the tree into `mutations` when the first foreground write discovers its
+/// absence.
 ///
 /// Steady-state trees with a warm hint (or zero-Tree-Key default
 /// `(TreeId::INITIAL, INITIAL_ROOT)`) read only `Header(hint_tid, hint_root)`
 /// (skipping `TreeManifest` completely because
 /// `header.is_root() == (partition == TreeManifest.root)` in every committed
 /// snapshot). On a cache miss or stale hint, reads `TreeManifest(tree_key)` to
-/// discover `(tree_id, root)`; if `TreeManifest` is also absent, installs the
-/// tree via [`tree_manifest::create_tree_with_id`] with initial root
+/// discover `(tree_id, root)`; if `TreeManifest` is also absent, stages the
+/// tree via [`tree_manifest::stage_create_tree_with_id`] with initial root
 /// `PartitionKey::INITIAL_ROOT` centered on `first`.
 async fn ensure_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
+    mutations: &mut MutationBuilder<'_>,
     tree_key: &TreeKey,
     first: &[f32],
     root_hint: Option<(TreeId, PartitionKey)>,
@@ -379,17 +430,17 @@ async fn ensure_tree<T: WriteTxn>(
                 return Ok(EnsureTree::Ready {
                     tree_id: hint_tid,
                     root: hint_root,
-                    created: false,
+                    created: None,
                 });
             }
             hinted_present = true;
         }
     }
-    if let Some(tree) = tree_manifest::read_tree_manifest_with(txn, index, tree_key).await? {
+    if let Some(tree) = tree_manifest::read_tree_manifest_with(txn, manifest, tree_key).await? {
         return Ok(EnsureTree::Ready {
             tree_id: tree.tree_id(),
             root: tree.root(),
-            created: false,
+            created: None,
         });
     }
     // `TreeManifest` is absent in this snapshot, so any existing partition
@@ -405,13 +456,18 @@ async fn ensure_tree<T: WriteTxn>(
         };
         tree_id
     };
-    match tree_manifest::create_tree_with_id(txn, tree_key, first, tree_id).await? {
-        tree_manifest::TreeCreation::Created(tree_id) => Ok(EnsureTree::Ready {
+    match tree_manifest::stage_create_tree_with_id(txn, mutations, tree_key, first, tree_id).await?
+    {
+        tree_manifest::StagedTreeCreation::Created {
+            tree_id,
+            header,
+            center,
+        } => Ok(EnsureTree::Ready {
             tree_id,
             root: PartitionKey::INITIAL_ROOT,
-            created: true,
+            created: Some((header, center)),
         }),
-        tree_manifest::TreeCreation::AlreadyExists(_) => Err(Error::new(ErrorKind::Corruption)),
+        tree_manifest::StagedTreeCreation::AlreadyExists => Err(Error::new(ErrorKind::Corruption)),
     }
 }
 
@@ -1009,31 +1065,15 @@ async fn drain_redirect<R: LogicalReader>(
     let cached_right = cache.and_then(|c| c.lookup_leaf_center(index, tree_id, right));
 
     let mut batch_keys = Vec::with_capacity(4);
-    batch_keys.push(LogicalKey::Header {
-        index,
-        tree_id,
-        partition: left,
-    });
-    batch_keys.push(LogicalKey::Header {
-        index,
-        tree_id,
-        partition: right,
-    });
+    batch_keys.push(Bytes::from(keys::header_key(index, tree_id, left)));
+    batch_keys.push(Bytes::from(keys::header_key(index, tree_id, right)));
     if cached_left.is_none() {
-        batch_keys.push(LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition: left,
-        });
+        batch_keys.push(Bytes::from(keys::leaf_center_key(index, tree_id, left)));
     }
     if cached_right.is_none() {
-        batch_keys.push(LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition: right,
-        });
+        batch_keys.push(Bytes::from(keys::leaf_center_key(index, tree_id, right)));
     }
-    let mut values = reader.batch_get(batch_keys).await?.into_iter();
+    let mut values = reader.batch_get_raw(batch_keys).await?.into_iter();
     let (Some(left_header), Some(right_header)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
@@ -1043,29 +1083,29 @@ async fn drain_redirect<R: LogicalReader>(
         }
         let raw = values
             .next()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         Ok(Arc::new(
-            expect_leaf_center(raw)?
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-                .into_center(),
+            LeafCenterValue::decode(manifest, &raw)?.into_center(),
         ))
     };
     let left_center = resolve_center(cached_left)?;
     let right_center = resolve_center(cached_right)?;
-    let validate_target = |partition, center: Arc<LeafCenter>, header| -> Result<DrainTarget> {
-        // Only the structure is checked, so the `Header` alone suffices.
-        let header =
-            expect_stored_header(header)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        if header.level() != 1
-            || !matches!(
-                header.transition(),
-                PartitionTransition::ReceivingSplit { source: actual } if actual == source
-            )
-        {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        Ok(DrainTarget { partition, center })
-    };
+    let validate_target =
+        |partition, center: Arc<LeafCenter>, header: Option<Bytes>| -> Result<DrainTarget> {
+            // Only the structure is checked, so the `Header` alone suffices.
+            let raw = header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let header = StoredHeader::decode_for_partition(partition, raw)?;
+            if header.level() != 1
+                || !matches!(
+                    header.transition(),
+                    PartitionTransition::ReceivingSplit { source: actual } if actual == source
+                )
+            {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            Ok(DrainTarget { partition, center })
+        };
     Ok(Hop::DrainRedirect {
         left: validate_target(left, left_center, left_header)?,
         right: validate_target(right, right_center, right_header)?,
@@ -1541,13 +1581,14 @@ pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
     let query = match cache.and_then(|cache| cache.lookup_leaf_center(index, tree_id, source)) {
         Some(center) => CentroidQuery::from_i8_center(center.i8_ref()),
         None => {
-            let key = LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition: source,
-            };
-            match expect_leaf_center(txn.get(key).await?)? {
-                Some(value) => CentroidQuery::from_i8_center(value.center().i8_ref()),
+            match txn
+                .get_raw(Bytes::from(keys::leaf_center_key(index, tree_id, source)))
+                .await?
+            {
+                Some(raw) => {
+                    let value = LeafCenterValue::decode(manifest, &raw)?;
+                    CentroidQuery::from_i8_center(value.center().i8_ref())
+                }
                 // The leaf retired since `header`; the transition reports it.
                 None => return Ok(Vec::new()),
             }
@@ -1757,11 +1798,11 @@ mod tests {
     use crate::search::cache::{InternalBody, PartitionCache};
     use crate::search::rabitq::CentroidQuery;
     use crate::storage::ReadLogicalTxn;
-    use crate::storage::keys::{self, LogicalKey, TreeKey};
+    use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::{MockReadTxn, pk};
     use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
-        PersistentValue, TreeManifest, TreeReverse, ValueCodec,
+        ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
+        PartitionTransition, TreeManifest, TreeReverse,
     };
 
     use super::{
@@ -1856,30 +1897,15 @@ mod tests {
         let kernel = manifest.vector_kernel().unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let tree_id = TreeId::INITIAL;
-        let codec = ValueCodec::for_index(&manifest);
-
         // 1 internal root with 64 leaves at centroids 0.0..63.0; pk(10) is merge source.
         let mut data = BTreeMap::new();
         data.insert(
-            keys::encode_key(&LogicalKey::TreeManifest {
-                index,
-                tree_key: tree.clone(),
-            })
-            .unwrap(),
-            codec
-                .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                    tree_id,
-                    pk(1),
-                )))
-                .unwrap(),
+            keys::tree_manifest_key(index, &tree),
+            TreeManifest::new(tree_id, pk(1)).encode(),
         );
         data.insert(
-            keys::encode_key(&LogicalKey::TreeReverse { index, tree_id }).unwrap(),
-            codec
-                .encode(&PersistentValue::TreeReverse(TreeReverse::new(
-                    tree.clone(),
-                )))
-                .unwrap(),
+            keys::tree_reverse_key(index, tree_id),
+            TreeReverse::new(tree.clone()).encode(&manifest).unwrap(),
         );
         let mut children = Vec::new();
         let source = pk(10);
@@ -1887,10 +1913,7 @@ mod tests {
         for (key, value) in
             crate::storage::topology::header_entries(index, tree_id, pk(1), root_header)
         {
-            data.insert(
-                keys::encode_key(&key).unwrap(),
-                codec.encode(&value).unwrap(),
-            );
+            data.insert(key.to_vec(), value.to_vec());
         }
         for i in 0..64_u64 {
             let leaf = pk(10 + i);
@@ -1898,7 +1921,7 @@ mod tests {
             children.push((leaf, entry.clone()));
             data.insert(
                 keys::child_entry_key(index, tree_id, pk(1), leaf),
-                codec.encode(&PersistentValue::ChildEntry(entry)).unwrap(),
+                entry.encode(&manifest).unwrap(),
             );
             let transition = PartitionTransition::Ready;
             for (key, value) in crate::storage::topology::header_entries(
@@ -1907,10 +1930,7 @@ mod tests {
                 leaf,
                 PartitionHeader::new(1, 2, 1, Some(pk(1)), transition).unwrap(),
             ) {
-                data.insert(
-                    keys::encode_key(&key).unwrap(),
-                    codec.encode(&value).unwrap(),
-                );
+                data.insert(key.to_vec(), value.to_vec());
             }
         }
 
@@ -1929,10 +1949,7 @@ mod tests {
             )
             .unwrap(),
         ) {
-            data.insert(
-                keys::encode_key(&key).unwrap(),
-                codec.encode(&value).unwrap(),
-            );
+            data.insert(key.to_vec(), value.to_vec());
         }
         let cache = PartitionCache::new(1 << 20);
         cache.install_internal(index, tree_id, pk(1), 4, 2, Arc::new(root_body));
@@ -1984,10 +2001,7 @@ mod tests {
                 )
                 .unwrap(),
             ) {
-                fallback_data.insert(
-                    keys::encode_key(&key).unwrap(),
-                    codec.encode(&value).unwrap(),
-                );
+                fallback_data.insert(key.to_vec(), value.to_vec());
             }
         }
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(fallback_data), &manifest);
@@ -2029,10 +2043,7 @@ mod tests {
                 )
                 .unwrap(),
             ) {
-                none_data.insert(
-                    keys::encode_key(&key).unwrap(),
-                    codec.encode(&value).unwrap(),
-                );
+                none_data.insert(key.to_vec(), value.to_vec());
             }
         }
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(none_data), &manifest);
@@ -2072,16 +2083,12 @@ mod tests {
         let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [5; 32]).unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let tree_id = TreeId::INITIAL;
-        let codec = ValueCodec::for_index(&manifest);
         let leaf = pk(500);
         let true_parent = pk(30);
 
-        let mut rows: Vec<(LogicalKey, PersistentValue)> = vec![(
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: tree,
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        let mut data: Vec<(Vec<u8>, Vec<u8>)> = vec![(
+            keys::tree_manifest_key(index, &tree),
+            TreeManifest::new(tree_id, pk(1)).encode(),
         )];
         // Level-3 root pk(1) over 64 level-2 partitions pk(10..74) at 0.0..63.0.
         let mut children = Vec::new();
@@ -2089,24 +2096,21 @@ mod tests {
             let parent = pk(10 + i);
             let entry = ChildEntry::new(vec![i as f32]);
             children.push((parent, entry.clone()));
-            rows.push((
-                LogicalKey::ChildEntry {
-                    index,
-                    tree_id,
-                    partition: pk(1),
-                    child: parent,
-                },
-                PersistentValue::ChildEntry(entry),
+            data.push((
+                keys::child_entry_key(index, tree_id, pk(1), parent),
+                entry.encode(&manifest).unwrap(),
             ));
-            rows.extend(crate::storage::topology::header_entries(
+            for (k, v) in crate::storage::topology::header_entries(
                 index,
                 tree_id,
                 parent,
                 PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ));
+            ) {
+                data.push((k.to_vec(), v.to_vec()));
+            }
         }
         let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
-        rows.extend(crate::storage::topology::header_entries(
+        for (k, v) in crate::storage::topology::header_entries(
             index,
             tree_id,
             pk(1),
@@ -2119,43 +2123,29 @@ mod tests {
                 root_body.child_digest(),
             )
             .unwrap(),
+        ) {
+            data.push((k.to_vec(), v.to_vec()));
+        }
+        data.push((
+            keys::child_entry_key(index, tree_id, true_parent, leaf),
+            ChildEntry::new(vec![20.2]).encode(&manifest).unwrap(),
         ));
-        rows.push((
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: true_parent,
-                child: leaf,
-            },
-            PersistentValue::ChildEntry(ChildEntry::new(vec![20.2])),
-        ));
-        rows.push((
-            LogicalKey::LeafCenter {
-                index,
-                tree_id,
-                partition: leaf,
-            },
-            PersistentValue::LeafCenter(LeafCenterValue::new(
-                LeafCenter::quantize(&[20.2]).unwrap(),
-            )),
+        data.push((
+            keys::leaf_center_key(index, tree_id, leaf),
+            LeafCenterValue::new(LeafCenter::quantize(&[20.2]).unwrap())
+                .encode(&manifest)
+                .unwrap(),
         ));
         let leaf_header =
             |hint| PartitionHeader::new(1, 3, 2, Some(hint), PartitionTransition::Ready);
-        rows.extend(crate::storage::topology::header_entries(
+        for (k, v) in crate::storage::topology::header_entries(
             index,
             tree_id,
             leaf,
             leaf_header(pk(999)).unwrap(),
-        ));
-        let data: Vec<(Vec<u8>, Vec<u8>)> = rows
-            .iter()
-            .map(|(key, value)| {
-                (
-                    keys::encode_key(key).unwrap(),
-                    codec.encode_for_key(key, value).unwrap().to_vec(),
-                )
-            })
-            .collect();
+        ) {
+            data.push((k.to_vec(), v.to_vec()));
+        }
         let cache = PartitionCache::new(1 << 20);
         cache.install_internal(index, tree_id, pk(1), 4, 3, Arc::new(root_body));
         let write = || {
@@ -2222,7 +2212,6 @@ mod tests {
         let kernel = manifest.vector_kernel().unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let tree_id = TreeId::INITIAL;
-        let codec = ValueCodec::for_index(&manifest);
         let root_children = [
             (pk(2), ChildEntry::new(vec![0.0_f32])),
             (pk(3), ChildEntry::new(vec![10.0_f32])),
@@ -2244,15 +2233,12 @@ mod tests {
             )
             .unwrap(),
         ) {
-            data.insert(
-                keys::encode_key(&key).unwrap(),
-                codec.encode(&value).unwrap(),
-            );
+            data.insert(key.to_vec(), value.to_vec());
         }
         for (leaf, child) in root_children {
             data.insert(
                 keys::child_entry_key(index, tree_id, pk(1), leaf),
-                codec.encode(&PersistentValue::ChildEntry(child)).unwrap(),
+                child.encode(&manifest).unwrap(),
             );
             for (key, value) in crate::storage::topology::header_entries(
                 index,
@@ -2260,10 +2246,7 @@ mod tests {
                 leaf,
                 PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
             ) {
-                data.insert(
-                    keys::encode_key(&key).unwrap(),
-                    codec.encode(&value).unwrap(),
-                );
+                data.insert(key.to_vec(), value.to_vec());
             }
         }
         let cache = PartitionCache::new(0);
@@ -2290,9 +2273,11 @@ mod tests {
                 limits,
                 budget,
             );
+            let mut mutations = txn.mutations();
             let GroupedDescent::Routed { routes, .. } =
                 super::descend_leaves_for_write_preprocessed(
                     &mut txn,
+                    &mut mutations,
                     &tree,
                     kernel,
                     &[&query],
@@ -2344,17 +2329,12 @@ mod tests {
         for (key, value) in
             crate::storage::topology::header_entries(index, tree_id, pk(1), root_hdr)
         {
-            draining_data.insert(
-                keys::encode_key(&key).unwrap(),
-                codec.encode(&value).unwrap(),
-            );
+            draining_data.insert(key.to_vec(), value.to_vec());
         }
         for (child, entry) in &root_children {
             draining_data.insert(
                 keys::child_entry_key(index, tree_id, pk(1), *child),
-                codec
-                    .encode(&PersistentValue::ChildEntry(entry.clone()))
-                    .unwrap(),
+                entry.encode(&manifest).unwrap(),
             );
         }
         for (key, value) in crate::storage::topology::header_entries(
@@ -2373,10 +2353,7 @@ mod tests {
             )
             .unwrap(),
         ) {
-            draining_data.insert(
-                keys::encode_key(&key).unwrap(),
-                codec.encode(&value).unwrap(),
-            );
+            draining_data.insert(key.to_vec(), value.to_vec());
         }
         for (target, centroid) in [(pk(3), 0.0_f32), (pk(4), 10.0_f32)] {
             for (key, value) in crate::storage::topology::header_entries(
@@ -2392,20 +2369,15 @@ mod tests {
                 )
                 .unwrap(),
             ) {
-                draining_data.insert(
-                    keys::encode_key(&key).unwrap(),
-                    codec.encode(&value).unwrap(),
-                );
+                draining_data.insert(key.to_vec(), value.to_vec());
             }
             draining_data.insert(
                 keys::leaf_center_key(index, tree_id, target),
-                codec
-                    .encode(&PersistentValue::LeafCenter(
-                        crate::storage::values::LeafCenterValue::new(
-                            crate::search::rabitq::LeafCenter::quantize(&[centroid]).unwrap(),
-                        ),
-                    ))
-                    .unwrap(),
+                LeafCenterValue::new(
+                    crate::search::rabitq::LeafCenter::quantize(&[centroid]).unwrap(),
+                )
+                .encode(&manifest)
+                .unwrap(),
             );
         }
         let mut txn = WriteLogicalTxn::for_index(
@@ -2414,8 +2386,10 @@ mod tests {
             limits,
             budget,
         );
+        let mut mutations = txn.mutations();
         let GroupedDescent::Routed { routes, .. } = super::descend_leaves_for_write_preprocessed(
             &mut txn,
+            &mut mutations,
             &tree,
             kernel,
             &[&query],
@@ -2442,7 +2416,6 @@ mod tests {
         let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [3; 32]).unwrap();
         let kernel = manifest.vector_kernel().unwrap();
         let tree_id = TreeId::INITIAL;
-        let codec = ValueCodec::for_index(&manifest);
 
         let children = [
             (pk(2), ChildEntry::new(vec![0.0_f32])),
@@ -2463,9 +2436,7 @@ mod tests {
         for (child, entry) in &children {
             data.insert(
                 keys::child_entry_key(index, tree_id, pk(1), *child),
-                codec
-                    .encode(&PersistentValue::ChildEntry(entry.clone()))
-                    .unwrap(),
+                entry.encode(&manifest).unwrap(),
             );
         }
 
@@ -2512,9 +2483,7 @@ mod tests {
         let mut cyclic_data = BTreeMap::new();
         cyclic_data.insert(
             keys::child_entry_key(index, tree_id, pk(1), pk(1)),
-            codec
-                .encode(&PersistentValue::ChildEntry(cyclic[0].1.clone()))
-                .unwrap(),
+            cyclic[0].1.encode(&manifest).unwrap(),
         );
         let mut cyclic_reader = ReadLogicalTxn::for_index(MockReadTxn::new(cyclic_data), &manifest);
         let mut nearest = vec![super::NearestChildren::new(2)];
@@ -2549,21 +2518,14 @@ mod tests {
         height: u32,
     ) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionKey) {
         let index = manifest.logical_index_id();
-        let codec = ValueCodec::for_index(manifest);
         let mut data = BTreeMap::new();
-        let mut put = |key: &LogicalKey, value: &PersistentValue| {
-            data.insert(keys::encode_key(key).unwrap(), codec.encode(value).unwrap());
-        };
-        put(
-            &LogicalKey::TreeManifest {
-                index,
-                tree_key: tree.clone(),
-            },
-            &PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        data.insert(
+            keys::tree_manifest_key(index, tree),
+            TreeManifest::new(tree_id, pk(1)).encode(),
         );
-        put(
-            &LogicalKey::TreeReverse { index, tree_id },
-            &PersistentValue::TreeReverse(TreeReverse::new(tree.clone())),
+        data.insert(
+            keys::tree_reverse_key(index, tree_id),
+            TreeReverse::new(tree.clone()).encode(manifest).unwrap(),
         );
         let mut internal = |partition, level, parent_hint, children: &[(PartitionKey, f32)]| {
             let children: Vec<_> = children
@@ -2583,17 +2545,12 @@ mod tests {
             for (key, value) in
                 crate::storage::topology::header_entries(index, tree_id, partition, header)
             {
-                put(&key, &value);
+                data.insert(key.to_vec(), value.to_vec());
             }
             for (child, entry) in children {
-                put(
-                    &LogicalKey::ChildEntry {
-                        index,
-                        tree_id,
-                        partition,
-                        child,
-                    },
-                    &PersistentValue::ChildEntry(entry),
+                data.insert(
+                    keys::child_entry_key(index, tree_id, partition, child),
+                    entry.encode(manifest).unwrap(),
                 );
             }
         };
@@ -2614,7 +2571,7 @@ mod tests {
         }
         let leaf = PartitionHeader::new(1, 0, 1, Some(parent), PartitionTransition::Ready).unwrap();
         for (key, value) in crate::storage::topology::header_entries(index, tree_id, child, leaf) {
-            put(&key, &value);
+            data.insert(key.to_vec(), value.to_vec());
         }
         (data, child)
     }
@@ -2655,28 +2612,14 @@ mod tests {
         }
 
         // A root without children contradicts the merge-start witness fence.
-        let codec = ValueCodec::for_index(&manifest);
         let mut data = BTreeMap::new();
         data.insert(
-            keys::encode_key(&LogicalKey::TreeManifest {
-                index,
-                tree_key: tree.clone(),
-            })
-            .unwrap(),
-            codec
-                .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                    tree_id,
-                    pk(1),
-                )))
-                .unwrap(),
+            keys::tree_manifest_key(index, &tree),
+            TreeManifest::new(tree_id, pk(1)).encode(),
         );
         data.insert(
-            keys::encode_key(&LogicalKey::TreeReverse { index, tree_id }).unwrap(),
-            codec
-                .encode(&PersistentValue::TreeReverse(TreeReverse::new(
-                    tree.clone(),
-                )))
-                .unwrap(),
+            keys::tree_reverse_key(index, tree_id),
+            TreeReverse::new(tree.clone()).encode(&manifest).unwrap(),
         );
         for (key, value) in crate::storage::topology::header_entries(
             index,
@@ -2684,10 +2627,7 @@ mod tests {
             pk(1),
             PartitionHeader::new(2, 0, 1, None, PartitionTransition::Ready).unwrap(),
         ) {
-            data.insert(
-                keys::encode_key(&key).unwrap(),
-                codec.encode(&value).unwrap(),
-            );
+            data.insert(key.to_vec(), value.to_vec());
         }
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
         let error = descend_grouped_with_beam(

@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ktann::api::{Index, LogicalIndexId, PartitionKey, TreeId};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
-use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::keys::{self, KeyRange, TreeKey};
 use ktann::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
+    ChildEntry, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition,
+    RecordLocation, TreeManifest, TreeReverse, VectorRecord,
 };
-use ktann::storage::{LogicalRange, LogicalScanItem, ReadLogicalTxn, topology};
+use ktann::storage::{ReadLogicalTxn, topology};
 
 use super::oracle::Model;
 
@@ -74,19 +75,18 @@ async fn open_walk_txn<'b, 'm, B: Backend>(
     Ok(ReadLogicalTxn::for_index(raw, manifest))
 }
 
-/// Scans one logical range to exhaustion in bounded pages.
-pub async fn scan_all<T: ReadOps>(
+/// Scans one raw key range to exhaustion in bounded pages.
+pub async fn scan_all_raw<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
-    range: &LogicalRange,
-) -> Result<Vec<LogicalScanItem>, String> {
+    range: &KeyRange,
+) -> Result<Vec<(Bytes, Bytes)>, String> {
     let mut items = Vec::new();
     let mut cursor = None;
     loop {
-        let page = txn
-            .scan(range, cursor.as_ref(), AUDIT_SCAN)
+        let (page_items, next) = txn
+            .scan_raw(range, cursor.as_ref(), AUDIT_SCAN)
             .await
             .map_err(|error| format!("scan: {error:?}"))?;
-        let (page_items, next) = page.into_parts();
         items.extend(page_items);
         cursor = next;
         if cursor.is_none() {
@@ -101,19 +101,20 @@ async fn enumerate_trees<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
 ) -> Result<Vec<(TreeKey, TreeId, PartitionKey)>, String> {
+    let index = manifest.logical_index_id();
+    let types: Vec<_> = manifest
+        .config()
+        .tree_key_fields()
+        .iter()
+        .map(|fid| manifest.config().fields()[usize::from(fid.0)].data_type())
+        .collect();
     let mut trees = Vec::new();
-    for item in scan_all(txn, &LogicalRange::tree_manifests(manifest)).await? {
-        match (item.key(), item.value()) {
-            (LogicalKey::TreeManifest { tree_key, .. }, PersistentValue::TreeManifest(tree)) => {
-                trees.push((tree_key.clone(), tree.tree_id(), tree.root()));
-            }
-            (key, value) => {
-                return Err(format!(
-                    "directory holds {key:?} with value kind {:?}",
-                    value.kind()
-                ));
-            }
-        }
+    for (raw_key, raw_value) in scan_all_raw(txn, &keys::tree_manifest_range(index)).await? {
+        let tree_key = keys::parse_tree_manifest_key(index, &types, &raw_key)
+            .map_err(|error| format!("parse tree manifest key: {error:?}"))?;
+        let tree = TreeManifest::decode(manifest, &raw_value)
+            .map_err(|error| format!("decode tree manifest: {error:?}"))?;
+        trees.push((tree_key, tree.tree_id(), tree.root()));
     }
     Ok(trees)
 }
@@ -127,14 +128,16 @@ async fn read_partition_header<T: ReadOps>(
     partition: PartitionKey,
 ) -> Result<(PartitionHeader, PartitionTransition), String> {
     let mut values = txn
-        .batch_get(topology::header_keys(manifest.logical_index_id(), tree_id, partition).into())
+        .batch_get_raw(
+            topology::header_keys(manifest.logical_index_id(), tree_id, partition).into(),
+        )
         .await
         .map_err(|error| format!("read header: {error:?}"))?
         .into_iter();
     let (Some(header), Some(counter)) = (values.next(), values.next()) else {
         return Err("header batch must return two values".into());
     };
-    let header = topology::compose_header(header, counter)
+    let header = topology::compose_header(partition, header, counter)
         .map_err(|error| format!("header view: {error:?}"))?
         .ok_or_else(|| format!("partition {} header must exist", partition.get()))?;
     Ok((header, header.transition()))
@@ -147,11 +150,11 @@ async fn partition_exists<T: ReadOps>(
     tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<bool, String> {
-    txn.get(LogicalKey::Header {
-        index: manifest.logical_index_id(),
+    txn.get_raw(Bytes::from(keys::header_key(
+        manifest.logical_index_id(),
         tree_id,
         partition,
-    })
+    )))
     .await
     .map(|value| value.is_some())
     .map_err(|error| format!("probe header: {error:?}"))
@@ -172,22 +175,14 @@ async fn scan_leaf_ids<T: ReadOps>(
     tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Vec<Bytes>, String> {
-    let range = LogicalRange::leaf_entries(manifest, tree_id, partition)
-        .map_err(|error| format!("leaf range: {error:?}"))?;
+    let range = keys::leaf_entry_range(manifest.logical_index_id(), tree_id, partition);
     let mut ids = Vec::new();
-    for item in scan_all(txn, &range).await? {
-        match (item.key(), item.value()) {
-            (LogicalKey::LeafEntry { id, .. }, PersistentValue::LeafEntry(_)) => {
-                ids.push(id.clone());
-            }
-            (_, other) => {
-                return Err(format!(
-                    "partition {} holds a non-leaf entry of kind {:?}",
-                    partition.get(),
-                    other.kind()
-                ));
-            }
-        }
+    for (raw_key, raw_value) in scan_all_raw(txn, &range).await? {
+        let id = keys::parse_raw_leaf_entry_id(range.start(), &raw_key)
+            .map_err(|error| format!("parse leaf entry key: {error:?}"))?;
+        let _ = LeafEntry::decode(manifest, &raw_value)
+            .map_err(|error| format!("decode leaf entry: {error:?}"))?;
+        ids.push(id);
     }
     Ok(ids)
 }
@@ -199,22 +194,14 @@ async fn scan_child_partitions<T: ReadOps>(
     tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Vec<PartitionKey>, String> {
-    let range = LogicalRange::child_entries(manifest, tree_id, partition)
-        .map_err(|error| format!("child range: {error:?}"))?;
+    let range = keys::child_entry_range(manifest.logical_index_id(), tree_id, partition);
     let mut children = Vec::new();
-    for item in scan_all(txn, &range).await? {
-        match (item.key(), item.value()) {
-            (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(_)) => {
-                children.push(*child);
-            }
-            (_, other) => {
-                return Err(format!(
-                    "partition {} holds a non-child entry of kind {:?}",
-                    partition.get(),
-                    other.kind()
-                ));
-            }
-        }
+    for (raw_key, raw_value) in scan_all_raw(txn, &range).await? {
+        let child = keys::parse_raw_child_key(range.start(), &raw_key)
+            .map_err(|error| format!("parse child entry key: {error:?}"))?;
+        let _ = ChildEntry::decode(manifest, &raw_value)
+            .map_err(|error| format!("decode child entry: {error:?}"))?;
+        children.push(child);
     }
     Ok(children)
 }
@@ -305,21 +292,15 @@ pub async fn run<B: Backend>(
     let mut visits = BTreeMap::new();
     let mut max_level = 0;
     for (tree_key, tree_id, root) in &trees {
-        match txn
-            .get(LogicalKey::TreeReverse {
-                index,
-                tree_id: *tree_id,
-            })
+        let rev_raw = txn
+            .get_raw(Bytes::from(keys::tree_reverse_key(index, *tree_id)))
             .await
             .map_err(|error| format!("read tree reverse: {error:?}"))?
-        {
-            Some(PersistentValue::TreeReverse(rev)) if rev.tree_key() == tree_key => {}
-            other => {
-                return Err(format!(
-                    "tree {} reverse binding mismatch, got {other:?}",
-                    tree_id.get()
-                ));
-            }
+            .ok_or_else(|| format!("tree {} reverse binding missing", tree_id.get()))?;
+        let rev = TreeReverse::decode(&manifest, &rev_raw)
+            .map_err(|error| format!("decode tree reverse: {error:?}"))?;
+        if rev.tree_key() != tree_key {
+            return Err(format!("tree {} reverse binding mismatch", tree_id.get()));
         }
         let walk = walk_tree(&mut txn, &manifest, *tree_id, *root).await?;
         max_level = max_level.max(walk.max_level);
@@ -331,30 +312,25 @@ pub async fn run<B: Backend>(
     let mut located: BTreeMap<PartitionRef, BTreeSet<Bytes>> = BTreeMap::new();
     let ids: Vec<&Bytes> = model.keys().collect();
     for chunk in ids.chunks(AUDIT_BATCH) {
+        let mut loc_keys = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            loc_keys.push(Bytes::from(
+                keys::location_key(index, id)
+                    .map_err(|error| format!("encode location key: {error:?}"))?,
+            ));
+        }
         let locations = txn
-            .batch_get(
-                chunk
-                    .iter()
-                    .map(|id| LogicalKey::Location {
-                        index,
-                        id: (*id).clone(),
-                    })
-                    .collect(),
-            )
+            .batch_get_raw(loc_keys)
             .await
             .map_err(|error| format!("read locations: {error:?}"))?;
         let mut entry_keys = Vec::with_capacity(chunk.len());
         let mut record_keys = Vec::with_capacity(chunk.len());
         let mut leaves = Vec::with_capacity(chunk.len());
-        for (id, location) in chunk.iter().zip(locations) {
-            let location = match location {
-                Some(PersistentValue::RecordLocation(location)) => location,
-                other => {
-                    return Err(format!(
-                        "record must have one Record Location, got {other:?}"
-                    ));
-                }
-            };
+        for (id, location_raw) in chunk.iter().zip(locations) {
+            let location_raw =
+                location_raw.ok_or_else(|| "record must have one Record Location".to_string())?;
+            let location = RecordLocation::decode(&manifest, &location_raw)
+                .map_err(|error| format!("decode location: {error:?}"))?;
             let leaf_ref = (location.tree_id(), location.leaf());
             let visit = visits.get(&leaf_ref).ok_or_else(|| {
                 format!(
@@ -368,43 +344,38 @@ pub async fn run<B: Backend>(
                     location.leaf().get()
                 ));
             }
-            record_keys.push(LogicalKey::Record {
-                index,
-                id: (*id).clone(),
-            });
-            entry_keys.push(LogicalKey::LeafEntry {
-                index,
-                tree_id: location.tree_id(),
-                partition: location.leaf(),
-                id: (*id).clone(),
-            });
+            record_keys.push(Bytes::from(
+                keys::record_key(index, id)
+                    .map_err(|error| format!("encode record key: {error:?}"))?,
+            ));
+            entry_keys.push(Bytes::from(
+                keys::leaf_entry_key(index, location.tree_id(), location.leaf(), id)
+                    .map_err(|error| format!("encode leaf entry key: {error:?}"))?,
+            ));
             leaves.push(leaf_ref);
         }
         record_keys.append(&mut entry_keys);
         let authorities = txn
-            .batch_get(record_keys)
+            .batch_get_raw(record_keys)
             .await
             .map_err(|error| format!("read records and entries: {error:?}"))?;
         let (records, entries) = authorities.split_at(chunk.len());
         for position in 0..chunk.len() {
             let id: &Bytes = chunk[position];
-            match &records[position] {
-                Some(PersistentValue::VectorRecord(stored)) => {
-                    let modeled = &model[id];
-                    if stored.vector() != &*modeled.vector || stored.fields() != &*modeled.fields {
-                        return Err("stored record body disagrees with the model".to_string());
-                    }
-                }
-                other => return Err(format!("record must exist, got {other:?}")),
+            let rec_raw = records[position]
+                .as_ref()
+                .ok_or_else(|| "record must exist".to_string())?;
+            let stored = VectorRecord::decode(&manifest, rec_raw)
+                .map_err(|error| format!("decode record: {error:?}"))?;
+            let modeled = &model[id];
+            if stored.vector() != &*modeled.vector || stored.fields() != &*modeled.fields {
+                return Err("stored record body disagrees with the model".to_string());
             }
-            match &entries[position] {
-                Some(PersistentValue::LeafEntry(_)) => {}
-                other => {
-                    return Err(format!(
-                        "leaf entry for the location must exist, got {other:?}"
-                    ));
-                }
-            }
+            let entry_raw = entries[position]
+                .as_ref()
+                .ok_or_else(|| "leaf entry for the location must exist".to_string())?;
+            let _ = LeafEntry::decode(&manifest, entry_raw)
+                .map_err(|error| format!("decode leaf entry: {error:?}"))?;
             located
                 .entry(leaves[position])
                 .or_default()
