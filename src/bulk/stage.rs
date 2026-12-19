@@ -36,7 +36,7 @@ use super::plan::{
 };
 use super::sharded::{decode_shard_upper, write_shard_upper};
 
-/// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
+/// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` `UnitSet` memory).
 pub(crate) const MAX_SCATTER_UNITS: u32 = 1_000_000;
 
 /// Partition Key stride reserved for each Coarse Shard inside a multi-shard heavy tree.
@@ -666,31 +666,64 @@ fn decode_shard_plan_body(
 // Scatter Summary
 // ============================================================================
 
-/// Membership set over `0..len` used to reject double counting and detect gaps.
+const UNIT_SET_TAG_RANGES: u8 = 0;
+const UNIT_SET_TAG_BITSET: u8 = 1;
+
+/// Canonical hybrid membership set over `0..len` used to reject double counting and detect gaps.
+///
+/// Wire encoding is byte-optimal and canonical via a 1-byte tag after `len: u32`:
+/// - `0 = Ranges`: sorted, non-overlapping, non-adjacent half-open `[start, end)` runs
+///   iff `runs.len() < ceil(len / 64)` (`17` bytes for a single split or contiguous merge).
+/// - `1 = Bitset`: `ceil(len / 64)` 64-bit words iff `runs.len() >= ceil(len / 64)`
+///   (strict `<= 125 KiB` ceiling at `MAX_SCATTER_UNITS = 1_000_000`, even on adversarial
+///   interleaved merges).
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Bitset {
+struct UnitSet {
     len: u32,
-    words: Vec<u64>,
+    repr: UnitSetRepr,
 }
 
-impl Bitset {
-    fn new(len: u32) -> Self {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UnitSetRepr {
+    /// Sorted, non-overlapping, non-adjacent half-open `[start, end)` runs.
+    Ranges(Vec<(u32, u32)>),
+    /// Dense `ceil(len / 64)`-word bitset.
+    Bitset(Vec<u64>),
+}
+
+impl UnitSet {
+    fn empty(len: u32) -> Self {
         Self {
             len,
-            words: vec![0; (len as usize).div_ceil(64)],
+            repr: UnitSetRepr::Ranges(Vec::new()),
         }
     }
 
-    fn insert(&mut self, i: u32) -> Result<()> {
-        if i >= self.len {
+    fn singleton(len: u32, unit: u32) -> Result<Self> {
+        if unit >= len {
             return Err(Error::invalid_argument());
         }
-        self.words[i as usize / 64] |= 1 << (i % 64);
-        Ok(())
+        Ok(Self {
+            len,
+            repr: UnitSetRepr::Ranges(vec![(unit, unit + 1)]),
+        })
     }
 
-    fn contains(&self, i: u32) -> bool {
-        i < self.len && self.words[i as usize / 64] & (1 << (i % 64)) != 0
+    const fn word_count(len: u32) -> usize {
+        (len as usize).div_ceil(64)
+    }
+
+    /// Returns whether every unit in `0..self.len` is present.
+    fn is_complete(&self) -> bool {
+        match &self.repr {
+            UnitSetRepr::Ranges(runs) => runs.as_slice() == [(0, self.len)],
+            UnitSetRepr::Bitset(words) => {
+                let full_words = (self.len / 64) as usize;
+                let rem_bits = self.len % 64;
+                words[..full_words].iter().all(|&w| w == u64::MAX)
+                    && (rem_bits == 0 || words[full_words] == (1_u64 << rem_bits) - 1)
+            }
+        }
     }
 
     /// Unions `other`, rejecting any overlap (an input counted twice).
@@ -698,67 +731,283 @@ impl Bitset {
         if self.len != other.len {
             return Err(Error::invalid_argument());
         }
-        for (a, b) in self.words.iter_mut().zip(&other.words) {
-            if *a & b != 0 {
-                return Err(Error::invalid_argument());
+        let words_cap = Self::word_count(self.len);
+        match (&mut self.repr, &other.repr) {
+            (UnitSetRepr::Ranges(a), UnitSetRepr::Ranges(b)) => {
+                let merged = merge_disjoint_runs(a, b)?;
+                if merged.len() >= words_cap {
+                    let mut words = vec![0_u64; words_cap];
+                    merge_runs_into_words(&mut words, &merged)?;
+                    self.repr = UnitSetRepr::Bitset(words);
+                } else {
+                    *a = merged;
+                }
             }
-            *a |= b;
+            (UnitSetRepr::Bitset(a), UnitSetRepr::Bitset(b)) => {
+                for (wa, &wb) in a.iter_mut().zip(b) {
+                    if *wa & wb != 0 {
+                        return Err(Error::invalid_argument());
+                    }
+                    *wa |= wb;
+                }
+            }
+            (UnitSetRepr::Bitset(a), UnitSetRepr::Ranges(b)) => {
+                merge_runs_into_words(a, b)?;
+            }
+            (UnitSetRepr::Ranges(a), UnitSetRepr::Bitset(b)) => {
+                let mut words = b.clone();
+                merge_runs_into_words(&mut words, a)?;
+                self.repr = UnitSetRepr::Bitset(words);
+            }
         }
         Ok(())
     }
 
-    fn encode(&self, w: &mut Encoder) {
+    /// Encodes this non-empty set in canonical hybrid form (`Ranges` iff
+    /// `runs < ceil(len / 64)`, else `Bitset`).
+    fn encode(&self, w: &mut Encoder) -> Result<()> {
+        let word_count = Self::word_count(self.len);
         w.u32(self.len);
-        for &word in &self.words {
-            w.u64(word);
+        match &self.repr {
+            UnitSetRepr::Ranges(runs) => {
+                if runs.len() < word_count {
+                    w.u8(UNIT_SET_TAG_RANGES);
+                    w.len_u32(runs.len())?;
+                    for &(start, end) in runs {
+                        w.u32(start);
+                        w.u32(end);
+                    }
+                } else {
+                    let mut words = vec![0_u64; word_count];
+                    merge_runs_into_words(&mut words, runs)?;
+                    w.u8(UNIT_SET_TAG_BITSET);
+                    for word in words {
+                        w.u64(word);
+                    }
+                }
+            }
+            UnitSetRepr::Bitset(words) => {
+                let run_count = count_bitset_runs(words);
+                if run_count < word_count as u64 {
+                    let runs = words_to_runs(words, self.len);
+                    w.u8(UNIT_SET_TAG_RANGES);
+                    w.len_u32(runs.len())?;
+                    for (start, end) in runs {
+                        w.u32(start);
+                        w.u32(end);
+                    }
+                } else {
+                    w.u8(UNIT_SET_TAG_BITSET);
+                    for &word in words {
+                        w.u64(word);
+                    }
+                }
+            }
         }
+        Ok(())
     }
 
-    /// Validates an encoded non-empty canonical bitset, invoking `on_word` for each decoded
-    /// 64-bit word without allocating, and returns `len`.
+    /// Validates an encoded non-empty canonical hybrid `UnitSet` without allocating,
+    /// invoking `on_run` or `on_word` for each decoded element, and returns `(len, tag)`.
     fn visit_encoded(
         r: &mut Decoder<&[u8]>,
+        mut on_run: impl FnMut(usize, u32, u32) -> Result<()>,
         mut on_word: impl FnMut(usize, u64) -> Result<()>,
-    ) -> Result<u32> {
+    ) -> Result<(u32, u8)> {
         let len = r.u32()?;
         if len == 0 || len > MAX_SCATTER_UNITS {
             return Err(Error::corruption());
         }
-        let n = (len as usize).div_ceil(64);
-        if n.saturating_mul(8) > r.remaining() {
-            return Err(Error::corruption());
+        let word_count = Self::word_count(len);
+        let tag = r.u8()?;
+        match tag {
+            UNIT_SET_TAG_RANGES => {
+                let count = r.count(8)?;
+                if count == 0 || count >= word_count {
+                    return Err(Error::corruption());
+                }
+                let mut prev_end: Option<u32> = None;
+                for _ in 0..count {
+                    let start = r.u32()?;
+                    let end = r.u32()?;
+                    if start >= end || end > len || prev_end.is_some_and(|pe| pe >= start) {
+                        return Err(Error::corruption());
+                    }
+                    on_run(count, start, end)?;
+                    prev_end = Some(end);
+                }
+            }
+            UNIT_SET_TAG_BITSET => {
+                if word_count.saturating_mul(8) > r.remaining() {
+                    return Err(Error::corruption());
+                }
+                let mut prev_msb = 0_u64;
+                let mut runs = 0_u64;
+                let mut last = 0_u64;
+                for _ in 0..word_count {
+                    last = r.u64()?;
+                    let run_starts = last & !((last << 1) | prev_msb);
+                    runs += u64::from(run_starts.count_ones());
+                    prev_msb = last >> 63;
+                    on_word(word_count, last)?;
+                }
+                if runs == 0
+                    || (len % 64 != 0 && last >> (len % 64) != 0)
+                    || runs < word_count as u64
+                {
+                    return Err(Error::corruption());
+                }
+            }
+            _ => return Err(Error::corruption()),
         }
-        let mut any_set = false;
-        let mut last = 0_u64;
-        for _ in 0..n {
-            last = r.u64()?;
-            any_set |= last != 0;
-            on_word(n, last)?;
-        }
-        if !any_set || (len % 64 != 0 && last >> (len % 64) != 0) {
-            return Err(Error::corruption());
-        }
-        Ok(len)
+        Ok((len, tag))
     }
 
     fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
+        let mut runs = Vec::new();
         let mut words = Vec::new();
-        let len = Self::visit_encoded(r, |n, word| {
-            if words.is_empty() {
-                words
-                    .try_reserve_exact(n)
-                    .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-            }
-            words.push(word);
-            Ok(())
-        })?;
-        Ok(Self { len, words })
+        let (len, tag) = Self::visit_encoded(
+            r,
+            |count, start, end| {
+                if runs.is_empty() {
+                    runs.try_reserve_exact(count)
+                        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+                }
+                runs.push((start, end));
+                Ok(())
+            },
+            |word_count, word| {
+                if words.is_empty() {
+                    words
+                        .try_reserve_exact(word_count)
+                        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+                }
+                words.push(word);
+                Ok(())
+            },
+        )?;
+        let repr = if tag == UNIT_SET_TAG_RANGES {
+            UnitSetRepr::Ranges(runs)
+        } else {
+            UnitSetRepr::Bitset(words)
+        };
+        Ok(Self { len, repr })
     }
 
-    /// Validates an encoded non-empty canonical bitset in O(1) memory without allocating.
+    /// Validates an encoded non-empty canonical hybrid `UnitSet` in O(1) memory.
     fn validate_encoded(r: &mut Decoder<&[u8]>) -> Result<()> {
-        Self::visit_encoded(r, |_, _| Ok(())).map(|_| ())
+        Self::visit_encoded(r, |_, _, _| Ok(()), |_, _| Ok(())).map(|_| ())
     }
+}
+
+/// Merges two sorted, non-overlapping, non-adjacent half-open run lists, coalescing
+/// adjacent runs and rejecting any overlap with `InvalidArgument`.
+fn merge_disjoint_runs(a: &[(u32, u32)], b: &[(u32, u32)]) -> Result<Vec<(u32, u32)>> {
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0_usize, 0_usize);
+    while i < a.len() || j < b.len() {
+        let next = match (a.get(i), b.get(j)) {
+            (Some(&ra), Some(&rb)) => {
+                if ra.0 <= rb.0 {
+                    i += 1;
+                    ra
+                } else {
+                    j += 1;
+                    rb
+                }
+            }
+            (Some(&ra), None) => {
+                i += 1;
+                ra
+            }
+            (None, Some(&rb)) => {
+                j += 1;
+                rb
+            }
+            (None, None) => break,
+        };
+        if let Some(last) = out.last_mut() {
+            if next.0 < last.1 {
+                return Err(Error::invalid_argument());
+            }
+            if next.0 == last.1 {
+                last.1 = next.1;
+                continue;
+            }
+        }
+        out.push(next);
+    }
+    Ok(out)
+}
+
+/// Sets all half-open `[start, end)` ranges into `words`, rejecting any already-set bit
+/// with `InvalidArgument`.
+fn merge_runs_into_words(words: &mut [u64], runs: &[(u32, u32)]) -> Result<()> {
+    for &(start, end) in runs {
+        let mut cur = start as usize;
+        let end = end as usize;
+        while cur < end {
+            let wi = cur / 64;
+            let bit = cur % 64;
+            let take = (64 - bit).min(end - cur);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1_u64 << take) - 1) << bit
+            };
+            if words[wi] & mask != 0 {
+                return Err(Error::invalid_argument());
+            }
+            words[wi] |= mask;
+            cur += take;
+        }
+    }
+    Ok(())
+}
+
+/// Counts maximal contiguous runs of `1`-bits across `words` in O(words) time and O(1) RAM.
+fn count_bitset_runs(words: &[u64]) -> u64 {
+    let mut prev_msb = 0_u64;
+    let mut runs = 0_u64;
+    for &word in words {
+        let run_starts = word & !((word << 1) | prev_msb);
+        runs += u64::from(run_starts.count_ones());
+        prev_msb = word >> 63;
+    }
+    runs
+}
+
+/// Extracts maximal contiguous half-open `[start, end)` runs of `1`-bits from `words`.
+fn words_to_runs(words: &[u64], len: u32) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut cur_start: Option<u32> = None;
+    for (wi, &word) in words.iter().enumerate() {
+        let base = (wi as u32) * 64;
+        let mut w = word;
+        let mut bit = 0_u32;
+        while bit < 64 {
+            if let Some(start) = cur_start {
+                let ones = (!w).trailing_zeros().min(64 - bit);
+                bit += ones;
+                if bit < 64 {
+                    runs.push((start, base + bit));
+                    cur_start = None;
+                    w >>= ones;
+                }
+            } else {
+                let zeros = w.trailing_zeros().min(64 - bit);
+                bit += zeros;
+                if bit < 64 {
+                    cur_start = Some(base + bit);
+                    w >>= zeros;
+                }
+            }
+        }
+    }
+    if let Some(start) = cur_start {
+        runs.push((start, ((words.len() as u32) * 64).min(len)));
+    }
+    runs
 }
 
 /// Parses and validates one sparsely encoded `(len, nonzero, (index, count)*)` list in O(1)
@@ -829,7 +1078,7 @@ impl ScatterSummary {
         let body = decode_frame_bytes(&bytes, KIND_SCATTER_SUMMARY)?;
         let mut r = Decoder::unbounded(body.as_ref());
         let plan = r.array::<32>()?;
-        Bitset::validate_encoded(&mut r)?;
+        UnitSet::validate_encoded(&mut r)?;
         let row_sum = validate_sparse_counts(&mut r, MAX_TOTAL_SHARDS)?;
         let id_sum = validate_sparse_counts(&mut r, u32::MAX as usize)?;
         if row_sum != id_sum {
@@ -869,7 +1118,7 @@ impl fmt::Debug for ScatterSummary {
 /// Decoded per-shard row and per-bucket ID counts of a disjoint set of scatter units.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ScatterSummaryData {
-    units: Bitset,
+    units: UnitSet,
     pub shard_rows: Vec<u64>,
     pub bucket_ids: Vec<u64>,
 }
@@ -888,8 +1137,7 @@ impl ScatterSummaryData {
         {
             return Err(Error::corruption());
         }
-        let mut units = Bitset::new(plan.scatter_units());
-        units.insert(unit)?;
+        let units = UnitSet::singleton(plan.scatter_units(), unit)?;
         Ok(Self {
             units,
             shard_rows,
@@ -931,7 +1179,7 @@ impl ScatterSummaryData {
 
     /// Encodes the counts sparsely: `len, nonzero, (index, count)*` per list.
     fn encode(&self, w: &mut Encoder) -> Result<()> {
-        self.units.encode(w);
+        self.units.encode(w)?;
         for counts in [&self.shard_rows, &self.bucket_ids] {
             w.len_u32(counts.len())?;
             w.len_u32(counts.iter().filter(|&&c| c > 0).count())?;
@@ -950,13 +1198,13 @@ impl ScatterSummaryData {
         plan: &BuildPlan,
         r: &mut Decoder<&[u8]>,
     ) -> Result<()> {
-        let units = Bitset::decode(r)?;
+        let units = UnitSet::decode(r)?;
         if units.len != plan.scatter_units() {
             return Err(Error::corruption());
         }
         let fresh = acc.is_none();
         let acc = acc.get_or_insert_with(|| Self {
-            units: Bitset::new(units.len),
+            units: UnitSet::empty(units.len),
             shard_rows: Vec::new(),
             bucket_ids: Vec::new(),
         });
@@ -1010,7 +1258,7 @@ impl ScatterSummaryData {
             return Err(Error::corruption());
         };
         if self.units.len != plan.scatter_units()
-            || (0..self.units.len).any(|u| !self.units.contains(u))
+            || !self.units.is_complete()
             || total_rows != total_ids
         {
             return Err(Error::invalid_argument());
@@ -1792,43 +2040,28 @@ mod tests {
 
     #[test]
     fn summaries_reject_inputs_counted_twice_and_detect_gaps() {
-        let mut a = Bitset::new(70);
-        a.insert(3).unwrap();
-        let mut b = Bitset::new(70);
-        b.insert(69).unwrap();
+        let mut a = UnitSet::singleton(70, 3).unwrap();
+        let b = UnitSet::singleton(70, 69).unwrap();
         a.merge_disjoint(&b).unwrap();
         assert_eq!(
             a.merge_disjoint(&b).unwrap_err().kind(),
             ErrorKind::InvalidArgument
         );
-        assert!(a.contains(3) && a.contains(69) && !a.contains(4));
-        assert_eq!(a.insert(70).unwrap_err().kind(), ErrorKind::InvalidArgument);
+        assert!(!a.is_complete());
+        assert_eq!(
+            UnitSet::singleton(70, 70).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
 
         let mut w = Encoder::raw();
-        a.encode(&mut w);
+        a.encode(&mut w).unwrap();
         let mut bytes = w.into_bytes();
-        assert_eq!(Bitset::decode(&mut Decoder::unbounded(&bytes)).unwrap(), a);
-        // Bits beyond `len`, zero `len`, and all-zero bitsets are noncanonical.
+        assert_eq!(UnitSet::decode(&mut Decoder::unbounded(&bytes)).unwrap(), a);
+        // Bits beyond `len` in a Bitset-encoded `UnitSet` are noncanonical.
         let last = bytes.len() - 1;
         bytes[last - 7] |= 0x80;
         assert_eq!(
-            Bitset::decode(&mut Decoder::unbounded(&bytes))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        let mut zero_len = Encoder::raw();
-        Bitset::new(0).encode(&mut zero_len);
-        assert_eq!(
-            Bitset::decode(&mut Decoder::unbounded(zero_len.as_bytes()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        let mut empty_bits = Encoder::raw();
-        Bitset::new(4).encode(&mut empty_bits);
-        assert_eq!(
-            Bitset::decode(&mut Decoder::unbounded(empty_bits.as_bytes()))
+            UnitSet::decode(&mut Decoder::unbounded(&bytes))
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
@@ -1838,7 +2071,9 @@ mod tests {
         // and accepts plans with more than `MAX_TOTAL_SHARDS` (65,536) Record-ID buckets.
         let forged_zero_bits = build_frame(KIND_SCATTER_SUMMARY, |w| {
             w.bytes(&[7; 32]);
-            Bitset::new(2).encode(w);
+            w.u32(2);
+            w.u8(UNIT_SET_TAG_BITSET);
+            w.u64(0);
             w.u32(1);
             w.u32(1);
             w.u32(0);
@@ -1857,11 +2092,10 @@ mod tests {
             ErrorKind::Corruption
         );
 
-        let mut u0 = Bitset::new(2);
-        u0.insert(0).unwrap();
+        let u0 = UnitSet::singleton(2, 0).unwrap();
         let forged_mismatch = build_frame(KIND_SCATTER_SUMMARY, |w| {
             w.bytes(&[7; 32]);
-            u0.encode(w);
+            u0.encode(w)?;
             w.u32(1);
             w.u32(1);
             w.u32(0);
@@ -1905,8 +2139,7 @@ mod tests {
         .into_summary(&plan)
         .unwrap();
         let s0_back = ScatterSummary::from_bytes(s0.to_bytes()).unwrap();
-        let mut u1 = Bitset::new(2);
-        u1.insert(1).unwrap();
+        let u1 = UnitSet::singleton(2, 1).unwrap();
         let mut s1_buckets = vec![0_u64; large_buckets];
         s1_buckets[large_buckets - 1] = 4;
         let s1 = ScatterSummaryData {
@@ -2467,5 +2700,199 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
+    }
+
+    #[test]
+    fn unit_set_hybrid_encoding_bounds_sparse_contiguous_and_adversarial_merges() {
+        let encode = |set: &UnitSet| -> Vec<u8> {
+            let mut w = Encoder::raw();
+            set.encode(&mut w).unwrap();
+            w.into_bytes()
+        };
+        let decode = |bytes: &[u8]| -> Result<UnitSet> {
+            let mut r = Decoder::unbounded(bytes);
+            let set = UnitSet::decode(&mut r)?;
+            r.finish()?;
+            Ok(set)
+        };
+
+        // 1. Single split out of 1,000,000 encodes as canonical Ranges in exactly 17 bytes.
+        let s0 = UnitSet::singleton(MAX_SCATTER_UNITS, 42).unwrap();
+        let s0_bytes = encode(&s0);
+        assert_eq!(s0_bytes.len(), 17);
+        assert_eq!(s0_bytes[4], UNIT_SET_TAG_RANGES);
+        assert_eq!(decode(&s0_bytes).unwrap(), s0);
+
+        // 2. Contiguous merge coalesces adjacent ranges and stays 17 bytes when complete.
+        let mut contig = UnitSet::singleton(256, 0).unwrap();
+        for u in 1..256 {
+            contig
+                .merge_disjoint(&UnitSet::singleton(256, u).unwrap())
+                .unwrap();
+        }
+        assert!(contig.is_complete());
+        let contig_bytes = encode(&contig);
+        assert_eq!(contig_bytes.len(), 17);
+        assert_eq!(contig_bytes[4], UNIT_SET_TAG_RANGES);
+        let contig_back = decode(&contig_bytes).unwrap();
+        assert!(contig_back.is_complete());
+        assert_eq!(contig_back, contig);
+
+        // 3. `len <= 64` has `ceil(len / 64) == 1`, so even 1 run canonically uses Bitset (13 bytes).
+        let small = UnitSet::singleton(64, 7).unwrap();
+        let small_bytes = encode(&small);
+        assert_eq!(small_bytes.len(), 13);
+        assert_eq!(small_bytes[4], UNIT_SET_TAG_BITSET);
+        let small_back = decode(&small_bytes).unwrap();
+        assert_eq!(encode(&small_back), small_bytes);
+
+        // 4. Adversarial checkerboard (all even splits) switches to Bitset (bounded <= ceil(len/64)*8 + 5)
+        //    and merging complementary odd splits coalesces back to canonical 17-byte Ranges.
+        let len = 512_u32;
+        let words = UnitSet::word_count(len); // 8
+        let mut evens = UnitSet::empty(len);
+        let mut odds = UnitSet::empty(len);
+        for u in 0..len {
+            let single = UnitSet::singleton(len, u).unwrap();
+            if u % 2 == 0 {
+                evens.merge_disjoint(&single).unwrap();
+            } else {
+                odds.merge_disjoint(&single).unwrap();
+            }
+        }
+        let evens_bytes = encode(&evens);
+        assert_eq!(evens_bytes[4], UNIT_SET_TAG_BITSET);
+        assert_eq!(evens_bytes.len(), 5 + words * 8);
+        assert_eq!(decode(&evens_bytes).unwrap(), evens);
+        assert!(!evens.is_complete());
+
+        // Overlapping merge fails as `InvalidArgument` across all representation pairs.
+        assert_eq!(
+            evens
+                .merge_disjoint(&UnitSet::singleton(len, 10).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            UnitSet::singleton(len, 10)
+                .unwrap()
+                .merge_disjoint(&evens)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            evens.merge_disjoint(&evens.clone()).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // Merging complementary checkerboard Bitsets collapses back to 1 canonical run (17 bytes).
+        evens.merge_disjoint(&odds).unwrap();
+        assert!(evens.is_complete());
+        let full_bytes = encode(&evens);
+        assert_eq!(full_bytes[4], UNIT_SET_TAG_RANGES);
+        assert_eq!(full_bytes.len(), 17);
+        assert!(decode(&full_bytes).unwrap().is_complete());
+
+        // 5. Non-canonical and malformed encodings fail closed with `Corruption`.
+        let check_corrupt = |build: &dyn Fn(&mut Encoder)| {
+            let mut w = Encoder::raw();
+            build(&mut w);
+            let bytes = w.into_bytes();
+            let mut r = Decoder::unbounded(bytes.as_slice());
+            let res = UnitSet::validate_encoded(&mut r).and_then(|()| r.finish());
+            assert_eq!(res.unwrap_err().kind(), ErrorKind::Corruption);
+        };
+        // len == 0, len > MAX_SCATTER_UNITS, unknown tag
+        check_corrupt(&|w| {
+            w.u32(0);
+            w.u8(UNIT_SET_TAG_RANGES);
+        });
+        check_corrupt(&|w| {
+            w.u32(MAX_SCATTER_UNITS + 1);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(1);
+            w.u32(0);
+            w.u32(1);
+        });
+        check_corrupt(&|w| {
+            w.u32(128);
+            w.u8(2);
+        });
+        // Ranges: 0 runs, >= ceil(len/64) runs, empty/inverted run, out of range, unsorted, overlapping, adjacent.
+        check_corrupt(&|w| {
+            w.u32(128);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(0);
+        });
+        check_corrupt(&|w| {
+            w.u32(128); // words == 2, 2 runs must be Bitset
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(2);
+            w.u32(0);
+            w.u32(1);
+            w.u32(5);
+            w.u32(6);
+        });
+        check_corrupt(&|w| {
+            w.u32(128);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(1);
+            w.u32(5);
+            w.u32(5);
+        });
+        check_corrupt(&|w| {
+            w.u32(128);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(1);
+            w.u32(0);
+            w.u32(129);
+        });
+        check_corrupt(&|w| {
+            w.u32(256);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(2);
+            w.u32(10);
+            w.u32(12);
+            w.u32(1);
+            w.u32(3);
+        });
+        check_corrupt(&|w| {
+            w.u32(256);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(2);
+            w.u32(1);
+            w.u32(5);
+            w.u32(4);
+            w.u32(8);
+        });
+        check_corrupt(&|w| {
+            w.u32(256);
+            w.u8(UNIT_SET_TAG_RANGES);
+            w.u32(2);
+            w.u32(1);
+            w.u32(5);
+            w.u32(5);
+            w.u32(8);
+        });
+        // Bitset: all-zero, trailing high bit past `len`, sparse (< ceil(len/64) runs).
+        check_corrupt(&|w| {
+            w.u32(64);
+            w.u8(UNIT_SET_TAG_BITSET);
+            w.u64(0);
+        });
+        check_corrupt(&|w| {
+            w.u32(65);
+            w.u8(UNIT_SET_TAG_BITSET);
+            w.u64(0b101);
+            w.u64(1 << 1); // bit 65 out of range
+        });
+        check_corrupt(&|w| {
+            w.u32(128); // words == 2, only 1 run -> must use Ranges
+            w.u8(UNIT_SET_TAG_BITSET);
+            w.u64(1 << 63);
+            w.u64(1); // single run spanning bit 63..65
+        });
     }
 }

@@ -406,7 +406,7 @@ Stage primitives split exchange data into two layers:
 | `BuildSpec::train_plan_bucket(g)` | `PlanBucket` (token) | bucket `g`'s quantized `i8` coarse centers and optional salted spans | `finish_plan` |
 | `BuildSpec::plan_from_sample` or `finish_plan` | `BuildPlan` (token) | `ShardPlan`, `scatter_units`, `BulkBuildOptions`, `id_bounds` | `scatter_records`, `merge_summaries`, `shard_map` |
 | `BuildSpec::scatter_records(i)` | `ScatterRows` (plain stream) | self-delimiting rotated rows tagged with `source_shard` | `emit_shard(dst)` via `ShardMap::remap_shard` / `shard_unit` |
-| `BuildSpec::scatter_records(i)` | `ScatterSummary` (token) | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
+| `BuildSpec::scatter_records(i)` | `ScatterSummary` (token) | per-shard rows, per-bucket IDs, canonical hybrid scatter-unit set (`0 = Ranges` iff `runs < ceil(len / 64)`, else `1 = Bitset`) | `merge_summaries`, `shard_map` |
 | `BuildSpec::shard_map` | `ShardMap` (token) | remap, heavy-tree roles, light Tree Key splitters, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
 | `BulkBuildJob::emit_shard(d)` | `ShardUpper` (token) | `(PartitionKey, TrainedCentroid)` of shard `d`'s leaves (2-level) or local level-2 nodes (3+-level) | `emit_tree_top(h)` via `ShardMap::tree_top_unit` |
 | `BulkBuildJob::emit_shard(d)` | `ShardLocations` (plain `(bucket, Bytes)`) | self-delimiting `(id, tree_id, leaf_pk, record fingerprint)` rows | `emit_records(bucket)` via `ShardMap::records_unit` |
@@ -567,67 +567,55 @@ commits afterwards.
 
 ### 3.5 Unit Receipts and publication
 
-A **Unit Receipt** is an opaque, canonically encoded token (`to_bytes`/`from_bytes`
-plus read-only `map_epoch`, `shard_map`, `unit`, `attempt`, `records`,
-`leaf_entries`, `kvs` getters); it carries no MAC because any caller able to
-forge one can already write the backend. Every receipt carries `(map_epoch,
-shard_map, unit, attempt)` plus a role-tagged body so cross-role fields are
-unrepresentable:
+A **Unit Receipt** is an opaque, fixed-size canonically encoded token
+(`to_bytes`/`from_bytes` plus read-only `map_epoch`, `shard_map`, `unit`,
+`attempt`, `records`, `leaf_entries`, `kvs` getters); it carries no MAC because
+any caller able to forge one can already write the backend. Every receipt
+carries one flat fixed-size body:
 
-| Variant | Unit role | O(1) fields carried |
-| --- | --- | --- |
-| `Records` | Wave 1 `EmitRecords` | Closed `[first_id, last_id]`, `records`, `kvs`, `location_digest` |
-| `HeavySlice` | Wave 0 `MultiShardHeavy` `EmitShard` | Heavy `tree_id`, contiguous non-root `[min_partition_key, max_partition_key]` (`min >= 2`), `leaf_entries`, `kvs`, `entry_digest`, `partition_digest`, `child_digest` |
-| `TreeTop` | Wave 1 `EmitTreeTop` | Heavy `tree_key`, `tree_id`, optional non-root `upper_partitions` (`[min, max]`, `min >= 2`; `INITIAL_ROOT` is implicit), `kvs`, `partition_digest`, `child_digest` |
-| `CompleteTrees` | Wave 0 `HeavySingleShard` or `Light` `EmitShard` | `TreeKeyBounds` (`Heavy(tree_key)` or closed `LightRange [first, last]`), contiguous `[min_tree_id, max_tree_id]`, `partitions`, `max_partition_key`, `leaf_entries`, `kvs`, `entry_digest` |
+- `(map_epoch, shard_map, unit, attempt)`: Shard Map generation, Shard Map
+  digest, unit ID, and monotonic per-unit `UnitAttempt` (`>= 1`).
+- 1-byte `UnitRole` (`0 = Records`, `1 = HeavySlice`, `2 = TreeTop`,
+  `3 = CompleteTrees`) enforcing non-zero per-role sanity and `kvs > 0`.
+- `records`, `leaf_entries`, `trees`, `partitions`, `kvs`, and
+  `max_key_id: NonZeroU64` (`< u64::MAX`, initializing `KeyAllocator` at
+  publication; `1` for `Records` and `>= 2` for `HeavySlice`).
+- Signed 128-bit conservation deltas over the shared
+  [multiset digest](storage.md#homomorphic-multiset-digest):
+  - `membership_delta` (`BulkMembership`: `+location_digest` on `Records`,
+    `-entry_digest` on `HeavySlice` and `CompleteTrees`, `0` on `TreeTop`,
+    binding each record's vector, fields, and payload via the per-location
+    record fingerprint `EmitRecords` checks);
+  - `edge_delta` (`BulkEdge`: `partition_digest - child_digest` on `HeavySlice`
+    and `TreeTop`, `0` on `Records` and self-contained `CompleteTrees`, where
+    `edge_digest` hashes `tree_id` so cross-tree mismatches cannot cancel).
 
-Digests are the shared 128-bit
-[multiset digest](storage.md#homomorphic-multiset-digest) (`BulkMembership` for
-`location_digest`/`entry_digest`, binding each record's vector, fields, and
-payload via the per-location record fingerprint `EmitRecords` checks; `BulkEdge`
-for `partition_digest`/`child_digest`). Unit-local `TreeManifest <-> root Header`
-binding (`BulkRoot`) is verified inside `TreeBatchEmitter::finish` before
-flushing final tails, and self-contained `CompleteTrees` edge closure is
-verified when building the unit tally, so receipts carry only cross-unit
-conservation digests. Digests detect builder bugs, not adversarial writers.
+Unit-local `TreeManifest <-> root Header` binding (`BulkRoot`) is verified
+inside `TreeBatchEmitter::finish` before flushing final tails, and
+self-contained `CompleteTrees` edge closure (`edge_delta == 0`) is verified
+when building the unit tally, so receipts carry only cross-unit conservation
+deltas. Digests detect builder bugs, not adversarial writers.
 
 `publish(receipts)` reads `BuildState` (`S`, with `N = S.total_items`),
-rejecting an unclaimed build (`S.epoch == 0`) with `BulkBuildBusy` and an invalid
-`BuildState` binding (`S.shard_map == 0`, `N == 0` with `S.units != 0`, or
-`N > 0` with `S.units < 2`) with `Corruption`. It then sorts the receipts and
-requires, before any write:
+rejecting an unclaimed build (`S.epoch == 0`) with `InvalidArgument` and an
+invalid `BuildState` binding (`S.shard_map == 0`, `N == 0` with `S.units != 0`,
+or `N > 0` with `S.units < 2`) with `Corruption`. It then sorts the receipts
+once by `(unit, attempt)` and requires, before any write:
 
 1. **Binding**: every receipt has `map_epoch = S.map_epoch` and
    `shard_map = S.shard_map`.
 2. **Completeness**: receipts for the same unit ID select the highest `attempt`
    (identical duplicates collapse; two different receipts claiming the same
-   `(unit, attempt)` fail with `InvalidArgument`), every `attempt >= 1`, and the
-   resulting unit IDs are exactly `0..S.units`.
-3. **Records and membership**: sorted by `first_id`, every `Records` interval has
-   `first_id <= last_id` (`first_id == last_id` iff `records == 1`, `first_id < last_id`
-   iff `records > 1`) and ends strictly before the next begins, so no Record ID
-   is written by two units; $\sum \text{records} = \sum \text{leaf\_entries} = N$;
-   $\sum \text{location\_digest} = \sum \text{entry\_digest}$ (exact leaf
-   membership); and when $N > 0$, $1 \le \text{trees} \le N$.
-4. **Trees, identifiers, and heavy pairing**: per-role structural checks hold
-   (valid closed spans, non-root `PartitionKey >= 2`, contiguous `TreeId` spans,
-   bounded `CompleteTrees` `max_partition_key`, and `max_key_id < u64::MAX` for
-   `KeyAllocator` headroom). Across units:
-   - `[min_tree_id, max_tree_id]` spans of all `TreeTop` and `CompleteTrees`
-     units are pairwise disjoint.
-   - Every `HeavySlice` pairs with a `TreeTop` of the same `tree_id`, every
-     `TreeTop` has at least two `HeavySlice` units whose `[min_partition_key,
-     max_partition_key]` spans are pairwise disjoint from each other and from
-     any `TreeTop.upper_partitions`, and each multi-shard heavy tree
-     individually satisfies
-     $\sum \text{partition\_digest} = \sum \text{child\_digest}$ (per-tree
-     closure).
-   - `Heavy` Tree Keys are pairwise distinct, `LightRange` intervals are pairwise
-     disjoint (`w[0].last < w[1].first`), no `Heavy` key collides with any
-     `LightRange` endpoint (interior heavy keys are excluded by `EmitShard`
-     against `ShardMap`), every Tree Key bound decodes canonically under the
-     index's Tree Key schema, and zero-Tree-Key indexes emit exact
-     `trees == (N > 0)` with `max_tree_id <= 1`.
+   `(unit, attempt)` fail with `InvalidArgument`), every `attempt >= 1`, and
+   the resulting unit IDs are exactly `0..S.units`.
+3. **Per-role sanity and counts**: every receipt satisfies its role's non-zero
+   field invariants (`kvs > 0`, `max_key_id < u64::MAX`, role-appropriate zero
+   and non-zero counts/deltas), $\sum \text{records} = \sum \text{leaf\_entries} = N$,
+   when $N > 0$, $1 \le \text{trees} \le N$, zero-Tree-Key indexes satisfy
+   $\text{trees} = (N > 0)$, and multi-shard heavy units pair cleanly
+   (`heavy_slices >= 2 * tree_tops`, with no `HeavySlice` when `tree_tops == 0`).
+4. **Conservation deltas**: $\sum \text{membership\_delta} = 0$ (exact leaf
+   membership) and $\sum \text{edge\_delta} = 0$ (tree edge closure).
 
 Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
 supply the right set); failures of 3–4 return `Corruption`. Neither is
@@ -640,13 +628,12 @@ verify that the stored keys are strictly `0..S.units` with exact attempt
 equality against the verified receipts (`actual > expected` returns
 `BulkBuildSuperseded`; missing or `actual < expected` returns `InvalidArgument`;
 out-of-range or malformed rows return `Corruption`). It then atomically
-initializes `KeyAllocator` to the maximum allocated `TreeId` or `PartitionKey`
-across all receipts (or `1` for an empty build), deletes `BuildState`,
-range-clears `0x09` `UnitAttempt`, and flips the manifest to `Active`. A
-repeated or concurrent publication returns the same `Active` identity.
-Publication never re-reads serving data;
-[`Index::verify`](runtime-operations.md#6-verification) audits persistent
-invariants offline.
+initializes `KeyAllocator` to the maximum `max_key_id` across all receipts
+(or `1` for an empty build), deletes `BuildState`, range-clears `0x09`
+`UnitAttempt`, and flips the manifest to `Active`. A repeated or concurrent
+publication returns the same `Active` identity. Publication never re-reads
+serving data; [`Index::verify`](runtime-operations.md#6-verification) audits
+persistent invariants offline.
 
 **No uncovered KV.** After publication the serving range holds exactly
 $\bigcup_u \text{Out}(u, a_u)$, the output of each unit's verified winning
@@ -756,10 +743,12 @@ filter fields and `OpaquePayload`):
   `publish` conservation (`Corruption`). All-to-all shuffles (`vec`,
   `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 64` direct
   per-partition files, `65..=4,096` one split pass, strictly `<= 64`
-  simultaneous open FDs across every phase); `rec` is
-  indexed by Record ID and streamed directly through a transaction-budget
-  `ChunkBuffer` (`<= min(max_mutation_bytes, 8 MiB)`); compact `upper-*` files
-  unlink when `EmitTreeTop` consumes
+  simultaneous open FDs across every phase); `rec` is indexed by Record ID
+  (loading into a sequential zero-copy slab when the bucket file fits
+  `memory_bytes / (4 * records_conc)`, and falling back to a `BufReader` offset
+  scan + `read_at_exact` when oversized) and streamed directly through a
+  transaction-budget `ChunkBuffer` (`<= min(max_mutation_bytes, 8 MiB)`);
+  compact `upper-*` files unlink when `EmitTreeTop` consumes
   them; and `ScratchDir` removes the directory when the attempt ends, including
   on error or cancellation (only a process crash leaves one behind).
 

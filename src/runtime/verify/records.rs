@@ -173,15 +173,8 @@ impl RecordLedger {
 
         let projection = match projected {
             Ok(tk_hash) => {
-                let bytes = self.leaf_fields_scratch.len() as u64;
-                cx.charge_memory(bytes);
-                if cx.truncated() {
-                    None
-                } else {
-                    let fields_fp = entry_fingerprint(self.leaf_fields_scratch.as_bytes());
-                    cx.release_memory(bytes);
-                    Some((tk_hash, fields_fp))
-                }
+                let fields_fp = entry_fingerprint(self.leaf_fields_scratch.as_bytes());
+                Some((tk_hash, fields_fp))
             }
             Err(()) => {
                 cx.issue(

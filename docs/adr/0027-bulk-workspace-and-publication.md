@@ -17,9 +17,10 @@ scan of every serving key before activation costs as much as the load itself
   transactional durability of the KVs its fenced units committed. Unit-local
   emitters verify root binding before flushing final tails and self-contained
   units verify tree edge closure when building their receipt tally, while
-  publication checks the complete set of O(1)-size Unit Receipts in O(units)
-  memory — covering bounds, identifier disjointness, heavy-tree pairing, counts,
-  and cross-unit conservation digests — then in one atomic transaction
+  publication checks the complete set of fixed-size Unit Receipts in one
+  O(units) pass — covering binding, completeness, per-role counts, `max_key_id`
+  headroom, heavy-tree pairing counts, and 128-bit membership/edge conservation
+  deltas — then in one atomic transaction
   range-protects and scans the compact `0x09` `UnitAttempt` family to prove
   exact `0..units` attempt agreement (preventing activation across a concurrent
   retry or slice clear), initializes the index-wide `KeyAllocator`, deletes

@@ -405,7 +405,7 @@ impl Harness {
             Ok((index, report)) => {
                 if expect_disk {
                     assert!(
-                        !report.in_memory_mode() && report.scratch_written_bytes() > 0,
+                        !report.in_memory_mode && report.scratch_written_bytes > 0,
                         "bulk-build disk mode at line {} did not spill to workspace",
                         directive.line
                     );
@@ -416,10 +416,7 @@ impl Harness {
                 self.accept_model_chunk(&records);
                 format!(
                     "published index {name:?} records={} trees={} partitions={} in_memory={}\n",
-                    report.records(),
-                    report.trees(),
-                    report.partitions(),
-                    report.in_memory_mode()
+                    report.records, report.trees, report.partitions, report.in_memory_mode
                 )
             }
             Err(error) => format!("error: {:?}\n", error.kind()),

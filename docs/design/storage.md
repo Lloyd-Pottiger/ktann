@@ -359,13 +359,15 @@ Bulk Build boundary tokens use `storage::FORMAT_VERSION = 1`:
 - **Writer Grant and Unit Receipt**: kind bytes `6` and `7` with canonical
   big-endian bodies. `WriterGrant` encodes `(epoch, map_epoch, shard_map)`
   (rejecting zero `epoch`, zero `map_epoch`, `map_epoch > epoch`, or zero
-  `shard_map`). `UnitReceipt` encodes `(map_epoch, shard_map, unit, attempt)`
-  plus a role tag (`0 = Records`, `1 = HeavySlice`, `2 = TreeTop`,
-  `3 = CompleteTrees` with `TreeKeyBounds` tag `0 = Heavy`, `1 = LightRange`)
-  and role fields defined in
+  `shard_map`). `UnitReceipt` encodes one flat fixed-size body
+  `(map_epoch, shard_map, unit, attempt, role, records, leaf_entries, trees,
+  partitions, kvs, max_key_id, membership_delta, edge_delta)` with 1-byte
+  `UnitRole` (`0 = Records`, `1 = HeavySlice`, `2 = TreeTop`,
+  `3 = CompleteTrees`) as defined in
   [Unit Receipts](bulk-build.md#35-unit-receipts-and-publication). Decoding
-  rejects zero `map_epoch`, zero `attempt`, zero `shard_map`, unknown role or
-  bounds tags, root-colliding or inverted spans/counts, and trailing bytes.
+  rejects zero `map_epoch`, zero `attempt`, zero `shard_map`, zero `kvs`,
+  zero or `u64::MAX` `max_key_id`, unknown role tags, per-role count/delta
+  inconsistencies, and trailing bytes.
 - **Unit Receipt digests**: [multiset digests](#homomorphic-multiset-digest)
   carried inside opaque Unit Receipts and never persisted in the backend.
 - **Distributed verify frames (`KTANNVF`)**: `VerifyShardRange` (kind `1`) and

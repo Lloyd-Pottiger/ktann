@@ -414,8 +414,8 @@ pub(crate) fn validate_record_limits(
         .saturating_add(payload_val_len))
 }
 
-/// Counts, identifier bounds, and conservation digests accumulated by [`TreeBatchEmitter`]
-/// and pre-encoded internal partition batches.
+/// Counts, maximum allocated identifier, and conservation digests accumulated by
+/// [`TreeBatchEmitter`].
 ///
 /// Unit-local `root_digest` (`TreeManifest <-> root Header`) stays private and is verified
 /// inside [`TreeBatchEmitter::finish`] before flushing final tails.
@@ -425,13 +425,8 @@ pub(crate) struct PartitionEmitSummary {
     pub trees: u64,
     pub partitions: u64,
     pub kvs: u64,
-    pub min_tree_id: Option<TreeId>,
-    pub max_tree_id: Option<TreeId>,
-    pub min_partition_key: Option<PartitionKey>,
-    pub min_non_root_partition_key: Option<PartitionKey>,
-    pub max_partition_key: Option<PartitionKey>,
-    pub first_tree_key: Option<Bytes>,
-    pub last_tree_key: Option<Bytes>,
+    /// Greatest `TreeId` or `PartitionKey` emitted by this unit (`0` when empty).
+    pub max_key_id: u64,
     pub entry_digest: MultisetDigest,
     pub partition_digest: MultisetDigest,
     pub child_digest: MultisetDigest,
@@ -449,16 +444,12 @@ impl PartitionEmitSummary {
             .partitions
             .checked_add(1)
             .ok_or_else(Error::corruption)?;
-        update_min(&mut self.min_tree_id, tree_id);
-        update_max(&mut self.max_tree_id, tree_id);
-        update_min(&mut self.min_partition_key, partition_key);
-        update_max(&mut self.max_partition_key, partition_key);
+        self.max_key_id = self.max_key_id.max(tree_id.get()).max(partition_key.get());
         match non_root_centroid {
             None => {
                 self.root_digest -= root_binding_digest(tree_id, partition_key);
             }
             Some(centroid) => {
-                update_min(&mut self.min_non_root_partition_key, partition_key);
                 self.partition_digest += edge_digest(
                     tree_id,
                     partition_key,
@@ -470,20 +461,13 @@ impl PartitionEmitSummary {
         Ok(())
     }
 
-    /// Folds an internal partition batch's counts, bounds, and digests into `self`.
+    /// Folds an internal partition batch's counts, max identifier, and digests into `self`.
     pub(crate) fn merge_partitions(&mut self, other: &Self) -> Result<()> {
         self.partitions = self
             .partitions
             .checked_add(other.partitions)
             .ok_or_else(Error::corruption)?;
-        merge_min(&mut self.min_tree_id, other.min_tree_id);
-        merge_max(&mut self.max_tree_id, other.max_tree_id);
-        merge_min(&mut self.min_partition_key, other.min_partition_key);
-        merge_min(
-            &mut self.min_non_root_partition_key,
-            other.min_non_root_partition_key,
-        );
-        merge_max(&mut self.max_partition_key, other.max_partition_key);
+        self.max_key_id = self.max_key_id.max(other.max_key_id);
         self.partition_digest += other.partition_digest;
         self.child_digest += other.child_digest;
         self.root_digest += other.root_digest;
@@ -498,39 +482,8 @@ impl std::fmt::Debug for PartitionEmitSummary {
             .field("trees", &self.trees)
             .field("partitions", &self.partitions)
             .field("kvs", &self.kvs)
-            .field("min_tree_id", &self.min_tree_id)
-            .field("max_tree_id", &self.max_tree_id)
-            .field("min_partition_key", &self.min_partition_key)
-            .field(
-                "min_non_root_partition_key",
-                &self.min_non_root_partition_key,
-            )
-            .field("max_partition_key", &self.max_partition_key)
-            .field(
-                "tree_keys",
-                &self.first_tree_key.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("max_key_id", &self.max_key_id)
             .finish_non_exhaustive()
-    }
-}
-
-fn update_min<T: Copy + Ord>(slot: &mut Option<T>, val: T) {
-    *slot = Some(slot.map_or(val, |cur| cur.min(val)));
-}
-
-fn update_max<T: Copy + Ord>(slot: &mut Option<T>, val: T) {
-    *slot = Some(slot.map_or(val, |cur| cur.max(val)));
-}
-
-fn merge_min<T: Copy + Ord>(slot: &mut Option<T>, other: Option<T>) {
-    if let Some(val) = other {
-        update_min(slot, val);
-    }
-}
-
-fn merge_max<T: Copy + Ord>(slot: &mut Option<T>, other: Option<T>) {
-    if let Some(val) = other {
-        update_max(slot, val);
     }
 }
 
@@ -541,11 +494,9 @@ pub(crate) struct EncodedPartitionBatch {
     pub summary: PartitionEmitSummary,
 }
 
-/// Counts, closed Record-ID span, and membership digest accumulated by [`RecordBatchEmitter`].
+/// Counts and membership digest accumulated by [`RecordBatchEmitter`].
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct RecordEmitSummary {
-    pub first_id: Bytes,
-    pub last_id: Bytes,
     pub records: u64,
     pub kvs: u64,
     pub location_digest: MultisetDigest,
@@ -571,7 +522,6 @@ pub(crate) struct RecordBatchEmitter<'a, 'b, B: Backend> {
     manifest: &'a IndexManifest,
     hard_limits: HardLimits,
     chunk: ChunkBuffer<'b, B>,
-    first_id: Option<Bytes>,
     last_id: Option<Bytes>,
     records: u64,
     location_digest: MultisetDigest,
@@ -589,7 +539,6 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
             manifest,
             hard_limits,
             chunk: ChunkBuffer::for_family(budget, KIND_RECORD_GROUP, bulk_backend)?,
-            first_id: None,
             last_id: None,
             records: 0,
             location_digest: MultisetDigest::ZERO,
@@ -665,9 +614,6 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
 
         self.location_digest += membership_digest(tree_id, leaf, &id, &parts.leaf_fields);
         self.records = self.records.checked_add(1).ok_or_else(Error::corruption)?;
-        if self.first_id.is_none() {
-            self.first_id = Some(id.clone());
-        }
         self.last_id = Some(id);
         self.chunk.push(rec_key, parts.record, flush)?;
         self.chunk.push(loc_key, loc_val, flush)?;
@@ -682,14 +628,12 @@ impl<'a, 'b, B: Backend> RecordBatchEmitter<'a, 'b, B> {
         self,
         flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<RecordEmitSummary> {
-        let (Some(first_id), Some(last_id)) = (self.first_id, self.last_id) else {
+        if self.records == 0 {
             return Err(Error::corruption());
-        };
+        }
         let kvs = self.chunk.pushed;
         self.chunk.finish(flush)?;
         Ok(RecordEmitSummary {
-            first_id,
-            last_id,
             records: self.records,
             kvs,
             location_digest: self.location_digest,
@@ -750,7 +694,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
 
     /// Streams one tree's `TreeManifest` and `TreeReverse` KVs in ascending
     /// `tree_key` / `tree_id` order, validating both buffers before pushing either and folding
-    /// `root_binding_digest` plus O(1) emitted Tree Key bounds into the summary.
+    /// `root_binding_digest` into the summary.
     pub(crate) fn push_tree_directory(
         &mut self,
         tree_key: &TreeKey,
@@ -782,13 +726,7 @@ impl<'a, 'b, B: Backend> TreeBatchEmitter<'a, 'b, B> {
             .trees
             .checked_add(1)
             .ok_or_else(Error::corruption)?;
-        update_min(&mut self.summary.min_tree_id, tree_id);
-        update_max(&mut self.summary.max_tree_id, tree_id);
-        let tk_bytes = tree_key.to_bytes();
-        if self.summary.first_tree_key.is_none() {
-            self.summary.first_tree_key = Some(tk_bytes.clone());
-        }
-        self.summary.last_tree_key = Some(tk_bytes);
+        self.summary.max_key_id = self.summary.max_key_id.max(tree_id.get()).max(root.get());
         self.summary.root_digest += root_binding_digest(tree_id, root);
         Ok(())
     }
@@ -1242,17 +1180,7 @@ mod tests {
         assert_eq!(summary.trees, 1);
         assert_eq!(summary.partitions, 1 + leaf_count);
         assert_eq!(summary.kvs, total_kvs);
-        assert_eq!(summary.min_tree_id, Some(TreeId::INITIAL));
-        assert_eq!(summary.max_tree_id, Some(TreeId::INITIAL));
-        assert_eq!(summary.min_partition_key, Some(PartitionKey::INITIAL_ROOT));
-        assert_eq!(
-            summary.min_non_root_partition_key,
-            Some(PartitionKey::new(2).unwrap())
-        );
-        assert_eq!(
-            summary.max_partition_key,
-            Some(PartitionKey::new(1 + leaf_count).unwrap())
-        );
+        assert_eq!(summary.max_key_id, 1 + leaf_count);
         assert_eq!(summary.entry_digest, expected_membership);
         assert_eq!(summary.partition_digest, expected_edge);
         assert_eq!(
@@ -1375,33 +1303,7 @@ mod tests {
         assert_eq!(summary.trees, 8);
         assert_eq!(summary.partitions, 8);
         assert_eq!(summary.kvs, 8 * 6);
-        assert_eq!(summary.min_tree_id, Some(TreeId::new(100).unwrap()));
-        assert_eq!(summary.max_tree_id, Some(TreeId::new(107).unwrap()));
-        assert_eq!(summary.min_partition_key, Some(PartitionKey::INITIAL_ROOT));
-        assert_eq!(summary.min_non_root_partition_key, None);
-        assert_eq!(summary.max_partition_key, Some(PartitionKey::INITIAL_ROOT));
-        assert_eq!(
-            summary.first_tree_key.as_deref(),
-            Some(
-                TreeKey::encode(
-                    &[DataType::String],
-                    &[crate::api::Value::string("t00").unwrap()],
-                )
-                .unwrap()
-                .as_bytes()
-            )
-        );
-        assert_eq!(
-            summary.last_tree_key.as_deref(),
-            Some(
-                TreeKey::encode(
-                    &[DataType::String],
-                    &[crate::api::Value::string("t07").unwrap()],
-                )
-                .unwrap()
-                .as_bytes()
-            )
-        );
+        assert_eq!(summary.max_key_id, 107);
         assert_eq!(summary.entry_digest, expected_membership);
         assert_eq!(summary.partition_digest, MultisetDigest::ZERO);
         assert_eq!(summary.partition_digest, summary.child_digest);
@@ -1647,13 +1549,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             (
-                rec_summary.first_id.as_ref(),
-                rec_summary.last_id.as_ref(),
                 rec_summary.records,
                 rec_summary.kvs,
                 rec_summary.location_digest,
             ),
-            (&b"a"[..], &b"c"[..], 3, 6, exp_loc)
+            (3, 6, exp_loc)
         );
         assert_eq!(rec_chunks.len(), 2);
         assert_eq!(rec_chunks[0].len(), 4);

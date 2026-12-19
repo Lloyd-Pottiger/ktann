@@ -333,7 +333,7 @@ async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
     );
     assert_eq!(
         job.publish(Vec::new()).await.unwrap_err().kind(),
-        ErrorKind::BulkBuildBusy
+        ErrorKind::InvalidArgument
     );
     assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
     job.abort().await.unwrap();
@@ -394,7 +394,7 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
         let (job, records) = reservation(&rt, 19).await;
         assert_eq!(
             job.publish(Vec::new()).await.unwrap_err().kind(),
-            ErrorKind::BulkBuildBusy
+            ErrorKind::InvalidArgument
         );
         let opts = worker_options(&dir).with_parallelism(1).unwrap();
         gate.arm(commit);
@@ -406,11 +406,7 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
         // Before the claim commits nothing is claimed; afterwards the receipts are missing.
         assert_eq!(
             job.publish(Vec::new()).await.unwrap_err().kind(),
-            if commit == 1 {
-                ErrorKind::BulkBuildBusy
-            } else {
-                ErrorKind::InvalidArgument
-            }
+            ErrorKind::InvalidArgument
         );
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         gate.release.notify_one();
@@ -481,17 +477,17 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
         )
         .await
         .unwrap();
-    assert!(!report.ingest().is_zero() && !report.construct().is_zero());
-    assert!(!report.emit().is_zero() && !report.publish().is_zero());
-    assert!(report.in_memory_mode() && report.scratch_written_bytes() == 0);
-    assert_eq!((report.records(), report.trees()), (73, 1));
-    assert_eq!(report.rotation_seed(), job.index_manifest().rotation_seed());
+    assert!(!report.ingest.is_zero() && !report.construct.is_zero());
+    assert!(!report.emit.is_zero() && !report.publish.is_zero());
+    assert!(report.in_memory_mode && report.scratch_written_bytes == 0);
+    assert_eq!((report.records, report.trees), (73, 1));
+    assert_eq!(&report.rotation_seed, job.index_manifest().rotation_seed());
 
     let (_, reused) = job
         .complete_with_report(std::iter::empty, construction_options(), opts)
         .await
         .unwrap();
-    assert!(reused.ingest().is_zero() && reused.construct().is_zero() && reused.emit().is_zero());
+    assert!(reused.ingest.is_zero() && reused.construct.is_zero() && reused.emit.is_zero());
     assert_verified(&index, Some(73)).await;
 
     for id in 0..3 {
@@ -554,8 +550,8 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
         )
         .await
         .unwrap();
-    assert!(!report.in_memory_mode());
-    assert_eq!((report.records(), report.trees()), (1_500, 1));
+    assert!(!report.in_memory_mode);
+    assert_eq!((report.records, report.trees), (1_500, 1));
     assert_verified(&index, Some(1_500)).await;
     assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
 
@@ -678,7 +674,7 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(report.in_memory_mode(), resident);
+            assert_eq!(report.in_memory_mode, resident);
             assert_verified(&index, Some(40)).await;
             rt.shutdown().await.unwrap();
         }
@@ -749,7 +745,7 @@ async fn caller_supplied_sample_skips_pass_one_and_enforces_validation() {
             .unwrap();
         assert_eq!(sample_passes.load(Ordering::SeqCst), 1);
         assert_eq!(record_passes.load(Ordering::SeqCst), 2);
-        assert_eq!(report.records(), 90);
+        assert_eq!(report.records, 90);
         assert_verified(&index, Some(90)).await;
 
         // Already-Active retry must short-circuit without calling `sample()` or `records()`.
@@ -900,7 +896,7 @@ async fn caller_supplied_sample_skips_pass_one_and_enforces_validation() {
         .complete_with_report(filtered_empty, construction_options(), opts)
         .await
         .unwrap();
-    assert_eq!((empty_report.records(), empty_report.trees()), (0, 0));
+    assert_eq!((empty_report.records, empty_report.trees), (0, 0));
     assert_verified(&empty_index, Some(0)).await;
     rt.shutdown().await.unwrap();
 }
@@ -950,8 +946,8 @@ async fn underestimated_caller_sample_promotes_to_spill_or_fails_closed() {
             .await
             .unwrap();
         assert_eq!(passes.load(Ordering::SeqCst), 2);
-        assert_eq!(report.in_memory_mode(), expect_in_memory);
-        assert_eq!(report.scratch_written_bytes() == 0, expect_in_memory);
+        assert_eq!(report.in_memory_mode, expect_in_memory);
+        assert_eq!(report.scratch_written_bytes == 0, expect_in_memory);
         if let Some(ws) = worker.workspace() {
             assert_eq!(spill_directories(ws), 0);
         }

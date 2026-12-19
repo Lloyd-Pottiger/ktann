@@ -45,14 +45,14 @@ pub(crate) async fn publish_receipts<B: Backend>(
         BuildView::Building(state) => state,
     };
     if state.epoch == 0 {
-        return Err(Error::new(ErrorKind::BulkBuildBusy));
+        return Err(Error::invalid_argument());
     }
     let binding = ReceiptBinding {
         map_epoch: state.map_epoch,
         shard_map: state.shard_map,
         units: state.units,
         items: state.total_items,
-        tree_key_types: index.tree_key_types(),
+        zero_tree_key: index.is_zero_tree_key(),
     };
     let (totals, expected_attempts) = bulk
         .blocking(move || verify_receipts(binding, receipts))

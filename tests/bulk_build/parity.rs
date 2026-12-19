@@ -157,8 +157,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             )
             .await
             .unwrap();
-        assert!(rep_mem.in_memory_mode());
-        assert_eq!(rep_mem.scratch_written_bytes(), 0);
+        assert!(rep_mem.in_memory_mode);
+        assert_eq!(rep_mem.scratch_written_bytes, 0);
         assert!(
             fs::read_dir(&work_mem).unwrap().next().is_none(),
             "zero-disk in_memory_mode must not create workspace files"
@@ -182,8 +182,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             )
             .await
             .unwrap();
-        assert!(!rep_disk.in_memory_mode());
-        assert!(rep_disk.scratch_written_bytes() > 0);
+        assert!(!rep_disk.in_memory_mode);
+        assert!(rep_disk.scratch_written_bytes > 0);
 
         // Build 3: spill mode with multi-round refinement (heavy + light shards).
         let job_disk_ref = rt
@@ -206,8 +206,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             )
             .await
             .unwrap();
-        assert!(!rep_disk_ref.in_memory_mode());
-        assert!(rep_disk_ref.scratch_written_bytes() > 0);
+        assert!(!rep_disk_ref.in_memory_mode);
+        assert!(rep_disk_ref.scratch_written_bytes > 0);
         assert_eq!(
             job_disk_ref.status().await.unwrap(),
             BulkBuildStatus::Published
@@ -257,8 +257,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             .await
             .unwrap();
         assert_eq!(idx_again.logical_index_id(), idx_mem.logical_index_id());
-        assert_eq!(rep_again.records(), 0);
-        assert_eq!(rep_again.rotation_seed(), rep_mem.rotation_seed());
+        assert_eq!(rep_again.records, 0);
+        assert_eq!(rep_again.rotation_seed, rep_mem.rotation_seed);
 
         // Compare Leaf Entry field projections against online inserts sharing
         // rotation_seed; codes differ because Bulk Build centers each leaf on
@@ -399,9 +399,9 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
         )
         .await
         .unwrap();
-    assert!(rep.in_memory_mode());
-    assert_eq!(rep.scratch_written_bytes(), 0);
-    assert_eq!(rep.records(), 40);
+    assert!(rep.in_memory_mode);
+    assert_eq!(rep.scratch_written_bytes, 0);
+    assert_eq!(rep.records, 40);
     assert_verified(&idx, None).await;
     rt.shutdown().await.unwrap();
 }
@@ -458,9 +458,9 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
         )
         .await
         .unwrap();
-    assert!(!wide_rep.in_memory_mode());
-    assert!(wide_rep.scratch_written_bytes() > 0);
-    assert_eq!(wide_rep.records(), 2_000);
+    assert!(!wide_rep.in_memory_mode);
+    assert!(wide_rep.scratch_written_bytes > 0);
+    assert_eq!(wide_rep.records, 2_000);
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
     assert_verified(&wide_idx, Some(2_000)).await;
 
@@ -505,9 +505,9 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
         )
         .await
         .unwrap();
-    assert!(!payload_rep.in_memory_mode());
-    assert!(payload_rep.scratch_written_bytes() > 0);
-    assert_eq!(payload_rep.records(), 1_000);
+    assert!(!payload_rep.in_memory_mode);
+    assert!(payload_rep.scratch_written_bytes > 0);
+    assert_eq!(payload_rep.records, 1_000);
     assert_eq!(fs::read_dir(&pay_work).unwrap().count(), 0);
     let sample = payload_idx
         .get(
@@ -533,8 +533,8 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
         )
         .await
         .unwrap();
-    assert!(res_rep.in_memory_mode());
-    assert_eq!(res_rep.scratch_written_bytes(), 0);
+    assert!(res_rep.in_memory_mode);
+    assert_eq!(res_rep.scratch_written_bytes, 0);
     rt.shutdown().await.unwrap();
 }
 
@@ -579,9 +579,9 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
         )
         .await
         .unwrap();
-    assert!(!report.in_memory_mode());
-    assert!(report.scratch_written_bytes() > 0);
-    assert_eq!(report.records(), 4_400);
+    assert!(!report.in_memory_mode);
+    assert!(report.scratch_written_bytes > 0);
+    assert_eq!(report.records, 4_400);
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
     let verified = index
         .verify(ktann::api::VerifyOptions::default())

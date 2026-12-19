@@ -172,61 +172,12 @@ impl ConcurrencyLimits {
         plan_footprint: usize,
         est_map_footprint: usize,
     ) -> bool {
-        if total_items == 0 {
-            return true;
-        }
-        let dim = self.dim as u64;
-        let total_shards = u64::from(total_shards).max(1);
-
-        let min_leaf = u64::from(self.min_leaf).max(1);
-        let max_leaf = u64::from(max_leaf).max(min_leaf);
-        let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
-        let est_total_leaves = total_items.div_ceil(avg_leaf_rows).max(1);
-        let shard_upper_bytes =
-            est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
-
-        let refine_bytes = if self.refinement_rounds > 0 {
-            let conc_shards = (self.parallelism.clamp(1, 8) as u64).min(total_shards);
-            let est_shard_rows = total_items.div_ceil(total_shards).max(1);
-            let est_shard_leaves = est_shard_rows.div_ceil(min_leaf).max(1);
-            let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
-                est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
-            );
-            conc_shards.saturating_mul(per_shard)
-        } else {
-            0
-        };
-
-        // Wave 0 holds rotated `vec` + `loc` + `ShardUpper` + refinement scratch (plus plan
-        // and newly constructed `ShardMap` briefly overlapping before `plan` drops).
-        let wave0_per_row = dim
-            .saturating_mul(4)
-            .saturating_add(self.mean_meta_bytes)
-            .saturating_add(self.mean_id_bytes)
-            .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES);
-        let wave0_peak = total_items
-            .saturating_mul(wave0_per_row)
-            .saturating_add(plan_footprint as u64)
-            .saturating_add(est_map_footprint as u64)
-            .saturating_add(shard_upper_bytes)
-            .saturating_add(refine_bytes);
-
-        // Wave 1 runs after `vec` is freed and holds bucketed `rec` (each a buffered `Record`)
-        // + `loc` + `ShardUpper` + resident `ShardMap`.
-        let wave1_per_row = self
-            .mean_record_bytes
-            .saturating_add(self.mean_id_bytes)
-            .saturating_add(LOCATION_ROW_BYTES)
-            .saturating_add(self.record_fixed_bytes);
-        let wave1_peak = total_items
-            .saturating_mul(wave1_per_row)
-            .saturating_add(shard_upper_bytes)
-            .saturating_add(est_map_footprint as u64);
-
-        wave0_peak.max(wave1_peak).saturating_add(4096) <= self.effective_mem as u64
+        total_items
+            <= self.max_resident_items(total_shards, max_leaf, plan_footprint, est_map_footprint)
     }
 
-    /// Largest record count for which [`Self::fits_in_memory`] still holds.
+    /// Closed-form maximum record count whose Wave 0 and Wave 1 resident peaks both fit
+    /// `effective_mem`.
     fn max_resident_items(
         self,
         total_shards: u32,
@@ -234,23 +185,65 @@ impl ConcurrencyLimits {
         plan_footprint: usize,
         est_map_footprint: usize,
     ) -> u64 {
-        let mut lo = 0_u64;
-        let mut hi = self.effective_mem as u64;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if self.fits_in_memory(
-                mid,
-                total_shards,
-                max_leaf,
-                plan_footprint,
-                est_map_footprint,
-            ) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
+        let dim = self.dim as u64;
+        let total_shards = u64::from(total_shards).max(1);
+        let min_leaf = u64::from(self.min_leaf).max(1);
+        let max_leaf = u64::from(max_leaf).max(min_leaf);
+        let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
+
+        let upper_per_leaf = dim.saturating_mul(4).saturating_add(64);
+        let upper_per_row = upper_per_leaf.div_ceil(avg_leaf_rows);
+
+        let (refine_fixed, refine_per_row) = if self.refinement_rounds > 0 {
+            let conc_shards = (self.parallelism.clamp(1, 8) as u64).min(total_shards);
+            let refine_per_leaf = dim.saturating_mul(4).saturating_add(256);
+            let fixed = conc_shards.saturating_mul(64_u64.saturating_add(refine_per_leaf));
+            let per_row = conc_shards
+                .saturating_mul(64)
+                .div_ceil(total_shards)
+                .saturating_add(
+                    conc_shards
+                        .saturating_mul(refine_per_leaf)
+                        .div_ceil(total_shards.saturating_mul(min_leaf)),
+                );
+            (fixed, per_row)
+        } else {
+            (0, 0)
+        };
+
+        // Wave 0 holds rotated `vec` + `loc` + `ShardUpper` + refinement scratch (plus plan
+        // and newly constructed `ShardMap` briefly overlapping before `plan` drops).
+        let wave0_fixed = (plan_footprint as u64)
+            .saturating_add(est_map_footprint as u64)
+            .saturating_add(upper_per_leaf)
+            .saturating_add(refine_fixed)
+            .saturating_add(4096);
+        let wave0_per_row = dim
+            .saturating_mul(4)
+            .saturating_add(self.mean_meta_bytes)
+            .saturating_add(self.mean_id_bytes)
+            .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES)
+            .saturating_add(upper_per_row)
+            .saturating_add(refine_per_row)
+            .max(1);
+
+        // Wave 1 runs after `vec` is freed and holds bucketed `rec` (each a buffered `Record`)
+        // + `loc` + `ShardUpper` + resident `ShardMap`.
+        let wave1_fixed = (est_map_footprint as u64)
+            .saturating_add(upper_per_leaf)
+            .saturating_add(4096);
+        let wave1_per_row = self
+            .mean_record_bytes
+            .saturating_add(self.mean_id_bytes)
+            .saturating_add(LOCATION_ROW_BYTES)
+            .saturating_add(self.record_fixed_bytes)
+            .saturating_add(upper_per_row)
+            .max(1);
+
+        let mem = self.effective_mem as u64;
+        let max_wave0 = mem.saturating_sub(wave0_fixed) / wave0_per_row;
+        let max_wave1 = mem.saturating_sub(wave1_fixed) / wave1_per_row;
+        max_wave0.min(max_wave1)
     }
 
     /// Returns `(scatter_workers, rows_per_chunk)` bounded by `effective_mem` and `plan_footprint`.
@@ -909,6 +902,7 @@ impl<B: Backend> EmitContext<B> {
                 .await?,
         ));
         let eff_conc = records_conc.min(record_units).max(1);
+        let slab_budget = self.ctx.limits.effective_mem / (4 * eff_conc);
         Self::run_wave_pipeline(env, |sender| async move {
             let mut all_tallies = Vec::with_capacity(record_units);
             loop {
@@ -951,15 +945,19 @@ impl<B: Backend> EmitContext<B> {
                             Ok((bucket, locs))
                         },
                         move |this, (bucket, locs), unit_sender, check| {
-                            let source =
-                                match batch_emit.take_records(&this.ctx.store, bucket, check)? {
-                                    BucketRecords::InMemory(recs) => SortedRecordSource::Records(
-                                        Box::new(recs.into_iter().map(Ok)),
-                                    ),
-                                    BucketRecords::Spilled(spilled) => {
-                                        SortedRecordSource::Spilled(spilled)
-                                    }
-                                };
+                            let source = match batch_emit.take_records(
+                                &this.ctx.store,
+                                bucket,
+                                slab_budget,
+                                check,
+                            )? {
+                                BucketRecords::InMemory(recs) => {
+                                    SortedRecordSource::Records(Box::new(recs.into_iter().map(Ok)))
+                                }
+                                BucketRecords::Spilled(spilled) => {
+                                    SortedRecordSource::Spilled(spilled)
+                                }
+                            };
                             emit_records_verified(
                                 &this.ctx.manifest,
                                 this.ctx.hard_limits,

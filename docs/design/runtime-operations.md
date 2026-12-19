@@ -188,9 +188,9 @@ is otherwise dropped so fresh observations deterministically reach takeover:
 
 - **First external sight**: record `(state, entry_count)` from the scan-page
   view and defer without admitting to `FixupQueue` or taking write locks for a
-  jittered `[interval, 1.25 * interval]` probe wait
-  (`RuntimeConfig::with_recovery_probe_interval`; default and internal scaling
-  in [Public API](api.md#42-runtime-configuration)).
+  jittered `[interval, 1.25 * interval]` probe wait (default and internal
+  scaling in [Public API](api.md#42-runtime-configuration); test-only override
+  via `feature = "test-support"` `RuntimeConfig::with_recovery_probe_interval`).
 - **Re-probe after interval (read-only snapshot)**: if the partition settled or
   disappeared, its stale hint is cleaned with zero conflicts; if `entry_count`
   decreased or `state` changed, an active remote writer is making progress —
@@ -201,9 +201,9 @@ is otherwise dropped so fresh observations deterministically reach takeover:
 - **No self-deferral & zero-interval override**: foreground offers, follow-ups,
   and yielded continuations enter `FixupQueue` directly without passing through
   `HintScanner`, already-admitted partitions are skipped by the probe, and
-  transient-error retries bypass deferral via `retry_owned`. Setting
-  `with_recovery_probe_interval(Duration::ZERO)` disables deferral so
-  rediscovered partitions admit immediately. With
+  transient-error retries bypass deferral via `retry_owned`. Under
+  `feature = "test-support"`, `with_recovery_probe_interval(Duration::ZERO)`
+  disables deferral so rediscovered partitions admit immediately. With
   `with_background_hint_sweep(None)`, deferred waits arm `HintScanner`'s single
   sleep deadline; once every rediscovered partition is admitted or taken over,
   settled and stalled workers and `HintScanner` sleep indefinitely with zero

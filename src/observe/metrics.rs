@@ -108,99 +108,6 @@ mod keys {
     };
     use super::names;
 
-    const fn label(label_key: &'static str, label_value: &'static str) -> Label {
-        Label::from_static_parts(label_key, label_value)
-    }
-
-    const fn cache_row(level: PartitionKind, results: [&'static str; 3]) -> [[Label; 2]; 3] {
-        let level_str = cache_level(level);
-        [
-            [label(key::LEVEL, level_str), label(key::RESULT, results[0])],
-            [label(key::LEVEL, level_str), label(key::RESULT, results[1])],
-            [label(key::LEVEL, level_str), label(key::RESULT, results[2])],
-        ]
-    }
-
-    const fn keys_row_3(name: &'static str, row: &'static [[Label; 2]; 3]) -> [Key; 3] {
-        [
-            Key::from_static_parts(name, &row[0]),
-            Key::from_static_parts(name, &row[1]),
-            Key::from_static_parts(name, &row[2]),
-        ]
-    }
-
-    // Unlabeled compile-time static keys.
-    pub(super) static SEARCH_LEAF_ENTRIES: Key = Key::from_static_name(names::SEARCH_LEAF_ENTRIES);
-    pub(super) static CACHE_BYTES: Key = Key::from_static_name(names::CACHE_BYTES);
-    pub(super) static FIXUP_BACKLOG: Key = Key::from_static_name(names::FIXUP_BACKLOG);
-    #[cfg(feature = "benchmark")]
-    pub(super) static ROUTING_DISTANCES: Key = Key::from_static_name(names::ROUTING_DISTANCES);
-
-    // Hot search and cache compile-time static keys.
-    static SEARCH_STAGE_LABELS: [[Label; 1]; 2] = [
-        [label(key::STAGE, SearchStage::ALL[0].as_str())],
-        [label(key::STAGE, SearchStage::ALL[1].as_str())],
-    ];
-
-    pub(super) static SEARCH_STAGE_DURATION: [Key; 2] = [
-        Key::from_static_parts(names::SEARCH_STAGE_DURATION, &SEARCH_STAGE_LABELS[0]),
-        Key::from_static_parts(names::SEARCH_STAGE_DURATION, &SEARCH_STAGE_LABELS[1]),
-    ];
-
-    static BUDGET_DIMENSION_LABELS: [[Label; 1]; 3] = [
-        [label(key::DIMENSION, BudgetDimension::ALL[0].as_str())],
-        [label(key::DIMENSION, BudgetDimension::ALL[1].as_str())],
-        [label(key::DIMENSION, BudgetDimension::ALL[2].as_str())],
-    ];
-
-    pub(super) static SEARCH_BUDGET_USAGE: [Key; 3] = [
-        Key::from_static_parts(names::SEARCH_BUDGET_USAGE, &BUDGET_DIMENSION_LABELS[0]),
-        Key::from_static_parts(names::SEARCH_BUDGET_USAGE, &BUDGET_DIMENSION_LABELS[1]),
-        Key::from_static_parts(names::SEARCH_BUDGET_USAGE, &BUDGET_DIMENSION_LABELS[2]),
-    ];
-
-    pub(super) static SEARCH_BUDGET_EXHAUSTED: [Key; 3] = [
-        Key::from_static_parts(names::SEARCH_BUDGET_EXHAUSTED, &BUDGET_DIMENSION_LABELS[0]),
-        Key::from_static_parts(names::SEARCH_BUDGET_EXHAUSTED, &BUDGET_DIMENSION_LABELS[1]),
-        Key::from_static_parts(names::SEARCH_BUDGET_EXHAUSTED, &BUDGET_DIMENSION_LABELS[2]),
-    ];
-
-    const CACHE_LOOKUP_RESULTS: [&str; 3] = [
-        CacheLookupResult::ALL[0].as_str(),
-        CacheLookupResult::ALL[1].as_str(),
-        CacheLookupResult::ALL[2].as_str(),
-    ];
-
-    static CACHE_LOOKUP_LABELS: [[[Label; 2]; 3]; 3] = [
-        cache_row(PartitionKind::ALL[0], CACHE_LOOKUP_RESULTS),
-        cache_row(PartitionKind::ALL[1], CACHE_LOOKUP_RESULTS),
-        cache_row(PartitionKind::ALL[2], CACHE_LOOKUP_RESULTS),
-    ];
-
-    pub(super) static CACHE_LOOKUP: [[Key; 3]; 3] = [
-        keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[0]),
-        keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[1]),
-        keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[2]),
-    ];
-
-    const CACHE_INSTALL_RESULTS: [&str; 3] = [
-        CacheInstallResult::ALL[0].as_str(),
-        CacheInstallResult::ALL[1].as_str(),
-        CacheInstallResult::ALL[2].as_str(),
-    ];
-
-    static CACHE_INSTALL_LABELS: [[[Label; 2]; 3]; 3] = [
-        cache_row(PartitionKind::ALL[0], CACHE_INSTALL_RESULTS),
-        cache_row(PartitionKind::ALL[1], CACHE_INSTALL_RESULTS),
-        cache_row(PartitionKind::ALL[2], CACHE_INSTALL_RESULTS),
-    ];
-
-    pub(super) static CACHE_INSTALL: [[Key; 3]; 3] = [
-        keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[0]),
-        keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[1]),
-        keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[2]),
-    ];
-
     /// Flat row-major table of prehashed two-label keys built once on first use.
     pub(super) struct KeyTable2D {
         cols: usize,
@@ -223,7 +130,10 @@ mod keys {
                 for &col in cols {
                     keys.push(Key::from_parts(
                         name,
-                        vec![label(row_key, rv), label(col_key, col_value(col))],
+                        vec![
+                            Label::from_static_parts(row_key, rv),
+                            Label::from_static_parts(col_key, col_value(col)),
+                        ],
                     ));
                 }
             }
@@ -239,159 +149,131 @@ mod keys {
         }
     }
 
-    fn keys_1d<T: Copy>(
-        name: &'static str,
-        values: &[T],
-        label_key: &'static str,
-        label_value: fn(T) -> &'static str,
-    ) -> Box<[Key]> {
-        values
-            .iter()
-            .map(|&value| Key::from_parts(name, vec![label(label_key, label_value(value))]))
-            .collect()
+    /// Generates zero-allocation prebuilt [`Key`] statics and [`LazyLock`] tables.
+    macro_rules! define_keys {
+        (@len [$($i:literal),+]) => { [$($i),+].len() };
+        (@labels_1d $lk:expr, $lv:expr, $lf:path, [$($i:literal),+]) => {
+            [$([Label::from_static_parts($lk, $lf(($lv)[$i]))],)+]
+        };
+        (@row_labels $rk:expr, $rv:expr, $ck:expr, $cv:expr, $cf:path, [$($c:literal),+]) => {
+            [$([
+                Label::from_static_parts($rk, $rv),
+                Label::from_static_parts($ck, $cf(($cv)[$c])),
+            ],)+]
+        };
+        (@keys $name:expr, $labels:expr, [$($i:literal),+]) => {
+            [$(Key::from_static_parts($name, &$labels[$i]),)+]
+        };
+        ($(#[$meta:meta])* static $ident:ident; $($rest:tt)*) => {
+            $(#[$meta])*
+            pub(super) static $ident: Key = Key::from_static_name(names::$ident);
+            define_keys!($($rest)*);
+        };
+        (static_1d ($lk:expr, $lv:expr, $lf:path, $is:tt) => [$($ident:ident),+ $(,)?]; $($rest:tt)*) => {
+            const _: () = assert!(($lv).len() == define_keys!(@len $is));
+            $(
+                pub(super) static $ident: [Key; ($lv).len()] = {
+                    static LABELS: [[Label; 1]; ($lv).len()] =
+                        define_keys!(@labels_1d $lk, $lv, $lf, $is);
+                    define_keys!(@keys names::$ident, LABELS, $is)
+                };
+            )+
+            define_keys!($($rest)*);
+        };
+        (static_2d $ident:ident => ($rk:expr, $rv:expr, $rf:path, [$($r:literal),+]), ($ck:expr, $cv:expr, $cf:path, $cs:tt); $($rest:tt)*) => {
+            const _: () = {
+                assert!(($rv).len() == [$($r),+].len());
+                assert!(($cv).len() == define_keys!(@len $cs));
+            };
+            pub(super) static $ident: [[Key; ($cv).len()]; ($rv).len()] = {
+                static LABELS: [[[Label; 2]; ($cv).len()]; ($rv).len()] = [
+                    $(define_keys!(@row_labels $rk, $rf(($rv)[$r]), $ck, $cv, $cf, $cs),)+
+                ];
+                [$(define_keys!(@keys names::$ident, LABELS[$r], $cs),)+]
+            };
+            define_keys!($($rest)*);
+        };
+        (lazy_1d $ident:ident => ($lk:expr, $lv:expr, $lf:path) $(, ($fk:expr, $fv:expr))?; $($rest:tt)*) => {
+            pub(super) static $ident: LazyLock<Box<[Key]>> = LazyLock::new(|| {
+                ($lv)
+                    .iter()
+                    .map(|&v| {
+                        Key::from_parts(
+                            names::$ident,
+                            vec![
+                                Label::from_static_parts($lk, $lf(v)),
+                                $(Label::from_static_parts($fk, $fv),)?
+                            ],
+                        )
+                    })
+                    .collect()
+            });
+            define_keys!($($rest)*);
+        };
+        (lazy_2d ($rk:expr, $rv:expr, $rf:path), ($ck:expr, $cv:expr, $cf:path) => [$($ident:ident),+ $(,)?]; $($rest:tt)*) => {
+            $(
+                pub(super) static $ident: LazyLock<KeyTable2D> = LazyLock::new(|| {
+                    KeyTable2D::new(names::$ident, $rv, $rk, $rf, $cv, $ck, $cf)
+                });
+            )+
+            define_keys!($($rest)*);
+        };
+        () => {};
     }
 
-    fn operation_outcome_table(name: &'static str) -> KeyTable2D {
-        KeyTable2D::new(
-            name,
-            Operation::FOREGROUND,
-            key::OPERATION,
-            Operation::as_str,
-            OperationOutcome::ALL,
-            key::OUTCOME,
-            OperationOutcome::as_str,
-        )
+    define_keys! {
+        // Unlabeled compile-time static keys.
+        static SEARCH_LEAF_ENTRIES;
+        static CACHE_BYTES;
+        static FIXUP_BACKLOG;
+        #[cfg(feature = "benchmark")]
+        static ROUTING_DISTANCES;
+
+        // Hot search and cache compile-time static keys.
+        static_1d (key::STAGE, SearchStage::ALL, SearchStage::as_str, [0, 1]) => [
+            SEARCH_STAGE_DURATION,
+        ];
+        static_1d (key::DIMENSION, BudgetDimension::ALL, BudgetDimension::as_str, [0, 1, 2]) => [
+            SEARCH_BUDGET_USAGE,
+            SEARCH_BUDGET_EXHAUSTED,
+        ];
+        static_2d CACHE_LOOKUP =>
+            (key::LEVEL, PartitionKind::ALL, cache_level, [0, 1, 2]),
+            (key::RESULT, CacheLookupResult::ALL, CacheLookupResult::as_str, [0, 1, 2]);
+        static_2d CACHE_INSTALL =>
+            (key::LEVEL, PartitionKind::ALL, cache_level, [0, 1, 2]),
+            (key::RESULT, CacheInstallResult::ALL, CacheInstallResult::as_str, [0, 1, 2]);
+
+        // Lazily prebuilt labeled tables for foreground, write, fixup, and verify series.
+        lazy_1d FOREGROUND_ADMISSION =>
+            (key::OPERATION, Operation::FOREGROUND, Operation::as_str),
+            (key::OUTCOME, "rejected");
+        lazy_1d WRITE_RETRIES => (key::OPERATION, Operation::WRITE, Operation::as_str);
+        lazy_1d MUTATION_STAGE_DURATION => (key::STAGE, MutationStage::ALL, MutationStage::as_str);
+        lazy_1d FIXUP_ADMISSION => (key::OUTCOME, FixupAdmission::ALL, FixupAdmission::as_str);
+        lazy_1d FIXUP_EXECUTION => (key::OUTCOME, FixupExecution::ALL, FixupExecution::as_str);
+        lazy_1d FIXUP_DRAIN_ENTRIES => (key::KIND, FixupKind::ALL, FixupKind::as_str);
+        lazy_1d FIXUP_RECOVERY_SATURATED => (key::OUTCOME, ALL_ERROR_KINDS, error_kind);
+        lazy_1d VERIFY_REPORTS => (key::OUTCOME, VerifyCompletion::ALL, VerifyCompletion::as_str);
+        lazy_1d VERIFY_ISSUES => (key::KIND, &ALL_VERIFY_ISSUES, verify_issue);
+
+        lazy_2d (key::OPERATION, Operation::FOREGROUND, Operation::as_str),
+                (key::OUTCOME, OperationOutcome::ALL, OperationOutcome::as_str) => [
+            OPERATION_TOTAL,
+            OPERATION_DURATION,
+        ];
+        lazy_2d (key::OPERATION, Operation::WRITE, Operation::as_str),
+                (key::OUTCOME, WriteAttemptOutcome::ALL, WriteAttemptOutcome::as_str) => [
+            WRITE_ATTEMPTS,
+            WRITE_MUTATIONS,
+            WRITE_MUTATION_BYTES,
+            WRITE_COMMIT_DURATION,
+        ];
+        lazy_2d (key::KIND, FixupKind::ALL, FixupKind::as_str),
+                (key::RESULT, FixupStepResult::ALL, FixupStepResult::as_str) => [
+            FIXUP_STEPS,
+        ];
     }
-
-    fn write_attempt_table(name: &'static str) -> KeyTable2D {
-        KeyTable2D::new(
-            name,
-            Operation::WRITE,
-            key::OPERATION,
-            Operation::as_str,
-            WriteAttemptOutcome::ALL,
-            key::OUTCOME,
-            WriteAttemptOutcome::as_str,
-        )
-    }
-
-    // Lazily prebuilt labeled tables for foreground, write, fixup, and verify series.
-    pub(super) static FOREGROUND_ADMISSION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        Operation::FOREGROUND
-            .iter()
-            .map(|&op| {
-                Key::from_parts(
-                    names::FOREGROUND_ADMISSION,
-                    vec![
-                        label(key::OPERATION, op.as_str()),
-                        label(key::OUTCOME, "rejected"),
-                    ],
-                )
-            })
-            .collect()
-    });
-
-    pub(super) static OPERATION_TOTAL: LazyLock<KeyTable2D> =
-        LazyLock::new(|| operation_outcome_table(names::OPERATION_TOTAL));
-
-    pub(super) static OPERATION_DURATION: LazyLock<KeyTable2D> =
-        LazyLock::new(|| operation_outcome_table(names::OPERATION_DURATION));
-
-    pub(super) static WRITE_RETRIES: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::WRITE_RETRIES,
-            Operation::WRITE,
-            key::OPERATION,
-            Operation::as_str,
-        )
-    });
-
-    pub(super) static WRITE_ATTEMPTS: LazyLock<KeyTable2D> =
-        LazyLock::new(|| write_attempt_table(names::WRITE_ATTEMPTS));
-
-    pub(super) static WRITE_MUTATIONS: LazyLock<KeyTable2D> =
-        LazyLock::new(|| write_attempt_table(names::WRITE_MUTATIONS));
-
-    pub(super) static WRITE_MUTATION_BYTES: LazyLock<KeyTable2D> =
-        LazyLock::new(|| write_attempt_table(names::WRITE_MUTATION_BYTES));
-
-    pub(super) static WRITE_COMMIT_DURATION: LazyLock<KeyTable2D> =
-        LazyLock::new(|| write_attempt_table(names::WRITE_COMMIT_DURATION));
-
-    pub(super) static MUTATION_STAGE_DURATION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::MUTATION_STAGE_DURATION,
-            MutationStage::ALL,
-            key::STAGE,
-            MutationStage::as_str,
-        )
-    });
-
-    pub(super) static FIXUP_ADMISSION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::FIXUP_ADMISSION,
-            FixupAdmission::ALL,
-            key::OUTCOME,
-            FixupAdmission::as_str,
-        )
-    });
-
-    pub(super) static FIXUP_EXECUTION: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::FIXUP_EXECUTION,
-            FixupExecution::ALL,
-            key::OUTCOME,
-            FixupExecution::as_str,
-        )
-    });
-
-    pub(super) static FIXUP_STEPS: LazyLock<KeyTable2D> = LazyLock::new(|| {
-        KeyTable2D::new(
-            names::FIXUP_STEPS,
-            FixupKind::ALL,
-            key::KIND,
-            FixupKind::as_str,
-            FixupStepResult::ALL,
-            key::RESULT,
-            FixupStepResult::as_str,
-        )
-    });
-
-    pub(super) static FIXUP_DRAIN_ENTRIES: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::FIXUP_DRAIN_ENTRIES,
-            FixupKind::ALL,
-            key::KIND,
-            FixupKind::as_str,
-        )
-    });
-
-    pub(super) static FIXUP_RECOVERY_SATURATED: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::FIXUP_RECOVERY_SATURATED,
-            ALL_ERROR_KINDS,
-            key::OUTCOME,
-            error_kind,
-        )
-    });
-
-    pub(super) static VERIFY_REPORTS: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::VERIFY_REPORTS,
-            VerifyCompletion::ALL,
-            key::OUTCOME,
-            VerifyCompletion::as_str,
-        )
-    });
-
-    pub(super) static VERIFY_ISSUES: LazyLock<Box<[Key]>> = LazyLock::new(|| {
-        keys_1d(
-            names::VERIFY_ISSUES,
-            &ALL_VERIFY_ISSUES,
-            key::KIND,
-            verify_issue,
-        )
-    });
 }
 
 /// Counts one Runtime foreground admission rejection.
@@ -482,35 +364,12 @@ pub(crate) fn write_commit_finished(
     );
 }
 
-/// Measures an attempt phase, including early errors and cancelled futures.
+/// Accumulates one or more spans of one mutation stage (such as continuous
+/// routing/apply phases or non-contiguous prefetch RTTs) into one histogram
+/// sample on drop, emitting nothing if the stage never started.
 ///
 /// Elapsed times include awaited work and overlap other concurrent operations;
 /// their sum is service/wait time, not a decomposition of process wall time.
-pub(crate) fn mutation_stage_started(stage: MutationStage) -> MutationStageTimer {
-    MutationStageTimer {
-        stage,
-        started: Instant::now(),
-    }
-}
-
-/// Scope-owned observation so unsuccessful attempts retain their elapsed cost.
-pub(crate) struct MutationStageTimer {
-    stage: MutationStage,
-    started: Instant,
-}
-
-impl Drop for MutationStageTimer {
-    fn drop(&mut self) {
-        record_histogram(
-            &keys::MUTATION_STAGE_DURATION[self.stage.index()],
-            self.started.elapsed().as_secs_f64(),
-        );
-    }
-}
-
-/// Accumulates non-contiguous spans of one mutation stage (such as early and
-/// post-routing prefetch RTTs) into one histogram sample on drop, emitting
-/// nothing if the stage never started.
 pub(crate) struct MutationStageAccumulator {
     stage: MutationStage,
     accumulated: Duration,
@@ -519,12 +378,24 @@ pub(crate) struct MutationStageAccumulator {
 }
 
 impl MutationStageAccumulator {
+    /// Creates an initially paused accumulator that emits nothing unless started.
     pub(crate) const fn new(stage: MutationStage) -> Self {
         Self {
             stage,
             accumulated: Duration::ZERO,
             active: None,
             started_any: false,
+        }
+    }
+
+    /// Creates an accumulator already timing `stage` so early errors and
+    /// cancelled futures retain their elapsed cost on drop.
+    pub(crate) fn started(stage: MutationStage) -> Self {
+        Self {
+            stage,
+            accumulated: Duration::ZERO,
+            active: Some(Instant::now()),
+            started_any: true,
         }
     }
 
@@ -900,13 +771,13 @@ mod tests {
         let (recorder, snapshotter) = recorder();
         metrics::with_local_recorder(&recorder, || {
             let fail = || -> Result<(), ()> {
-                let _timer = mutation_stage_started(MutationStage::Apply);
+                let _timer = MutationStageAccumulator::started(MutationStage::Apply);
                 Err(())
             };
             assert!(fail().is_err());
 
             let mut cancelled = Box::pin(async {
-                let _timer = mutation_stage_started(MutationStage::Routing);
+                let _timer = MutationStageAccumulator::started(MutationStage::Routing);
                 pending::<()>().await;
             });
             assert!(
@@ -952,7 +823,7 @@ mod tests {
                 },
             );
             search_stage_finished(SearchStage::ApproximateSelection, Duration::from_millis(1));
-            drop(mutation_stage_started(MutationStage::Routing));
+            drop(MutationStageAccumulator::started(MutationStage::Routing));
             cache_lookup_batch(PartitionKind::Leaf, CacheLookupResult::Hit, 1);
             cache_install_batch(PartitionKind::Internal, CacheInstallResult::SkippedStale, 1);
             cache_bytes(512);

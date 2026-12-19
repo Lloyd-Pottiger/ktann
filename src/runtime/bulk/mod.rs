@@ -19,7 +19,7 @@ use crate::api::{
 };
 use crate::bulk::WriterGrant;
 use crate::observe::labels::Operation;
-use crate::storage::backend::{AdmissionBudget, Backend, ReadTxn, WriteTxn};
+use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
 use crate::storage::keys;
 use crate::storage::values::{BuildState, IndexLifecycle, IndexManifest};
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
@@ -352,29 +352,22 @@ async fn already_active_retry<B: Backend>(
         let backend = Arc::clone(&backend);
         async move {
             let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            read_active(&mut txn, expected).await
+            match txn
+                .get_raw(Bytes::from(keys::manifest_key(expected.logical_index_id())))
+                .await?
+            {
+                Some(raw) => {
+                    let m = IndexManifest::decode_matching(expected, &raw)?;
+                    match m.lifecycle() {
+                        IndexLifecycle::Active => Ok(Some(m)),
+                        IndexLifecycle::Building => Ok(None),
+                    }
+                }
+                None => Err(Error::new(ErrorKind::IndexNotFound)),
+            }
         }
     })
     .await
-}
-
-async fn read_active<T: ReadTxn>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    expected: &IndexManifest,
-) -> Result<Option<IndexManifest>> {
-    match txn
-        .get_raw(Bytes::from(keys::manifest_key(expected.logical_index_id())))
-        .await?
-    {
-        Some(raw) => {
-            let m = IndexManifest::decode_matching(expected, &raw)?;
-            match m.lifecycle() {
-                IndexLifecycle::Active => Ok(Some(m)),
-                IndexLifecycle::Building => Ok(None),
-            }
-        }
-        None => Err(Error::new(ErrorKind::IndexNotFound)),
-    }
 }
 
 /// Claims a fresh monotonic epoch bound to `shard_map`, fencing out every earlier writer.
@@ -513,23 +506,4 @@ pub(crate) fn check_in_flight_fence(
         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)
-}
-
-/// Conflict-protects `(Manifest, BuildState)` in `txn` and checks `grant`, returning the current `BuildState`.
-#[allow(dead_code)]
-pub(crate) async fn check_txn_fence<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    expected: &IndexManifest,
-    grant: WriterGrant,
-) -> Result<BuildState> {
-    let id = expected.logical_index_id();
-    let [m, s]: [Option<Bytes>; 2] = txn
-        .batch_get_raw_for_update(vec![
-            Bytes::from(keys::manifest_key(id)),
-            Bytes::from(keys::build_state_key(id)),
-        ])
-        .await?
-        .try_into()
-        .map_err(|_| Error::new(ErrorKind::Backend))?;
-    check_in_flight_fence(m.as_deref(), s.as_deref(), expected, grant)
 }

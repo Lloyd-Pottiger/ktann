@@ -198,15 +198,15 @@ pub enum Predicate {
 field values are persisted in each `LeafEntry` for exact evaluation during leaf
 scans.
 
-Configuration, option, and getter-backed report structs (`IndexConfig`,
+Configuration, option, and getter-backed structs (`IndexConfig`,
 `RuntimeConfig`, `FieldSchema`, `OperationOptions`, `GetOptions`,
 `SearchOptions`, `VerifyOptions`, `BulkBuildOptions`, `BulkWorkerOptions`,
-`BulkBuildReport`, `SearchHit`) use private fields, `#[non_exhaustive]`,
+`SearchHit`) use private fields, `#[non_exhaustive]`,
 `Default` where meaningful, validated consuming `with_*` builders, and
 read-only getters. Data-bearing outcome and report structs (`SearchOutcome`,
 `SearchBudgetUsage`, `SearchBudgetExhaustion`, `VerifyReport`, `VerifyIssue`,
 `VerifyObjectCounts`, `VerifyPartitionStateCounts`, `VerifyTopologySummary`,
-`ShardOutput`) expose `pub` fields with `#[non_exhaustive]`, and opaque
+`BulkBuildReport`, `ShardOutput`) expose `pub` fields with `#[non_exhaustive]`, and opaque
 wire-codec summary/status types (`BulkBuildStatus`, `VerifyMode`,
 `VerifyIssueKind`, `VerifyShardRange`, `VerifyShardSummary`) are likewise
 `#[non_exhaustive]`. Public configuration types do not expose serde.
@@ -257,11 +257,11 @@ hard safety caps are defined by the Persistent Format in [Storage](storage.md).
 ### 4.2 Runtime configuration
 
 `RuntimeConfig` owns process-local foreground admission, cache capacity, worker
-and queue bounds, `recovery_probe_interval`, optional background hint sweep
-interval, retry/backoff, routing working bytes, default leaf/write beam sizes,
-and default search budgets. All setters enforce bounds on construction, so every
-`RuntimeConfig` value is valid by construction (with infallible
-`with_default_search_budgets` and `with_recovery_probe_interval`).
+and queue bounds, optional background hint sweep interval, retry/backoff,
+routing working bytes, default leaf/write beam sizes, and default search
+budgets. All setters enforce bounds on construction, so every `RuntimeConfig`
+value is valid by construction (with infallible `with_default_search_budgets`;
+`with_recovery_probe_interval` is gated behind `feature = "test-support"`).
 `RuntimeConfig::read_only()` builds a read-only / multi-reader configuration with
 `0` maintenance workers, `0` Fixup queue capacity, and no background hint sweep.
 
@@ -284,7 +284,7 @@ The runtime defaults and caps are:
 | Maintenance workers | `min(available_parallelism, 8)`, min `1` | `0` disables background maintenance (`RuntimeConfig::read_only()`) |
 | Pending/running fixups | `1,024` | at least worker count (`0` permitted when workers is `0`) |
 | Background hint sweep | `Some(30 s)` (`None` in `read_only()`) | `None` disables periodic sweep; `Some(d)` requires `d > 0` |
-| Recovery probe interval | `500 ms` leaf (`4x` = `2 s` internal, capped at `30 s`) | `Duration::ZERO` disables external-rediscovery deferral |
+| Recovery probe interval | `500 ms` leaf (`4x` = `2 s` internal, capped at `30 s`) | Fixed in production; `with_recovery_probe_interval` override (`Duration::ZERO` disables deferral) is `feature = "test-support"` only |
 | Fixup / foreground attempts | `8` each | `1..=256` each (per-transaction conflict retries; independent of the fixed 8-step Fixup worker turn quantum) |
 | Partition cache | Lazy 25% of machine total physical memory | `0` disables; must fit `usize` |
 | Routing working bytes | `512 MiB` | positive (`>= 1`) |
@@ -353,8 +353,7 @@ result wins.
 Errors are non-exhaustive and preserve a diagnostic source. Stable kinds are:
 
 - `InvalidArgument`, `IndexAlreadyExists`, `IndexNotFound`, `IndexBuilding`,
-  `RecordAlreadyExists`, and `UnsupportedFormat`;
-- `BulkBuildBusy` and `BulkBuildSuperseded`;
+  `BulkBuildSuperseded`, `RecordAlreadyExists`, and `UnsupportedFormat`;
 - `TransactionTooLarge`, `LimitExceeded`, `ContentionExhausted`,
   `RetryableAbort`, `CommitOutcomeUnknown`, and `IdExhausted`;
 - `DeadlineExceeded`, `Cancelled`, and `RuntimeClosed`;
