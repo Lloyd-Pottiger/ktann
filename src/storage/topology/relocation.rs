@@ -177,7 +177,9 @@ pub async fn leaf_entry_for<T: WriteTxn>(
         .await?
         .remove(&leaf)
         .ok_or_else(Error::corruption)?;
-    let routing = manifest.vector_kernel()?.preprocess(vector)?;
+    let routing = manifest
+        .vector_kernel()?
+        .preprocess_for_precision(manifest.config().vector_precision(), vector)?;
     Ok(crate::storage::values::LeafEntry::new_validated(
         fields,
         ValidatedRaBitQ::encode(&routing, &center)?,

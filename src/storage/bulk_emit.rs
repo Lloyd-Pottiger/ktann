@@ -383,8 +383,8 @@ fn root_binding_digest(tree_id: TreeId, root: PartitionKey) -> MultisetDigest {
 /// Validates that one validated source record's `Record`, optional `OpaquePayload`,
 /// `TreeManifest`, and `TreeReverse` serving KVs fit `hard_limits`, failing fast
 /// during Scatter before any Wave 0 partition emission. Returns the record's estimated
-/// raw byte footprint (`id.len() + VectorRecord + optional OpaquePayload`), matching
-/// [`source::estimated_record_bytes`].
+/// in-memory raw byte footprint (`id.len() + Arc<[f32]>-sized Record body + optional
+/// OpaquePayload`), matching [`source::estimated_record_bytes`].
 pub(crate) fn validate_record_limits(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
@@ -410,7 +410,10 @@ pub(crate) fn validate_record_limits(
     }
     Ok(id
         .len()
-        .saturating_add(rec_val_len)
+        .saturating_add(source::resident_record_body_bytes(
+            manifest.config(),
+            rec_val_len,
+        ))
         .saturating_add(payload_val_len))
 }
 

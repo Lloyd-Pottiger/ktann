@@ -2,11 +2,11 @@
 //!
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
 //! atomically maintained projections: it first batch-probes
-//! [`PartitionCache`] for validated canonical `f32` vectors keyed by each
+//! [`PartitionCache`] for validated canonical vector bytes (`f32` or `f16`) keyed by each
 //! candidate's leaf provenance `(index, tree_id, partition, record_id,
 //! cache_epoch)` (zero KV reads on warm hits). Cache misses batch-read only
 //! `VectorRecord` keys from one snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
-//! and exact exhaustion before validating canonical little-endian `f32` bits
+//! and exact exhaustion before validating canonical little-endian vector bits
 //! and exact eight-chain `f64` distance ranking — and only after full
 //! fail-closed validation succeeds are leaf vectors published to
 //! [`PartitionCache`]. Ties use unsigned lexicographic Record ID order, and L2
@@ -36,11 +36,11 @@ const MAX_RECORD_LOAD_BATCH: usize = 1_024;
 /// Minimum batch size even at `MAX_DIMENSION`.
 const MIN_RECORD_LOAD_BATCH: usize = 32;
 
-/// Dimension-aware rerank batch size: up to 1,024 records for compact vectors
-/// (avoiding extra FDB RTTs at large `k`) while keeping raw in-flight record
-/// bytes near 4 MiB at extreme dimensions.
-pub(crate) const fn record_load_batch(dimension: usize) -> usize {
-    let per_record = dimension.saturating_mul(4).saturating_add(64);
+/// Precision- and dimension-aware rerank batch size: up to 1,024 records for
+/// compact vectors (avoiding extra FDB RTTs at large `k`) while keeping raw
+/// in-flight record bytes near 4 MiB at extreme dimensions.
+pub(crate) const fn record_load_batch(vector_bytes: usize) -> usize {
+    let per_record = vector_bytes.saturating_add(64);
     let by_bytes = TARGET_RECORD_BATCH_BYTES / per_record;
     if by_bytes < MIN_RECORD_LOAD_BATCH {
         MIN_RECORD_LOAD_BATCH
@@ -124,9 +124,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let dimension = manifest.config().dimension();
-        let vector_bytes =
-            dimension.saturating_mul(manifest.config().vector_precision().element_bytes());
-        let batch_size = record_load_batch(dimension);
+        let vector_bytes = manifest
+            .config()
+            .vector_precision()
+            .encoded_vector_bytes(dimension)
+            .unwrap_or(usize::MAX);
+        let batch_size = record_load_batch(vector_bytes);
         let record_work = 64 + dimension.saturating_mul(2);
         let cache_enabled = cache.capacity_bytes() > 0;
         let mut cached: Vec<Option<CachedRecord>> = Vec::new();
@@ -262,8 +265,8 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     .take()
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                 // Gate record caching before allocating an `Arc<[u8]>` so 1-hit
-                // misses under full/constrained caches take the zero-allocation
-                // `distance_le_bytes` path and skip all shard write locks.
+                // misses under full/constrained caches skip heap allocation and
+                // shard write locks.
                 let id_bytes = candidates.record_id(cand_idx);
                 let ready_to_cache = if cache_enabled {
                     let ready = candidates.leaf_ref(cand_idx);
@@ -281,14 +284,11 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 // `CachedRecord` entries (ADR 0019).
                 let (ranking, cached_rec) =
                     VectorRecord::decode_with(manifest, &raw, |vec_bytes| {
-                        if ready_to_cache.is_some() {
-                            let (ranking, norm) =
-                                exact_query.distance_le_bytes_with_norm(vec_bytes)?;
-                            Ok((ranking, Some(CachedRecord::new(Arc::from(vec_bytes), norm))))
-                        } else {
-                            let ranking = exact_query.distance_le_bytes(vec_bytes)?;
-                            Ok((ranking, None))
-                        }
+                        let (ranking, norm) = exact_query.distance_le_bytes_with_norm(vec_bytes)?;
+                        let cached = ready_to_cache
+                            .is_some()
+                            .then(|| CachedRecord::new(Arc::from(vec_bytes), norm));
+                        Ok((ranking, cached))
                     })?;
                 if let Some(((tree_id, ready, entry_bytes), record)) =
                     ready_to_cache.zip(cached_rec)
@@ -820,7 +820,10 @@ mod tests {
     #[tokio::test]
     async fn record_loads_respect_bounded_backend_batches() {
         let manifest = manifest(Metric::L2);
-        let batch_size = super::record_load_batch(DIMENSION);
+        let batch_size = super::record_load_batch(DIMENSION * 4);
+        assert_eq!(super::record_load_batch(1_536 * 2), 1_024);
+        assert!(super::record_load_batch(1_536 * 4) < 1_024);
+        assert!(super::record_load_batch(3_072 * 2) > super::record_load_batch(3_072 * 4));
         // Force a full batch and a partial batch. Each candidate reads one
         // Record key, so max_batch_size == batch_size admits both
         // batches while rejecting any unbounded or 2x-key read.
@@ -1049,7 +1052,10 @@ mod tests {
     #[tokio::test]
     async fn chunk_schedule_preserves_determinism_and_early_stopping_across_k() {
         let manifest = manifest(Metric::L2);
-        let batch_size = super::record_load_batch(DIMENSION);
+        let batch_size = super::record_load_batch(DIMENSION * 4);
+        assert_eq!(super::record_load_batch(1_536 * 2), 1_024);
+        assert!(super::record_load_batch(1_536 * 4) < 1_024);
+        assert!(super::record_load_batch(3_072 * 2) > super::record_load_batch(3_072 * 4));
         // Distinct monotonic rankings `i^2` so Chunk 1's tight lower bounds
         // always stop reranking inside Chunk 1, while loose bounds exercise
         // multi-chunk follow-up doubling.

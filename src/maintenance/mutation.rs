@@ -64,7 +64,6 @@ use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{self, TreeKey};
-use crate::storage::values::wire::f16_bits_to_f32_finite;
 use crate::storage::values::{
     IndexManifest, LeafCenterValue, LeafEntry, OpaquePayload, RecordLocation, TreeManifest,
     VectorRecord, source,
@@ -745,12 +744,9 @@ impl PreparedRecord {
         let routing = match manifest.config().vector_precision() {
             VectorPrecision::F32 => kernel.preprocess(record.vector())?,
             VectorPrecision::F16 => {
-                let dim = manifest.config().dimension();
-                let mut widened = Vec::with_capacity(dim);
-                for &bytes in encoded_record[1..1 + dim * 2].as_chunks::<2>().0 {
-                    widened.push(f16_bits_to_f32_finite(u16::from_le_bytes(bytes)));
-                }
-                kernel.preprocess_in_place(&mut widened)?;
+                let mut widened = vec![0.0_f32; manifest.config().dimension()];
+                VectorRecord::decode_encoded_vector_into(manifest, &encoded_record, &mut widened)?;
+                kernel.preprocess_validated_in_place(&mut widened)?;
                 widened.into_boxed_slice()
             }
         };

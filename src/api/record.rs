@@ -153,7 +153,8 @@ impl StoredRecord {
         &self.id
     }
 
-    /// Returns the original vector.
+    /// Returns the stored vector (widened losslessly to `f32` when the index
+    /// uses [`VectorPrecision::F16`](super::VectorPrecision::F16)).
     #[must_use]
     pub fn vector(&self) -> &[f32] {
         &self.vector

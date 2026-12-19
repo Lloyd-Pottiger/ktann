@@ -357,11 +357,15 @@ async fn project_hit_records<T: ReadOps>(
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let include_payload = projection.includes_payload();
-    let dimension = txn.require_manifest()?.config().dimension();
+    let config = txn.require_manifest()?.config();
+    let vector_bytes = config
+        .vector_precision()
+        .encoded_vector_bytes(config.dimension())
+        .unwrap_or(usize::MAX);
     let batch = if include_payload {
         PAYLOAD_PROJECTION_BATCH
     } else {
-        record_load_batch(dimension)
+        record_load_batch(vector_bytes)
     };
     let mut ids = Vec::with_capacity(batch.min(hits.len()));
     for chunk in hits.chunks_mut(batch) {

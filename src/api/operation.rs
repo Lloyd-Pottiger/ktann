@@ -97,6 +97,17 @@ pub fn validate_mutations(
     dimension: usize,
     schema: &[super::FieldSchema],
 ) -> Result<()> {
+    validate_mutations_for_precision(mutations, dimension, super::VectorPrecision::F32, schema)
+}
+
+/// Validates a complete atomic mutation batch against `dimension`, `precision`,
+/// and `schema` in input order before foreground admission.
+pub(crate) fn validate_mutations_for_precision(
+    mutations: &mut [Mutation],
+    dimension: usize,
+    precision: super::VectorPrecision,
+    schema: &[super::FieldSchema],
+) -> Result<()> {
     let mut ids = HashSet::with_capacity(mutations.len());
     for (position, mutation) in mutations.iter_mut().enumerate() {
         let id = mutation.id();
@@ -104,9 +115,17 @@ pub fn validate_mutations(
             return Err(Error::invalid_argument().at_position(position));
         }
         match mutation {
-            Mutation::Insert(record) | Mutation::Upsert(record) => record
-                .validate(dimension, schema)
-                .map_err(|error| error.at_position(position))?,
+            Mutation::Insert(record) | Mutation::Upsert(record) => {
+                record
+                    .validate(dimension, schema)
+                    .and_then(|()| {
+                        crate::storage::values::wire::validate_caller_vector_for_precision(
+                            precision,
+                            record.vector(),
+                        )
+                    })
+                    .map_err(|error| error.at_position(position))?;
+            }
             Mutation::Delete(_) => {}
         }
     }

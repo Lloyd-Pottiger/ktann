@@ -74,6 +74,40 @@ impl VectorRecord {
         Ok(Bytes::from(encoder.finish()?))
     }
 
+    /// Widens the canonical encoded vector prefix of a `VectorRecord` produced
+    /// by [`Self::encode_parts`] into `dst` (matching `manifest.config().dimension()`),
+    /// keeping wire framing offsets encapsulated inside `storage::values`.
+    pub(crate) fn decode_encoded_vector_into(
+        manifest: &IndexManifest,
+        encoded: &[u8],
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let config = manifest.config();
+        let dim = config.dimension();
+        if dst.len() != dim {
+            return Err(Error::invalid_argument());
+        }
+        let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, encoded)?;
+        let byte_count = config
+            .vector_precision()
+            .encoded_vector_bytes(dim)
+            .ok_or_else(Error::corruption)?;
+        let raw_vec = decoder.take(byte_count)?;
+        match config.vector_precision() {
+            crate::api::VectorPrecision::F32 => {
+                for (out, &bytes) in dst.iter_mut().zip(raw_vec.as_chunks::<4>().0) {
+                    *out = f32::from_le_bytes(bytes);
+                }
+            }
+            crate::api::VectorPrecision::F16 => {
+                for (out, &bytes) in dst.iter_mut().zip(raw_vec.as_chunks::<2>().0) {
+                    *out = super::wire::f16_bits_to_f32_finite(u16::from_le_bytes(bytes));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes a canonical framed `VectorRecord` for `manifest`.
     pub fn decode(manifest: &IndexManifest, bytes: impl AsRef<[u8]>) -> Result<Self> {
         let mut decoder = Decoder::framed(TAG_VECTOR_RECORD, bytes.as_ref())?;

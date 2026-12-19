@@ -195,7 +195,7 @@ pub(crate) enum PartitionKind {
     Leaf = 0,
     /// A partition above level one holding Child Entries.
     Internal = 1,
-    /// Validated canonical `f32` vector for one `VectorRecord` belonging to a leaf epoch.
+    /// Validated canonical vector bytes (`f32` or `f16`) for one `VectorRecord` belonging to a leaf epoch.
     Record = 2,
 }
 
@@ -1268,7 +1268,7 @@ impl PartitionCache {
         );
     }
 
-    /// Looks up `len` epoch-validated canonical `f32` `VectorRecord` entries
+    /// Looks up `len` epoch-validated canonical `VectorRecord` entries
     /// into caller-reused `out`, bypassing hashing and shard locks when no
     /// records are resident and avoiding per-chunk request/result allocations.
     pub(crate) fn lookup_record_batch_into<'a>(
@@ -1311,7 +1311,7 @@ impl PartitionCache {
         }
     }
 
-    /// Looks up a batch of epoch-validated canonical `f32` `VectorRecord`
+    /// Looks up a batch of epoch-validated canonical `VectorRecord`
     /// entries, for unit tests.
     #[cfg(test)]
     #[must_use]

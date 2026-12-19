@@ -129,6 +129,10 @@ pub enum UpsertResult { Created, Replaced }
 
 Record IDs are opaque `1..=256` bytes. Payloads are opaque `0..=64 KiB` bytes.
 All vector components are finite; dimension must equal the Manifest dimension.
+For `VectorPrecision::F16`, vectors are quantized to canonical IEEE 754 binary16
+before Cosine normalization and routing, so components with `|x| >= 65,520` and
+Cosine vectors that underflow to zero after binary16 rounding fail closed as
+`InvalidArgument`.
 Fields are positional and must exactly match the schema. Insert is
 insert-if-absent and returns `RecordAlreadyExists` when the ID exists. Upsert is
 last-write-wins full replacement. `payload: None` deletes an old payload;
@@ -143,7 +147,8 @@ partial outcomes. Validation is completed before the write transaction begins.
 
 ### 2.2 Point and batch reads
 
-`StoredRecord` returns the ID, vector, typed fields, and a closed payload
+`StoredRecord` returns the ID, stored vector (widened losslessly to `f32` for
+`VectorPrecision::F16`), typed fields, and a closed payload
 projection: `NotLoaded`, `Absent`, or `Present(Bytes)`. Batch get is same-order
 and same-length; duplicate IDs return repeated values while storage may load
 once. Record Location is never public.

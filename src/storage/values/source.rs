@@ -7,7 +7,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{
     Error, ErrorKind, IndexConfig, MAX_PAYLOAD_BYTES, MAX_RECORD_ID_BYTES, Record, Result, Value,
-    VectorPrecision, validate_id,
+    validate_id,
 };
 use crate::storage::keys::TreeKey;
 
@@ -15,7 +15,7 @@ use super::data::{
     encode_fields, encode_typed_value, encode_vector, validate_fields, visit_typed_value_bytes,
 };
 use super::record::{OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_record_id};
-use super::wire::{Decoder, Encoder, f32_to_canonical_f16_bits};
+use super::wire::{Decoder, Encoder, visit_canonical_vector_le_bytes};
 use super::{IndexManifest, TAG_LEAF_ENTRY, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD};
 
 /// Projects the canonical `TreeKey` from positional `fields` using checked indexing.
@@ -38,11 +38,11 @@ pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Re
 /// Exact encoded serving `VectorRecord` value length for a validated `Record`, without allocating.
 pub(crate) fn encoded_vector_record_len(config: &IndexConfig, record: &Record) -> Result<usize> {
     // Tag byte (`TAG_VECTOR_RECORD`) + vector (`dim * element_bytes`) + encoded fields.
-    let mut len = 1_usize.saturating_add(
-        config
-            .dimension()
-            .saturating_mul(config.vector_precision().element_bytes()),
-    );
+    let vector_bytes = config
+        .vector_precision()
+        .encoded_vector_bytes(config.dimension())
+        .unwrap_or(usize::MAX);
+    let mut len = 1_usize.saturating_add(vector_bytes);
     for (schema, value) in config.fields().iter().zip(record.fields()) {
         visit_typed_value_bytes(schema.data_type(), schema.is_nullable(), value, |bytes| {
             len = len.saturating_add(bytes.len());
@@ -51,10 +51,23 @@ pub(crate) fn encoded_vector_record_len(config: &IndexConfig, record: &Record) -
     Ok(len)
 }
 
-/// Estimated raw record byte footprint (ID + `VectorRecord` body + optional `OpaquePayload`)
-/// for resident-mode memory sizing and sub-batching.
+/// Converts a serving `VectorRecord` wire length into the corresponding
+/// in-memory `Record` body estimate (`Record::vector` always holds `Arc<[f32]>`
+/// in RAM regardless of `VectorPrecision`).
+pub(crate) const fn resident_record_body_bytes(
+    config: &IndexConfig,
+    encoded_rec_len: usize,
+) -> usize {
+    let extra_ram_per_dim =
+        size_of::<f32>().saturating_sub(config.vector_precision().element_bytes());
+    encoded_rec_len.saturating_add(config.dimension().saturating_mul(extra_ram_per_dim))
+}
+
+/// Estimated in-memory raw record byte footprint (ID + in-memory `Arc<[f32]>`
+/// vector & fields + optional `OpaquePayload`) for resident-mode memory sizing
+/// and scatter chunking.
 pub(crate) fn estimated_record_bytes(config: &IndexConfig, record: &Record) -> Result<usize> {
-    let rec_len = encoded_vector_record_len(config, record)?;
+    let rec_len = resident_record_body_bytes(config, encoded_vector_record_len(config, record)?);
     let pay_len = record
         .payload()
         .map_or(0, |p| p.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN));
@@ -251,7 +264,27 @@ pub(crate) fn peek_record_id(reader: &mut impl Read) -> Result<Bytes> {
 /// conservation checks. Covering the payload makes every attempt that writes a record write the same
 /// `OpaquePayload` presence and bytes, which `EmitRecords`' blind puts (it never deletes)
 /// rely on.
+/// Fingerprints the source record a Bulk Build Leaf Entry is coded from and
+/// writes its persisted (`f32`-widened) vector into `widened_out` in one pass,
+/// avoiding double `f32 -> f16` quantization during Bulk Build scatter.
+pub(crate) fn record_fingerprint_and_widen_into(
+    config: &IndexConfig,
+    record: &Record,
+    widened_out: &mut [f32],
+) -> Result<u64> {
+    fingerprint_record(config, record, Some(widened_out))
+}
+
+#[cfg(test)]
 pub(crate) fn record_fingerprint(config: &IndexConfig, record: &Record) -> Result<u64> {
+    fingerprint_record(config, record, None)
+}
+
+fn fingerprint_record(
+    config: &IndexConfig,
+    record: &Record,
+    widened_out: Option<&mut [f32]>,
+) -> Result<u64> {
     let mut hasher = Xxh3::new();
     match record.payload() {
         Some(payload) => {
@@ -265,32 +298,12 @@ pub(crate) fn record_fingerprint(config: &IndexConfig, record: &Record) -> Resul
         None => hasher.update(&0_u64.to_le_bytes()),
     }
     hasher.update(&[TAG_VECTOR_RECORD]);
-    // Canonical persistent vector bits matching `IndexConfig::vector_precision()`.
-    let mut buf = [0_u8; 256];
-    match config.vector_precision() {
-        VectorPrecision::F32 => {
-            for chunk in record.vector().chunks(buf.len() / 4) {
-                for (dst, &component) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
-                    let bits = if component == 0.0 {
-                        0
-                    } else {
-                        component.to_bits()
-                    };
-                    *dst = bits.to_le_bytes();
-                }
-                hasher.update(&buf[..chunk.len() * 4]);
-            }
-        }
-        VectorPrecision::F16 => {
-            for chunk in record.vector().chunks(buf.len() / 2) {
-                for (dst, &component) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
-                    let bits = f32_to_canonical_f16_bits(component)?;
-                    *dst = bits.to_le_bytes();
-                }
-                hasher.update(&buf[..chunk.len() * 2]);
-            }
-        }
-    }
+    visit_canonical_vector_le_bytes(
+        config.vector_precision(),
+        record.vector(),
+        widened_out,
+        |chunk| hasher.update(chunk),
+    )?;
     for (schema, value) in config.fields().iter().zip(record.fields()) {
         visit_typed_value_bytes(schema.data_type(), schema.is_nullable(), value, |bytes| {
             hasher.update(bytes);
@@ -371,7 +384,7 @@ pub(crate) fn leaf_entry_value(row_fields: &[u8], rabitq: &[u8]) -> Result<Bytes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DataType, FieldId, FieldSchema, Metric};
+    use crate::api::{DataType, FieldId, FieldSchema, Metric, VectorPrecision};
     use crate::storage::test_support::test_manifest;
 
     /// The Scatter-side record fingerprint equals the fingerprint of the same record's
@@ -434,6 +447,18 @@ mod tests {
                     .unwrap();
                     let fingerprint = parts.fingerprint();
                     assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
+                    let mut widened = vec![0.0_f32; dim];
+                    let fused_fp = record_fingerprint_and_widen_into(
+                        &config,
+                        &record(&vector, values.clone(), payload),
+                        &mut widened,
+                    )
+                    .unwrap();
+                    assert_eq!(fused_fp, fingerprint);
+                    let decoded_rec =
+                        crate::storage::values::VectorRecord::decode(&manifest, &parts.record)
+                            .unwrap();
+                    assert_eq!(widened.as_slice(), decoded_rec.vector());
                     assert_eq!(
                         encoded_vector_record_len(
                             &config,
@@ -441,6 +466,17 @@ mod tests {
                         )
                         .unwrap(),
                         parts.record.len()
+                    );
+                    let est =
+                        estimated_record_bytes(&config, &record(&vector, values.clone(), payload))
+                            .unwrap();
+                    let extra_ram = dim * (size_of::<f32>() - precision.element_bytes());
+                    assert_eq!(
+                        est,
+                        b"id".len()
+                            + parts.record.len()
+                            + extra_ram
+                            + parts.payload.as_ref().map_or(0, Bytes::len)
                     );
                     if !manifest.leaf_field_schemas().is_empty() {
                         let packed = encode_leaf_row_fields(&manifest, &values).unwrap();

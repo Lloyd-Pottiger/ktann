@@ -185,8 +185,8 @@ impl Encoder {
             .ok_or_else(Error::invalid_argument)?;
         self.bytes.reserve(encoded_bytes);
         for &value in values {
-            let bits = if value == 0.0 { 0_u32 } else { value.to_bits() };
-            self.bytes.extend_from_slice(&bits.to_le_bytes());
+            self.bytes
+                .extend_from_slice(&f32_to_canonical_f32_bits(value).to_le_bytes());
         }
         Ok(())
     }
@@ -196,21 +196,25 @@ impl Encoder {
     /// to `+0.0`), leaving the buffer unchanged if any element is non-finite or
     /// overflows binary16 (`|x| >= 65_520.0`).
     pub(crate) fn f16s_le(&mut self, values: &[f32]) -> Result<()> {
+        if values.iter().any(|&v| !f32_fits_f16(v)) {
+            return Err(Error::invalid_argument());
+        }
         let encoded_bytes = values
             .len()
             .checked_mul(2)
             .ok_or_else(Error::invalid_argument)?;
         let start = self.bytes.len();
-        self.bytes.reserve(encoded_bytes);
-        for &value in values {
-            let bits = match f32_to_canonical_f16_bits(value) {
-                Ok(bits) => bits,
-                Err(error) => {
-                    self.bytes.truncate(start);
-                    return Err(error);
-                }
-            };
-            self.bytes.extend_from_slice(&bits.to_le_bytes());
+        let new_len = start
+            .checked_add(encoded_bytes)
+            .ok_or_else(Error::invalid_argument)?;
+        self.bytes.resize(new_len, 0);
+        for (dst, &value) in self.bytes[start..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(values)
+        {
+            *dst = f32_to_canonical_f16_bits_in_range(value).to_le_bytes();
         }
         Ok(())
     }
@@ -465,13 +469,6 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         Ok(())
     }
 
-    /// Validates a contiguous little-endian `f16` vector's canonical finite bits
-    /// in place without allocating.
-    pub(crate) fn validate_canonical_f16s(&mut self, count: usize) -> Result<()> {
-        let _ = self.take_canonical_f16_chunks(count)?;
-        Ok(())
-    }
-
     /// Validates `count` canonical little-endian vector elements in place for
     /// `precision` without allocating.
     pub(crate) fn validate_canonical_vector(
@@ -479,10 +476,11 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         precision: VectorPrecision,
         count: usize,
     ) -> Result<()> {
-        match precision {
-            VectorPrecision::F32 => self.validate_canonical_f32s(count),
-            VectorPrecision::F16 => self.validate_canonical_f16s(count),
-        }
+        let byte_count = precision
+            .encoded_vector_bytes(count)
+            .ok_or_else(Error::corruption)?;
+        let raw = self.take(byte_count)?;
+        validate_canonical_le_vector(precision, raw, count)
     }
 
     pub(crate) fn canonical_f64(&mut self) -> Result<f64> {
@@ -548,43 +546,60 @@ impl Decoder<Bytes> {
     }
 }
 
-/// Converts a finite `f32` into canonical IEEE 754 binary16 bits using
-/// round-to-nearest-even, preserving subnormals and folding `-0.0` (including
-/// negative values that underflow to `-0.0`) to `+0.0` (`0x0000`).
-///
-/// Rejects non-finite inputs and values that round to `±Inf` (`|x| >= 65_520.0`)
-/// as `InvalidArgument`.
+/// Returns canonical little-endian `f32` bits for a finite component (`-0.0` folded to `+0.0`).
+#[inline(always)]
+pub(crate) fn f32_to_canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+/// Returns whether `value` is finite and rounds to a finite IEEE 754 binary16
+/// value (`|value| < 65_520.0`, where `65_520.0_f32.to_bits() == 0x477f_f000`).
+#[inline(always)]
+pub(crate) fn f32_fits_f16(value: f32) -> bool {
+    (value.to_bits() & 0x7fff_ffff) < 0x477f_f000
+}
+
+/// Validates that every component of `values` is representable under `precision`
+/// (finite for `F32`; finite with `|x| < 65_520.0` for `F16`).
 #[inline]
-pub(crate) fn f32_to_canonical_f16_bits(value: f32) -> Result<u16> {
-    if !value.is_finite() {
+pub(crate) fn validate_caller_vector_for_precision(
+    precision: VectorPrecision,
+    values: &[f32],
+) -> Result<()> {
+    let valid = match precision {
+        VectorPrecision::F32 => values.iter().all(|v| v.is_finite()),
+        VectorPrecision::F16 => values.iter().all(|&v| f32_fits_f16(v)),
+    };
+    if !valid {
         return Err(Error::invalid_argument());
     }
-    if value == 0.0 {
-        return Ok(0);
-    }
+    Ok(())
+}
+
+/// Converts a pre-validated `f32` (`f32_fits_f16(value)`) into canonical IEEE
+/// 754 binary16 bits using round-to-nearest-even, preserving subnormals and
+/// folding `-0.0` (including negative underflow) to `+0.0` (`0x0000`).
+#[inline(always)]
+pub(crate) fn f32_to_canonical_f16_bits_in_range(value: f32) -> u16 {
+    debug_assert!(f32_fits_f16(value));
     let bits = value.to_bits();
+    let abs = bits & 0x7fff_ffff;
+    if abs == 0 {
+        return 0;
+    }
     let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x007f_ffff;
+    let exp = (abs >> 23) as i32 - 127;
+    let mant = abs & 0x007f_ffff;
     if exp >= -14 {
-        if exp > 15 {
-            return Err(Error::invalid_argument());
-        }
         let lsb = (mant >> 13) & 1;
-        let rounded_mant = mant + 0x0fff + lsb;
-        let mut h_exp = exp + 15;
-        let mut h_mant = rounded_mant >> 13;
-        if h_mant == 0x0400 {
-            h_mant = 0;
-            h_exp += 1;
-        }
-        if h_exp >= 31 {
-            return Err(Error::invalid_argument());
-        }
-        return Ok(sign | ((h_exp as u16) << 10) | (h_mant as u16));
+        let rounded = mant + 0x0fff + lsb;
+        // Bit-10 carry from `rounded >> 13 == 0x0400` increments the biased
+        // exponent cleanly; `f32_fits_f16` guarantees the biased exponent stays `< 31`.
+        let h = (((exp + 15) as u32) << 10) + (rounded >> 13);
+        return sign | (h as u16);
     }
     if exp < -25 {
-        return Ok(0);
+        return 0;
     }
     let sig = mant | 0x0080_0000;
     let shift = (-1 - exp) as u32;
@@ -592,29 +607,108 @@ pub(crate) fn f32_to_canonical_f16_bits(value: f32) -> Result<u16> {
     let round_bias = (1_u32 << (shift - 1)) - 1 + lsb;
     let h_mant = (sig + round_bias) >> shift;
     if h_mant == 0 {
-        Ok(0)
+        0
     } else {
-        Ok(sign | (h_mant as u16))
+        sign | (h_mant as u16)
     }
 }
 
+/// Converts a finite `f32` into canonical IEEE 754 binary16 bits using
+/// round-to-nearest-even, preserving subnormals and folding `-0.0` (including
+/// negative values that underflow to `-0.0`) to `+0.0` (`0x0000`).
+///
+/// Rejects non-finite inputs and values that round to `±Inf` (`|x| >= 65_520.0`)
+/// as `InvalidArgument`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn f32_to_canonical_f16_bits(value: f32) -> Result<u16> {
+    if !f32_fits_f16(value) {
+        return Err(Error::invalid_argument());
+    }
+    Ok(f32_to_canonical_f16_bits_in_range(value))
+}
+
 /// Widens a validated canonical finite binary16 bit pattern (never `NaN`,
-/// `±Inf`, or `0x8000`) losslessly to `f32`.
+/// `±Inf`, or `0x8000`) losslessly to `f32` using branchless arithmetic so
+/// scalar and ARM64 callers auto-vectorize cleanly.
 #[inline(always)]
 pub(crate) fn f16_bits_to_f32_finite(bits: u16) -> f32 {
     debug_assert!((bits & 0x7c00) != 0x7c00 && bits != 0x8000);
     let sign = u32::from(bits & 0x8000) << 16;
-    let exp = (bits >> 10) & 0x1f;
-    let mant = bits & 0x03ff;
-    if exp != 0 {
-        let f32_exp = (u32::from(exp) + (127 - 15)) << 23;
-        let f32_mant = u32::from(mant) << 13;
-        return f32::from_bits(sign | f32_exp | f32_mant);
+    let exp = bits & 0x7c00;
+    let mag = u32::from(bits & 0x7fff);
+    // Normal values shift exponent bias from 15 to 127 (+112); if unvalidated
+    // `±Inf`/`NaN` (`exp == 0x7c00`) ever reached a release build, +224 maps
+    // exponent 31 to 255 (`±Inf`/`NaN`) rather than a finite float.
+    let exp_bias = if exp == 0x7c00 { 224 << 23 } else { 112 << 23 };
+    let normal = (mag << 13) + exp_bias;
+    // Subnormals (`exp == 0`): `mag <= 1023`, so `(mag << 13) + (113 << 23)` is
+    // exact `2^-14 + mag * 2^-24`; subtracting `2^-14` yields exact
+    // `mag * 2^-24` (and `+0.0` when `mag == 0`).
+    let subnormal =
+        (f32::from_bits((mag << 13) + (113 << 23)) - f32::from_bits(113 << 23)).to_bits();
+    f32::from_bits(sign | if exp != 0 { normal } else { subnormal })
+}
+
+/// Validates `values` for `precision`, streams canonical little-endian vector
+/// bytes in stack chunks to `on_chunk`, and optionally writes the persisted
+/// (`f32`-widened) element values into `widened_out` in the same single pass.
+pub(crate) fn visit_canonical_vector_le_bytes(
+    precision: VectorPrecision,
+    values: &[f32],
+    mut widened_out: Option<&mut [f32]>,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> Result<()> {
+    validate_caller_vector_for_precision(precision, values)?;
+    if let Some(out) = widened_out.as_deref()
+        && out.len() != values.len()
+    {
+        return Err(Error::invalid_argument());
     }
-    // Multiplying an exact integer significand (<= 1023) by 2^-24 is exact on
-    // every IEEE 754 target; `bits == 0x8000` is rejected prior to entry.
-    let mag = f32::from(mant) * f32::from_bits((127 - 24) << 23);
-    if sign != 0 { -mag } else { mag }
+    let mut buf = [0_u8; 256];
+    match precision {
+        VectorPrecision::F32 => {
+            let mut offset = 0;
+            for chunk in values.chunks(buf.len() / 4) {
+                for (dst, &component) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                    *dst = f32_to_canonical_f32_bits(component).to_le_bytes();
+                }
+                if let Some(out) = widened_out.as_deref_mut() {
+                    out[offset..offset + chunk.len()].copy_from_slice(chunk);
+                    offset += chunk.len();
+                }
+                on_chunk(&buf[..chunk.len() * 4]);
+            }
+        }
+        VectorPrecision::F16 => {
+            let mut offset = 0;
+            for chunk in values.chunks(buf.len() / 2) {
+                match widened_out.as_deref_mut() {
+                    Some(out) => {
+                        for ((dst, widened), &component) in buf
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(&mut out[offset..offset + chunk.len()])
+                            .zip(chunk)
+                        {
+                            let bits = f32_to_canonical_f16_bits_in_range(component);
+                            *dst = bits.to_le_bytes();
+                            *widened = f16_bits_to_f32_finite(bits);
+                        }
+                        offset += chunk.len();
+                    }
+                    None => {
+                        for (dst, &component) in buf.as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
+                            *dst = f32_to_canonical_f16_bits_in_range(component).to_le_bytes();
+                        }
+                    }
+                }
+                on_chunk(&buf[..chunk.len() * 2]);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Quantizes `src` through canonical IEEE 754 binary16 and widens each element
@@ -624,10 +718,25 @@ pub(crate) fn quantize_f16_widened_into(src: &[f32], dst: &mut [f32]) -> Result<
     if src.len() != dst.len() {
         return Err(Error::invalid_argument());
     }
+    validate_caller_vector_for_precision(VectorPrecision::F16, src)?;
     for (out, &value) in dst.iter_mut().zip(src) {
-        *out = f16_bits_to_f32_finite(f32_to_canonical_f16_bits(value)?);
+        *out = f16_bits_to_f32_finite(f32_to_canonical_f16_bits_in_range(value));
     }
     Ok(())
+}
+
+/// Validates that `raw_vector` holds `dim` canonical little-endian elements for
+/// `precision` (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`).
+#[inline(always)]
+pub(crate) fn validate_canonical_le_vector(
+    precision: VectorPrecision,
+    raw_vector: &[u8],
+    dim: usize,
+) -> Result<()> {
+    match precision {
+        VectorPrecision::F32 => validate_canonical_le_f32s(raw_vector, dim),
+        VectorPrecision::F16 => validate_canonical_le_f16s(raw_vector, dim),
+    }
 }
 
 /// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
@@ -852,11 +961,11 @@ mod tests {
             (2.0_f32.powi(-14), 0x0400),
             (f32::from_bits(2.0_f32.powi(-14).to_bits() - 1), 0x0400),
             (2.0_f32.powi(-24), 0x0001),
-            ((-2.0_f32).powi(-24), 0x0001),
             (-(2.0_f32.powi(-24)), 0x8001),
             (2.0_f32.powi(-25), 0x0000),
             (-(2.0_f32.powi(-25)), 0x0000),
             (f32::from_bits(2.0_f32.powi(-25).to_bits() + 1), 0x0001),
+            (-f32::from_bits(2.0_f32.powi(-25).to_bits() + 1), 0x8001),
             (-1.0e-9, 0x0000),
             (1.0 + 2.0_f32.powi(-11), 0x3c00),
             (1.0 + 3.0 * 2.0_f32.powi(-11), 0x3c02),

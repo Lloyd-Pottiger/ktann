@@ -261,6 +261,7 @@ impl Harness {
                 "name",
                 "dimension",
                 "metric",
+                "precision",
                 "fields",
                 "tree-key-fields",
                 "min-entries",
@@ -306,6 +307,7 @@ impl Harness {
                 "name",
                 "dimension",
                 "metric",
+                "precision",
                 "fields",
                 "tree-key-fields",
                 "min-entries",
@@ -1204,7 +1206,12 @@ fn parse_index_config(directive: &Directive) -> ktann::api::Result<IndexConfig> 
         "InnerProduct" => Metric::InnerProduct,
         other => panic!("unknown metric `{other}` at line {}", directive.line),
     };
-    let mut config = IndexConfig::new(dimension, metric)?;
+    let precision = match directive.arg("precision").unwrap_or("F32") {
+        "F32" => ktann::api::VectorPrecision::F32,
+        "F16" => ktann::api::VectorPrecision::F16,
+        other => panic!("unknown precision `{other}` at line {}", directive.line),
+    };
+    let mut config = IndexConfig::new(dimension, metric)?.with_vector_precision(precision);
 
     let fields = parse_fields(directive)?;
     if !fields.is_empty() {

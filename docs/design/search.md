@@ -81,11 +81,13 @@ vector, accumulates strictly in fixed eight-chain `f64` (fusing canonical
 little-endian `f32` or binary16 validation directly over raw `VectorRecord`
 bytes or scoring `CachedRecord` entries reusing validated native `Arc<[u8]>`
 vector bytes and precomputed exact Cosine `f64` norms), and defines the
-rankings below. On `x86_64`, single-accumulator paths compile safe Rust under
-AVX2 and dual-accumulator paths (and `F16` widening when F16C is supported) use
-explicit 4-wide non-FMA AVX2 `f64` intrinsics (`_mm256_cvtph_ps` +
-`_mm256_cvtps_pd` for `F16`); with no FMA contraction and the fixed reduction
-order, rankings are bit-identical to the portable path:
+rankings below. On `x86_64`, single-accumulator `F32` paths compile safe Rust
+under AVX2, while dual-accumulator `F32` paths (paired cached scoring and cold
+Cosine `(dot, norm_sq)`) and all `F16` paths when F16C is supported use explicit
+4-wide non-FMA AVX2 `f64` intrinsics (`_mm_cvtph_ps` + `_mm256_cvtps_pd` for
+`F16`, fusing single-pass canonical validation on cold reads); with no FMA
+contraction and the fixed reduction order, rankings are bit-identical to the
+portable path:
 
 - **L2**: squared distance `sum((q_i - x_i)^2)`, with `SearchHit::distance`
   returning its Euclidean square root;
@@ -468,23 +470,24 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
      leaf's `cache_epoch` (storing Record IDs `<= 16` bytes inline inside
      `RecordKey` with zero heap allocation or pointer chase); hits score via
      `ExactQuery::distance_cached` / `distance_pair_cached` over cached
-     `CachedRecord` (`Arc<[f32]>` + precomputed exact eight-chain `f64` Cosine
+     `CachedRecord` (`Arc<[u8]>` canonical little-endian vector bytes for the
+     index's `VectorPrecision` + precomputed exact eight-chain `f64` Cosine
      norm) with zero KV read. Every membership change, including a drain move or
      an in-place replacement, advances the leaf's epoch, so leaves in every
      state share the record cache.
   2. Cache misses batch-read `LogicalKey::Record` from the same
      snapshot via `batch_get_raw_records` (`record_load_batch`: `32..=1_024`
-     records targeting `4 MiB`), running full fail-closed
-     `decode_vector_record_with` (fused little-endian `f32` validation +
-     eight-chain `f64` ranking, plus trailing field validation). Missing
-     or corrupt records fail closed as `Corruption` and are never cached;
-     before allocating `Arc<[f32]>`, misses check
+     records targeting `4 MiB` of raw vector bytes), running full fail-closed
+     `VectorRecord::decode_with` (canonical little-endian `f32`/`f16`
+     validation + eight-chain `f64` ranking, plus trailing field validation).
+     Missing or corrupt records fail closed as `Corruption` and are never
+     cached; before allocating `Arc<[u8]>`, misses check
      `PartitionCache::should_admit_record` (a lock-free residual-capacity and
-     two-generation doorkeeper gate), taking the zero-allocation
-     `distance_le_bytes` path for gated 1-hit misses and batch-installing
-     admitted validated `CachedRecord` entries (`dim` floats + exact Cosine `f64`
-     norm computed in the same single pass; no payload or filter fields) via
-     `install_admitted_record_batch`.
+     two-generation doorkeeper gate), skipping allocation and shard write locks
+     for gated 1-hit misses and batch-installing admitted validated
+     `CachedRecord` entries (`dim * precision.element_bytes()` bytes + exact
+     Cosine `f64` norm computed in the same pass; no payload or filter fields)
+     via `install_admitted_record_batch`.
 
 ### 6.4 Intermediate topology
 
@@ -540,7 +543,7 @@ and `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `Arc<LeafBody>` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` | `"internal"` | Shared `(level, Arc<InternalBody>)` (child keys, quantized `i8`/`u4` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)` and level-specific centroid format; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
-| `Record` | `"record"` | Validated `CachedRecord` (`Arc<[f32]>` canonical vector of `dim` floats plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
+| `Record` | `"record"` | Validated `CachedRecord` (`Arc<[u8]>` canonical little-endian vector bytes for the index's `VectorPrecision` plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
 `Record` -> `Leaf` -> `Internal` via one unified table-driven budget trim:
