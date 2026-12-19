@@ -17,7 +17,7 @@
 //!
 //! - **Empty-root growth.** A foreground write route lazily installs the
 //!   tree's Tree Manifest and initial leaf root through
-//!   [`tree_manifest::create_tree_with_id`]; concurrent first inserts race through the
+//!   `tree_manifest::create_tree_with_id`; concurrent first inserts race through the
 //!   unique directory insertion, and the loser retries and observes the
 //!   winner's tree. Reads never create a tree and route an absent tree to
 //!   `None`.
