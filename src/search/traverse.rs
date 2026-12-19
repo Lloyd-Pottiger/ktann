@@ -357,6 +357,7 @@ pub(crate) async fn traverse<T: ReadOps>(
         !matches!(request.predicates, TreePredicates::PerTree(per_tree) if per_tree.len() != request.trees.len())
     );
     let prefetched_root_header = request.prefetched_root_header.take();
+    #[cfg(any(test, debug_assertions))]
     debug_assert!(kernel.validate_routing(request.routing).is_ok());
     let manifest = txn.require_manifest()?;
     let query = RaBitQQuery::from_validated(request.routing, manifest.config().metric());
