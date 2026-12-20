@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    ErrorKind, Index, IndexConfig, Mutation, OperationOptions, Record, Value, VerifyOptions,
+    BulkBuildOptions, BulkWorkerOptions, ErrorKind, Index, IndexConfig, Mutation, OperationOptions,
+    Record, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
@@ -16,7 +17,14 @@ use crate::metrics::MetricCapture;
 use crate::report::{ConstructionMeasurements, ConstructionPhase, PartitionStateCounts, Topology};
 use crate::resource::ResourceSnapshot;
 use crate::runner::{error_at, phase_announced, phase_completed, phase_resources, phase_started};
-use crate::scenario::{ScenarioSpec, index_config};
+use crate::scenario::{ScenarioSpec, index_config, is_large_profile};
+
+/// Default worker memory ceiling for streaming multi-million-vector Bulk Builds (`2 GiB`).
+const DEFAULT_BULK_MEMORY_BYTES: usize = 2 << 30;
+/// Default scratch disk ceiling for streaming multi-million-vector Bulk Builds (`64 GiB`).
+const DEFAULT_BULK_SCRATCH_BYTES: u64 = 64 << 30;
+/// Default planning sample floor for Bulk Builds without a routing experiment override.
+const DEFAULT_BULK_SAMPLE_ITEMS: usize = 1_024;
 
 /// Materializes bounded mutation batches before the first submission timer.
 pub(super) fn mutation_batches(
@@ -64,7 +72,7 @@ pub(super) async fn prepare_index<B: Backend>(
     ),
     String,
 > {
-    if spec.routing_experiment.is_some() {
+    if spec.uses_bulk_build() {
         return prepare_bulk_index(runtime, backend_counters, metric_capture, spec, dataset).await;
     }
     let index_config = index_config(spec)?;
@@ -182,12 +190,15 @@ async fn load_index<B: Backend>(
     dataset: &BenchmarkDataset,
     spec: &ScenarioSpec,
 ) -> Result<(), String> {
-    let batch_size = if spec.profile == "large" {
+    if dataset.base_source.is_some() {
+        return Err("streaming datasets require Bulk Build construction".to_owned());
+    }
+    let batch_size = if is_large_profile(spec.profile) {
         spec.import_batch_size
     } else {
         50
     };
-    let fields = if spec.profile == "large" {
+    let fields = if is_large_profile(spec.profile) {
         Vec::new()
     } else {
         vec![Value::I64(0), Value::I64(0)]
@@ -392,11 +403,15 @@ pub(super) async fn verified_topology<B: Backend>(
     })
 }
 
-/// Applies larger verification bounds only to the declared million-vector profile.
+/// Applies larger verification bounds to the million-plus-vector profiles.
 fn verify_options(spec: &ScenarioSpec) -> Result<VerifyOptions, String> {
-    if spec.profile == "large" {
+    if is_large_profile(spec.profile) {
+        let objects = u64::try_from(spec.base_vectors)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(10)
+            .max(10_000_000);
         VerifyOptions::default()
-            .with_object_limit(10_000_000)
+            .with_object_limit(objects)
             .and_then(|options| options.with_memory_limit_bytes(1 << 30))
             .map_err(|error| error_at("configure verification", error))
     } else {
@@ -408,7 +423,7 @@ fn verify_options(spec: &ScenarioSpec) -> Result<VerifyOptions, String> {
 pub(super) fn settle_timeout(spec: &ScenarioSpec) -> Duration {
     match spec.profile {
         "smoke" => Duration::from_secs(30),
-        "large" => Duration::from_secs(6 * 60 * 60),
+        "large" | "xlarge" => Duration::from_secs(6 * 60 * 60),
         _ => Duration::from_secs(120),
     }
 }
@@ -455,46 +470,79 @@ async fn prepare_bulk_index<B: Backend>(
     ),
     String,
 > {
-    let experiment = spec
-        .routing_experiment
-        .as_ref()
-        .expect("routing experiment");
     let root = tempfile::tempdir().map_err(|e| e.to_string())?;
     let config = index_config(spec)?;
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).map_err(|e| e.to_string())?;
+    let rounds = spec
+        .refinement_rounds
+        .map(|rounds| {
+            u8::try_from(rounds).map_err(|_| "refinement rounds exceed u8 range".to_owned())
+        })
+        .transpose()?;
+    let (bulk_options, worker) = if let Some(experiment) = spec.routing_experiment.as_ref() {
+        (
+            experiment.bulk_options(rounds),
+            experiment.worker(workspace),
+        )
+    } else {
+        let mut options = BulkBuildOptions::new()
+            .with_sample_items(DEFAULT_BULK_SAMPLE_ITEMS)
+            .map_err(|e| error_at("configure bulk build", e))?;
+        if let Some(rounds) = rounds {
+            options = options
+                .with_refinement_rounds(rounds)
+                .map_err(|e| error_at("configure bulk refinement", e))?;
+        }
+        let worker = BulkWorkerOptions::new()
+            .with_workspace(workspace)
+            .and_then(|worker| worker.with_memory_bytes(DEFAULT_BULK_MEMORY_BYTES))
+            .and_then(|worker| worker.with_scratch_bytes(DEFAULT_BULK_SCRATCH_BYTES))
+            .map_err(|e| error_at("configure bulk worker", e))?;
+        (options, worker)
+    };
+    let settings = crate::report::bulk_build_settings(&bulk_options, &worker);
     drop(capture.snapshot());
     let before = backend_counters.snapshot();
     let resources = ResourceSnapshot::capture()?;
-    let started = Instant::now();
-    let records: Arc<Vec<Record>> = Arc::new(
-        dataset
-            .ids
-            .iter()
-            .zip(&dataset.base)
-            .map(|(id, vector)| Record::new(id.clone(), Arc::clone(vector), vec![]))
-            .collect::<ktann::api::Result<Vec<_>>>()
-            .map_err(|e| error_at("capture bulk source", e))?,
-    );
-    let capture_seconds = started.elapsed().as_secs_f64();
-    let bulk_options = experiment.bulk_options(spec.refinement_rounds.map(|rounds| rounds as u8));
+    let started = phase_started(spec, "bulk build");
     let job = runtime
-        .start_bulk_build("benchmark", config)
+        .start_bulk_build("benchmark", config.clone())
         .await
         .map_err(|e| error_at("reserve bulk index", e))?;
-    let workspace = root.path().join("workspace");
-    let worker = experiment.worker(workspace.clone());
-    let settings = crate::report::bulk_build_settings(&bulk_options, &worker);
-    std::fs::create_dir(&workspace).map_err(|e| e.to_string())?;
-    let (index, stages) = job
-        .complete_with_report(
-            move || {
-                let recs = Arc::clone(&records);
-                (0..recs.len()).map(move |i| Ok(recs[i].clone()))
-            },
-            bulk_options,
-            worker,
-        )
-        .await
-        .map_err(|e| error_at("complete bulk index", e))?;
+    let (capture_seconds, index, stages) = if let Some(source) = dataset.base_source.as_ref() {
+        let bulk_source = source.bulk_source(&config, bulk_options, &worker);
+        let capture_seconds = started.elapsed().as_secs_f64();
+        let (index, stages) = job
+            .complete_with_report(bulk_source, bulk_options, worker)
+            .await
+            .map_err(|e| error_at("complete bulk index", e))?;
+        (capture_seconds, index, stages)
+    } else {
+        let records: Arc<Vec<Record>> = Arc::new(
+            dataset
+                .ids
+                .iter()
+                .zip(&dataset.base)
+                .map(|(id, vector)| Record::new(id.clone(), Arc::clone(vector), vec![]))
+                .collect::<ktann::api::Result<Vec<_>>>()
+                .map_err(|e| error_at("capture bulk source", e))?,
+        );
+        let capture_seconds = started.elapsed().as_secs_f64();
+        let (index, stages) = job
+            .complete_with_report(
+                move || {
+                    let recs = Arc::clone(&records);
+                    (0..recs.len()).map(move |i| Ok(recs[i].clone()))
+                },
+                bulk_options,
+                worker,
+            )
+            .await
+            .map_err(|e| error_at("complete bulk index", e))?;
+        (capture_seconds, index, stages)
+    };
+    phase_completed(spec, "bulk build", started);
     let imported = ResourceSnapshot::capture()?;
     let imported_io = backend_counters.snapshot();
     let import_seconds = started.elapsed().as_secs_f64();
@@ -637,5 +685,13 @@ mod tests {
         assert!(!progress_is_stalled(8, Duration::from_millis(1_900)));
         assert!(!progress_is_stalled(1, Duration::from_secs(5)));
         assert!(progress_is_stalled(2, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn verify_options_scales_object_limit_for_ten_million_vectors() {
+        let large = crate::scenario::scenarios("large").unwrap().remove(0);
+        let xlarge = crate::scenario::scenarios("xlarge").unwrap().remove(0);
+        assert_eq!(verify_options(&large).unwrap().object_limit(), 10_000_000);
+        assert_eq!(verify_options(&xlarge).unwrap().object_limit(), 100_000_000);
     }
 }

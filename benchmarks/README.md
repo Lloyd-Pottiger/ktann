@@ -11,6 +11,7 @@ comparisons. Results are empirical measurements, not an SLA.
 | `ktann-bench run --profile smoke` | Runner, adapter, cache, routing, contention, and lifecycle functionality | CI and quick checks; timings are not performance baselines |
 | `ktann-bench run --profile full` | Synthetic distribution/cache baselines, mixed read/write costs, and SIFTsmall online import lifecycle | Relevant query, storage, runtime, or maintenance changes on an idle host |
 | `ktann-bench run --profile large` | Cohere 1M / SIFT1M recall versus query cost | Main evidence for ANN quality and routing decisions |
+| `ktann-bench run --profile xlarge` | Cohere 10M streaming Bulk Build and recall versus query cost | Opt-in 10M-scale construction and serving evaluation |
 | `ktann-bench run --profile diagnostic` | Fashion-MNIST high-dimensional queries and sustained admission saturation | On demand for relevant query or admission changes |
 | [`ktann-vdbbench-bridge`](vdbbench.md) | Bulk Build phase costs and VectorDBBench query/filter workloads | Construction changes and external benchmark comparisons |
 | [`ktann-mutable-tree`](routing-experiments.md#mutable-tree-update-history-ktann-mutable-tree) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to routing or maintenance |
@@ -42,6 +43,7 @@ cargo run --release -p ktann-benchmarks --bin ktann-bench -- \
 | `smoke` (6) | `ann-warm-cache`, `quality-routing-smoke`, `ann-cache-disabled`, `mixed-search50-update50-hot`, `backend-admission-saturated`, `import-to-search-lifecycle` | Functional CI checks |
 | `full` (7) | `ann-clustered`, `ann-skewed`, `ann-duplicates`, `ann-cache-disabled`, `mixed-search95-update5`, `mixed-search50-update50-hot`, `import-to-search-lifecycle` | Performance comparisons on an idle host |
 | `large` (2) | `quality-cohere-1m`, `quality-sift-1m` | Recall vs search cost on supplied ground truth |
+| `xlarge` (1) | `quality-cohere-10m` | Opt-in 10M streaming Bulk Build + recall curve |
 | `diagnostic` (2) | `ann-fashion-mnist`, `backend-admission-saturated` | Opt-in high-dimensional / saturation diagnostics |
 
 `diagnostic` is excluded from `full`; select one via `--scenario` or run both:
@@ -70,7 +72,7 @@ cargo run --release -p ktann-benchmarks \
   run --backend foundationdb --profile smoke --output foundationdb-smoke.json
 ```
 
-### Large datasets
+### Large and xlarge datasets
 
 Prepare the pinned files described in [datasets/README.md](datasets/README.md)
 and set `KTANN_BENCH_DATASET_CACHE` (default `/tmp/vectordb_bench/dataset`):
@@ -79,6 +81,21 @@ and set `KTANN_BENCH_DATASET_CACHE` (default `/tmp/vectordb_bench/dataset`):
 cargo run --release -p ktann-benchmarks --bin ktann-bench -- \
   run --backend rocksdb --profile large --worker-threads 8 \
   --output rocksdb-large.json
+```
+
+For Cohere 10M (`--profile xlarge`, scenario `quality-cohere-10m`), base
+Parquet shards stream directly into Bulk Build (`2 GiB` default worker memory,
+`64 GiB` scratch ceiling, overridable via `--refinement-rounds` and
+`--routing-experiment`) without loading the full 10M corpus into RAM. Use
+`--rocksdb-path` to persist the built fixture and `--reuse-index true` to
+re-measure queries across cache or beam settings (base shards are not required
+on disk when reusing a full-corpus fixture):
+
+```sh
+cargo run --release -p ktann-benchmarks --bin ktann-bench -- \
+  run --backend rocksdb --profile xlarge --scenario quality-cohere-10m \
+  --refinement-rounds 2 --rocksdb-path /path/to/cohere-10m-fixture \
+  --worker-threads 8 --output rocksdb-cohere-10m.json
 ```
 
 Each curve uses `k=100`, 1,000 held-out queries, 1,000 warmups, 16 concurrent

@@ -40,7 +40,7 @@ pub(super) async fn run_lifecycle_case<B: Backend>(
         .await
         .map_err(|error| error_at("create lifecycle index", error))?;
     let batches = mutation_batches(dataset, spec.import_batch_size, "construct import record")?;
-    let truths = exact_truth(dataset, spec.metric, spec.k);
+    let truths = exact_truth(dataset, spec.metric, spec.k)?;
     let requests = lifecycle_requests(dataset, spec)?;
     let _ = metric_capture.snapshot();
     let (import, case_baseline) =

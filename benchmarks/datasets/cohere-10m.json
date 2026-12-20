@@ -1,0 +1,97 @@
+{
+  "id": "vectordbbench-cohere-large-10m",
+  "source_revision": "VectorDBBench@08fabb2df7436bbaffb549f6d1144d66f14b9fb2; S3 object versions pinned per file",
+  "format": "vectordbbench_parquet",
+  "metric": "cosine",
+  "dimension": 768,
+  "base_vectors": 10000000,
+  "source_query_vectors": 1000,
+  "benchmark_query_vectors": 1000,
+  "ground_truth_neighbors": 100,
+  "files": [
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-00-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-00-of-10.parquet?versionId=1E1t6gAAOvgdPrPN2uM1SDpC6TSfMMjz",
+      "bytes": 4716629630,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "8a17f119b49ba42aecae289fa5388b6d-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-01-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-01-of-10.parquet?versionId=ZPOAL2z0MN8w8rBKX.0gRF1sXxrF2hyC",
+      "bytes": 4716550486,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "8d2d2719369b122c8cacf94ef4e8780a-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-02-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-02-of-10.parquet?versionId=bOAVUDlVPqQfHQ9rVCxa2Cnq0eznspGV",
+      "bytes": 4716640692,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "a7b6b0bb12618340fd1f61efc6e6ddb1-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-03-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-03-of-10.parquet?versionId=mQAAiRpq7dVEADJW.BwA7a6I2PV2RsPo",
+      "bytes": 4716554780,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "9bf373f744648014c8c8086591fe4ef3-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-04-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-04-of-10.parquet?versionId=.XbPFFL8a44orMxHqu4wyIfddikjR4qU",
+      "bytes": 4716645874,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "e638b9ad63a8763555465d127b923b0b-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-05-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-05-of-10.parquet?versionId=tppZ9XplDh.52z45A4MwKsbKQygQAVxk",
+      "bytes": 4716586391,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "292f95570d150a48609b9d3c144c7509-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-06-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-06-of-10.parquet?versionId=W28QgIK0SchekQV9L3EGk.4egKBLxD5.",
+      "bytes": 4716638192,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "90dd291b07a7524e71fdc8830cfb349c-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-07-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-07-of-10.parquet?versionId=Y9vTbGCwWW7jkye13nLXsDtut8veXfw.",
+      "bytes": 4716625132,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "66c09d31c0021e1166f2db0bf9570e6b-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-08-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-08-of-10.parquet?versionId=cGkffMVAqHrBhVXwArvBxDDb3hBArxCv",
+      "bytes": 4716645984,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "0b83fe4e6f4a0df49871fc479c20d9de-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "base",
+      "path": "cohere/cohere_large_10m/shuffle_train-09-of-10.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/shuffle_train-09-of-10.parquet?versionId=RZx9m_z0JzliWZYeFdJYnweyU6ZxCo3m",
+      "bytes": 4716521342,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "b4485055d99c1a9bd39e782f6ccb77e1-563", "part_bytes": 8388608 }
+    },
+    {
+      "role": "queries",
+      "path": "cohere/cohere_large_10m/test.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/test.parquet?versionId=hRTGwzjKQpyF37JqYHlRfZ8u1ZwBCgm3",
+      "bytes": 3132648,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "293629678416c4e1b8076e45d17ba569", "part_bytes": 8388608 }
+    },
+    {
+      "role": "ground_truth",
+      "path": "cohere/cohere_large_10m/neighbors.parquet",
+      "url": "https://assets.zilliz.com/benchmark/cohere_large_10m/neighbors.parquet?versionId=TFWxxozJ32ew7H6I8EU60LdbHJexmj31",
+      "bytes": 38836969,
+      "checksum": { "algorithm": "s3_etag_md5", "value": "9c8b11e2d6966baa303054ee5ba2b030-5", "part_bytes": 8388608 }
+    }
+  ]
+}

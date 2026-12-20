@@ -9,19 +9,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, LargeListArray,
-    ListArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array,
+    LargeListArray, ListArray, RecordBatch, UInt32Array, UInt64Array,
 };
 use bytes::Bytes;
+use ktann::api::{
+    BulkBuildOptions, BulkSource, BulkWorkerOptions, Error, ErrorKind, IndexConfig, Record,
+};
 use md5::{Digest as _, Md5};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use xxhash_rust::xxh3::Xxh3;
 
-use super::{BenchmarkDataset, checksum};
+use super::{BenchmarkDataset, checksum, update_vector};
 use crate::report::{DatasetFileMetadata, DatasetMetadata, DatasetSourceMetadata};
 
 const DEFAULT_CACHE_DIR: &str = "/tmp/vectordb_bench/dataset";
+const STREAMING_BASE_THRESHOLD: usize = 2_000_000;
+const PARQUET_READ_BATCH_ROWS: usize = 1_024;
 
 type IdVectors = (Vec<Bytes>, Vec<Arc<[f32]>>);
 
@@ -67,6 +74,307 @@ struct FileChecksum {
     part_bytes: Option<usize>,
 }
 
+/// Re-iterable streaming Parquet base corpus for multi-million-vector datasets
+/// that do not fit comfortably in host RAM alongside index construction.
+#[derive(Clone, Debug)]
+pub struct StreamingParquetBase {
+    files: Vec<PathBuf>,
+    dimension: usize,
+    limit: usize,
+    manifest_base_vectors: usize,
+    base_files_digest: [u8; 16],
+    identity: String,
+}
+
+impl StreamingParquetBase {
+    fn new(
+        files: Vec<PathBuf>,
+        dimension: usize,
+        limit: usize,
+        manifest_base_vectors: usize,
+        base_files_digest: [u8; 16],
+    ) -> Self {
+        let identity = streaming_base_identity(base_files_digest, limit);
+        Self {
+            files,
+            dimension,
+            limit,
+            manifest_base_vectors,
+            base_files_digest,
+            identity,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_files(files: Vec<PathBuf>, dimension: usize, limit: usize) -> Self {
+        Self::new(files, dimension, limit, limit, [0_u8; 16])
+    }
+
+    /// Returns the number of logical base vectors exposed by this view.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.limit
+    }
+
+    /// Returns the deterministic identity of the base corpus and row limit.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Returns whether this view covers the complete manifest base corpus.
+    #[must_use]
+    pub const fn is_full_corpus(&self) -> bool {
+        self.limit == self.manifest_base_vectors
+    }
+
+    /// Returns a prefix view bounded to `limit` base vectors.
+    pub(crate) fn with_limit(&self, limit: usize) -> Result<Self, String> {
+        if limit == 0 || limit > self.limit {
+            return Err(format!(
+                "streaming base limit {limit} must be in 1..={}",
+                self.limit
+            ));
+        }
+        Ok(Self::new(
+            self.files.clone(),
+            self.dimension,
+            limit,
+            self.manifest_base_vectors,
+            self.base_files_digest,
+        ))
+    }
+
+    /// Opens a streaming pass over `(id, vector)` pairs for bounded exact-truth computation.
+    pub(crate) fn iter_id_vectors(&self) -> ParquetRowIter {
+        ParquetRowIter::full(self.files.clone(), self.dimension, self.limit)
+    }
+
+    /// Wraps this streaming base corpus as a [`BulkSource`] with bounded
+    /// cross-shard sampling when building the full shuffled corpus.
+    pub(crate) fn bulk_source(
+        self: &Arc<Self>,
+        config: &IndexConfig,
+        options: BulkBuildOptions,
+        worker: &BulkWorkerOptions,
+    ) -> ParquetBulkSource {
+        let sample_target = if self.is_full_corpus() {
+            options
+                .recommended_sample_items(config, self.limit as u64, worker)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        ParquetBulkSource {
+            base: Arc::clone(self),
+            sample_target,
+        }
+    }
+}
+
+/// [`BulkSource`] adapter streaming Parquet shards directly into `BulkBuildJob::complete`.
+#[derive(Clone)]
+pub(crate) struct ParquetBulkSource {
+    base: Arc<StreamingParquetBase>,
+    sample_target: usize,
+}
+
+impl BulkSource for ParquetBulkSource {
+    type Records = ParquetRecordIter;
+    type Sample = ParquetRecordIter;
+
+    fn records(&self) -> Self::Records {
+        ParquetRecordIter::new(ParquetRowIter::full(
+            self.base.files.clone(),
+            self.base.dimension,
+            self.base.limit,
+        ))
+    }
+
+    fn sample(&self) -> Option<(Self::Sample, u64)> {
+        if !self.base.is_full_corpus()
+            || self.sample_target == 0
+            || self.base.limit <= self.sample_target
+            || self.base.files.is_empty()
+        {
+            return None;
+        }
+        let per_file = self.sample_target.div_ceil(self.base.files.len());
+        Some((
+            ParquetRecordIter::new(ParquetRowIter::sampled(
+                self.base.files.clone(),
+                self.base.dimension,
+                self.sample_target,
+                per_file,
+            )),
+            self.base.limit as u64,
+        ))
+    }
+}
+
+/// Streams `(id, vector)` rows lazily across one or more Parquet shard files.
+pub(crate) struct ParquetRowIter {
+    files: Vec<PathBuf>,
+    file_index: usize,
+    dimension: usize,
+    remaining: usize,
+    per_file_limit: Option<usize>,
+    file_remaining: usize,
+    reader: Option<ParquetRecordBatchReader>,
+    current_path: Option<PathBuf>,
+    current_batch: Option<RecordBatch>,
+    batch_row: usize,
+    failed: bool,
+}
+
+impl ParquetRowIter {
+    fn full(files: Vec<PathBuf>, dimension: usize, limit: usize) -> Self {
+        Self {
+            files,
+            file_index: 0,
+            dimension,
+            remaining: limit,
+            per_file_limit: None,
+            file_remaining: 0,
+            reader: None,
+            current_path: None,
+            current_batch: None,
+            batch_row: 0,
+            failed: false,
+        }
+    }
+
+    fn sampled(files: Vec<PathBuf>, dimension: usize, total_limit: usize, per_file: usize) -> Self {
+        Self {
+            files,
+            file_index: 0,
+            dimension,
+            remaining: total_limit,
+            per_file_limit: Some(per_file),
+            file_remaining: 0,
+            reader: None,
+            current_path: None,
+            current_batch: None,
+            batch_row: 0,
+            failed: false,
+        }
+    }
+
+    fn next_batch(&mut self) -> Result<bool, String> {
+        loop {
+            if let Some(reader) = self.reader.as_mut() {
+                if self.per_file_limit.is_none() || self.file_remaining > 0 {
+                    match reader.next() {
+                        Some(Ok(batch)) => {
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            self.current_batch = Some(batch);
+                            self.batch_row = 0;
+                            return Ok(true);
+                        }
+                        Some(Err(error)) => {
+                            let display = self
+                                .current_path
+                                .as_ref()
+                                .map_or_else(String::new, |p| p.display().to_string());
+                            return Err(format!("read {display}: {error}"));
+                        }
+                        None => {}
+                    }
+                }
+                self.reader = None;
+                self.current_path = None;
+            }
+            if self.file_index >= self.files.len() {
+                if self.per_file_limit.is_none() && self.remaining > 0 {
+                    return Err(format!(
+                        "streaming Parquet base ended with {} rows missing",
+                        self.remaining
+                    ));
+                }
+                return Ok(false);
+            }
+            let path = self.files[self.file_index].clone();
+            self.file_index += 1;
+            let file_limit = self.per_file_limit.map(|cap| cap.min(self.remaining));
+            if file_limit == Some(0) {
+                return Ok(false);
+            }
+            let reader = open_parquet_vector_reader(&path, file_limit)?;
+            self.file_remaining = file_limit.unwrap_or(usize::MAX);
+            self.current_path = Some(path);
+            self.reader = Some(reader);
+        }
+    }
+}
+
+impl Iterator for ParquetRowIter {
+    type Item = Result<(Bytes, Arc<[f32]>), String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.remaining == 0 {
+            return None;
+        }
+        loop {
+            if let Some(batch) = self.current_batch.as_ref() {
+                if self.batch_row < batch.num_rows() && self.file_remaining > 0 {
+                    let row = self.batch_row;
+                    self.batch_row += 1;
+                    self.remaining -= 1;
+                    if self.per_file_limit.is_some() {
+                        self.file_remaining -= 1;
+                    }
+                    let path = self
+                        .current_path
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("<parquet>"));
+                    let decoded = decode_parquet_row(batch, row, self.dimension, path);
+                    if decoded.is_err() {
+                        self.failed = true;
+                    }
+                    return Some(decoded);
+                }
+                self.current_batch = None;
+            }
+            match self.next_batch() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    self.failed = true;
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+}
+
+/// Adapts [`ParquetRowIter`] into `ktann::api::Record` items for `BulkSource`.
+pub(crate) struct ParquetRecordIter {
+    rows: ParquetRowIter,
+}
+
+impl ParquetRecordIter {
+    const fn new(rows: ParquetRowIter) -> Self {
+        Self { rows }
+    }
+}
+
+impl Iterator for ParquetRecordIter {
+    type Item = ktann::api::Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.rows.next()?;
+        Some(match item {
+            Ok((id, vector)) => Record::new(id, vector, Vec::new()),
+            Err(message) => Err(Error::with_source(
+                ErrorKind::Corruption,
+                std::io::Error::other(message),
+            )),
+        })
+    }
+}
+
 /// Loads and validates one manifest-defined large-profile dataset from the shared cache.
 ///
 /// # Errors
@@ -75,16 +383,33 @@ struct FileChecksum {
 /// fails its checksum, or its decoded vectors and supplied ground truth do not
 /// match the declared shape.
 pub fn load_large(name: &str) -> Result<BenchmarkDataset, String> {
+    load_large_for_scenario(name, None, false)
+}
+
+/// Loads a large/xlarge dataset, streaming multi-million-vector Parquet base shards
+/// lazily from disk instead of holding all base vectors in RAM.
+///
+/// When `reuse_index` is true and `requested_base_vectors` covers the full manifest
+/// corpus, base shard files are not required on disk because queries and supplied
+/// ground truth suffice to reopen and measure a persisted fixture.
+pub(crate) fn load_large_for_scenario(
+    name: &str,
+    requested_base_vectors: Option<usize>,
+    reuse_index: bool,
+) -> Result<BenchmarkDataset, String> {
     let manifest = parse_manifest(name)?;
     validate_manifest(&manifest)?;
     let cache = cache_dir();
-    validate_files(&cache, &manifest)?;
-    let (ids, base, queries, ground_truth) = match manifest.format {
-        DatasetFormat::VectorDbBenchParquet => load_parquet(&cache, &manifest)?,
-        DatasetFormat::TexMexFvecs => load_texmex(&cache, &manifest)?,
-    };
-    validate_loaded(&manifest, &ids, &base, &queries, &ground_truth)?;
-    let checksum_xxh3_128 = checksum(&ids, &base, &queries);
+    let streaming = should_stream_base(&manifest);
+    let effective_base = requested_base_vectors.unwrap_or(manifest.base_vectors);
+    if effective_base == 0 || effective_base > manifest.base_vectors {
+        return Err(format!(
+            "requested base_vectors {effective_base} is outside manifest {} (1..={})",
+            manifest.id, manifest.base_vectors
+        ));
+    }
+    let need_base_files = !streaming || !reuse_index || effective_base != manifest.base_vectors;
+    validate_files(&cache, &manifest, need_base_files)?;
     let source = DatasetSourceMetadata {
         manifest_id: manifest.id.clone(),
         source_revision: manifest.source_revision.clone(),
@@ -100,9 +425,58 @@ pub fn load_large(name: &str) -> Result<BenchmarkDataset, String> {
             })
             .collect(),
     };
+    if streaming {
+        let query_path = cache.join(&file_for(&manifest, "queries")?.path);
+        let truth_path = cache.join(&file_for(&manifest, "ground_truth")?.path);
+        let (_, queries) = read_parquet_vectors(
+            &query_path,
+            Some(manifest.benchmark_query_vectors),
+            manifest.dimension,
+        )?;
+        let ground_truth = read_parquet_truth(
+            &truth_path,
+            manifest.benchmark_query_vectors,
+            manifest.ground_truth_neighbors,
+        )?;
+        validate_streaming_metadata(&manifest, &queries, &ground_truth)?;
+        let base_files: Vec<PathBuf> = base_files_for(&manifest)
+            .map(|file| cache.join(&file.path))
+            .collect();
+        let base_digest = manifest_base_files_digest(&manifest);
+        let base_source = Arc::new(StreamingParquetBase::new(
+            base_files,
+            manifest.dimension,
+            manifest.base_vectors,
+            manifest.base_vectors,
+            base_digest,
+        ));
+        let checksum_xxh3_128 = streaming_dataset_checksum(base_source.identity(), &queries);
+        return Ok(BenchmarkDataset {
+            ids: Vec::new(),
+            base: Vec::new(),
+            base_source: Some(base_source),
+            queries,
+            ground_truth: Some(ground_truth),
+            metadata: DatasetMetadata {
+                name: manifest.id,
+                base_vectors: manifest.base_vectors,
+                query_vectors: manifest.benchmark_query_vectors,
+                dimension: manifest.dimension,
+                checksum_xxh3_128,
+                source: Some(source),
+            },
+        });
+    }
+    let (ids, base, queries, ground_truth) = match manifest.format {
+        DatasetFormat::VectorDbBenchParquet => load_parquet(&cache, &manifest)?,
+        DatasetFormat::TexMexFvecs => load_texmex(&cache, &manifest)?,
+    };
+    validate_loaded(&manifest, &ids, &base, &queries, &ground_truth)?;
+    let checksum_xxh3_128 = checksum(&ids, &base, &queries);
     Ok(BenchmarkDataset {
         ids,
         base,
+        base_source: None,
         queries,
         ground_truth: Some(ground_truth),
         metadata: DatasetMetadata {
@@ -116,9 +490,52 @@ pub fn load_large(name: &str) -> Result<BenchmarkDataset, String> {
     })
 }
 
+fn should_stream_base(manifest: &Manifest) -> bool {
+    manifest.format == DatasetFormat::VectorDbBenchParquet
+        && (base_files_for(manifest).count() > 1
+            || manifest.base_vectors > STREAMING_BASE_THRESHOLD)
+}
+
+fn manifest_base_files_digest(manifest: &Manifest) -> [u8; 16] {
+    let mut hasher = Xxh3::new();
+    hasher.update(&(manifest.id.len() as u64).to_le_bytes());
+    hasher.update(manifest.id.as_bytes());
+    hasher.update(&(manifest.dimension as u64).to_le_bytes());
+    for file in base_files_for(manifest) {
+        hasher.update(&(file.path.len() as u64).to_le_bytes());
+        hasher.update(file.path.as_bytes());
+        hasher.update(&file.bytes.to_le_bytes());
+        hasher.update(&(file.checksum.algorithm.len() as u64).to_le_bytes());
+        hasher.update(file.checksum.algorithm.as_bytes());
+        hasher.update(&(file.checksum.value.len() as u64).to_le_bytes());
+        hasher.update(file.checksum.value.as_bytes());
+    }
+    hasher.digest128().to_le_bytes()
+}
+
+fn streaming_base_identity(base_files_digest: [u8; 16], limit: usize) -> String {
+    let mut hasher = Xxh3::new();
+    hasher.update(&base_files_digest);
+    hasher.update(&(limit as u64).to_le_bytes());
+    format!("{:032x}", hasher.digest128())
+}
+
+/// Computes a deterministic dataset checksum for a streaming base corpus plus query window.
+pub(crate) fn streaming_dataset_checksum(base_identity: &str, queries: &[Arc<[f32]>]) -> String {
+    let mut hasher = Xxh3::new();
+    hasher.update(&(base_identity.len() as u64).to_le_bytes());
+    hasher.update(base_identity.as_bytes());
+    hasher.update(&(queries.len() as u64).to_le_bytes());
+    for vector in queries {
+        update_vector(&mut hasher, vector);
+    }
+    format!("{:032x}", hasher.digest128())
+}
+
 fn parse_manifest(name: &str) -> Result<Manifest, String> {
     let bytes = match name {
         "cohere-1m" => include_str!("../../datasets/cohere-1m.json"),
+        "cohere-10m" => include_str!("../../datasets/cohere-10m.json"),
         "sift-1m" => include_str!("../../datasets/sift-1m.json"),
         _ => return Err(format!("unknown large dataset `{name}`")),
     };
@@ -144,7 +561,18 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
             manifest.id
         ));
     }
-    for role in ["base", "queries", "ground_truth"] {
+    let base_count = base_files_for(manifest).count();
+    let valid_base_count = match manifest.format {
+        DatasetFormat::VectorDbBenchParquet => base_count >= 1,
+        DatasetFormat::TexMexFvecs => base_count == 1,
+    };
+    if !valid_base_count {
+        return Err(format!(
+            "dataset manifest {} has invalid base file count ({base_count})",
+            manifest.id
+        ));
+    }
+    for role in ["queries", "ground_truth"] {
         if manifest
             .files
             .iter()
@@ -159,7 +587,8 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         }
     }
     for file in &manifest.files {
-        if file.bytes == 0
+        if !matches!(file.role.as_str(), "base" | "queries" | "ground_truth")
+            || file.bytes == 0
             || file.path.is_empty()
             || file.url.is_empty()
             || Path::new(&file.path).is_absolute()
@@ -181,6 +610,10 @@ fn cache_dir() -> PathBuf {
         .map_or_else(|| PathBuf::from(DEFAULT_CACHE_DIR), PathBuf::from)
 }
 
+fn base_files_for(manifest: &Manifest) -> impl Iterator<Item = &ManifestFile> {
+    manifest.files.iter().filter(|file| file.role == "base")
+}
+
 fn file_for<'a>(manifest: &'a Manifest, role: &str) -> Result<&'a ManifestFile, String> {
     manifest
         .files
@@ -190,36 +623,60 @@ fn file_for<'a>(manifest: &'a Manifest, role: &str) -> Result<&'a ManifestFile, 
 }
 
 /// Verifies cached file sizes and source checksums before any dataset decoding.
-fn validate_files(cache: &Path, manifest: &Manifest) -> Result<(), String> {
-    for file in &manifest.files {
-        let path = cache.join(&file.path);
-        let metadata = path.metadata().map_err(|error| {
-            format!(
-                "dataset file {} is unavailable: {error}; see benchmarks/README.md",
-                path.display()
-            )
-        })?;
-        if metadata.len() != file.bytes {
-            return Err(format!(
-                "dataset file {} has {} bytes; expected {}",
-                path.display(),
-                metadata.len(),
-                file.bytes
-            ));
+fn validate_files(cache: &Path, manifest: &Manifest, include_base: bool) -> Result<(), String> {
+    let required: Vec<&ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|file| include_base || file.role != "base")
+        .collect();
+    if required.len() <= 1 {
+        for file in required {
+            validate_file(cache, file)?;
         }
-        let actual = match file.checksum.algorithm.as_str() {
-            "sha256" => sha256(&path)?,
-            "s3_etag_md5" => s3_etag(&path, file.checksum.part_bytes)?,
-            algorithm => return Err(format!("unsupported dataset checksum `{algorithm}`")),
-        };
-        if actual != file.checksum.value {
-            return Err(format!(
-                "dataset file {} failed {} checksum: got {actual}, expected {}",
-                path.display(),
-                file.checksum.algorithm,
-                file.checksum.value
-            ));
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = required
+            .into_iter()
+            .map(|file| scope.spawn(move || validate_file(cache, file)))
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| "dataset validation thread panicked".to_owned())??;
         }
+        Ok(())
+    })
+}
+
+fn validate_file(cache: &Path, file: &ManifestFile) -> Result<(), String> {
+    let path = cache.join(&file.path);
+    let metadata = path.metadata().map_err(|error| {
+        format!(
+            "dataset file {} is unavailable: {error}; see benchmarks/datasets/README.md",
+            path.display()
+        )
+    })?;
+    if metadata.len() != file.bytes {
+        return Err(format!(
+            "dataset file {} has {} bytes; expected {}",
+            path.display(),
+            metadata.len(),
+            file.bytes
+        ));
+    }
+    let actual = match file.checksum.algorithm.as_str() {
+        "sha256" => sha256(&path)?,
+        "s3_etag_md5" => s3_etag(&path, file.checksum.part_bytes)?,
+        algorithm => return Err(format!("unsupported dataset checksum `{algorithm}`")),
+    };
+    if actual != file.checksum.value {
+        return Err(format!(
+            "dataset file {} failed {} checksum: got {actual}, expected {}",
+            path.display(),
+            file.checksum.algorithm,
+            file.checksum.value
+        ));
     }
     Ok(())
 }
@@ -310,33 +767,66 @@ fn load_parquet(cache: &Path, manifest: &Manifest) -> Result<LoadedParts, String
     Ok((ids, base, queries, truth))
 }
 
+fn open_parquet_vector_reader(
+    path: &Path,
+    limit: Option<usize>,
+) -> Result<ParquetRecordBatchReader, String> {
+    let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|error| format!("read {}: {error}", path.display()))?
+        .with_batch_size(PARQUET_READ_BATCH_ROWS);
+    let schema = builder.schema().clone();
+    let id_index = schema
+        .index_of("id")
+        .map_err(|_| format!("{} has no id column", path.display()))?;
+    let emb_index = schema
+        .index_of("emb")
+        .map_err(|_| format!("{} has no emb column", path.display()))?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), [id_index, emb_index]);
+    builder = builder.with_projection(mask);
+    if let Some(limit) = limit {
+        builder = builder.with_limit(limit);
+    }
+    builder
+        .build()
+        .map_err(|error| format!("read {}: {error}", path.display()))
+}
+
+fn decode_parquet_row(
+    batch: &RecordBatch,
+    row: usize,
+    dimension: usize,
+    path: &Path,
+) -> Result<(Bytes, Arc<[f32]>), String> {
+    let id = batch
+        .column_by_name("id")
+        .ok_or_else(|| format!("{} has no id column", path.display()))?;
+    let emb = batch
+        .column_by_name("emb")
+        .ok_or_else(|| format!("{} has no emb column", path.display()))?;
+    Ok((
+        encoded_id(integer_at(id.as_ref(), row, path)?),
+        vector_at(emb.as_ref(), row, dimension, path)?,
+    ))
+}
+
 fn read_parquet_vectors(
     path: &Path,
     limit: Option<usize>,
     dimension: usize,
 ) -> Result<IdVectors, String> {
-    let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-        .map_err(|error| format!("read {}: {error}", path.display()))?
-        .with_batch_size(1_024)
-        .build()
-        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    let reader = open_parquet_vector_reader(path, limit)?;
     let mut ids = Vec::new();
     let mut vectors = Vec::new();
     for batch in reader {
         let batch = batch.map_err(|error| format!("read {}: {error}", path.display()))?;
-        let id = batch
-            .column_by_name("id")
-            .ok_or_else(|| format!("{} has no id column", path.display()))?;
-        let emb = batch
-            .column_by_name("emb")
-            .ok_or_else(|| format!("{} has no emb column", path.display()))?;
         for row in 0..batch.num_rows() {
             if limit.is_some_and(|limit| vectors.len() >= limit) {
                 return Ok((ids, vectors));
             }
-            ids.push(encoded_id(integer_at(id.as_ref(), row, path)?));
-            vectors.push(vector_at(emb.as_ref(), row, dimension, path)?);
+            let (id, vector) = decode_parquet_row(&batch, row, dimension, path)?;
+            ids.push(id);
+            vectors.push(vector);
         }
     }
     Ok((ids, vectors))
@@ -348,9 +838,16 @@ fn read_parquet_truth(
     neighbors: usize,
 ) -> Result<Vec<Vec<Bytes>>, String> {
     let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+    let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(|error| format!("read {}: {error}", path.display()))?
-        .with_batch_size(1_024)
+        .with_batch_size(PARQUET_READ_BATCH_ROWS);
+    let neighbors_index = builder
+        .schema()
+        .index_of("neighbors_id")
+        .map_err(|_| format!("{} has no neighbors_id column", path.display()))?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), [neighbors_index]);
+    builder = builder.with_projection(mask).with_limit(queries);
+    let reader = builder
         .build()
         .map_err(|error| format!("read {}: {error}", path.display()))?;
     let mut truth = Vec::with_capacity(queries);
@@ -427,14 +924,36 @@ fn list_value(
 }
 
 fn float_values(array: &dyn Array, dimension: usize, path: &Path) -> Result<Arc<[f32]>, String> {
-    let values = array
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .ok_or_else(|| format!("{} has non-f32 vectors", path.display()))?;
-    if values.len() != dimension || values.null_count() != 0 {
-        return Err(format!("{} has an invalid vector shape", path.display()));
+    if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
+        if values.len() != dimension || values.null_count() != 0 {
+            return Err(format!("{} has an invalid vector shape", path.display()));
+        }
+        if values.values().iter().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "{} contains a non-finite vector component",
+                path.display()
+            ));
+        }
+        return Ok(Arc::from(values.values().as_ref()));
     }
-    Ok(Arc::from(values.values().as_ref()))
+    if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
+        if values.len() != dimension || values.null_count() != 0 {
+            return Err(format!("{} has an invalid vector shape", path.display()));
+        }
+        let mut converted = Vec::with_capacity(dimension);
+        for &value in values.values() {
+            let narrowed = value as f32;
+            if !narrowed.is_finite() {
+                return Err(format!(
+                    "{} contains a non-finite vector component",
+                    path.display()
+                ));
+            }
+            converted.push(narrowed);
+        }
+        return Ok(Arc::from(converted));
+    }
+    Err(format!("{} has non-floating vectors", path.display()))
 }
 
 fn integer_list_at(
@@ -528,6 +1047,26 @@ fn read_i32(reader: &mut impl Read, path: &Path) -> Result<i32, String> {
     Ok(i32::from_le_bytes(bytes))
 }
 
+/// Checks query and ground-truth shape for a streaming manifest dataset.
+fn validate_streaming_metadata(
+    manifest: &Manifest,
+    queries: &[Arc<[f32]>],
+    truth: &[Vec<Bytes>],
+) -> Result<(), String> {
+    if queries.len() != manifest.benchmark_query_vectors
+        || truth.len() != manifest.benchmark_query_vectors
+        || truth
+            .iter()
+            .any(|neighbors| neighbors.len() != manifest.ground_truth_neighbors)
+    {
+        return Err(format!(
+            "dataset {} does not match its manifest",
+            manifest.id
+        ));
+    }
+    Ok(())
+}
+
 /// Checks dataset-wide counts and references after row-level decoding.
 fn validate_loaded(
     manifest: &Manifest,
@@ -571,24 +1110,71 @@ fn validate_loaded(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::sync::Arc;
 
-    use super::{DatasetFormat, parse_manifest, s3_etag, sha256, validate_manifest};
+    use arrow_array::types::Float64Type;
+    use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray};
+    use ktann::api::{BulkBuildOptions, BulkSource, BulkWorkerOptions, IndexConfig, Metric};
+    use parquet::arrow::ArrowWriter;
+
+    use super::{
+        DatasetFormat, StreamingParquetBase, base_files_for, encoded_id, parse_manifest, s3_etag,
+        sha256, validate_manifest,
+    };
+
+    fn write_f64_parquet_shard(path: &Path, rows: &[(i64, Vec<f64>)]) {
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(rows.iter().map(|(id, _)| *id)));
+        let emb: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(
+            rows.iter()
+                .map(|(_, vec)| Some(vec.iter().copied().map(Some).collect::<Vec<_>>())),
+        ));
+        let extra: ArrayRef = Arc::new(StringArray::from(vec!["unused"; rows.len()]));
+        let batch = RecordBatch::try_from_iter([("id", ids), ("extra", extra), ("emb", emb)])
+            .expect("record batch");
+        let file = File::create(path).expect("create parquet shard");
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("parquet writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close parquet");
+    }
 
     #[test]
     fn embedded_large_manifests_define_required_quality_inputs() {
-        let cohere = parse_manifest("cohere-1m").expect("Cohere manifest");
+        let cohere = parse_manifest("cohere-1m").expect("Cohere 1M manifest");
+        let cohere_10m = parse_manifest("cohere-10m").expect("Cohere 10M manifest");
         let sift = parse_manifest("sift-1m").expect("SIFT manifest");
-        validate_manifest(&cohere).expect("valid Cohere manifest");
+        validate_manifest(&cohere).expect("valid Cohere 1M manifest");
+        validate_manifest(&cohere_10m).expect("valid Cohere 10M manifest");
         validate_manifest(&sift).expect("valid SIFT manifest");
         assert_eq!(cohere.format, DatasetFormat::VectorDbBenchParquet);
         assert_eq!(cohere.metric, "cosine");
+        assert_eq!(cohere_10m.format, DatasetFormat::VectorDbBenchParquet);
+        assert_eq!(cohere_10m.metric, "cosine");
+        assert_eq!(cohere_10m.dimension, 768);
+        assert_eq!(cohere_10m.base_vectors, 10_000_000);
+        assert_eq!(cohere_10m.benchmark_query_vectors, 1_000);
+        assert_eq!(cohere_10m.ground_truth_neighbors, 100);
+        assert_eq!(base_files_for(&cohere_10m).count(), 10);
+        assert_eq!(cohere_10m.files.len(), 12);
         assert_eq!(sift.format, DatasetFormat::TexMexFvecs);
         assert_eq!(sift.metric, "l2");
         assert!(cohere.base_vectors >= 1_000_000);
         assert!(sift.base_vectors >= 500_000);
         assert!(cohere.benchmark_query_vectors >= 1_000);
         assert!(sift.benchmark_query_vectors >= 1_000);
+    }
+
+    #[test]
+    fn manifest_validation_rejects_bad_base_counts_and_unknown_roles() {
+        let mut sift = parse_manifest("sift-1m").expect("SIFT manifest");
+        let extra_base = sift.files[0].clone();
+        sift.files.push(extra_base);
+        assert!(validate_manifest(&sift).is_err());
+
+        let mut cohere = parse_manifest("cohere-10m").expect("Cohere 10M manifest");
+        cohere.files[0].role = "unknown".to_owned();
+        assert!(validate_manifest(&cohere).is_err());
     }
 
     #[test]
@@ -611,5 +1197,137 @@ mod tests {
             s3_etag(&multipart, Some(4)).expect("multipart ETag"),
             "cb93ad6c9c920e2602b79a11ded63ddb-2"
         );
+    }
+
+    #[test]
+    fn streaming_f64_parquet_source_streams_samples_and_rejects_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard0 = dir.path().join("shard0.parquet");
+        let shard1 = dir.path().join("shard1.parquet");
+        let rows0: Vec<(i64, Vec<f64>)> = (0..60_i64)
+            .map(|i| (i, vec![i as f64 + 1.0, 2.0, -0.5, 0.25]))
+            .collect();
+        let rows1: Vec<(i64, Vec<f64>)> = (60..120_i64)
+            .map(|i| (i, vec![i as f64 + 1.0, 2.0, -0.5, 0.25]))
+            .collect();
+        write_f64_parquet_shard(&shard0, &rows0);
+        write_f64_parquet_shard(&shard1, &rows1);
+
+        let base = Arc::new(StreamingParquetBase::new(
+            vec![shard0.clone(), shard1.clone()],
+            4,
+            120,
+            120,
+            [7_u8; 16],
+        ));
+        let config = IndexConfig::new(4, Metric::Cosine)
+            .unwrap()
+            .with_leaf_partition_entries(4, 16)
+            .unwrap();
+        let options = BulkBuildOptions::new().with_sample_items(16).unwrap();
+        let worker = BulkWorkerOptions::new()
+            .with_workspace(dir.path().to_path_buf())
+            .unwrap()
+            .with_memory_bytes(32 * 1024)
+            .unwrap();
+        let source = base.bulk_source(&config, options, &worker);
+
+        let all: Vec<_> = source
+            .records()
+            .collect::<ktann::api::Result<Vec<_>>>()
+            .expect("stream all records");
+        assert_eq!(all.len(), 120);
+        assert_eq!(all[0].id(), encoded_id(0).as_ref());
+        assert_eq!(all[0].vector(), &[1.0_f32, 2.0, -0.5, 0.25]);
+        assert_eq!(all[119].id(), encoded_id(119).as_ref());
+
+        // Cross-shard sampling skips full scan and draws evenly from both shards.
+        let mut bounded_source = source.clone();
+        bounded_source.sample_target = 20;
+        let (sample_iter, est) = bounded_source.sample().expect("bounded sample");
+        assert_eq!(est, 120);
+        let sampled: Vec<_> = sample_iter
+            .collect::<ktann::api::Result<Vec<_>>>()
+            .expect("sample records");
+        assert_eq!(sampled.len(), 20);
+        assert!(sampled.iter().any(|r| r.id() == encoded_id(0).as_ref()));
+        assert!(sampled.iter().any(|r| r.id() == encoded_id(60).as_ref()));
+
+        // Truncated views change identity and disable cross-shard sampling.
+        let truncated = Arc::new(base.with_limit(50).expect("truncate"));
+        assert_ne!(truncated.identity(), base.identity());
+        let mut truncated_source = truncated.bulk_source(&config, options, &worker);
+        truncated_source.sample_target = 20;
+        assert!(truncated_source.sample().is_none());
+        assert_eq!(
+            truncated_source
+                .records()
+                .collect::<ktann::api::Result<Vec<_>>>()
+                .unwrap()
+                .len(),
+            50
+        );
+
+        // Overflowing f64 -> f32::INFINITY fails closed.
+        let bad_shard = dir.path().join("bad.parquet");
+        write_f64_parquet_shard(&bad_shard, &[(0, vec![1e300_f64, 1.0, 1.0, 1.0])]);
+        let bad_base = StreamingParquetBase::new(vec![bad_shard], 4, 1, 1, [9_u8; 16]);
+        assert!(bad_base.iter_id_vectors().next().unwrap().is_err());
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_f64_parquet_source_completes_bulk_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shard0 = dir.path().join("shard0.parquet");
+        let shard1 = dir.path().join("shard1.parquet");
+        let rows0: Vec<(i64, Vec<f64>)> = (0..100_i64)
+            .map(|i| (i, vec![(i as f64 + 1.0), 1.0, (i % 7) as f64, 0.5]))
+            .collect();
+        let rows1: Vec<(i64, Vec<f64>)> = (100..200_i64)
+            .map(|i| (i, vec![(i as f64 + 1.0), 1.0, (i % 7) as f64, 0.5]))
+            .collect();
+        write_f64_parquet_shard(&shard0, &rows0);
+        write_f64_parquet_shard(&shard1, &rows1);
+
+        let mut db_opts = rocksdb::Options::default();
+        db_opts.create_if_missing(true);
+        let db = ktann_rocksdb::open_database(&db_opts, dir.path().join("db")).unwrap();
+        let backend = ktann_rocksdb::RocksDbBackend::new(
+            db,
+            ktann_rocksdb::BackendNamespace::new("cohere10m-stream").unwrap(),
+        );
+        let runtime =
+            ktann::runtime::Runtime::new(backend, ktann::api::RuntimeConfig::read_only()).unwrap();
+        let config = IndexConfig::new(4, Metric::Cosine)
+            .unwrap()
+            .with_leaf_partition_entries(4, 16)
+            .unwrap();
+        let bulk_opts = BulkBuildOptions::new().with_sample_items(16).unwrap();
+        let worker = BulkWorkerOptions::new()
+            .with_workspace(dir.path().to_path_buf())
+            .unwrap()
+            .with_memory_bytes(64 * 1024)
+            .unwrap();
+        let base = Arc::new(StreamingParquetBase::new(
+            vec![shard0, shard1],
+            4,
+            200,
+            200,
+            [1_u8; 16],
+        ));
+        let source = base.bulk_source(&config, bulk_opts, &worker);
+        let job = runtime
+            .start_bulk_build("streaming-test", config)
+            .await
+            .unwrap();
+        let index = job.complete(source, bulk_opts, worker).await.unwrap();
+        let verified = index
+            .verify(ktann::api::VerifyOptions::default())
+            .await
+            .unwrap();
+        assert!(verified.complete && verified.issues.is_empty());
+        assert_eq!(verified.objects.vector_records, 200);
+        runtime.shutdown().await.unwrap();
     }
 }
