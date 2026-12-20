@@ -4,10 +4,10 @@
 //! Process-private spill files live inside `{workspace}/ktann-bulk-{id}-{random}` and are
 //! deleted when the attempt ends, so they skip temporary renames, `fsync`, and redundant
 //! per-frame/per-file `xxh3_64` checksumming (end-to-end correctness is verified by
-//! `publish` receipts). [`SpilledShuffle`] supports up to [`MAX_LOCAL_PARTITIONS`] (`4,096`)
-//! local partitions in at most 2 levels (`<= 64` direct, `65..=4,096` one split pass) while
-//! strictly bounding simultaneous open file descriptors to `<= 64`. Datasets requiring
-//! `> 4,096` shards or ID buckets use external engines via the stage primitives.
+//! `publish` receipts). [`SpilledShuffle`] supports up to [`MAX_LOCAL_PARTITIONS`] (`65,536`)
+//! local partitions in at most 2 levels (`<= 256` direct, `257..=65,536` one split pass) while
+//! strictly bounding simultaneous open file descriptors to `<= 256`. Datasets requiring
+//! `> 65,536` shards or ID buckets use external engines via the stage primitives.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -32,25 +32,25 @@ use super::sharded::{
 use super::stage::ShardMap;
 
 /// Maximum simultaneous open spill file descriptors across any single phase.
-const MAX_OPEN_FDS: usize = 64;
+const MAX_OPEN_FDS: usize = 256;
 
-/// Maximum fan-out per spill level (`64 * 64 = 4,096` local partitions in 2 levels).
-const SPILL_FANOUT: usize = 64;
+/// Maximum fan-out per spill level (`256 * 256 = 65,536` local partitions in 2 levels).
+const SPILL_FANOUT: usize = 256;
 
-/// Maximum partitions supported by the local 2-level spill shuffle (`64 * 64`).
+/// Maximum partitions supported by the local 2-level spill shuffle (`256 * 256`).
 pub(crate) const MAX_LOCAL_PARTITIONS: u32 = (SPILL_FANOUT * SPILL_FANOUT) as u32;
 
-/// Maximum open writers during a split or cross-group remap pass (`1 reader + 63 writers = 64`).
+/// Maximum open writers during a split or cross-group remap pass (`1 reader + 255 writers = 256`).
 const SPLIT_WRITER_CAP: usize = MAX_OPEN_FDS - 1;
 
 /// Maximum open `loc` writers during Wave 0 alongside up to `8` concurrent `vec` shard readers
-/// (`56 + 8 = 64` open FDs).
+/// (`248 + 8 = 256` open FDs).
 const LOC_WRITER_CAP: usize = MAX_OPEN_FDS - 8;
 
 /// Unchecksummed spill frame header: `partition(u32 BE) + len(u64 BE)`.
 const FRAME_HEADER_BYTES: usize = 12;
 
-/// Buffered writer size per open spill slot (`64 * 32 KiB = 2 MiB` worst case).
+/// Buffered writer size per open spill slot (`256 * 32 KiB = 8 MiB` worst case).
 const SPILL_WRITE_BUF_BYTES: usize = 32 * 1024;
 
 /// Buffered reader size for sequential spill split and read passes.
@@ -331,7 +331,7 @@ fn remove_scratch_file(path: &Path, quota: &ScratchQuota) -> Result<()> {
 }
 
 // ============================================================================
-// 2-Level Bounded-FD Spilled Partition Shuffle (<= 4,096 Partitions, <= 64 FDs)
+// 2-Level Bounded-FD Spilled Partition Shuffle (<= 65,536 Partitions, <= 256 FDs)
 // ============================================================================
 
 fn write_frame(w: &mut BufWriter<File>, partition: u32, body: &[u8]) -> Result<()> {
@@ -596,7 +596,22 @@ impl SpillWriters {
 }
 
 fn partition_path(dir: &Path, prefix: &str, partition: u32) -> PathBuf {
-    dir.join(format!("{prefix}-p-{partition:04}.bin"))
+    dir.join(format!("{prefix}-p-{partition:05}.bin"))
+}
+
+fn choose_l0_span(num_partitions: u32) -> u32 {
+    if num_partitions == 0 {
+        0
+    } else if num_partitions <= SPILL_FANOUT as u32 {
+        1
+    } else {
+        let min_span = num_partitions.div_ceil(SPILL_FANOUT as u32);
+        // Balance L0 group count against L1 batch width so mid-sized shuffles (e.g. 611
+        // buckets -> 25 groups of 25 instead of 204 groups of 3) keep Wave 0/1 batch
+        // concurrency saturated while staying within `SPILL_FANOUT` at both levels.
+        let balanced = f64::from(num_partitions).sqrt().ceil() as u32;
+        balanced.max(min_span).min(num_partitions)
+    }
 }
 
 fn group_range(group: usize, span: u32, total: u32) -> Range<u32> {
@@ -605,7 +620,7 @@ fn group_range(group: usize, span: u32, total: u32) -> Range<u32> {
     start..end
 }
 
-/// 2-level bounded-FD append-only partition writer (`<= 4,096` partitions, `<= 64` open FDs).
+/// 2-level bounded-FD append-only partition writer (`<= 65,536` partitions, `<= 256` open FDs).
 struct SpilledShuffle {
     dir: PathBuf,
     prefix: String,
@@ -629,13 +644,7 @@ impl SpilledShuffle {
         }
         let prefix = prefix.into();
         let fds = FdTracker::default();
-        let l0_span = if num_partitions == 0 {
-            0
-        } else if num_partitions <= SPILL_FANOUT as u32 {
-            1
-        } else {
-            num_partitions.div_ceil(SPILL_FANOUT as u32)
-        };
+        let l0_span = choose_l0_span(num_partitions);
         let l0_groups = if num_partitions == 0 {
             0
         } else {
@@ -646,7 +655,7 @@ impl SpilledShuffle {
                 if l0_span == 1 {
                     partition_path(&dir, &prefix, group as u32)
                 } else {
-                    dir.join(format!("{prefix}-l0-{group:02}.bin"))
+                    dir.join(format!("{prefix}-l0-{group:03}.bin"))
                 }
             })
             .collect();
@@ -714,7 +723,7 @@ impl SpilledShuffle {
         let mut l0_inputs: Vec<Vec<PathBuf>> = vec![Vec::new(); group_count];
         if let Some(map) = remap {
             let rm_paths: Vec<PathBuf> = (0..group_count)
-                .map(|g| self.dir.join(format!("{}-rm-{g:02}.bin", self.prefix)))
+                .map(|g| self.dir.join(format!("{}-rm-{g:03}.bin", self.prefix)))
                 .collect();
             let mut rm_pool = WriterPool::new(rm_paths, SPLIT_WRITER_CAP, &self.fds);
             for (g, (path, inputs)) in l0_paths.into_iter().zip(&mut l0_inputs).enumerate() {
@@ -764,7 +773,7 @@ impl SpilledShuffle {
     }
 }
 
-/// One materialized batch of `<= 64` consecutive partitions with ready-to-read spill files.
+/// One materialized batch of `<= 256` consecutive partitions with ready-to-read spill files.
 pub(crate) struct SpillBatch {
     range: Range<u32>,
     files: Vec<Vec<PathBuf>>,
@@ -1379,7 +1388,7 @@ impl ShuffleStore {
         }
     }
 
-    /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 64`.
+    /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 256`.
     fn flush_locations(&self) -> Result<()> {
         if let ShuffleBackend::Spilled { loc_shuffle, .. } = &*read_rwlock(&self.backend) {
             flush_shuffle(loc_shuffle)?;
@@ -1828,7 +1837,7 @@ mod tests {
         );
         assert_eq!(empty_quota.live(), 0);
 
-        // Over MAX_LOCAL_PARTITIONS (4,096) fails closed with LimitExceeded.
+        // Over MAX_LOCAL_PARTITIONS (65,536) fails closed with LimitExceeded.
         assert_eq!(
             SpilledShuffle::new(
                 empty_dir.path().to_path_buf(),
@@ -1843,12 +1852,27 @@ mod tests {
             ErrorKind::LimitExceeded
         );
 
-        // Direct (16 <= 64), 2-level (200), and full 4,096 max partitions with cross-group remap.
+        // `choose_l0_span` keeps both L0 group count and L1 batch width within `SPILL_FANOUT`
+        // across the full `0..=65,536` range while avoiding narrow batches on mid-sized inputs.
+        assert_eq!(choose_l0_span(0), 0);
+        assert_eq!(choose_l0_span(76), 1);
+        assert_eq!(choose_l0_span(SPILL_FANOUT as u32), 1);
+        assert_eq!(choose_l0_span(611), 25);
+        assert_eq!(choose_l0_span(4_096), 64);
+        assert_eq!(choose_l0_span(MAX_LOCAL_PARTITIONS), SPILL_FANOUT as u32);
+        for p in [257_u32, 611, 4_096, 65_280, MAX_LOCAL_PARTITIONS] {
+            let span = choose_l0_span(p);
+            assert!(span <= SPILL_FANOUT as u32);
+            assert!(p.div_ceil(span) <= SPILL_FANOUT as u32);
+        }
+
+        // Direct (16, 200 <= 256) and 2-level (611, 4,096) with cross-group remap.
         for (partitions, with_remap) in [
             (16_u32, false),
             (16, true),
             (200, true),
-            (MAX_LOCAL_PARTITIONS, true),
+            (611, true),
+            (4_096, true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let quota = Arc::new(ScratchQuota::new(128 * 1024 * 1024));
@@ -1911,7 +1935,7 @@ mod tests {
                     "peak open FDs {} exceeded {MAX_OPEN_FDS}",
                     fds.peak_live()
                 );
-                if partitions == 200 {
+                if partitions == 611 {
                     assert!(fds.opens() < 1_000, "unexpected open count {}", fds.opens());
                 }
             }

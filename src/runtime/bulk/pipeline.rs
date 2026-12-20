@@ -270,7 +270,7 @@ impl ConcurrencyLimits {
         (conc, chunk_rows.max(1))
     }
 
-    /// Concurrent Wave 0 `EmitShard` units (`<= 8` so `vec` readers + `loc` writers stay `<= 64` FDs).
+    /// Concurrent Wave 0 `EmitShard` units (`<= 8` so `vec` readers + `loc` writers stay `<= 256` FDs).
     fn emit_shards(
         self,
         max_shard_rows: u64,

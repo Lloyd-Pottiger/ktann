@@ -725,12 +725,12 @@ filter fields and `OpaquePayload`):
   already-buffered `vec` shards in bounded frames into a newly created
   `ScratchDir` and promotes in place to `Spilled` mode without re-reading
   `source` (failing fast with `LimitExceeded` if no `workspace` is configured
-  or local partitions exceed `4,096`), and Wave 0/1 concurrency and
+  or local partitions exceed `65,536`), and Wave 0/1 concurrency and
   `BulkBuildReport::in_memory_mode` reflect the promoted mode.
 - **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
   process-private `ktann-bulk-{id}-{random}` directory under `workspace`
   (`LimitExceeded` without one, or when local shards/ID buckets exceed
-  `4,096` — datasets requiring `> 4,096` partitions use external engines) and
+  `65,536` — datasets requiring `> 65,536` partitions use external engines) and
   writes unchecksummed scratch there under `ScratchQuota` (`scratch_bytes`),
   without temporary renames, `fsync`, or per-frame/per-file `xxh3_64` hashing
   because no other attempt reads it and `publish` verifies end-to-end
@@ -741,8 +741,9 @@ filter fields and `OpaquePayload`):
   record or payload fails the record fingerprint (`InvalidArgument`), and a
   changed leaf-field copy, which feeds only the location digest, fails
   `publish` conservation (`Corruption`). All-to-all shuffles (`vec`,
-  `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 64` direct
-  per-partition files, `65..=4,096` one split pass, strictly `<= 64`
+  `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 256` direct
+  per-partition files, `257..=65,536` one split pass with balanced L0 span
+  `max(ceil(P / 256), ceil(sqrt(P)))`, strictly `<= 256`
   simultaneous open FDs across every phase); `rec` is indexed by Record ID
   (loading into a sequential zero-copy slab when the bucket file fits
   `memory_bytes / (4 * records_conc)`, and falling back to a `BufReader` offset
@@ -831,8 +832,8 @@ worker memory stays bounded even under extreme data skew.
   remap, concatenable plain row/location chunk decoding and truncation
   rejection, every publication equation against forged receipt sets,
   `ConcurrencyLimits::max_resident_items`, and unified 2-level `ShuffleStore`
-  (`<= 64` direct, `<= 4,096` 2-level, `> 4,096` rejection, cross-group
-  remapping, peak open FDs `<= 64`, mid-scatter `InMemory -> Spilled` promotion
+  (`<= 256` direct, `<= 65,536` 2-level, `> 65,536` rejection, cross-group
+  remapping, peak open FDs `<= 256`, mid-scatter `InMemory -> Spilled` promotion
   and quota-failure scratch cleanup, `SortedSpillRecords` sorted streaming, and
   `ScratchQuota` enforcement and release).
 - `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:
