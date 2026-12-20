@@ -1755,7 +1755,9 @@ async fn resolve_internal_split_bodies<R: LogicalReader>(
             let source_header =
                 topology::read_header(reader, manifest.logical_index_id(), tree_id, source).await?;
             match source_header.transition() {
-                PartitionTransition::DrainingSplit { left, right } => {
+                PartitionTransition::DrainingSplit { left, right }
+                    if partition == left || partition == right =>
+                {
                     split_family_bodies(
                         reader,
                         manifest,
@@ -2643,6 +2645,87 @@ mod tests {
         .await
         .err()
         .expect("an empty root fails closed");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+    }
+
+    #[tokio::test]
+    async fn resolve_internal_split_bodies_rejects_unrelated_receiving_split_target() {
+        let index = LogicalIndexId::new(7).expect("nonzero index");
+        let config = IndexConfig::new(2, Metric::L2).expect("valid config");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
+        let tree_id = TreeId::INITIAL;
+
+        // Source pk(2) is DrainingSplit { left: pk(3), right: pk(4) }, while
+        // corrupt partition pk(5) claims ReceivingSplit { source: pk(2) }.
+        let mut data = BTreeMap::new();
+        for (partition, header) in [
+            (
+                pk(2),
+                PartitionHeader::new_internal(
+                    2,
+                    0,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::DrainingSplit {
+                        left: pk(3),
+                        right: pk(4),
+                    },
+                    [0; 16],
+                )
+                .unwrap(),
+            ),
+            (
+                pk(3),
+                PartitionHeader::new_internal(
+                    2,
+                    0,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(2) },
+                    [0; 16],
+                )
+                .unwrap(),
+            ),
+            (
+                pk(4),
+                PartitionHeader::new_internal(
+                    2,
+                    0,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(2) },
+                    [0; 16],
+                )
+                .unwrap(),
+            ),
+        ] {
+            for (key, value) in
+                crate::storage::topology::header_entries(index, tree_id, partition, header)
+            {
+                data.insert(key.to_vec(), value.to_vec());
+            }
+        }
+        let orphan_header = PartitionHeader::new_internal(
+            2,
+            0,
+            1,
+            Some(pk(1)),
+            PartitionTransition::ReceivingSplit { source: pk(2) },
+            [0; 16],
+        )
+        .unwrap();
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let error = super::resolve_internal_split_bodies(
+            &mut reader,
+            &manifest,
+            tree_id,
+            pk(5),
+            orphan_header,
+            2,
+        )
+        .await
+        .expect_err("unrelated ReceivingSplit partition must fail closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 }

@@ -658,6 +658,7 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
         "ktann.cache.install",
         &[("level", "leaf"), ("result", "installed")],
     );
+    has_series(&series, "ktann.cache.bytes", &[]);
     has_series(&series, "ktann.fixup.drain.entries", &[("kind", "split")]);
     assert!(series.iter().any(|(name, _)| name == "ktann.fixup.backlog"));
     has_series(

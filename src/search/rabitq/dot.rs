@@ -952,19 +952,26 @@ impl CodeDot {
         right_packed: &[u8],
         right_code_norm_squared: u32,
     ) -> i32 {
-        debug_assert_eq!(right_packed.len(), left.len().div_ceil(2));
+        assert_eq!(
+            right_packed.len(),
+            left.len().div_ceil(2),
+            "U4 packed length must match left.len().div_ceil(2)"
+        );
         if right_code_norm_squared == 0 {
             return 0;
         }
         let raw = match self.0 {
             CodeIsa::Portable => dot_u4_raw_scalar(left, right_packed),
-            // SAFETY: `detect` or `supported` confirmed AVX2.
+            // SAFETY: `detect` or `supported` confirmed AVX2 and
+            // `right_packed.len() == left.len().div_ceil(2)` is asserted above.
             #[cfg(target_arch = "x86_64")]
             CodeIsa::Avx2 => unsafe { code_x86::dot_u4_raw_avx2(left, right_packed) },
-            // SAFETY: `detect` or `supported` confirmed AVX-512F/BW/VNNI.
+            // SAFETY: `detect` or `supported` confirmed AVX-512F/BW/VNNI and
+            // `right_packed.len() == left.len().div_ceil(2)` is asserted above.
             #[cfg(target_arch = "x86_64")]
             CodeIsa::Avx512Vnni => unsafe { code_x86::dot_u4_raw_avx512_vnni(left, right_packed) },
-            // SAFETY: `detect` or `supported` confirmed ARM64 `dotprod`.
+            // SAFETY: `detect` or `supported` confirmed ARM64 `dotprod` and
+            // `right_packed.len() == left.len().div_ceil(2)` is asserted above.
             #[cfg(target_arch = "aarch64")]
             CodeIsa::NeonDotprod => unsafe {
                 code_aarch64::dot_u4_raw_neon_dotprod(left, right_packed)
@@ -2122,5 +2129,18 @@ mod code_aarch64 {
             dot4_u4_neon_dotprod,
             dot_u4_raw_neon_dotprod
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodeDot;
+
+    #[test]
+    #[should_panic(expected = "U4 packed length must match left.len().div_ceil(2)")]
+    fn dot_u4_with_left_sum_rejects_short_packed_slice_at_runtime() {
+        let left = vec![1_i8; 256];
+        let short_packed = vec![0x11_u8; 64];
+        let _ = CodeDot::detect().dot_u4_with_left_sum(&left, 256, &short_packed, 1);
     }
 }

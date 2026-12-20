@@ -372,58 +372,76 @@ async fn start_split_txn<B: Backend>(
     centroids: &training::SplitCentroids,
     atomic_plan: Option<&topology::AtomicLeafSplitPlan<'_>>,
 ) -> Result<topology::SplitStart> {
-    let is_root = source_header.is_root();
-    let reserved = reserve_split_keys(backend, manifest, is_root, ctx).await?;
-    let outcome = writes::run_write_step(
-        backend,
-        writes::WriteControl::Background(ctx.cancel()),
-        manifest,
-        ctx.retry,
-        Operation::SplitFixup,
-        |txn| {
-            writes::boxed_step(async move {
-                let target_centroids = [centroids.left(), centroids.right()];
-                let source_centroid = is_root.then(|| centroids.source());
-                let parent_candidates = routing::stale_leaf_parent_candidates(
-                    txn,
-                    manifest,
-                    tree_id,
-                    source,
-                    source_header,
-                    ctx.cache(),
-                    ctx.cancel(),
-                )
-                .await?;
-                let outcome = topology::split_or_expose(
-                    txn,
-                    tree_id,
-                    source,
-                    reserved,
-                    target_centroids,
-                    source_centroid,
-                    centroids.leaf_centers(),
-                    atomic_plan,
-                    &parent_candidates,
-                )
-                .await?;
-                Ok(match outcome {
-                    topology::SplitStart::Exposure(topology::ExposeOutcome::ParentNotAccepting) => {
-                        writes::StepControl::Retry
-                    }
-                    topology::SplitStart::CompletedAtomic { .. }
-                    | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed { .. }) => {
-                        writes::StepControl::Commit(outcome)
-                    }
-                    topology::SplitStart::Exposure(
-                        topology::ExposeOutcome::AlreadyExposed { .. }
-                        | topology::ExposeOutcome::NotEligible
-                        | topology::ExposeOutcome::SourceAdvanced,
-                    ) => writes::StepControl::Noop(outcome),
+    let mut is_root = source_header.is_root();
+    let outcome = loop {
+        let reserved = reserve_split_keys(backend, manifest, is_root, ctx).await?;
+        let outcome = writes::run_write_step(
+            backend,
+            writes::WriteControl::Background(ctx.cancel()),
+            manifest,
+            ctx.retry,
+            Operation::SplitFixup,
+            |txn| {
+                writes::boxed_step(async move {
+                    let target_centroids = [centroids.left(), centroids.right()];
+                    let source_centroid = is_root.then(|| centroids.source());
+                    let parent_candidates = if is_root {
+                        Vec::new()
+                    } else {
+                        routing::stale_leaf_parent_candidates(
+                            txn,
+                            manifest,
+                            tree_id,
+                            source,
+                            source_header,
+                            ctx.cache(),
+                            ctx.cancel(),
+                        )
+                        .await?
+                    };
+                    let outcome = topology::split_or_expose(
+                        txn,
+                        tree_id,
+                        source,
+                        reserved,
+                        target_centroids,
+                        source_centroid,
+                        centroids.leaf_centers(),
+                        atomic_plan,
+                        &parent_candidates,
+                    )
+                    .await?;
+                    Ok(match outcome {
+                        topology::SplitStart::Exposure(
+                            topology::ExposeOutcome::ParentNotAccepting,
+                        ) => writes::StepControl::Retry,
+                        topology::SplitStart::CompletedAtomic { .. }
+                        | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
+                            ..
+                        }) => writes::StepControl::Commit(outcome),
+                        topology::SplitStart::Exposure(
+                            topology::ExposeOutcome::AlreadyExposed { .. }
+                            | topology::ExposeOutcome::NotEligible
+                            | topology::ExposeOutcome::SourceAdvanced
+                            | topology::ExposeOutcome::NeedsRootReservation,
+                        ) => writes::StepControl::Noop(outcome),
+                    })
                 })
-            })
-        },
-    )
-    .await?;
+            },
+        )
+        .await?;
+        if matches!(
+            outcome,
+            topology::SplitStart::Exposure(topology::ExposeOutcome::NeedsRootReservation)
+        ) {
+            if is_root {
+                return Err(Error::corruption());
+            }
+            is_root = true;
+            continue;
+        }
+        break outcome;
+    };
     if let Some(runtime) = ctx.runtime {
         match &outcome {
             topology::SplitStart::CompletedAtomic {
@@ -1419,7 +1437,7 @@ mod tests {
 
         let header = |count: u64, epoch: u64| {
             LeafHeader::new(
-                None,
+                Some(partition(1)),
                 PartitionTransition::DrainingSplit {
                     left: partition(2),
                     right: partition(3),
@@ -1501,5 +1519,357 @@ mod tests {
         let unknown = Err(Error::new(ErrorKind::CommitOutcomeUnknown));
         let error = resolve_split_finalize(&config, left, right, 3, unknown).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
+    }
+
+    #[tokio::test]
+    async fn start_split_txn_re_reserves_root_after_concurrent_collapse_root() {
+        use std::collections::BTreeMap;
+        use std::future::ready;
+        use std::ops::Bound;
+        use std::sync::Mutex;
+
+        use crate::api::{Metric, RuntimeConfig};
+        use crate::runtime::RetryPolicy;
+        use crate::search::rabitq::ValidatedRaBitQ;
+        use crate::storage::backend::{
+            AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, NoBulkRun, ReadOps,
+            ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+        };
+        use crate::storage::keys::KeyRange;
+        use crate::storage::test_support::{empty_tree_key, id, pk, test_manifest};
+        use crate::storage::values::{
+            KeyAllocator, LeafEntry, RecordLocation, TreeManifest, VectorRecord,
+        };
+
+        #[derive(Clone, Default)]
+        struct MemStore(Arc<Mutex<BTreeMap<Bytes, Bytes>>>);
+
+        struct MemRead(BTreeMap<Bytes, Bytes>);
+
+        struct MemWrite {
+            store: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
+            view: BTreeMap<Bytes, Bytes>,
+        }
+
+        fn scan_map(
+            map: &BTreeMap<Bytes, Bytes>,
+            range: &KeyRange,
+            limits: ScanLimits,
+        ) -> Result<ScanPage> {
+            limits.validate()?;
+            let mut page = ScanPageBuilder::new(limits)?;
+            if range.is_empty() {
+                return Ok(page.terminal());
+            }
+            for (k, v) in
+                map.range::<[u8], _>((Bound::Included(range.start()), Bound::Excluded(range.end())))
+            {
+                if !page.try_push(k.clone(), v.clone())? {
+                    return page.continued(16 * 1024);
+                }
+            }
+            Ok(page.terminal())
+        }
+
+        impl ReadOps for MemRead {
+            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                Ok(self.0.get(&key).cloned())
+            }
+
+            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                Ok(keys.iter().map(|k| self.0.get(k).cloned()).collect())
+            }
+
+            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+                scan_map(&self.0, range, limits)
+            }
+
+            async fn batch_scan(
+                &mut self,
+                ranges: &[KeyRange],
+                limits: ScanLimits,
+            ) -> Result<Vec<ScanPage>> {
+                limits.validate()?;
+                ranges
+                    .iter()
+                    .map(|r| scan_map(&self.0, r, limits))
+                    .collect()
+            }
+        }
+
+        impl ReadTxn for MemRead {}
+
+        impl ReadOps for MemWrite {
+            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                Ok(self.view.get(&key).cloned())
+            }
+
+            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                Ok(keys.iter().map(|k| self.view.get(k).cloned()).collect())
+            }
+
+            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+                scan_map(&self.view, range, limits)
+            }
+
+            async fn batch_scan(
+                &mut self,
+                ranges: &[KeyRange],
+                limits: ScanLimits,
+            ) -> Result<Vec<ScanPage>> {
+                limits.validate()?;
+                ranges
+                    .iter()
+                    .map(|r| scan_map(&self.view, r, limits))
+                    .collect()
+            }
+        }
+
+        impl WriteTxn for MemWrite {
+            type BulkRun = NoBulkRun;
+
+            fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+                Ok(())
+            }
+
+            fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
+                Ok(())
+            }
+
+            async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+                for m in mutations {
+                    match m {
+                        Mutation::Put { key, value } => {
+                            self.view.insert(key, value);
+                        }
+                        Mutation::Delete { key } => {
+                            self.view.remove(&key);
+                        }
+                        Mutation::Add { key, operand } => {
+                            let prev = self.view.get(&key).map(Bytes::as_ref);
+                            let mut out = vec![0_u8; operand.len()];
+                            let mut carry = 0_u16;
+                            for i in 0..operand.len() {
+                                let a =
+                                    u16::from(prev.and_then(|p| p.get(i).copied()).unwrap_or(0));
+                                let sum = a + u16::from(operand[i]) + carry;
+                                out[i] = sum as u8;
+                                carry = sum >> 8;
+                            }
+                            self.view.insert(key, Bytes::from(out));
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+                match *run {}
+            }
+
+            async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+                if range.is_empty() {
+                    return Ok(());
+                }
+                let doomed: Vec<Bytes> = self
+                    .view
+                    .range::<[u8], _>((
+                        Bound::Included(range.start()),
+                        Bound::Excluded(range.end()),
+                    ))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in doomed {
+                    self.view.remove(&k);
+                }
+                Ok(())
+            }
+
+            async fn commit_with(self, start: CommitStart) -> Result<()> {
+                start.begin()?;
+                *self.store.lock().unwrap() = self.view;
+                Ok(())
+            }
+
+            async fn rollback(self) {}
+        }
+
+        impl Backend for MemStore {
+            type ReadTxn<'backend> = MemRead;
+            type WriteTxn<'backend> = MemWrite;
+            type BulkRun = NoBulkRun;
+            type BulkRunWriter<'backend> = NoBulkRun;
+
+            fn hard_limits(&self) -> HardLimits {
+                HardLimits {
+                    max_key_bytes: 16 * 1024,
+                    max_value_bytes: 1024 * 1024,
+                }
+            }
+
+            fn admission_budget(&self) -> AdmissionBudget {
+                AdmissionBudget {
+                    max_mutations: 4_096,
+                    max_mutation_bytes: 4 * 1024 * 1024,
+                    mutation_key_overhead_bytes: 0,
+                }
+            }
+
+            fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+                Ok(None)
+            }
+
+            async fn shutdown(&self) {}
+
+            fn begin_read(
+                &self,
+            ) -> impl std::future::Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_
+            {
+                ready(Ok(MemRead(self.0.lock().unwrap().clone())))
+            }
+
+            fn begin_write(
+                &self,
+            ) -> impl std::future::Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_
+            {
+                let view = self.0.lock().unwrap().clone();
+                ready(Ok(MemWrite {
+                    store: Arc::clone(&self.0),
+                    view,
+                }))
+            }
+        }
+
+        // Test both expose-only (`atomic_plan = None`) and 1-txn atomic leaf
+        // split (`atomic_plan = Some`) when `source_header` was observed as a
+        // non-root leaf (`parent_hint = Some(pk(1))`) before a concurrent
+        // `collapse_root` promoted `source` (`pk(2)`) to tree root.
+        for use_atomic in [false, true] {
+            let config = IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_leaf_partition_entries(1, 2)
+                .unwrap()
+                .with_internal_partition_entries(2, 4)
+                .unwrap();
+            let manifest = test_manifest(1, config, [7; 32]);
+            let index = id(1);
+            let tree_id = TreeId::INITIAL;
+            let source = pk(2);
+            let tree_key = empty_tree_key();
+            let center = LeafCenter::quantize(&[0.5, 0.5]).unwrap();
+
+            let mut map = BTreeMap::new();
+            map.insert(
+                Bytes::from(keys::manifest_key(index)),
+                Bytes::from(manifest.encode().unwrap()),
+            );
+            map.insert(
+                Bytes::from(keys::tree_manifest_key(index, &tree_key)),
+                Bytes::from(TreeManifest::new(tree_id, source).encode()),
+            );
+            map.insert(
+                Bytes::from(keys::key_allocator_key(index)),
+                Bytes::from(KeyAllocator::new(10).unwrap().encode()),
+            );
+            let live_header = PartitionHeader::new(1, 4, 4, None, PartitionTransition::Ready)
+                .expect("live root header");
+            let (stored, counter) = live_header.into_stored();
+            map.insert(
+                Bytes::from(keys::header_key(index, tree_id, source)),
+                Bytes::from(stored.encode().unwrap()),
+            );
+            map.insert(
+                Bytes::from(keys::leaf_counter_key(index, tree_id, source)),
+                Bytes::from(counter.unwrap().encode()),
+            );
+            map.insert(
+                Bytes::from(keys::leaf_center_key(index, tree_id, source)),
+                Bytes::from(
+                    LeafCenterValue::new(center.clone())
+                        .encode(&manifest)
+                        .unwrap(),
+                ),
+            );
+            for (i, vec) in [[0.0_f32, 0.0], [0.1, 0.1], [10.0, 10.0], [10.1, 10.1]]
+                .into_iter()
+                .enumerate()
+            {
+                let rid = Bytes::from(format!("r{i}"));
+                let rec = VectorRecord::new(vec.to_vec(), Vec::new());
+                map.insert(
+                    Bytes::from(keys::record_key(index, &rid).unwrap()),
+                    Bytes::from(rec.encode(&manifest).unwrap()),
+                );
+                map.insert(
+                    Bytes::from(keys::location_key(index, &rid).unwrap()),
+                    Bytes::from(RecordLocation::new(tree_id, source).encode()),
+                );
+                let routing = manifest.vector_kernel().unwrap().preprocess(&vec).unwrap();
+                let entry = LeafEntry::new(
+                    Vec::new(),
+                    ValidatedRaBitQ::encode(&routing, &center)
+                        .unwrap()
+                        .as_bytes()
+                        .clone(),
+                );
+                map.insert(
+                    Bytes::from(keys::leaf_entry_key(index, tree_id, source, &rid).unwrap()),
+                    Bytes::from(entry.encode(&manifest).unwrap()),
+                );
+            }
+
+            let backend = MemStore(Arc::new(Mutex::new(map)));
+            let raw_read = backend.begin_read().await.unwrap();
+            let read_txn = ReadLogicalTxn::for_index(raw_read, &manifest);
+            let trained =
+                training::train_leaf_split_snapshot(read_txn, tree_id, source, live_header, None)
+                    .await
+                    .unwrap();
+
+            // Simulate the planning snapshot having observed `source` as a
+            // non-root child of `pk(1)` prior to concurrent `collapse_root`.
+            let stale_non_root_header =
+                PartitionHeader::new(1, 4, 4, Some(pk(1)), PartitionTransition::Ready)
+                    .expect("stale non-root header");
+            let plan = use_atomic.then(|| {
+                let complete = trained.complete.as_ref().expect("complete plan");
+                topology::AtomicLeafSplitPlan {
+                    snapshot_epoch: trained.snapshot_epoch,
+                    entries: &complete.entries,
+                    assign_left: &complete.assign_left,
+                    routings: &complete.routings,
+                }
+            });
+            let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+            let outcome = start_split_txn(
+                &backend,
+                &manifest,
+                tree_id,
+                source,
+                stale_non_root_header,
+                StepContext::standalone(&retry),
+                &trained.centroids,
+                plan.as_ref(),
+            )
+            .await
+            .expect("concurrent collapse_root must re-reserve root key instead of InvalidArgument");
+            if use_atomic {
+                assert!(matches!(
+                    outcome,
+                    topology::SplitStart::CompletedAtomic {
+                        new_root: Some(_),
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
+                        new_root: Some(_),
+                        ..
+                    })
+                ));
+            }
+        }
     }
 }
