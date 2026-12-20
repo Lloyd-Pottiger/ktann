@@ -557,6 +557,7 @@ impl<'manifest> MutationBuilder<'manifest> {
         Self::new(LogicalBinding::for_index(manifest), hard_limits, budget)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn new(
         binding: LogicalBinding<'manifest>,
         hard_limits: HardLimits,
