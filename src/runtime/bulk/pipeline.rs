@@ -420,17 +420,6 @@ impl<B: Backend> PipelineContext<B> {
         let total_shards = shard.total_shards as usize;
         let id_buckets = shard.id_bucket_count() as usize;
 
-        fn read_record_chunk(
-            iter: &mut impl Iterator<Item = Result<Record>>,
-            chunk_rows: usize,
-        ) -> Result<Vec<Record>> {
-            let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
-            for item in iter.by_ref().take(chunk_rows) {
-                chunk.push(item?);
-            }
-            Ok(chunk)
-        }
-
         fn accumulate_scatter_counts(
             shard_rows: &mut [u64],
             bucket_ids: &mut [u64],
@@ -876,21 +865,141 @@ impl<B: Backend> EmitContext<B> {
             return Ok(Vec::new());
         }
         let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
-        let seen = self
-            .ctx
-            .spawn_cpu(move |ctrl| {
-                let check = || crate::runtime::check_control(ctrl);
-                ctx_c.store.scatter_records_for_emit(
-                    &ctx_c.manifest,
-                    &map_c,
-                    bounded_source(source.records(), Some(total_items)),
-                    &check,
-                )
+        let staging_budget = self.ctx.limits.effective_mem / 8;
+        let (scatter_conc, chunk_rows) = self.ctx.limits.scatter_chunking(staging_budget);
+        let id_buckets = self.ctx.id_buckets;
+        self.ctx
+            .spawn_cpu(move |_| {
+                ctx_c
+                    .store
+                    .begin_record_scatter(id_buckets, map_c.bucket_ids(), staging_budget)
             })
             .await?;
+
+        let seen = if self.ctx.store.is_in_memory() || scatter_conc <= 1 {
+            let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
+            self.ctx
+                .spawn_cpu(move |ctrl| {
+                    let check = || crate::runtime::check_control(ctrl);
+                    let mut iter = bounded_source(source.records(), Some(total_items));
+                    let mut frame_buf = crate::storage::values::wire::Encoder::raw();
+                    let mut total = 0_u64;
+                    loop {
+                        check()?;
+                        let chunk = read_record_chunk(&mut iter, chunk_rows)?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let added = ctx_c.store.append_record_chunk(
+                            &ctx_c.manifest,
+                            &map_c,
+                            chunk,
+                            &mut frame_buf,
+                            &check,
+                        )?;
+                        total = total
+                            .checked_add(added)
+                            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                    }
+                    Ok(total)
+                })
+                .await?
+        } else {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<Record>>(scatter_conc);
+            let rx = Arc::new(tokio::sync::Mutex::new(rx));
+            let mut workers = tokio::task::JoinSet::<Result<u64>>::new();
+            for _ in 0..scatter_conc {
+                let (ctx, map, rx) = (
+                    Arc::clone(&self.ctx),
+                    Arc::clone(&self.map),
+                    Arc::clone(&rx),
+                );
+                workers.spawn(async move {
+                    let mut total = 0_u64;
+                    let mut frame_buf = Some(crate::storage::values::wire::Encoder::raw());
+                    let res: Result<()> = async {
+                        loop {
+                            let Some(chunk) = rx.lock().await.recv().await else {
+                                return Ok(());
+                            };
+                            let (ctx_c, map_c) = (Arc::clone(&ctx), Arc::clone(&map));
+                            let mut buf = frame_buf.take().ok_or_else(Error::corruption)?;
+                            let (added, returned_buf) = ctx
+                                .spawn_cpu(move |ctrl| {
+                                    let check = || crate::runtime::check_control(ctrl);
+                                    let added = ctx_c.store.append_record_chunk(
+                                        &ctx_c.manifest,
+                                        &map_c,
+                                        chunk,
+                                        &mut buf,
+                                        &check,
+                                    )?;
+                                    Ok((added, buf))
+                                })
+                                .await?;
+                            frame_buf = Some(returned_buf);
+                            total = total
+                                .checked_add(added)
+                                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                        }
+                    }
+                    .await;
+                    if res.is_err() {
+                        rx.lock().await.close();
+                    }
+                    res.map(|()| total)
+                });
+            }
+
+            let producer = self
+                .ctx
+                .spawn_cpu(move |ctrl| {
+                    let mut iter = bounded_source(source.records(), Some(total_items));
+                    loop {
+                        crate::runtime::check_control(ctrl)?;
+                        let chunk = read_record_chunk(&mut iter, chunk_rows)?;
+                        if chunk.is_empty() {
+                            return Ok(());
+                        }
+                        if tx.blocking_send(chunk).is_err() {
+                            return Ok(());
+                        }
+                    }
+                })
+                .await;
+
+            let mut total = 0_u64;
+            let mut worker_err: Option<Error> = None;
+            while let Some(res) = workers.join_next().await {
+                match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
+                    Ok(Ok(n)) => {
+                        total = total
+                            .checked_add(n)
+                            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        if worker_err.is_none() {
+                            worker_err = Some(e);
+                        }
+                    }
+                }
+            }
+            producer?;
+            if let Some(err) = worker_err {
+                return Err(err);
+            }
+            total
+        };
         if seen != total_items {
             return Err(Error::invalid_argument());
         }
+        let ctx_c = Arc::clone(&self.ctx);
+        self.ctx
+            .spawn_cpu(move |ctrl| {
+                let check = || crate::runtime::check_control(ctrl);
+                ctx_c.store.finish_record_scatter(&check)
+            })
+            .await?;
 
         let ctx_c = Arc::clone(&self.ctx);
         let cursor = Arc::new(Mutex::new(
@@ -975,6 +1084,17 @@ impl<B: Backend> EmitContext<B> {
         })
         .await
     }
+}
+
+fn read_record_chunk(
+    iter: &mut impl Iterator<Item = Result<Record>>,
+    chunk_rows: usize,
+) -> Result<Vec<Record>> {
+    let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
+    for item in iter.by_ref().take(chunk_rows) {
+        chunk.push(item?);
+    }
+    Ok(chunk)
 }
 
 /// Runs the local driver over a finite, immutable, re-iterable [`BulkSource`] through atomic

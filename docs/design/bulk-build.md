@@ -744,7 +744,11 @@ filter fields and `OpaquePayload`):
   `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 256` direct
   per-partition files, `257..=65,536` one split pass with balanced L0 span
   `max(ceil(P / 256), ceil(sqrt(P)))`, strictly `<= 256`
-  simultaneous open FDs across every phase); `rec` is indexed by Record ID
+  simultaneous open FDs across every phase); when `rec` exceeds `256` buckets
+  and `min(memory_bytes / 8, 256 MiB)` fits `>= 16 KiB` per bucket, Wave 1b
+  stages encoded frames in bounded per-bucket RAM buffers flushed directly via
+  serialized `O_APPEND` batches (skipping the L0->L1 rewrite while keeping open
+  FDs bounded to active scatter workers); `rec` is indexed by Record ID
   (loading into a sequential zero-copy slab when the bucket file fits
   `memory_bytes / (4 * records_conc)`, and falling back to a `BufReader` offset
   scan + `read_at_exact` when oversized) and streamed directly through a
