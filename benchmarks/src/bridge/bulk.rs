@@ -1,8 +1,8 @@
 //! Bridge-owned streaming capture and retryable completion through the core Bulk Build job.
 use std::collections::BinaryHeap;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,12 +18,29 @@ use xxhash_rust::xxh3::xxh3_64;
 
 const DISK_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
 const IO_BUF_BYTES: usize = 256 * 1024;
-const SAMPLE_READ_BUF_BYTES: usize = 16 * 1024;
 /// Upper cap on retained `(hash, offset)` sample index entries (`131,072 * 16 B = 2 MiB`).
 const MAX_SAMPLE_INDEX_ENTRIES: usize = 131_072;
 
+fn sample_sidecar_path(records_path: &Path) -> PathBuf {
+    records_path.with_extension("sample.bin")
+}
+
+/// Counts bytes read from an underlying reader so sequential `seek_relative` skips remain exact.
+struct CountingReader<'a, R> {
+    inner: &'a mut R,
+    read: u64,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
 /// Bounded deterministic hash reservoir retaining the smallest `cap` `(xxh3_64(id), position)`
-/// entries so `CapturedSource` can supply a representative planning sample in `O(cap)` RAM.
+/// entries for in-memory captures.
 struct SampleReservoir {
     cap: usize,
     heap: BinaryHeap<(u64, u64)>,
@@ -63,6 +80,140 @@ impl SampleReservoir {
     }
 }
 
+/// Sequential sidecar-backed reservoir for disk captures so planning reads a compact
+/// `records.sample.bin` sequentially instead of issuing random seeks across `records.bin`.
+struct DiskSampleReservoir {
+    cap: usize,
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    bytes: u64,
+    appended: usize,
+    heap: BinaryHeap<(u64, u64)>,
+}
+
+impl DiskSampleReservoir {
+    fn new(path: PathBuf, cap: usize) -> Self {
+        Self {
+            cap,
+            path,
+            writer: None,
+            bytes: 0,
+            appended: 0,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, rec: &Record) -> Result<()> {
+        if self.cap == 0 {
+            return Ok(());
+        }
+        let hash = xxh3_64(rec.id());
+        // Sidecar offsets strictly increase with arrival order, so equal hashes can never beat
+        // an existing heap entry.
+        let admit =
+            self.heap.len() < self.cap || self.heap.peek().is_some_and(|&(max_h, _)| hash < max_h);
+        if !admit {
+            return Ok(());
+        }
+        if self.writer.is_none() {
+            let file = File::create(&self.path).map_err(io)?;
+            self.writer = Some(BufWriter::with_capacity(IO_BUF_BYTES, file));
+        }
+        let offset = self.bytes;
+        let writer = self.writer.as_mut().expect("opened sidecar writer");
+        self.bytes += write_record(writer, rec)?;
+        self.appended += 1;
+        if self.heap.len() == self.cap {
+            self.heap.pop();
+        }
+        self.heap.push((hash, offset));
+        if self.appended >= self.cap.saturating_mul(2) {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) -> Result<()> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(io)?;
+        }
+        let mut live: Vec<(u64, u64)> = self.heap.drain().collect();
+        live.sort_unstable_by_key(|&(_, offset)| offset);
+        let tmp_path = self.path.with_extension("sample.compact.bin");
+        let (new_bytes, new_heap) = copy_selected_records(&self.path, &tmp_path, &live)?;
+        fs::rename(&tmp_path, &self.path).map_err(io)?;
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .map_err(io)?;
+        self.writer = Some(BufWriter::with_capacity(IO_BUF_BYTES, file));
+        self.bytes = new_bytes;
+        self.appended = new_heap.len();
+        self.heap = new_heap;
+        Ok(())
+    }
+
+    fn seal(mut self, target: usize, total: u64) -> Result<Option<(PathBuf, Vec<u64>)>> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(io)?;
+        }
+        if target == 0 || total <= target as u64 || self.heap.is_empty() {
+            let _ = fs::remove_file(&self.path);
+            return Ok(None);
+        }
+        while self.heap.len() > target {
+            self.heap.pop();
+        }
+        if self.appended > target.saturating_mul(2) {
+            let mut live: Vec<(u64, u64)> = self.heap.drain().collect();
+            live.sort_unstable_by_key(|&(_, offset)| offset);
+            let tmp_path = self.path.with_extension("sample.compact.bin");
+            let (_, new_heap) = copy_selected_records(&self.path, &tmp_path, &live)?;
+            fs::rename(&tmp_path, &self.path).map_err(io)?;
+            self.heap = new_heap;
+        }
+        let mut offsets: Vec<u64> = self.heap.into_iter().map(|(_, offset)| offset).collect();
+        offsets.sort_unstable();
+        Ok(Some((self.path, offsets)))
+    }
+}
+
+/// Copies the records at sorted `live` `(hash, old_offset)` entries sequentially into `dst`,
+/// returning the compacted byte length and updated `(hash, new_offset)` heap.
+fn copy_selected_records(
+    src_path: &Path,
+    dst_path: &Path,
+    live: &[(u64, u64)],
+) -> Result<(u64, BinaryHeap<(u64, u64)>)> {
+    let mut reader = BufReader::with_capacity(IO_BUF_BYTES, File::open(src_path).map_err(io)?);
+    let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, File::create(dst_path).map_err(io)?);
+    let mut cursor = 0_u64;
+    let mut out_bytes = 0_u64;
+    let mut new_heap = BinaryHeap::with_capacity(live.len());
+    for &(hash, offset) in live {
+        let skip = offset
+            .checked_sub(cursor)
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        if skip > 0 {
+            let skip_i64 = i64::try_from(skip).map_err(|_| Error::new(ErrorKind::Corruption))?;
+            reader.seek_relative(skip_i64).map_err(io)?;
+        }
+        let mut counting = CountingReader {
+            inner: &mut reader,
+            read: 0,
+        };
+        let rec = read_record(&mut counting)?;
+        cursor = offset
+            .checked_add(counting.read)
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let new_offset = out_bytes;
+        out_bytes += write_record(&mut writer, &rec)?;
+        new_heap.push((hash, new_offset));
+    }
+    writer.flush().map_err(io)?;
+    Ok((out_bytes, new_heap))
+}
+
 /// Buffers captured records in memory up to `memory_limit`, spilling sequentially to one
 /// un-fsynced local file if exceeded.
 enum CaptureSink {
@@ -78,7 +229,7 @@ enum CaptureSink {
         path: PathBuf,
         count: u64,
         bytes: u64,
-        sample: SampleReservoir,
+        sample: DiskSampleReservoir,
     },
 }
 
@@ -113,11 +264,10 @@ impl CaptureSink {
             let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
             let mut count = 0_u64;
             let mut bytes = 0_u64;
-            let mut sample = SampleReservoir::new(*max_sample_cap);
+            let mut sample = DiskSampleReservoir::new(sample_sidecar_path(&path), *max_sample_cap);
             for rec in std::mem::take(records) {
-                let offset = bytes;
                 bytes += write_record(&mut writer, &rec)?;
-                sample.offer(rec.id(), offset);
+                sample.offer(&rec)?;
                 count += 1;
             }
             *self = Self::Disk {
@@ -137,9 +287,8 @@ impl CaptureSink {
         } = self
         {
             for rec in batch {
-                let offset = *bytes;
                 *bytes += write_record(writer, &rec)?;
-                sample.offer(rec.id(), offset);
+                sample.offer(&rec)?;
                 *count += 1;
             }
         }
@@ -195,10 +344,15 @@ impl CaptureSink {
                     .recommended_sample_items(config, count, worker)
                     .unwrap_or(0)
                     .min(MAX_SAMPLE_INDEX_ENTRIES);
-                let sample_offsets = sample.into_sorted_positions(target, count);
+                let sealed_sample = sample.seal(target, count)?;
+                let (sample_path, sample_offsets) = match sealed_sample {
+                    Some((sp, offsets)) => (Some(sp), offsets),
+                    None => (None, Vec::new()),
+                };
                 Ok((
                     Arc::new(CapturedSource::Disk {
                         path,
+                        sample_path,
                         count,
                         sample_offsets,
                     }),
@@ -216,6 +370,7 @@ enum CapturedSource {
     },
     Disk {
         path: PathBuf,
+        sample_path: Option<PathBuf>,
         count: u64,
         sample_offsets: Vec<u64>,
     },
@@ -267,14 +422,16 @@ impl CapturedSource {
                 records.len() as u64,
             )),
             Self::Disk {
-                path,
+                sample_path: Some(sample_path),
                 count,
                 sample_offsets,
+                ..
             } if !sample_offsets.is_empty() => {
-                let iter = match File::open(path) {
+                let iter = match File::open(sample_path) {
                     Ok(file) => CapturedSampleIter::Disk {
                         source: Arc::clone(self),
-                        reader: BufReader::with_capacity(SAMPLE_READ_BUF_BYTES, file),
+                        reader: BufReader::with_capacity(IO_BUF_BYTES, file),
+                        cursor: 0,
                         pos: 0,
                     },
                     Err(e) => CapturedSampleIter::Failed(Some(io(e))),
@@ -331,6 +488,7 @@ enum CapturedSampleIter {
     Disk {
         source: Arc<CapturedSource>,
         reader: BufReader<File>,
+        cursor: u64,
         pos: usize,
     },
     Failed(Option<Error>),
@@ -356,6 +514,7 @@ impl Iterator for CapturedSampleIter {
             Self::Disk {
                 source,
                 reader,
+                cursor,
                 pos,
             } => {
                 let CapturedSource::Disk { sample_offsets, .. } = source.as_ref() else {
@@ -363,10 +522,29 @@ impl Iterator for CapturedSampleIter {
                 };
                 let &offset = sample_offsets.get(*pos)?;
                 *pos += 1;
-                if let Err(err) = reader.seek(SeekFrom::Start(offset)) {
-                    return Some(Err(io(err)));
+                let skip = match offset.checked_sub(*cursor) {
+                    Some(skip) => skip,
+                    None => return Some(Err(Error::new(ErrorKind::Corruption))),
+                };
+                if skip > 0 {
+                    let skip_i64 = match i64::try_from(skip) {
+                        Ok(s) => s,
+                        Err(_) => return Some(Err(Error::new(ErrorKind::Corruption))),
+                    };
+                    if let Err(err) = reader.seek_relative(skip_i64) {
+                        return Some(Err(io(err)));
+                    }
                 }
-                Some(read_record(reader))
+                let mut counting = CountingReader {
+                    inner: reader,
+                    read: 0,
+                };
+                let rec = match read_record(&mut counting) {
+                    Ok(rec) => rec,
+                    Err(err) => return Some(Err(err)),
+                };
+                *cursor = offset.saturating_add(counting.read);
+                Some(Ok(rec))
             }
             Self::Failed(err) => err.take().map(Err),
         }
@@ -652,11 +830,13 @@ impl<B: Backend> Build<B> {
             .as_object_mut()
             .expect("build report object")
             .extend(completion_report(stages, start.elapsed()));
-        // Reclaim spilled source file off the Tokio executor once the Active index is published.
+        // Reclaim spilled source and sidecar sample files off the Tokio executor once published.
         self.source = None;
         let spill_path = self.root.join("records.bin");
+        let sample_path = sample_sidecar_path(&spill_path);
         let _ = tokio::task::spawn_blocking(move || {
             let _ = fs::remove_file(spill_path);
+            let _ = fs::remove_file(sample_path);
         })
         .await;
         Ok(index)
@@ -795,8 +975,35 @@ mod tests {
         let handle = CapturedSourceHandle(source);
         let (sample_iter, est) = handle.sample().expect("disk source must supply sample");
         assert_eq!(est, 240);
-        let sampled_count = sample_iter.collect::<Result<Vec<_>>>().unwrap().len();
-        assert_eq!(sampled_count, 120);
+        let sample_iter_test_res = sample_iter.collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(sample_iter_test_res.len(), 120);
+        // Verify compaction path: sealing a small `cap` after many offers keeps exact records.
+        let compact_dir = tempfile::tempdir().unwrap();
+        let mut compact_res =
+            DiskSampleReservoir::new(compact_dir.path().join("records.sample.bin"), 8);
+        for i in 0..200_u64 {
+            let rec = Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                vec![i as f32, 1.0],
+                vec![],
+            )
+            .unwrap();
+            compact_res.offer(&rec).unwrap();
+        }
+        let (compact_path, compact_offsets) = compact_res.seal(4, 200).unwrap().unwrap();
+        assert_eq!(compact_offsets.len(), 4);
+        assert!(fs::metadata(&compact_path).unwrap().len() > 0);
+        let mut reader = BufReader::new(File::open(&compact_path).unwrap());
+        let mut cursor = 0_u64;
+        for offset in compact_offsets {
+            reader.seek_relative((offset - cursor) as i64).unwrap();
+            let mut counting = CountingReader {
+                inner: &mut reader,
+                read: 0,
+            };
+            let _ = read_record(&mut counting).unwrap();
+            cursor = offset + counting.read;
+        }
 
         let job = runtime
             .start_bulk_build("disk-sampled", config)

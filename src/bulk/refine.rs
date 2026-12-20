@@ -406,41 +406,34 @@ fn fill_ranked_buckets_with<S: DistScalar>(
     ranked.sort_unstable_by(|a, b| compare_finite(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
 }
 
-#[inline]
-fn find_top2_improving<S: DistScalar>(
-    dim: usize,
-    vec: &[f32],
-    packed_centers: &[f32],
-    nbr_buf: &[u32],
-    dist: impl Fn(&[f32], &[f32]) -> S,
-) -> (S, S, u32, S, u32) {
-    let c_src = &packed_centers[..dim];
-    let d_src = dist(vec, c_src);
-    let mut b1_d = d_src;
-    let mut b1_l = u32::MAX;
-    let mut b2_d = d_src;
-    let mut b2_l = u32::MAX;
-    for (j, &nbr) in nbr_buf.iter().enumerate() {
-        let c = &packed_centers[(1 + j) * dim..(2 + j) * dim];
-        let d = dist(vec, c);
-        if !d.cmp_finite(d_src).is_lt() {
-            continue;
-        }
-        let ord1 = d.cmp_finite(b1_d);
-        if ord1.is_lt() || (ord1.is_eq() && nbr < b1_l) {
-            b2_d = b1_d;
-            b2_l = b1_l;
-            b1_d = d;
-            b1_l = nbr;
-        } else {
-            let ord2 = d.cmp_finite(b2_d);
-            if ord2.is_lt() || (ord2.is_eq() && nbr < b2_l) {
-                b2_d = d;
-                b2_l = nbr;
-            }
+/// Updates `(b1_d, b1_l, b2_d, b2_l)` with one candidate neighbor distance when it strictly
+/// improves on `d_src`, breaking ties by lowest leaf ordinal.
+#[inline(always)]
+fn update_top2_improving<S: DistScalar>(
+    d_src: S,
+    d: S,
+    nbr: u32,
+    b1_d: &mut S,
+    b1_l: &mut u32,
+    b2_d: &mut S,
+    b2_l: &mut u32,
+) {
+    if !d.cmp_finite(d_src).is_lt() {
+        return;
+    }
+    let ord1 = d.cmp_finite(*b1_d);
+    if ord1.is_lt() || (ord1.is_eq() && nbr < *b1_l) {
+        *b2_d = *b1_d;
+        *b2_l = *b1_l;
+        *b1_d = d;
+        *b1_l = nbr;
+    } else {
+        let ord2 = d.cmp_finite(*b2_d);
+        if ord2.is_lt() || (ord2.is_eq() && nbr < *b2_l) {
+            *b2_d = d;
+            *b2_l = nbr;
         }
     }
-    (d_src, b1_d, b1_l, b2_d, b2_l)
 }
 
 #[expect(
@@ -532,42 +525,74 @@ fn score_leaf_members(
         packed_centers.extend_from_slice(&flat_centers[base..base + dim]);
     }
 
+    const ROW_TILE: usize = 16;
     dispatch_clustering_metric!(kernel, use_f32, |dist| {
-        for &row_idx in members {
-            let vec = rows.vector(row_idx);
-            let (d_src, b1_d, b1_l, b2_d, b2_l) =
-                find_top2_improving(dim, vec, packed_centers, nbr_buf, dist);
-            if b1_l == u32::MAX {
-                continue;
+        let c_src = &packed_centers[..dim];
+        // Tile rows inside the center loop so each center stays hot in L1d across `ROW_TILE`
+        // members instead of streaming the entire `packed_centers` matrix per member.
+        for strip in members.chunks(ROW_TILE) {
+            let n = strip.len();
+            let mut row_vecs: [&[f32]; ROW_TILE] = [&[]; ROW_TILE];
+            let mut d_src = [dist(rows.vector(strip[0]), c_src); ROW_TILE];
+            for (r, &row_idx) in strip.iter().enumerate() {
+                let vec = rows.vector(row_idx);
+                row_vecs[r] = vec;
+                if r > 0 {
+                    d_src[r] = dist(vec, c_src);
+                }
             }
-            if use_f32 {
-                push_verified_move(
-                    kernel,
-                    flat_centers,
-                    dim,
-                    src as u32,
-                    row_idx as u32,
-                    vec,
-                    b1_l,
-                    b2_l,
-                    out,
-                );
-            } else {
-                let d_src_f64 = d_src.to_f64();
-                let g1 = d_src_f64 - b1_d.to_f64();
-                if g1 > 0.0 {
-                    let d2 = if b2_l != u32::MAX && d_src_f64 - b2_d.to_f64() > 0.0 {
-                        b2_l
-                    } else {
-                        u32::MAX
-                    };
-                    out.push(LocalMove {
-                        g1,
-                        row_idx: row_idx as u32,
-                        src: src as u32,
-                        d1: b1_l,
-                        d2,
-                    });
+            let mut b1_d = d_src;
+            let mut b1_l = [u32::MAX; ROW_TILE];
+            let mut b2_d = d_src;
+            let mut b2_l = [u32::MAX; ROW_TILE];
+            for (j, &nbr) in nbr_buf.iter().enumerate() {
+                let c = &packed_centers[(1 + j) * dim..(2 + j) * dim];
+                for r in 0..n {
+                    let d = dist(row_vecs[r], c);
+                    update_top2_improving(
+                        d_src[r],
+                        d,
+                        nbr,
+                        &mut b1_d[r],
+                        &mut b1_l[r],
+                        &mut b2_d[r],
+                        &mut b2_l[r],
+                    );
+                }
+            }
+            for (r, &row_idx) in strip.iter().enumerate() {
+                if b1_l[r] == u32::MAX {
+                    continue;
+                }
+                if use_f32 {
+                    push_verified_move(
+                        kernel,
+                        flat_centers,
+                        dim,
+                        src as u32,
+                        row_idx as u32,
+                        row_vecs[r],
+                        b1_l[r],
+                        b2_l[r],
+                        out,
+                    );
+                } else {
+                    let d_src_f64 = d_src[r].to_f64();
+                    let g1 = d_src_f64 - b1_d[r].to_f64();
+                    if g1 > 0.0 {
+                        let d2 = if b2_l[r] != u32::MAX && d_src_f64 - b2_d[r].to_f64() > 0.0 {
+                            b2_l[r]
+                        } else {
+                            u32::MAX
+                        };
+                        out.push(LocalMove {
+                            g1,
+                            row_idx: row_idx as u32,
+                            src: src as u32,
+                            d1: b1_l[r],
+                            d2,
+                        });
+                    }
                 }
             }
         }

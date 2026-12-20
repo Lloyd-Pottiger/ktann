@@ -4,10 +4,10 @@
 //! Process-private spill files live inside `{workspace}/ktann-bulk-{id}-{random}` and are
 //! deleted when the attempt ends, so they skip temporary renames, `fsync`, and redundant
 //! per-frame/per-file `xxh3_64` checksumming (end-to-end correctness is verified by
-//! `publish` receipts). [`SpilledShuffle`] supports up to [`MAX_LOCAL_PARTITIONS`] (`4,096`)
-//! local partitions in at most 2 levels (`<= 64` direct, `65..=4,096` one split pass) while
-//! strictly bounding simultaneous open file descriptors to `<= 64`. Datasets requiring
-//! `> 4,096` shards or ID buckets use external engines via the stage primitives.
+//! `publish` receipts). [`SpilledShuffle`] supports up to [`MAX_LOCAL_PARTITIONS`] (`65,536`)
+//! local partitions in at most 2 levels (`<= 256` direct, `257..=65,536` one split pass) while
+//! strictly bounding simultaneous open file descriptors to `<= 256`. Datasets requiring
+//! `> 65,536` shards or ID buckets use external engines via the stage primitives.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -32,26 +32,35 @@ use super::sharded::{
 use super::stage::ShardMap;
 
 /// Maximum simultaneous open spill file descriptors across any single phase.
-const MAX_OPEN_FDS: usize = 64;
+const MAX_OPEN_FDS: usize = 256;
 
-/// Maximum fan-out per spill level (`64 * 64 = 4,096` local partitions in 2 levels).
-const SPILL_FANOUT: usize = 64;
+/// Maximum fan-out per spill level (`256 * 256 = 65,536` local partitions in 2 levels).
+const SPILL_FANOUT: usize = 256;
 
-/// Maximum partitions supported by the local 2-level spill shuffle (`64 * 64`).
+/// Maximum partitions supported by the local 2-level spill shuffle (`256 * 256`).
 pub(crate) const MAX_LOCAL_PARTITIONS: u32 = (SPILL_FANOUT * SPILL_FANOUT) as u32;
 
-/// Maximum open writers during a split or cross-group remap pass (`1 reader + 63 writers = 64`).
+/// Maximum open writers during a split or cross-group remap pass (`1 reader + 255 writers = 256`).
 const SPLIT_WRITER_CAP: usize = MAX_OPEN_FDS - 1;
 
 /// Maximum open `loc` writers during Wave 0 alongside up to `8` concurrent `vec` shard readers
-/// (`56 + 8 = 64` open FDs).
+/// (`248 + 8 = 256` open FDs).
 const LOC_WRITER_CAP: usize = MAX_OPEN_FDS - 8;
 
 /// Unchecksummed spill frame header: `partition(u32 BE) + len(u64 BE)`.
 const FRAME_HEADER_BYTES: usize = 12;
 
-/// Buffered writer size per open spill slot (`64 * 32 KiB = 2 MiB` worst case).
+/// Buffered writer size per open spill slot (`256 * 32 KiB = 8 MiB` worst case).
 const SPILL_WRITE_BUF_BYTES: usize = 32 * 1024;
+
+/// Maximum per-bucket staging buffer for direct Wave 1b `rec` appends (`<= 256 KiB`).
+const DIRECT_REC_MAX_BUCKET_BUF_BYTES: usize = 256 * 1024;
+
+/// Minimum per-bucket staging buffer below which `rec` falls back to 2-level L0->L1 spilling.
+const DIRECT_REC_MIN_BUCKET_BUF_BYTES: usize = 16 * 1024;
+
+/// Upper bound on total staging RAM across all direct Wave 1b `rec` bucket buffers.
+const DIRECT_REC_MAX_STAGING_BYTES: usize = 256 * 1024 * 1024;
 
 /// Buffered reader size for sequential spill split and read passes.
 const SPILL_READ_BUF_BYTES: usize = 64 * 1024;
@@ -331,15 +340,19 @@ fn remove_scratch_file(path: &Path, quota: &ScratchQuota) -> Result<()> {
 }
 
 // ============================================================================
-// 2-Level Bounded-FD Spilled Partition Shuffle (<= 4,096 Partitions, <= 64 FDs)
+// 2-Level Bounded-FD Spilled Partition Shuffle (<= 65,536 Partitions, <= 256 FDs)
 // ============================================================================
 
-fn write_frame(w: &mut BufWriter<File>, partition: u32, body: &[u8]) -> Result<()> {
+fn write_frame_bytes(w: &mut impl Write, partition: u32, body: &[u8]) -> Result<()> {
     let mut header = [0_u8; FRAME_HEADER_BYTES];
     header[0..4].copy_from_slice(&partition.to_be_bytes());
     header[4..12].copy_from_slice(&(body.len() as u64).to_be_bytes());
     w.write_all(&header).map_err(io_error)?;
     w.write_all(body).map_err(io_error)
+}
+
+fn write_frame(w: &mut BufWriter<File>, partition: u32, body: &[u8]) -> Result<()> {
+    write_frame_bytes(w, partition, body)
 }
 
 fn read_frame_header(r: &mut impl Read) -> Result<Option<(u32, usize)>> {
@@ -530,6 +543,175 @@ impl WriterPool {
     }
 }
 
+/// Bounded-memory direct per-bucket writer for Wave 1b `rec` that eliminates the full L0->L1
+/// rewrite when `num_partitions > MAX_OPEN_FDS` by staging frames in per-bucket RAM buffers
+/// and flushing each full buffer with a single serialized `O_APPEND` open+write+close.
+///
+/// Simultaneous open FDs never exceed the number of active concurrent append workers
+/// (`<= scatter_conc`, typically `<= 8`), and all staging buffers are freed on `finish`.
+struct DirectRecWriter {
+    dir: PathBuf,
+    num_partitions: u32,
+    flush_bytes: usize,
+    quota: Arc<ScratchQuota>,
+    slots: Vec<Mutex<DirectBucketBuf>>,
+    fds: FdTracker,
+}
+
+#[derive(Default)]
+struct DirectBucketBuf {
+    buf: Vec<u8>,
+    created: bool,
+}
+
+impl DirectRecWriter {
+    fn new(
+        dir: PathBuf,
+        num_partitions: u32,
+        staging_budget_bytes: usize,
+        quota: Arc<ScratchQuota>,
+    ) -> Option<Self> {
+        if num_partitions == 0 || num_partitions > MAX_LOCAL_PARTITIONS {
+            return None;
+        }
+        let budget = staging_budget_bytes.min(DIRECT_REC_MAX_STAGING_BYTES);
+        let flush_bytes = (budget / num_partitions as usize).min(DIRECT_REC_MAX_BUCKET_BUF_BYTES);
+        if flush_bytes < DIRECT_REC_MIN_BUCKET_BUF_BYTES {
+            return None;
+        }
+        let slots = (0..num_partitions)
+            .map(|_| Mutex::new(DirectBucketBuf::default()))
+            .collect();
+        Some(Self {
+            dir,
+            num_partitions,
+            flush_bytes,
+            quota,
+            slots,
+            fds: FdTracker::default(),
+        })
+    }
+
+    fn flush_slot(&self, bucket: u32, slot: &mut DirectBucketBuf) -> Result<()> {
+        if slot.buf.is_empty() {
+            return Ok(());
+        }
+        let path = partition_path(&self.dir, "rec", bucket);
+        let len = slot.buf.len() as u64;
+        self.quota.reserve_append(len)?;
+        let res = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(io_error)?;
+            self.fds.open();
+            let write_res = file.write_all(&slot.buf).map_err(io_error);
+            drop(file);
+            self.fds.close();
+            write_res
+        })();
+        if res.is_err() && !slot.created {
+            let _ = fs::remove_file(&path);
+        }
+        self.quota.finish_append(len, res.is_ok());
+        res?;
+        slot.created = true;
+        slot.buf.clear();
+        Ok(())
+    }
+
+    fn write_oversized(&self, bucket: u32, slot: &mut DirectBucketBuf, body: &[u8]) -> Result<()> {
+        let path = partition_path(&self.dir, "rec", bucket);
+        let frame_bytes = (FRAME_HEADER_BYTES as u64)
+            .checked_add(body.len() as u64)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        self.quota.reserve_append(frame_bytes)?;
+        let res = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(io_error)?;
+            self.fds.open();
+            let write_res = write_frame_bytes(&mut file, bucket, body);
+            drop(file);
+            self.fds.close();
+            write_res
+        })();
+        if res.is_err() && !slot.created {
+            let _ = fs::remove_file(&path);
+        }
+        self.quota.finish_append(frame_bytes, res.is_ok());
+        res?;
+        slot.created = true;
+        Ok(())
+    }
+
+    fn append(&self, bucket: u32, body: &[u8], check: &dyn Fn() -> Result<()>) -> Result<()> {
+        if body.is_empty() {
+            return Ok(());
+        }
+        if bucket >= self.num_partitions {
+            return Err(Error::corruption());
+        }
+        check()?;
+        let frame_bytes = FRAME_HEADER_BYTES
+            .checked_add(body.len())
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let mut slot = lock_mutex(
+            self.slots
+                .get(bucket as usize)
+                .ok_or_else(Error::corruption)?,
+        );
+        if frame_bytes >= self.flush_bytes {
+            self.flush_slot(bucket, &mut slot)?;
+            return self.write_oversized(bucket, &mut slot, body);
+        }
+        if slot.buf.len().saturating_add(frame_bytes) > self.flush_bytes {
+            self.flush_slot(bucket, &mut slot)?;
+        }
+        if slot.buf.is_empty() {
+            slot.buf.reserve(self.flush_bytes);
+        }
+        slot.buf.extend_from_slice(&bucket.to_be_bytes());
+        slot.buf
+            .extend_from_slice(&(body.len() as u64).to_be_bytes());
+        slot.buf.extend_from_slice(body);
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Vec<Option<PathBuf>>, FdTracker)> {
+        let slots = std::mem::take(&mut self.slots);
+        let mut paths = Vec::with_capacity(slots.len());
+        for (bucket, mutex) in slots.into_iter().enumerate() {
+            check()?;
+            let mut slot = mutex.into_inner().unwrap_or_else(|e| e.into_inner());
+            self.flush_slot(bucket as u32, &mut slot)?;
+            // Free each bucket's staging buffer immediately as it flushes.
+            drop(slot.buf);
+            paths.push(
+                slot.created
+                    .then(|| partition_path(&self.dir, "rec", bucket as u32)),
+            );
+        }
+        Ok((paths, self.fds))
+    }
+}
+
+enum RecWriter {
+    Direct(DirectRecWriter),
+    Shuffle(SpilledShuffle),
+}
+
+enum RecSpill {
+    Direct(Vec<Option<PathBuf>>, FdTracker),
+    Shuffle(SpilledShuffle),
+}
+
 /// Either per-slot mutexes (when `groups <= max_open`, zero cross-slot lock contention) or a
 /// FD-capped [`WriterPool`] when fewer FDs than groups are permitted.
 enum SpillWriters {
@@ -596,7 +778,22 @@ impl SpillWriters {
 }
 
 fn partition_path(dir: &Path, prefix: &str, partition: u32) -> PathBuf {
-    dir.join(format!("{prefix}-p-{partition:04}.bin"))
+    dir.join(format!("{prefix}-p-{partition:05}.bin"))
+}
+
+fn choose_l0_span(num_partitions: u32) -> u32 {
+    if num_partitions == 0 {
+        0
+    } else if num_partitions <= SPILL_FANOUT as u32 {
+        1
+    } else {
+        let min_span = num_partitions.div_ceil(SPILL_FANOUT as u32);
+        // Balance L0 group count against L1 batch width so mid-sized shuffles (e.g. 611
+        // buckets -> 25 groups of 25 instead of 204 groups of 3) keep Wave 0/1 batch
+        // concurrency saturated while staying within `SPILL_FANOUT` at both levels.
+        let balanced = f64::from(num_partitions).sqrt().ceil() as u32;
+        balanced.max(min_span).min(num_partitions)
+    }
 }
 
 fn group_range(group: usize, span: u32, total: u32) -> Range<u32> {
@@ -605,7 +802,7 @@ fn group_range(group: usize, span: u32, total: u32) -> Range<u32> {
     start..end
 }
 
-/// 2-level bounded-FD append-only partition writer (`<= 4,096` partitions, `<= 64` open FDs).
+/// 2-level bounded-FD append-only partition writer (`<= 65,536` partitions, `<= 256` open FDs).
 struct SpilledShuffle {
     dir: PathBuf,
     prefix: String,
@@ -629,13 +826,7 @@ impl SpilledShuffle {
         }
         let prefix = prefix.into();
         let fds = FdTracker::default();
-        let l0_span = if num_partitions == 0 {
-            0
-        } else if num_partitions <= SPILL_FANOUT as u32 {
-            1
-        } else {
-            num_partitions.div_ceil(SPILL_FANOUT as u32)
-        };
+        let l0_span = choose_l0_span(num_partitions);
         let l0_groups = if num_partitions == 0 {
             0
         } else {
@@ -646,7 +837,7 @@ impl SpilledShuffle {
                 if l0_span == 1 {
                     partition_path(&dir, &prefix, group as u32)
                 } else {
-                    dir.join(format!("{prefix}-l0-{group:02}.bin"))
+                    dir.join(format!("{prefix}-l0-{group:03}.bin"))
                 }
             })
             .collect();
@@ -714,7 +905,7 @@ impl SpilledShuffle {
         let mut l0_inputs: Vec<Vec<PathBuf>> = vec![Vec::new(); group_count];
         if let Some(map) = remap {
             let rm_paths: Vec<PathBuf> = (0..group_count)
-                .map(|g| self.dir.join(format!("{}-rm-{g:02}.bin", self.prefix)))
+                .map(|g| self.dir.join(format!("{}-rm-{g:03}.bin", self.prefix)))
                 .collect();
             let mut rm_pool = WriterPool::new(rm_paths, SPLIT_WRITER_CAP, &self.fds);
             for (g, (path, inputs)) in l0_paths.into_iter().zip(&mut l0_inputs).enumerate() {
@@ -764,7 +955,7 @@ impl SpilledShuffle {
     }
 }
 
-/// One materialized batch of `<= 64` consecutive partitions with ready-to-read spill files.
+/// One materialized batch of `<= 256` consecutive partitions with ready-to-read spill files.
 pub(crate) struct SpillBatch {
     range: Range<u32>,
     files: Vec<Vec<PathBuf>>,
@@ -1073,7 +1264,8 @@ enum ShuffleBackend {
         quota: Arc<ScratchQuota>,
         vec_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
         loc_shuffle: RwLock<Option<Box<SpilledShuffle>>>,
-        rec_shuffle: Mutex<Option<SpilledShuffle>>,
+        rec_writer: RwLock<Option<Arc<RecWriter>>>,
+        rec_spill: Mutex<Option<RecSpill>>,
     },
 }
 
@@ -1107,7 +1299,8 @@ impl ShuffleBackend {
             quota,
             vec_shuffle: RwLock::new(Some(Box::new(vec_shuffle))),
             loc_shuffle: RwLock::new(Some(Box::new(loc_shuffle))),
-            rec_shuffle: Mutex::new(None),
+            rec_writer: RwLock::new(None),
+            rec_spill: Mutex::new(None),
         })
     }
 }
@@ -1379,7 +1572,7 @@ impl ShuffleStore {
         }
     }
 
-    /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 64`.
+    /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 256`.
     fn flush_locations(&self) -> Result<()> {
         if let ShuffleBackend::Spilled { loc_shuffle, .. } = &*read_rwlock(&self.backend) {
             flush_shuffle(loc_shuffle)?;
@@ -1477,72 +1670,141 @@ impl ShuffleStore {
         }
     }
 
-    /// Buckets the source record stream by `ShardMap::id_bucket` for Wave 1b `EmitRecords`
-    /// after Wave 0 has released `vec` memory and scratch.
-    pub(crate) fn scatter_records_for_emit(
+    /// Initializes the Wave 1b `rec` writer (`DirectRecWriter` when `id_buckets > MAX_OPEN_FDS`
+    /// and `staging_budget_bytes` fits per-bucket buffers, avoiding a full L0->L1 rewrite).
+    pub(crate) fn begin_record_scatter(
         &self,
-        manifest: &IndexManifest,
-        map: &ShardMap,
-        records: impl Iterator<Item = Result<Record>>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<u64> {
-        let id_buckets = map.id_buckets();
-        let bucket_ids = map.bucket_ids();
-        let mut count = 0_u64;
+        id_buckets: u32,
+        bucket_ids: &[u64],
+        staging_budget_bytes: usize,
+    ) -> Result<()> {
         match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { rec_buckets, .. } => {
-                let mut buckets: Vec<Vec<Record>> = (0..id_buckets as usize)
+                let buckets = (0..id_buckets as usize)
                     .map(|b| {
                         Vec::with_capacity(usize::try_from(bucket_ids[b]).unwrap_or(0).min(16_384))
                     })
                     .collect();
-                for item in records {
-                    if count.is_multiple_of(256) {
-                        check()?;
-                    }
-                    // `emit_records_body` validates each record as it encodes it.
-                    let record = item?;
-                    let b = map.id_bucket(record.id()) as usize;
-                    buckets
-                        .get_mut(b)
-                        .ok_or_else(Error::corruption)?
-                        .push(record);
-                    count = count
-                        .checked_add(1)
-                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                }
                 *lock_mutex(rec_buckets) = buckets;
-                Ok(count)
+                Ok(())
             }
             ShuffleBackend::Spilled {
                 dir,
                 quota,
-                rec_shuffle,
+                rec_writer,
                 ..
             } => {
-                let shuffle = SpilledShuffle::new(
-                    dir.clone(),
-                    "rec",
-                    id_buckets,
-                    MAX_OPEN_FDS,
-                    Arc::clone(quota),
-                )?;
-                for item in records {
+                let writer = if id_buckets > MAX_OPEN_FDS as u32 {
+                    match DirectRecWriter::new(
+                        dir.clone(),
+                        id_buckets,
+                        staging_budget_bytes,
+                        Arc::clone(quota),
+                    ) {
+                        Some(direct) => RecWriter::Direct(direct),
+                        None => RecWriter::Shuffle(SpilledShuffle::new(
+                            dir.clone(),
+                            "rec",
+                            id_buckets,
+                            MAX_OPEN_FDS,
+                            Arc::clone(quota),
+                        )?),
+                    }
+                } else {
+                    RecWriter::Shuffle(SpilledShuffle::new(
+                        dir.clone(),
+                        "rec",
+                        id_buckets,
+                        MAX_OPEN_FDS,
+                        Arc::clone(quota),
+                    )?)
+                };
+                *write_rwlock(rec_writer) = Some(Arc::new(writer));
+                Ok(())
+            }
+        }
+    }
+
+    /// Encodes and appends one chunk of source records for Wave 1b `EmitRecords`.
+    /// Safe to invoke concurrently from multiple workers in `Spilled` mode.
+    pub(crate) fn append_record_chunk(
+        &self,
+        manifest: &IndexManifest,
+        map: &ShardMap,
+        records: Vec<Record>,
+        frame_buf: &mut Encoder,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let mut count = 0_u64;
+        match &*read_rwlock(&self.backend) {
+            ShuffleBackend::InMemory { rec_buckets, .. } => {
+                let mut guard = lock_mutex(rec_buckets);
+                for record in records {
                     if count.is_multiple_of(256) {
                         check()?;
                     }
-                    let mut record = item?;
-                    let parts = source::encode_serving_parts(manifest, &mut record)?;
-                    let frame = source::encode_spill_frame(manifest, record.id(), &parts)?;
-                    let b = map.id_bucket(record.id());
-                    shuffle.append(b, &frame, check)?;
+                    // `emit_records_body` validates each record as it encodes it.
+                    let b = map.id_bucket(record.id()) as usize;
+                    guard.get_mut(b).ok_or_else(Error::corruption)?.push(record);
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 }
-                shuffle.flush_and_close()?;
-                *lock_mutex(rec_shuffle) = Some(shuffle);
                 Ok(count)
+            }
+            ShuffleBackend::Spilled { rec_writer, .. } => {
+                let writer = read_rwlock(rec_writer)
+                    .as_ref()
+                    .map(Arc::clone)
+                    .ok_or_else(Error::corruption)?;
+                for mut record in records {
+                    if count.is_multiple_of(256) {
+                        check()?;
+                    }
+                    source::encode_spill_frame_into(manifest, &mut record, frame_buf)?;
+                    let b = map.id_bucket(record.id());
+                    match writer.as_ref() {
+                        RecWriter::Direct(direct) => {
+                            direct.append(b, frame_buf.as_bytes(), check)?;
+                        }
+                        RecWriter::Shuffle(shuffle) => {
+                            shuffle.append(b, frame_buf.as_bytes(), check)?;
+                        }
+                    }
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                Ok(count)
+            }
+        }
+    }
+
+    /// Flushes and releases Wave 1b `rec` writer buffers/handles before opening read batches.
+    pub(crate) fn finish_record_scatter(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        match &*read_rwlock(&self.backend) {
+            ShuffleBackend::InMemory { .. } => Ok(()),
+            ShuffleBackend::Spilled {
+                rec_writer,
+                rec_spill,
+                ..
+            } => {
+                let writer = write_rwlock(rec_writer)
+                    .take()
+                    .ok_or_else(Error::corruption)?;
+                let writer = Arc::try_unwrap(writer).map_err(|_| Error::corruption())?;
+                let spill = match writer {
+                    RecWriter::Direct(direct) => {
+                        let (paths, fds) = direct.finish(check)?;
+                        RecSpill::Direct(paths, fds)
+                    }
+                    RecWriter::Shuffle(shuffle) => {
+                        shuffle.flush_and_close()?;
+                        RecSpill::Shuffle(shuffle)
+                    }
+                };
+                *lock_mutex(rec_spill) = Some(spill);
+                Ok(())
             }
         }
     }
@@ -1559,19 +1821,25 @@ impl ShuffleStore {
             }
             ShuffleBackend::Spilled {
                 loc_shuffle,
-                rec_shuffle,
+                rec_spill,
                 ..
             } => {
-                let rec = lock_mutex(rec_shuffle)
-                    .take()
-                    .ok_or_else(Error::corruption)?;
+                let rec = lock_mutex(rec_spill).take().ok_or_else(Error::corruption)?;
                 let loc = write_rwlock(loc_shuffle)
                     .take()
                     .ok_or_else(Error::corruption)?;
-                Ok(RecordShuffleCursor::Spilled(Box::new((
-                    rec.into_batches(None, check)?,
-                    loc.into_batches(None, check)?,
-                ))))
+                let loc_iter = loc.into_batches(None, check)?;
+                match rec {
+                    RecSpill::Direct(paths, fds) => Ok(RecordShuffleCursor::SpilledDirect {
+                        rec_paths: paths,
+                        loc: Box::new(loc_iter),
+                        fds,
+                    }),
+                    RecSpill::Shuffle(shuffle) => Ok(RecordShuffleCursor::Spilled(Box::new((
+                        shuffle.into_batches(None, check)?,
+                        loc_iter,
+                    )))),
+                }
             }
         }
     }
@@ -1773,6 +2041,11 @@ impl RecordShuffleBatch {
 pub(crate) enum RecordShuffleCursor {
     InMemory(Option<Range<u32>>),
     Spilled(Box<(SpillBatchIter, SpillBatchIter)>),
+    SpilledDirect {
+        rec_paths: Vec<Option<PathBuf>>,
+        loc: Box<SpillBatchIter>,
+        fds: FdTracker,
+    },
 }
 
 impl RecordShuffleCursor {
@@ -1792,6 +2065,30 @@ impl RecordShuffleCursor {
                     (None, None) => Ok(None),
                     _ => Err(Error::corruption()),
                 }
+            }
+            Self::SpilledDirect {
+                rec_paths,
+                loc,
+                fds,
+            } => {
+                let Some(l) = loc.next_batch(check)? else {
+                    return Ok(None);
+                };
+                let start = l.range.start as usize;
+                let end = l.range.end as usize;
+                let slice = rec_paths
+                    .get_mut(start..end)
+                    .ok_or_else(Error::corruption)?;
+                let files = slice
+                    .iter_mut()
+                    .map(|p| p.take().into_iter().collect())
+                    .collect();
+                let r = SpillBatch {
+                    range: l.range.clone(),
+                    files,
+                    fds: fds.clone(),
+                };
+                Ok(Some(RecordShuffleBatch::Spilled(r, l)))
             }
         }
     }
@@ -1828,7 +2125,7 @@ mod tests {
         );
         assert_eq!(empty_quota.live(), 0);
 
-        // Over MAX_LOCAL_PARTITIONS (4,096) fails closed with LimitExceeded.
+        // Over MAX_LOCAL_PARTITIONS (65,536) fails closed with LimitExceeded.
         assert_eq!(
             SpilledShuffle::new(
                 empty_dir.path().to_path_buf(),
@@ -1843,12 +2140,27 @@ mod tests {
             ErrorKind::LimitExceeded
         );
 
-        // Direct (16 <= 64), 2-level (200), and full 4,096 max partitions with cross-group remap.
+        // `choose_l0_span` keeps both L0 group count and L1 batch width within `SPILL_FANOUT`
+        // across the full `0..=65,536` range while avoiding narrow batches on mid-sized inputs.
+        assert_eq!(choose_l0_span(0), 0);
+        assert_eq!(choose_l0_span(76), 1);
+        assert_eq!(choose_l0_span(SPILL_FANOUT as u32), 1);
+        assert_eq!(choose_l0_span(611), 25);
+        assert_eq!(choose_l0_span(4_096), 64);
+        assert_eq!(choose_l0_span(MAX_LOCAL_PARTITIONS), SPILL_FANOUT as u32);
+        for p in [257_u32, 611, 4_096, 65_280, MAX_LOCAL_PARTITIONS] {
+            let span = choose_l0_span(p);
+            assert!(span <= SPILL_FANOUT as u32);
+            assert!(p.div_ceil(span) <= SPILL_FANOUT as u32);
+        }
+
+        // Direct (16, 200 <= 256) and 2-level (611, 4,096) with cross-group remap.
         for (partitions, with_remap) in [
             (16_u32, false),
             (16, true),
             (200, true),
-            (MAX_LOCAL_PARTITIONS, true),
+            (611, true),
+            (4_096, true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let quota = Arc::new(ScratchQuota::new(128 * 1024 * 1024));
@@ -1911,7 +2223,7 @@ mod tests {
                     "peak open FDs {} exceeded {MAX_OPEN_FDS}",
                     fds.peak_live()
                 );
-                if partitions == 200 {
+                if partitions == 611 {
                     assert!(fds.opens() < 1_000, "unexpected open count {}", fds.opens());
                 }
             }
@@ -2328,5 +2640,76 @@ mod tests {
         assert_eq!(recovered, (0..128_u64).collect::<Vec<_>>());
         conc_store.take_scratch_dir().unwrap().remove_now().unwrap();
         assert_eq!(fs::read_dir(conc_ws.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn direct_rec_writer_handles_concurrent_appends_oversized_frames_and_releases_quota() {
+        let ok = || Ok(());
+        let dir = tempfile::tempdir().unwrap();
+        let quota = Arc::new(ScratchQuota::new(64 * 1024 * 1024));
+        let buckets = 300_u32;
+        let writer = Arc::new(
+            DirectRecWriter::new(
+                dir.path().to_path_buf(),
+                buckets,
+                300 * 32 * 1024,
+                Arc::clone(&quota),
+            )
+            .expect("32 KiB per bucket must select DirectRecWriter"),
+        );
+        // Tiny budget forces fallback to 2-level SpilledShuffle.
+        assert!(
+            DirectRecWriter::new(
+                dir.path().to_path_buf(),
+                buckets,
+                300 * 1024,
+                Arc::clone(&quota),
+            )
+            .is_none()
+        );
+
+        let oversized = vec![0xab_u8; 40 * 1024];
+        let oversized_ref = &oversized;
+        std::thread::scope(|s| {
+            for t in 0..4_u32 {
+                let w = Arc::clone(&writer);
+                s.spawn(move || {
+                    for i in 0..200_u32 {
+                        let b = (t * 73 + i * 19) % buckets;
+                        if i == 0 && t == 0 {
+                            w.append(b, oversized_ref, &ok).unwrap();
+                        } else {
+                            let body = format!("t{t}-i{i}").into_bytes();
+                            w.append(b, &body, &ok).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let writer = Arc::try_unwrap(writer).ok().expect("unique writer");
+        let (paths, fds) = writer.finish(&ok).unwrap();
+        assert!(
+            fds.peak_live() <= 4,
+            "direct writer peak FDs {} exceeded 4 workers",
+            fds.peak_live()
+        );
+        let mut seen = 0_usize;
+        let mut saw_oversized = false;
+        for path in paths.into_iter().flatten() {
+            stream_frames(&path, &fds, &ok, |_, body| {
+                if body.len() == oversized.len() {
+                    assert_eq!(body, oversized.as_slice());
+                    saw_oversized = true;
+                }
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+            remove_scratch_file(&path, &quota).unwrap();
+        }
+        assert_eq!(seen, 800);
+        assert!(saw_oversized);
+        assert_eq!(quota.live(), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

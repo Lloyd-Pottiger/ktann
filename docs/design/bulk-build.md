@@ -677,8 +677,10 @@ cross-attempt byte determinism to avoid partial-attempt orphans.
 implements `BulkSource` with full-scan Pass 1 sampling, while sources returning
 `Some((sample, estimated_items))` from `BulkSource::sample`—such as
 `SampledSource`—supply a bounded Pass 1 sample and approximate total record
-count). It returns the index immediately without reading `source` (neither
-`sample` nor `records`) if the index is already `Active`. Otherwise Pass 1
+count, and sources returning `Some(splits)` with `>= 2` disjoint iterators from
+`BulkSource::splits` feed Pass 2 and Wave 1b record scatter concurrently across
+worker threads). It returns the index immediately without reading `source` (neither
+`sample`, `splits`, nor `records`) if the index is already `Active`. Otherwise Pass 1
 builds `ShardPlan` from either the caller-supplied sample (`estimated_items == 0`,
 an empty sample, or any malformed sample record fails closed with
 `InvalidArgument`) or a full scan of `source.records()`, selects `InMemory` or
@@ -725,12 +727,12 @@ filter fields and `OpaquePayload`):
   already-buffered `vec` shards in bounded frames into a newly created
   `ScratchDir` and promotes in place to `Spilled` mode without re-reading
   `source` (failing fast with `LimitExceeded` if no `workspace` is configured
-  or local partitions exceed `4,096`), and Wave 0/1 concurrency and
+  or local partitions exceed `65,536`), and Wave 0/1 concurrency and
   `BulkBuildReport::in_memory_mode` reflect the promoted mode.
 - **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
   process-private `ktann-bulk-{id}-{random}` directory under `workspace`
   (`LimitExceeded` without one, or when local shards/ID buckets exceed
-  `4,096` — datasets requiring `> 4,096` partitions use external engines) and
+  `65,536` — datasets requiring `> 65,536` partitions use external engines) and
   writes unchecksummed scratch there under `ScratchQuota` (`scratch_bytes`),
   without temporary renames, `fsync`, or per-frame/per-file `xxh3_64` hashing
   because no other attempt reads it and `publish` verifies end-to-end
@@ -741,9 +743,14 @@ filter fields and `OpaquePayload`):
   record or payload fails the record fingerprint (`InvalidArgument`), and a
   changed leaf-field copy, which feeds only the location digest, fails
   `publish` conservation (`Corruption`). All-to-all shuffles (`vec`,
-  `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 64` direct
-  per-partition files, `65..=4,096` one split pass, strictly `<= 64`
-  simultaneous open FDs across every phase); `rec` is indexed by Record ID
+  `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 256` direct
+  per-partition files, `257..=65,536` one split pass with balanced L0 span
+  `max(ceil(P / 256), ceil(sqrt(P)))`, strictly `<= 256`
+  simultaneous open FDs across every phase); when `rec` exceeds `256` buckets
+  and `min(memory_bytes / 8, 256 MiB)` fits `>= 16 KiB` per bucket, Wave 1b
+  stages encoded frames in bounded per-bucket RAM buffers flushed directly via
+  serialized `O_APPEND` batches (skipping the L0->L1 rewrite while keeping open
+  FDs bounded to active scatter workers); `rec` is indexed by Record ID
   (loading into a sequential zero-copy slab when the bucket file fits
   `memory_bytes / (4 * records_conc)`, and falling back to a `BufReader` offset
   scan + `read_at_exact` when oversized) and streamed directly through a
@@ -831,8 +838,8 @@ worker memory stays bounded even under extreme data skew.
   remap, concatenable plain row/location chunk decoding and truncation
   rejection, every publication equation against forged receipt sets,
   `ConcurrencyLimits::max_resident_items`, and unified 2-level `ShuffleStore`
-  (`<= 64` direct, `<= 4,096` 2-level, `> 4,096` rejection, cross-group
-  remapping, peak open FDs `<= 64`, mid-scatter `InMemory -> Spilled` promotion
+  (`<= 256` direct, `<= 65,536` 2-level, `> 65,536` rejection, cross-group
+  remapping, peak open FDs `<= 256`, mid-scatter `InMemory -> Spilled` promotion
   and quota-failure scratch cleanup, `SortedSpillRecords` sorted streaming, and
   `ScratchQuota` enforcement and release).
 - `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:

@@ -535,9 +535,15 @@ where
     let use_f32 = clustering::safe_for_f32_pair(kernel, items_max_abs, max_abs_finite(&centers));
 
     let mut counts = vec![0_usize; centers_count];
-    for (label, it) in items.iter_mut() {
-        *label = clustering::nearest_center_flat(kernel, it.vec(), &centers, use_f32);
-        counts[*label] += 1;
+    if centers_count == 1 {
+        for (label, _) in items.iter_mut() {
+            *label = 0;
+        }
+        counts[0] = items.len();
+    } else if centers_count > 1 {
+        dispatch_clustering_metric!(kernel, use_f32, |dist| {
+            assign_items_tiled_with(dim, &centers, items, &mut counts, dist);
+        });
     }
 
     rebalance_by_margin(
@@ -790,6 +796,36 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         }
     }
     Ok(BuiltShard { rows, leaves })
+}
+
+/// Assigns every item in `items` to its nearest center in `centers`, tiling `ROW_TILE`
+/// items inside the center loop so each center stays hot in L1d while keeping exact
+/// ascending-index tie-breaking.
+fn assign_items_tiled_with<T: PartitionItem, S: DistScalar>(
+    dim: usize,
+    centers: &[f32],
+    items: &mut [(usize, T)],
+    counts: &mut [usize],
+    dist: impl Fn(&[f32], &[f32]) -> S,
+) {
+    const ROW_TILE: usize = 16;
+    for strip in items.chunks_mut(ROW_TILE) {
+        let mut best_d = [S::INFINITY; ROW_TILE];
+        let mut best_idx = [0_usize; ROW_TILE];
+        for (c, center) in centers.chunks_exact(dim).enumerate() {
+            for (r, (_, item)) in strip.iter().enumerate() {
+                let d = dist(item.vec(), center);
+                if d.cmp_finite(best_d[r]).is_lt() {
+                    best_d[r] = d;
+                    best_idx[r] = c;
+                }
+            }
+        }
+        for (r, (label, _)) in strip.iter_mut().enumerate() {
+            *label = best_idx[r];
+            counts[best_idx[r]] += 1;
+        }
+    }
 }
 
 pub(super) fn compute_leaf_centroid(

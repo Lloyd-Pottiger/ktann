@@ -16,7 +16,9 @@ use super::data::{
 };
 use super::record::{OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_record_id};
 use super::wire::{Decoder, Encoder, visit_canonical_vector_le_bytes};
-use super::{IndexManifest, TAG_LEAF_ENTRY, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD};
+use super::{
+    IndexManifest, MAX_VALUE_BYTES, TAG_LEAF_ENTRY, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD,
+};
 
 /// Projects the canonical `TreeKey` from positional `fields` using checked indexing.
 pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Result<TreeKey> {
@@ -160,7 +162,55 @@ fn spill_stores_leaf_fields(manifest: &IndexManifest) -> bool {
     !manifest.leaf_field_schemas().is_empty() && !manifest.config().tree_key_fields().is_empty()
 }
 
+/// Validates one `Record` and appends its canonical spill frame directly into `out`
+/// (cleared first, preserving capacity so callers reuse one buffer across records).
+///
+/// Produces the exact same bytes as [`encode_serving_parts`] followed by [`encode_spill_frame`]
+/// without allocating intermediate `VectorRecord`, `OpaquePayload`, or frame buffers.
+pub(crate) fn encode_spill_frame_into(
+    manifest: &IndexManifest,
+    record: &mut Record,
+    out: &mut Encoder,
+) -> Result<()> {
+    let config = manifest.config();
+    record.validate(config.dimension(), config.fields())?;
+    out.clear();
+    encode_record_id(out, record.id())?;
+    let rec_start = out.len();
+    out.u8(TAG_VECTOR_RECORD);
+    encode_vector(
+        out,
+        config.vector_precision(),
+        config.dimension(),
+        record.vector(),
+    )?;
+    encode_fields(out, config.fields(), record.fields())?;
+    if out.len() - rec_start > MAX_VALUE_BYTES {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
+    if spill_stores_leaf_fields(manifest) {
+        for (&field_idx, schema) in manifest
+            .leaf_field_indices()
+            .iter()
+            .zip(manifest.leaf_field_schemas())
+        {
+            encode_typed_value(
+                out,
+                schema.data_type(),
+                schema.is_nullable(),
+                &record.fields()[field_idx],
+            )?;
+        }
+    }
+    if let Some(raw_payload) = record.payload() {
+        out.u8(TAG_OPAQUE_PAYLOAD);
+        out.sized_bytes(raw_payload, MAX_PAYLOAD_BYTES)?;
+    }
+    Ok(())
+}
+
 /// Encodes one record's spill frame from its Record ID and [`encode_serving_parts`] output.
+#[cfg(test)]
 pub(crate) fn encode_spill_frame(
     manifest: &IndexManifest,
     id: &[u8],
@@ -484,6 +534,14 @@ mod tests {
                     }
 
                     let frame = encode_spill_frame(&manifest, b"id", &parts).unwrap();
+                    let mut reusable = Encoder::raw();
+                    encode_spill_frame_into(
+                        &manifest,
+                        &mut record(&vector, values.clone(), payload),
+                        &mut reusable,
+                    )
+                    .unwrap();
+                    assert_eq!(reusable.as_bytes(), frame.as_slice());
                     let (id, spilled) =
                         decode_spill_frame(&manifest, Bytes::from(frame.clone())).unwrap();
                     assert_eq!(id, &b"id"[..]);

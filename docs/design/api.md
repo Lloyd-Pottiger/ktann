@@ -487,6 +487,7 @@ pub trait BulkSource: Send + Sync + 'static {
     type Sample: Iterator<Item = Result<Record>>;
     fn records(&self) -> Self::Records;
     fn sample(&self) -> Option<(Self::Sample, u64)> { None }
+    fn splits(&self) -> Option<Vec<Box<dyn Iterator<Item = Result<Record>> + Send>>> { None }
 }
 pub struct SampledSource<F, S> { /* records, sample, estimated_items */ }
 impl<F, I, S, SI> SampledSource<F, S> {

@@ -113,20 +113,40 @@ fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
     let dimension = vector.len();
     let words = dimension.div_ceil(64);
     let mut bits = [0_u64; MAX_WORDS];
+    let scale = f64::from(center.scale);
     let (mut abs_sum, mut norm_sq, mut center_residual, mut center_signs) =
         (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    for (i, &component) in vector.iter().enumerate() {
-        let c = center.component(i);
-        let r = f64::from(component) - c;
-        abs_sum += r.abs();
-        norm_sq += r * r;
-        center_residual += c * r;
-        if r.is_sign_negative() {
-            center_signs -= c;
-        } else {
-            bits[i / 64] |= 1 << (i % 64);
-            center_signs += c;
+    let (vec_blocks, vec_tail) = vector.as_chunks::<64>();
+    let (code_blocks, code_tail) = center.codes.as_chunks::<64>();
+    for (word_idx, (vb, cb)) in vec_blocks.iter().zip(code_blocks).enumerate() {
+        let mut word = 0_u64;
+        for bit_idx in 0..64 {
+            let c = scale * f64::from(cb[bit_idx]);
+            let r = f64::from(vb[bit_idx]) - c;
+            abs_sum += r.abs();
+            norm_sq += r * r;
+            center_residual += c * r;
+            // Branchless equivalent of `if r.is_sign_negative() { -= c } else { set bit; += c }`,
+            // avoiding 50%-mispredicted branches on rotated residuals while staying bit-identical.
+            let sign_bit = r.to_bits() >> 63;
+            word |= (sign_bit ^ 1) << bit_idx;
+            center_signs += f64::from_bits(c.to_bits() ^ (sign_bit << 63));
         }
+        bits[word_idx] = word;
+    }
+    if !vec_tail.is_empty() {
+        let mut word = 0_u64;
+        for (bit_idx, (&component, &code)) in vec_tail.iter().zip(code_tail).enumerate() {
+            let c = scale * f64::from(code);
+            let r = f64::from(component) - c;
+            abs_sum += r.abs();
+            norm_sq += r * r;
+            center_residual += c * r;
+            let sign_bit = r.to_bits() >> 63;
+            word |= (sign_bit ^ 1) << bit_idx;
+            center_signs += f64::from_bits(c.to_bits() ^ (sign_bit << 63));
+        }
+        bits[vec_blocks.len()] = word;
     }
     let norm = norm_sq.sqrt();
     // The estimator is exact (up to query quantization) when `r = 0` or when
