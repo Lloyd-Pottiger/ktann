@@ -174,41 +174,6 @@ pub(super) fn placement_distance_f32(kernel: &VectorKernel, a: &[f32], b: &[f32]
     }
 }
 
-/// Finds the nearest flat center index for one vector under
-/// [`VectorKernel::clustering_metric`], breaking ties by lowest index.
-pub(super) fn nearest_center_flat(
-    kernel: &VectorKernel,
-    vec: &[f32],
-    centers: &[f32],
-    use_f32: bool,
-) -> usize {
-    let dim = kernel.dimension();
-    if centers.len() / dim <= 1 {
-        return 0;
-    }
-    dispatch_clustering_metric!(kernel, use_f32, |dist| {
-        nearest_center_flat_with(dim, vec, centers, dist)
-    })
-}
-
-fn nearest_center_flat_with<S: DistScalar>(
-    dim: usize,
-    vec: &[f32],
-    centers: &[f32],
-    dist: impl Fn(&[f32], &[f32]) -> S,
-) -> usize {
-    let mut best_d = S::INFINITY;
-    let mut best_idx = 0_usize;
-    for (c, center) in centers.chunks_exact(dim).enumerate() {
-        let d = dist(vec, center);
-        if d.cmp_finite(best_d).is_lt() {
-            best_d = d;
-            best_idx = c;
-        }
-    }
-    best_idx
-}
-
 /// Assigns every row in flat row-major `vecs` (`n * dim`) to its nearest center
 /// in flat `centers` (`k * dim`) under [`VectorKernel::clustering_metric`],
 /// breaking ties by lowest center index.
@@ -256,19 +221,18 @@ fn nearest_centers_flat_with<S: DistScalar>(
         for c_start in (0..k).step_by(COL_TILE) {
             let c_end = (c_start + COL_TILE).min(k);
             let col_centers = &centers[c_start * dim..c_end * dim];
-            for local_r in 0..strip {
-                let row = &vecs[(r_start + local_r) * dim..(r_start + local_r + 1) * dim];
-                let mut bd = best_d[local_r];
-                let mut bi = best_idx[local_r];
-                for (offset, center) in col_centers.chunks_exact(dim).enumerate() {
+            // Keep each center resident in L1d across the row strip while visiting centers
+            // strictly ascending so lowest-index tie-breaking remains identical.
+            for (offset, center) in col_centers.chunks_exact(dim).enumerate() {
+                let c_idx = c_start + offset;
+                for local_r in 0..strip {
+                    let row = &vecs[(r_start + local_r) * dim..(r_start + local_r + 1) * dim];
                     let d = dist(row, center);
-                    if d.cmp_finite(bd).is_lt() {
-                        bd = d;
-                        bi = c_start + offset;
+                    if d.cmp_finite(best_d[local_r]).is_lt() {
+                        best_d[local_r] = d;
+                        best_idx[local_r] = c_idx;
                     }
                 }
-                best_d[local_r] = bd;
-                best_idx[local_r] = bi;
             }
         }
         out_labels[r_start..r_end].copy_from_slice(&best_idx[..strip]);
@@ -1419,10 +1383,6 @@ mod tests {
                         .collect();
                     scored.sort_by(|x, y| compare_finite(x.0, y.0).then_with(|| x.1.cmp(&y.1)));
                     assert_eq!(labels[r], scored[0].1);
-                    assert_eq!(
-                        nearest_center_flat(&kernel, row, &centers, use_f32),
-                        scored[0].1
-                    );
                 }
             }
         }
