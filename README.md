@@ -198,28 +198,22 @@ and [VectorDBBench integration](benchmarks/vdbbench.md).
 ### Cohere 1M benchmark (RocksDB)
 
 Embedded RocksDB on 8-vCPU / 16 GiB Xeon (`VectorDBBench`, `k=100`,
-`leaf_beam=196`, `refinement_rounds=2`, `PartitionCache=3.91 GiB`, `c=1..80`).
+`leaf_beam=196`, `refinement_rounds=2`, `PartitionCache=3.91 GiB`, `c=1..80`;
+default `F32` on `d56c99d` / #454, opt-in `F16` on `047a277` / #453 with
+~1.66–1.68 GiB emitted to RocksDB):
 
-Default `VectorPrecision::F32` (`d56c99d` / #454):
-
-| Case | Peak QPS (conc) | Recall@100 | Load: Insert / Opt (s) | Peak-conc p50 / p95 / p99 (ms) | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Unfiltered (`Performance768D1M`) | **2,279.37** (c=10) | 0.9548 | 86.89 / 54.00 | 4.06 / 6.88 / 8.65 | 7.43 GiB |
-| `id >= 10000` (99% match, `1P`) | **1,930.13** (c=30) | 0.9548 | 87.53 / 42.18 | 15.12 / 21.86 / 25.96 | 7.62 GiB |
-| `id >= 990000` (1% match, `99P`) | **1,561.05** (c=20) | 0.9518 | 85.00 / 38.69 | 12.50 / 17.22 / 19.91 | 7.65 GiB |
-| `labels == "label_1p"` (1% match) | **1,332.17** (c=10) | 0.9576 | 80.97 / 39.13 | 7.07 / 10.79 / 13.09 | 7.36 GiB |
-| `labels == "label_50p"` (50% match) | **1,530.47** (c=20) | 0.9589 | 81.30 / 35.74 | 12.75 / 17.62 / 20.46 | 7.68 GiB |
-
-Opt-in `VectorPrecision::F16` (`047a277` / #453, ~1.66–1.68 GiB emitted to
-RocksDB):
-
-| Case | Peak QPS (conc) | Recall@100 | Load: Insert / Opt (s) | Peak-conc p50 / p95 / p99 (ms) | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Unfiltered (`Performance768D1M`) | **2,325.66** (c=10) | 0.9546 | 86.91 / 31.16 | 3.98 / 6.75 / 8.53 | 7.42 GiB |
-| `id >= 10000` (99% match, `1P`) | **2,146.92** (c=10) | 0.9546 | 84.94 / 35.57 | 4.33 / 7.22 / 8.95 | 7.47 GiB |
-| `id >= 990000` (1% match, `99P`) | **1,596.30** (c=10) | 0.9557 | 84.30 / 45.21 | 5.88 / 9.20 / 11.08 | 7.48 GiB |
-| `labels == "label_1p"` (1% match) | **1,358.99** (c=20) | 0.9538 | 86.00 / 45.21 | 14.44 / 19.07 / 21.73 | 7.50 GiB |
-| `labels == "label_50p"` (50% match) | **1,525.60** (c=20) | 0.9594 | 91.43 / 56.66 | 12.78 / 17.76 / 20.59 | 7.56 GiB |
+| Case | Precision | Peak QPS (conc) | Recall@100 | Load: Insert / Opt (s) | Peak-conc p50 / p95 / p99 (ms) | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Unfiltered (`Performance768D1M`) | `F32` | 2,279.37 (c=10) | 0.9548 | 86.89 / 54.00 | 4.06 / 6.88 / 8.65 | 7.43 GiB |
+| Unfiltered (`Performance768D1M`) | `F16` | **2,325.66** (c=10) | 0.9546 | 86.91 / 31.16 | 3.98 / 6.75 / 8.53 | 7.42 GiB |
+| `id >= 10000` (99% match, `1P`) | `F32` | 1,930.13 (c=30) | 0.9548 | 87.53 / 42.18 | 15.12 / 21.86 / 25.96 | 7.62 GiB |
+| `id >= 10000` (99% match, `1P`) | `F16` | **2,146.92** (c=10) | 0.9546 | 84.94 / 35.57 | 4.33 / 7.22 / 8.95 | 7.47 GiB |
+| `id >= 990000` (1% match, `99P`) | `F32` | 1,561.05 (c=20) | 0.9518 | 85.00 / 38.69 | 12.50 / 17.22 / 19.91 | 7.65 GiB |
+| `id >= 990000` (1% match, `99P`) | `F16` | **1,596.30** (c=10) | 0.9557 | 84.30 / 45.21 | 5.88 / 9.20 / 11.08 | 7.48 GiB |
+| `labels == "label_1p"` (1% match) | `F32` | 1,332.17 (c=10) | 0.9576 | 80.97 / 39.13 | 7.07 / 10.79 / 13.09 | 7.36 GiB |
+| `labels == "label_1p"` (1% match) | `F16` | **1,358.99** (c=20) | 0.9538 | 86.00 / 45.21 | 14.44 / 19.07 / 21.73 | 7.50 GiB |
+| `labels == "label_50p"` (50% match) | `F32` | **1,530.47** (c=20) | 0.9589 | 81.30 / 35.74 | 12.75 / 17.62 / 20.46 | 7.68 GiB |
+| `labels == "label_50p"` (50% match) | `F16` | 1,525.60 (c=20) | 0.9594 | 91.43 / 56.66 | 12.78 / 17.76 / 20.59 | 7.56 GiB |
 
 On 1M vectors with a 3.91 GiB `PartitionCache`, `F32` vectors (~3.07 GiB)
 already fit in memory, so `F16` delivers modest warm QPS gains while nearly
