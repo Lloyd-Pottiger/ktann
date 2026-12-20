@@ -14,8 +14,7 @@ use std::cmp::Ordering;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result, VectorPrecision};
 use crate::storage::values::PartitionCentroid;
 use crate::storage::values::wire::{
-    f16_bits_to_f32_finite, quantize_f16_widened_into, validate_canonical_le_f32s,
-    validate_canonical_le_vector,
+    f16_bits_to_f32_finite, quantize_f16_widened_into, validate_canonical_le_vector,
 };
 
 use super::cache::CachedRecord;
@@ -1118,10 +1117,11 @@ mod wide {
     };
 
     use crate::api::{Error, ErrorKind, Metric, VectorPrecision};
+    use crate::storage::values::wire::validate_canonical_le_f32s;
 
     use super::{
         CachedRecord, ExactQuery, Result, WideIsa, f16_bits_to_f32_finite, f32_le_blocks,
-        finish_cosine_with_norm, reduce_lanes, validate_canonical_le_f32s,
+        finish_cosine_with_norm, reduce_lanes,
     };
 
     /// Dispatches [`ExactQuery::distance_cached`] to the detected path.

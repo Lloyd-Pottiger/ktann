@@ -8,8 +8,8 @@ and atomic transaction contract as the persistent adapters.
 ## Quick start
 
 Add `ktann`, `ktann-memory`, `bytes`, and Tokio (with `macros` and
-`rt-multi-thread`) to your application. From this checkout, the KTANN crates
-can be used as path dependencies.
+`rt-multi-thread`) to your application via the `v0.1.0` Git tag (or as path
+dependencies from a checkout):
 
 ```rust
 use bytes::Bytes;

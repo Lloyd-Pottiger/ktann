@@ -22,9 +22,12 @@ Backend Namespace; logical codecs and index algorithms remain in `ktann`.
 ## Quick start
 
 Add `ktann`, `ktann-rocksdb`, `rocksdb`, `bytes`, and Tokio (with `macros` and
-`rt-multi-thread`) to your application. Open a `rocksdb::DB` with
-`ktann_rocksdb::open_database`, wrap it in `RocksDbBackend`, create a `Runtime`,
-and call `runtime.shutdown().await` before dropping or reopening the database:
+`rt-multi-thread`) to your application via the `v0.1.0` Git tag (or as path
+dependencies from a checkout). You can also run the persistent reopen example
+directly with `cargo run -p ktann-rocksdb --example persistent_index`. Open a
+`rocksdb::DB` with `ktann_rocksdb::open_database`, wrap it in `RocksDbBackend`,
+create a `Runtime`, and call `runtime.shutdown().await` before dropping or
+reopening the database:
 
 ```rust
 use bytes::Bytes;

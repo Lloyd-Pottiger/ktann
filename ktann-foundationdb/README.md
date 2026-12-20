@@ -13,8 +13,9 @@ Namespace; logical codecs and index algorithms remain in `ktann`.
 ## Quick start
 
 Add `ktann`, `ktann-foundationdb`, `foundationdb`, `bytes`, and Tokio (with
-`macros` and `rt-multi-thread`) to your application. Boot the FoundationDB
-network once, open a `Database`, wrap it in `FoundationDbBackend`, and call
+`macros` and `rt-multi-thread`) to your application via the `v0.1.0` Git tag
+(or as path dependencies from a checkout). Boot the FoundationDB network once,
+open a `Database`, wrap it in `FoundationDbBackend`, and call
 `runtime.shutdown().await` before dropping the network guard:
 
 ```rust

@@ -6,11 +6,12 @@ filtering, and transactional updates. It keeps vectors and their index membershi
 in sync under continuous online writes, targeting distributed transactional KV
 storage at scale alongside embedded and in-memory adapters.
 
-**Status:** active development, with no stable release. Search, filtering, online
-updates, resumable initial builds, and FoundationDB, RocksDB, and Memory adapters
-are implemented. APIs and persistent formats may change without backward
-compatibility. Product positioning and scalability goals are described under
-[Project goals](#project-goals).
+**Status:** `v0.1.0` early preview (see [CHANGELOG.md](CHANGELOG.md)). Search,
+filtering, online updates, resumable initial builds, verification, and
+FoundationDB, RocksDB, and Memory adapters are implemented. APIs and persistent
+formats (`FORMAT_VERSION = 1`) remain pre-1.0 and may change without backward
+compatibility across `0.x` releases. Product positioning and scalability goals
+are described under [Project goals](#project-goals).
 
 ## Quick start
 
@@ -18,11 +19,17 @@ From a checkout, using the latest stable Rust toolchain:
 
 ```sh
 cargo run --example basic
+cargo run --example filtered_search
+cargo run --example bulk_build
+cargo run -p ktann-rocksdb --example persistent_index
 ```
 
-The [complete example](examples/basic.rs) creates an in-memory index, inserts a
-three-dimensional vector, searches it, and shuts down the runtime. Its main
-operations are:
+The [basic example](examples/basic.rs) creates an in-memory index, inserts a
+three-dimensional vector, searches it, and shuts down the runtime. Additional
+examples cover [Tree-Key sharding and typed SQL filtering](examples/filtered_search.rs),
+[resumable Bulk Build and verification](examples/bulk_build.rs), and
+[persistent RocksDB reopen](ktann-rocksdb/examples/persistent_index.rs). The
+core operations are:
 
 ```rust
 let runtime = Runtime::new(MemoryBackend::new(), RuntimeConfig::default())?;
@@ -43,8 +50,16 @@ let result = index
     .await?;
 ```
 
-To embed KTANN, use the `ktann` crate and a storage adapter from this checkout as
-path dependencies. Start with the [FoundationDB](ktann-foundationdb/README.md),
+To embed KTANN `v0.1.0`, depend on `ktann` and a storage adapter via the Git
+release tag (or as path dependencies from a local checkout):
+
+```toml
+[dependencies]
+ktann = { git = "https://github.com/Lloyd-Pottiger/ktann", tag = "v0.1.0" }
+ktann-rocksdb = { git = "https://github.com/Lloyd-Pottiger/ktann", tag = "v0.1.0" }
+```
+
+Start with the [FoundationDB](ktann-foundationdb/README.md),
 [RocksDB](ktann-rocksdb/README.md), or [Memory](ktann-memory/README.md) adapter
 guide, then see the [API guide](docs/design/api.md) for schemas, filters,
 updates, and search options. For initial datasets, see

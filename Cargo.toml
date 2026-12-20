@@ -7,6 +7,9 @@ license = "MIT"
 version = "0.1.0"
 edition = "2024"
 repository = "https://github.com/Lloyd-Pottiger/ktann"
+homepage = "https://github.com/Lloyd-Pottiger/ktann"
+keywords = ["vector-search", "ann", "kmeans", "rabitq", "kv"]
+categories = ["algorithms", "database-implementations", "data-structures"]
 
 [workspace.lints.rust]
 missing_docs = "deny"
@@ -17,8 +20,26 @@ name = "ktann"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+homepage.workspace = true
 license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
 description = "K-means Tree Approximate Nearest Neighbor library"
+exclude = [
+    "/.github",
+    "/AGENTS.md",
+    "/AGENTS.override.md",
+    "/CONTEXT.md",
+    "/GEMINI.md",
+    "/Makefile",
+    "/docs",
+    "/examples",
+    "/proptest-regressions",
+    "/refwiki",
+    "/rust-toolchain.toml",
+    "/tests",
+]
 
 [lib]
 path = "src/lib.rs"
@@ -38,7 +59,7 @@ sysinfo = { version = "0.36.1", default-features = false, features = ["system"] 
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
-xxhash-rust = { version = "=0.8.18", features = ["xxh3"] }
+xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 
 [dev-dependencies]
 # Keep integration fault tests enabled under ordinary `cargo test`.

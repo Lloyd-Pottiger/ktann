@@ -3,7 +3,10 @@ name = "ktann-memory"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+homepage.workspace = true
 license.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "In-memory transactional storage adapter for KTANN"
 readme = "README.md"
 
@@ -14,7 +17,7 @@ test-support = []
 [dependencies]
 bytes = "1"
 imbl = { version = "7", default-features = false }
-ktann = { path = ".." }
+ktann = { version = "0.1.0", path = ".." }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -3,19 +3,23 @@ name = "ktann-rocksdb"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
+homepage.workspace = true
 license.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "RocksDB storage adapter for KTANN"
 readme = "README.md"
+exclude = ["/tests"]
 
 [dependencies]
 bytes = "1"
-ktann = { path = ".." }
+ktann = { version = "0.1.0", path = ".." }
 metrics = "0.24"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 
 [dev-dependencies]
-ktann = { path = "..", features = ["test-support"] }
+ktann = { version = "0.1.0", path = "..", features = ["test-support"] }
 metrics-util = "0.20"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "time"] }

@@ -40,7 +40,7 @@ sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-xxhash-rust = { version = "=0.8.18", features = ["xxh3"] }
+xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 
 [lints.rust]
 missing_docs = "deny"
