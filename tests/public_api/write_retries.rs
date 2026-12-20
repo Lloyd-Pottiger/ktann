@@ -287,3 +287,155 @@ async fn lifecycle_precommit_errors_are_bounded_and_classified() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_and_deadline_interrupt_retry_after_commit_abort() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    use crate::support::hook_backend::HookBackend;
+
+    // 1. After attempt 1 hits a definite `CommitFault::Abort`, attempt 2's
+    //    blocked backend call must still be interrupted by `run_foreground`'s
+    //    re-armed `CommitBoundary` for both cancellation and deadline.
+    for deadline in [false, true] {
+        let shared = backend();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let entered_attempt2 = Arc::new(Notify::new());
+        let release_attempt2 = Arc::new(Notify::new());
+        let (w_c, entered_c, release_c) = (
+            Arc::clone(&writes),
+            Arc::clone(&entered_attempt2),
+            Arc::clone(&release_attempt2),
+        );
+        let hooked = HookBackend::new(shared.clone()).on_before_write(move || {
+            let (w, entered, release) = (
+                Arc::clone(&w_c),
+                Arc::clone(&entered_c),
+                Arc::clone(&release_c),
+            );
+            async move {
+                // Attempt 1 is create_index; attempt 2 is insert try 1; attempt 3 is insert try 2.
+                if w.fetch_add(1, Ordering::SeqCst) == 2 {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            }
+        });
+        let runtime = Runtime::new(
+            hooked,
+            RuntimeConfig::read_only()
+                .with_attempts(3, 3)
+                .unwrap()
+                .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+                .unwrap(),
+        )
+        .unwrap();
+        let index = runtime.create_index("index", config()).await.unwrap();
+        shared.push_fault(CommitFault::Abort).unwrap();
+
+        let cancel = CancellationToken::new();
+        let options = if deadline {
+            OperationOptions::default()
+                .with_deadline(std::time::Instant::now() + Duration::from_millis(80))
+        } else {
+            OperationOptions::default().with_cancellation(cancel.clone())
+        };
+        let scoped = index.with_operation(options);
+        let op = tokio::spawn(async move { scoped.insert(record()).await });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_attempt2.notified())
+            .await
+            .expect("attempt 2 entered begin_write");
+        if !deadline {
+            cancel.cancel();
+        }
+        let err = tokio::time::timeout(Duration::from_secs(2), op)
+            .await
+            .expect("attempt 2 interrupted promptly")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            if deadline {
+                ErrorKind::DeadlineExceeded
+            } else {
+                ErrorKind::Cancelled
+            }
+        );
+        release_attempt2.notify_one();
+        runtime.shutdown().await.unwrap();
+        assert_eq!(shared.active_transactions(), 0);
+    }
+
+    // 2. Retry backoff sleeps after `CommitFault::Abort` honor both
+    //    `CancellationToken` and `deadline` across insert, create_index, and drop_index.
+    for op_kind in 0..3_u8 {
+        for deadline in [false, true] {
+            let shared = backend();
+            let runtime = Runtime::new(
+                shared.clone(),
+                RuntimeConfig::read_only()
+                    .with_attempts(4, 4)
+                    .unwrap()
+                    .with_retry_backoff(Duration::from_secs(60), Duration::from_secs(60))
+                    .unwrap(),
+            )
+            .unwrap();
+            let index = if op_kind != 1 {
+                Some(runtime.create_index("index", config()).await.unwrap())
+            } else {
+                None
+            };
+            shared.set_fault_plan(vec![CommitFault::Abort; 4]).unwrap();
+            shared.reset_operation_counts();
+
+            let cancel = CancellationToken::new();
+            let options = if deadline {
+                OperationOptions::default()
+                    .with_deadline(std::time::Instant::now() + Duration::from_millis(60))
+            } else {
+                OperationOptions::default().with_cancellation(cancel.clone())
+            };
+            let interrupt = async {
+                while shared.operation_counts().begin_write == 0 {
+                    tokio::task::yield_now().await;
+                }
+                if !deadline {
+                    cancel.cancel();
+                }
+            };
+            let rt_scoped = runtime.with_operation(options.clone());
+            let fut = async {
+                match op_kind {
+                    0 => index
+                        .as_ref()
+                        .unwrap()
+                        .with_operation(options)
+                        .insert(record())
+                        .await
+                        .map(|_| ()),
+                    1 => rt_scoped.create_index("index", config()).await.map(|_| ()),
+                    _ => rt_scoped.drop_index("index").await,
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(fut, interrupt)
+            })
+            .await
+            .expect("backoff interrupted promptly");
+            assert_eq!(
+                result.unwrap_err().kind(),
+                if deadline {
+                    ErrorKind::DeadlineExceeded
+                } else {
+                    ErrorKind::Cancelled
+                }
+            );
+            runtime.shutdown().await.unwrap();
+            assert_eq!(shared.active_transactions(), 0);
+        }
+    }
+}

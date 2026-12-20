@@ -3735,3 +3735,184 @@ async fn f16_vector_record_end_to_end_online_bulk_search_and_verify() {
     assert_eq!(bulk_hits.hits.len(), 5);
     let _ = runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_detects_missing_leading_child_deltas_in_rolling_window() {
+    use ktann::storage::values::{CHILD_DELTA_WINDOW, ChildDelta};
+
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    insert_all(
+        &index,
+        (0..4_u32).map(|id| record(id, id as f32, 1)).collect(),
+    )
+    .await;
+    let id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, id).await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+    advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
+
+    let listed = audit::list_partitions(&backend, id).await.expect("list");
+    let (root_pk, root_hdr) = listed
+        .iter()
+        .find(|(_, _, h)| h.is_root())
+        .map(|(_, p, h)| (*p, *h))
+        .expect("internal root");
+    assert!(root_hdr.level() > 1);
+
+    let delta_bytes = ChildDelta::new(vec![pk(1)], vec![])
+        .expect("delta")
+        .encode(&manifest)
+        .expect("encode delta");
+
+    let clear_root_deltas = |backend: &MemoryBackend| {
+        let backend = backend.clone();
+        async move {
+            let page = backend
+                .begin_read()
+                .await
+                .expect("read")
+                .scan(
+                    &keys::partition_range(id, tid, root_pk),
+                    ScanLimits {
+                        item_limit: 4_096,
+                        byte_limit: 4 << 20,
+                    },
+                )
+                .await
+                .expect("scan deltas");
+            for item in page.items() {
+                if matches!(
+                    keys::decode_for_verify(&[DataType::I64], item.key()),
+                    Ok(VerifyKey::ChildDelta { partition, .. }) if partition == root_pk
+                ) {
+                    raw_delete(&backend, item.key().to_vec()).await;
+                }
+            }
+        }
+    };
+
+    let set_root_epoch = |backend: &MemoryBackend, manifest: &IndexManifest, ce: u64| {
+        let backend = backend.clone();
+        let manifest = manifest.clone();
+        async move {
+            put_header(
+                &backend,
+                &manifest,
+                tid,
+                root_pk,
+                PartitionHeader::new_internal(
+                    root_hdr.level(),
+                    root_hdr.entry_count(),
+                    ce,
+                    None,
+                    PartitionTransition::Ready,
+                    root_hdr.child_digest(),
+                )
+                .expect("header"),
+            )
+            .await;
+        }
+    };
+
+    let put_deltas = |backend: &MemoryBackend,
+                      manifest: &IndexManifest,
+                      range: std::ops::RangeInclusive<u64>| {
+        let backend = backend.clone();
+        let manifest = manifest.clone();
+        let delta_bytes = delta_bytes.clone();
+        async move {
+            let epochs: Vec<u64> = range.collect();
+            for chunk in epochs.chunks(128) {
+                let raw = backend.begin_write().await.expect("begin write");
+                let mut txn = WriteLogicalTxn::for_index(
+                    raw,
+                    &manifest,
+                    backend.hard_limits(),
+                    backend.admission_budget(),
+                );
+                for &epoch in chunk {
+                    txn.put_bytes(
+                        keys::child_delta_key(id, tid, root_pk, epoch),
+                        delta_bytes.clone(),
+                    )
+                    .await
+                    .expect("put delta");
+                }
+                txn.commit().await.expect("commit deltas");
+            }
+        }
+    };
+
+    // Case 1: `ce = 5 <= CHILD_DELTA_WINDOW`.
+    // Both `[1..=5]` (started at epoch 0) and `[2..=5]` (started at epoch 1) are valid.
+    set_root_epoch(&backend, &manifest, 5).await;
+    for valid_start in [1_u64, 2] {
+        clear_root_deltas(&backend).await;
+        put_deltas(&backend, &manifest, valid_start..=5).await;
+        let report = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify");
+        assert!(
+            report.complete && report.issues.is_empty(),
+            "ce=5 with {valid_start}..=5 should be valid: {:?}",
+            report.issues
+        );
+    }
+
+    // Missing leading deltas (`[3..=5]` or `[5..=5]`) must fail as `Membership`.
+    for invalid_start in [3_u64, 5] {
+        clear_root_deltas(&backend).await;
+        put_deltas(&backend, &manifest, invalid_start..=5).await;
+        let report = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify");
+        assert!(report.complete);
+        assert_eq!(
+            kinds(&report),
+            vec![VerifyIssueKind::Membership],
+            "ce=5 with {invalid_start}..=5 must flag Membership"
+        );
+        let part_report = index
+            .verify_partition(&[Value::I64(1)], root_pk, VerifyOptions::default())
+            .await
+            .expect("verify_partition");
+        assert_eq!(kinds(&part_report), vec![VerifyIssueKind::Membership]);
+    }
+
+    // Case 2: `ce = CHILD_DELTA_WINDOW + 1` (1025).
+    // Exact valid window is `[2..=1025]`; missing leading delta 2 (`[3..=1025]`)
+    // and unpruned expired delta 1 (`[1..=1025]`) must both fail as `Membership`.
+    let rolled_ce = CHILD_DELTA_WINDOW + 1;
+    set_root_epoch(&backend, &manifest, rolled_ce).await;
+    clear_root_deltas(&backend).await;
+    put_deltas(&backend, &manifest, 2..=rolled_ce).await;
+    let valid_rolled = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify rolled");
+    assert!(
+        valid_rolled.complete && valid_rolled.issues.is_empty(),
+        "ce={rolled_ce} with 2..={rolled_ce} should be valid: {:?}",
+        valid_rolled.issues
+    );
+
+    // Missing leading delta 2 -> Membership.
+    raw_delete(&backend, keys::child_delta_key(id, tid, root_pk, 2)).await;
+    let missing_leading = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify missing leading");
+    assert_eq!(kinds(&missing_leading), vec![VerifyIssueKind::Membership]);
+
+    // Restore delta 2 and add unpruned expired delta 1 -> Membership.
+    put_deltas(&backend, &manifest, 1..=2).await;
+    let unpruned_expired = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify unpruned expired");
+    assert_eq!(kinds(&unpruned_expired), vec![VerifyIssueKind::Membership]);
+
+    runtime.shutdown().await.expect("shutdown");
+}

@@ -1180,3 +1180,186 @@ async fn parallel_bulk_source_splits_complete_and_reject_surplus_or_duplicates()
     );
     rt.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_and_timed_out_spilled_complete_removes_scratch_dir_synchronously() {
+    use std::time::{Duration, Instant};
+
+    use ktann::api::OperationOptions;
+    use tokio_util::sync::CancellationToken;
+
+    // Cancel during Wave 0 (after `claim_epoch` committed and `ScratchDir` exists)
+    // and during Pass 2 (before `claim_epoch`), plus expire deadline during Wave 0:
+    // `complete()` must remove `ktann-bulk-*` synchronously before returning.
+    for (stage_name, cancel_before_claim, use_deadline) in [
+        ("pass2-cancel", true, false),
+        ("wave0-cancel", false, false),
+        ("wave0-deadline", false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, gate, rt) = gated_runtime();
+        let (job, records) = reservation(&rt, 80).await;
+        // Force spilled mode so a `ktann-bulk-*` ScratchDir is created upfront.
+        let opts = worker_options(&dir)
+            .with_parallelism(1)
+            .unwrap()
+            .with_memory_bytes(8 * 1024)
+            .unwrap();
+        let ws = opts.workspace().unwrap().to_path_buf();
+
+        let cancel = CancellationToken::new();
+        let op_options = if use_deadline {
+            OperationOptions::default().with_deadline(Instant::now() + Duration::from_millis(80))
+        } else {
+            OperationOptions::default().with_cancellation(cancel.clone())
+        };
+
+        let scoped_job = job.with_operation(op_options);
+        let result = if cancel_before_claim {
+            // Cancel during Pass 2 once `ScratchDir` is already present on disk.
+            let cancel_c = cancel.clone();
+            let ws_c = ws.clone();
+            let pass = Arc::new(AtomicUsize::new(0));
+            let source = move || {
+                let p = pass.fetch_add(1, Ordering::SeqCst);
+                let recs = Arc::clone(&records);
+                let cancel = cancel_c.clone();
+                let ws = ws_c.clone();
+                (0..recs.len()).map(move |i| {
+                    if p == 1 && i == 10 {
+                        assert!(
+                            spill_directories(&ws) >= 1,
+                            "{stage_name}: ScratchDir must exist during Pass 2"
+                        );
+                        cancel.cancel();
+                    }
+                    Ok(recs[i].clone())
+                })
+            };
+            scoped_job
+                .complete(source, construction_options(), opts.clone())
+                .await
+        } else {
+            // Gate commit 2 (first Wave 0 commit after `claim_epoch`), then cancel / expire.
+            gate.arm(2);
+            let worker = scoped_job.clone();
+            let args = opts.clone();
+            let handle = tokio::spawn(async move {
+                worker
+                    .complete(
+                        super::common::record_stream(records),
+                        construction_options(),
+                        args,
+                    )
+                    .await
+            });
+            gate.wait().await;
+            assert!(
+                spill_directories(&ws) >= 1,
+                "{stage_name}: ScratchDir must exist during Wave 0"
+            );
+            if use_deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } else {
+                cancel.cancel();
+            }
+            gate.release.notify_one();
+            handle.await.unwrap()
+        };
+
+        let expected = if use_deadline {
+            ErrorKind::DeadlineExceeded
+        } else {
+            ErrorKind::Cancelled
+        };
+        assert_eq!(result.unwrap_err().kind(), expected, "{stage_name}");
+        // Must ALREADY be 0 immediately upon return (no detached async removal race).
+        assert_eq!(
+            spill_directories(&ws),
+            0,
+            "{stage_name}: ScratchDir must be synchronously removed before complete() returns"
+        );
+        rt.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_splits_abort_siblings_promptly_on_first_failure() {
+    struct FailingSplitSource {
+        sample: Arc<Vec<Record>>,
+        pulled_splits: Arc<AtomicUsize>,
+    }
+
+    impl BulkSource for FailingSplitSource {
+        type Records = std::vec::IntoIter<Result<Record>>;
+        type Sample = std::vec::IntoIter<Result<Record>>;
+
+        fn records(&self) -> Self::Records {
+            self.sample
+                .iter()
+                .cloned()
+                .map(Ok)
+                .collect::<Vec<_>>()
+                .into_iter()
+        }
+
+        fn sample(&self) -> Option<(Self::Sample, u64)> {
+            Some((self.records(), 10_000))
+        }
+
+        fn splits(&self) -> Option<Vec<Box<dyn Iterator<Item = Result<Record>> + Send>>> {
+            let mut out: Vec<Box<dyn Iterator<Item = Result<Record>> + Send>> = Vec::new();
+            // Split 0 fails immediately with `Backend`.
+            out.push(Box::new(std::iter::once(Err(ktann::api::Error::new(
+                ErrorKind::Backend,
+            )))));
+            // Splits 1..32 each sleep briefly before yielding; once split 0 fails,
+            // sibling workers must abort instead of draining all 31 remaining splits.
+            for split_idx in 1..32_usize {
+                let pulled = Arc::clone(&self.pulled_splits);
+                let sample = Arc::clone(&self.sample);
+                out.push(Box::new((0..sample.len()).map(move |i| {
+                    if i == 0 {
+                        pulled.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Ok(record((split_idx * 100 + i) as u64))
+                })));
+            }
+            Some(out)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = worker_options(&dir)
+        .with_parallelism(2)
+        .unwrap()
+        .with_memory_bytes(2 * 1024 * 1024)
+        .unwrap();
+    let rt = runtime(MemoryBackend::new());
+    let sample = Arc::new((0..32).map(record).collect::<Vec<_>>());
+    let pulled_splits = Arc::new(AtomicUsize::new(0));
+    let job = rt
+        .start_bulk_build("split-abort", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let err = job
+        .complete(
+            FailingSplitSource {
+                sample,
+                pulled_splits: Arc::clone(&pulled_splits),
+            },
+            construction_options(),
+            opts.clone(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Backend);
+    assert!(
+        pulled_splits.load(Ordering::SeqCst) < 8,
+        "expected sibling workers to stop pulling splits after failure, pulled={}",
+        pulled_splits.load(Ordering::SeqCst)
+    );
+    assert_eq!(spill_directories(opts.workspace().unwrap()), 0);
+    rt.shutdown().await.unwrap();
+}

@@ -167,6 +167,13 @@ impl<B: Backend> WriteControl<'_, B> {
         }
     }
 
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Foreground(context) => context.options.deadline(),
+            Self::Background(_) => None,
+        }
+    }
+
     fn priority(&self) -> TxnPriority {
         match self {
             Self::Foreground(_) => TxnPriority::Normal,
@@ -347,10 +354,11 @@ pub(crate) async fn run_write_step_with_prefetch<'b, 'm, B: Backend, O>(
             AttemptOutcome::Done(outcome) => return Ok(outcome),
             AttemptOutcome::Retry => {
                 retry
-                    .wait_or_exhaust_cancellable(
+                    .wait_or_exhaust_controlled(
                         operation,
                         &mut failed_attempts,
                         control.cancel_token(),
+                        control.deadline(),
                     )
                     .await?;
             }
@@ -1019,6 +1027,111 @@ mod tests {
         .expect_err("unknown commit surfaces without retry");
         assert_eq!(err.kind(), ErrorKind::CommitOutcomeUnknown);
 
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retryable_abort_preserves_armed_boundary_and_backoff_honors_deadline() {
+        let (backend, runtime, manifest) = setup_index().await;
+        let retry = fast_retry(3);
+        let tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
+
+        // Attempt 1 commit abort must keep CommitBoundary::Armed until attempt 2 commits.
+        backend.push_commit_fault(Fault::Abort);
+        let saw_armed_on_retry = Arc::new(AtomicUsize::new(0));
+        let saw_armed_c = Arc::clone(&saw_armed_on_retry);
+        let manifest_c = manifest.clone();
+        runtime
+            .run_foreground(
+                Operation::Insert,
+                Some(manifest.logical_index_id()),
+                OperationOptions::default().with_cancellation(CancellationToken::new()),
+                async |ctx| {
+                    let backend = ctx.backend();
+                    let first = run_write_attempt(
+                        backend.as_ref(),
+                        &mut WriteControl::Foreground(ctx),
+                        &manifest_c,
+                        Operation::Insert,
+                        |txn| {
+                            let tk = tree_key.clone();
+                            boxed_step(async move {
+                                let dim = txn.require_manifest()?.config().dimension();
+                                tree_manifest::create_tree(txn, &tk, &vec![0.0; dim]).await?;
+                                Ok(StepControl::Commit(()))
+                            })
+                        },
+                    )
+                    .await?;
+                    assert!(matches!(first, AttemptOutcome::Retry));
+                    if matches!(ctx.commit_boundary, super::super::CommitBoundary::Armed(_)) {
+                        saw_armed_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let second = run_write_attempt(
+                        backend.as_ref(),
+                        &mut WriteControl::Foreground(ctx),
+                        &manifest_c,
+                        Operation::Insert,
+                        |txn| {
+                            let tk = tree_key.clone();
+                            boxed_step(async move {
+                                let dim = txn.require_manifest()?.config().dimension();
+                                tree_manifest::create_tree(txn, &tk, &vec![0.0; dim]).await?;
+                                Ok(StepControl::Commit(()))
+                            })
+                        },
+                    )
+                    .await?;
+                    assert!(matches!(second, AttemptOutcome::Done(())));
+                    assert!(matches!(
+                        ctx.commit_boundary,
+                        super::super::CommitBoundary::Committed
+                    ));
+                    Ok(())
+                },
+            )
+            .await
+            .expect("second attempt commits");
+        assert_eq!(saw_armed_on_retry.load(Ordering::SeqCst), 1);
+
+        // Foreground backoff sleep must abort promptly when `options.deadline()` expires.
+        let slow_retry = RetryPolicy::for_fixup(
+            &RuntimeConfig::default()
+                .with_attempts(4, 4)
+                .and_then(|c| {
+                    c.with_retry_backoff(Duration::from_secs(60), Duration::from_secs(60))
+                })
+                .expect("slow retry"),
+        );
+        let options = OperationOptions::default()
+            .with_deadline(std::time::Instant::now() + Duration::from_millis(40));
+        let manifest_d = manifest.clone();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.run_foreground(
+                Operation::Insert,
+                Some(manifest.logical_index_id()),
+                options,
+                async |ctx| {
+                    let backend = ctx.backend();
+                    run_write_step(
+                        backend.as_ref(),
+                        WriteControl::Foreground(ctx),
+                        &manifest_d,
+                        &slow_retry,
+                        Operation::Insert,
+                        |_txn| boxed_step(async { Ok(StepControl::<()>::Retry) }),
+                    )
+                    .await
+                },
+            ),
+        )
+        .await
+        .expect("deadline interrupts long backoff promptly")
+        .expect_err("deadline exceeded");
+        assert_eq!(err.kind(), ErrorKind::DeadlineExceeded);
+
+        let _ = retry;
         runtime.shutdown().await.expect("shutdown");
     }
 }

@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
@@ -142,28 +142,45 @@ impl RetryPolicy {
     }
 
     /// Waits the jittered backoff interval for one failed attempt, aborting
-    /// immediately with `ErrorKind::Cancelled` if `cancel` triggers.
-    async fn wait_cancellable(
+    /// immediately with `Cancelled` or `DeadlineExceeded` if `cancel` or
+    /// `deadline` triggers.
+    pub(crate) async fn wait_controlled(
         self,
         failed_attempts: u32,
         cancel: Option<&CancellationToken>,
+        deadline: Option<Instant>,
     ) -> Result<()> {
-        let Some(token) = cancel else {
-            self.wait(failed_attempts).await;
-            return Ok(());
-        };
-        if token.is_cancelled() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(Error::new(ErrorKind::Cancelled));
+        }
+        if deadline.is_some_and(|d| d <= Instant::now()) {
+            return Err(Error::new(ErrorKind::DeadlineExceeded));
         }
         let jittered = backoff_delay(self.initial_backoff, self.max_backoff, failed_attempts);
         if jittered.is_zero() {
             return Ok(());
         }
+        if cancel.is_none() && deadline.is_none() {
+            tokio::time::sleep(jittered).await;
+            return Ok(());
+        }
         tokio::select! {
             biased;
-            () = token.cancelled() => Err(Error::new(ErrorKind::Cancelled)),
+            () = super::wait_for_cancellation(cancel) => Err(Error::new(ErrorKind::Cancelled)),
+            () = super::wait_for_deadline(deadline) => Err(Error::new(ErrorKind::DeadlineExceeded)),
             () = tokio::time::sleep(jittered) => Ok(()),
         }
+    }
+
+    /// Waits the jittered backoff interval while honoring both cancellation
+    /// and deadline from `options`.
+    pub(crate) async fn wait_options(
+        self,
+        failed_attempts: u32,
+        options: &OperationOptions,
+    ) -> Result<()> {
+        self.wait_controlled(failed_attempts, options.cancellation(), options.deadline())
+            .await
     }
 
     /// Retries a failed commit without hiding an unknown outcome on exhaustion.
@@ -173,6 +190,7 @@ impl RetryPolicy {
         operation: Operation,
         failed_attempts: &mut u32,
         error: Error,
+        options: &OperationOptions,
     ) -> Result<()> {
         if !matches!(
             error.kind(),
@@ -180,13 +198,15 @@ impl RetryPolicy {
         ) {
             return Err(error);
         }
-        self.wait_or_exhaust(operation, failed_attempts)
+        self.wait_or_exhaust_options(operation, failed_attempts, options)
             .await
-            .map_err(|exhausted| {
-                if error.kind() == ErrorKind::CommitOutcomeUnknown {
+            .map_err(|wait_err| {
+                if error.kind() == ErrorKind::CommitOutcomeUnknown
+                    && wait_err.kind() == ErrorKind::ContentionExhausted
+                {
                     error
                 } else {
-                    exhausted
+                    wait_err
                 }
             })
     }
@@ -195,32 +215,68 @@ impl RetryPolicy {
     /// out one failed attempt under the bounded policy, or returns
     /// `ContentionExhausted` when one more failure would exhaust it. The retry
     /// is observed only when it actually proceeds.
+    #[cfg(test)]
     pub(crate) async fn wait_or_exhaust(
         self,
         operation: Operation,
         failed_attempts: &mut u32,
     ) -> Result<()> {
-        self.wait_or_exhaust_cancellable(operation, failed_attempts, None)
+        self.wait_or_exhaust_controlled(operation, failed_attempts, None, None)
             .await
     }
 
-    /// Cancellation-aware variant of [`Self::wait_or_exhaust`] for maintenance
-    /// loops that must exit promptly on Runtime shutdown.
+    /// Cancellation-aware variant of [`Self::wait_or_exhaust_controlled`] for
+    /// maintenance loops that must exit promptly on Runtime shutdown.
     pub(crate) async fn wait_or_exhaust_cancellable(
         self,
         operation: Operation,
         failed_attempts: &mut u32,
         cancel: Option<&CancellationToken>,
     ) -> Result<()> {
+        self.wait_or_exhaust_controlled(operation, failed_attempts, cancel, None)
+            .await
+    }
+
+    /// Cancellation- and deadline-aware variant of the whole-retry wait tail
+    /// honoring an [`OperationOptions`] value.
+    pub(crate) async fn wait_or_exhaust_options(
+        self,
+        operation: Operation,
+        failed_attempts: &mut u32,
+        options: &OperationOptions,
+    ) -> Result<()> {
+        self.wait_or_exhaust_controlled(
+            operation,
+            failed_attempts,
+            options.cancellation(),
+            options.deadline(),
+        )
+        .await
+    }
+
+    /// Cancellation- and deadline-aware whole-retry wait tail: observes the
+    /// retry, waits out one failed attempt under the bounded policy, or
+    /// returns `ContentionExhausted` when one more failure would exhaust it.
+    pub(crate) async fn wait_or_exhaust_controlled(
+        self,
+        operation: Operation,
+        failed_attempts: &mut u32,
+        cancel: Option<&CancellationToken>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(Error::new(ErrorKind::Cancelled));
+        }
+        if deadline.is_some_and(|d| d <= Instant::now()) {
+            return Err(Error::new(ErrorKind::DeadlineExceeded));
         }
         if self.would_exhaust(*failed_attempts) {
             return Err(Error::new(ErrorKind::ContentionExhausted));
         }
         metrics::write_retried(operation);
         trace::write_retrying(operation, failed_attempts.saturating_add(1));
-        self.wait_cancellable(*failed_attempts, cancel).await?;
+        self.wait_controlled(*failed_attempts, cancel, deadline)
+            .await?;
         *failed_attempts += 1;
         Ok(())
     }
@@ -344,9 +400,15 @@ pub(crate) async fn reserve_index<B: Backend>(
         match attempted {
             Ok(ReservationAttempt::Complete(outcome)) => return Ok(outcome),
             Ok(ReservationAttempt::Recover(id)) => {
-                let manifest =
-                    recover_create(backend.as_ref(), &name, &config, is_building.then_some(id))
-                        .await?;
+                let manifest = recover_create(
+                    backend.as_ref(),
+                    &context.options,
+                    retry,
+                    &name,
+                    &config,
+                    is_building.then_some(id),
+                )
+                .await?;
                 return Ok(CreateOutcome {
                     manifest,
                     freshly_created: false,
@@ -356,13 +418,14 @@ pub(crate) async fn reserve_index<B: Backend>(
             Err(error) => return Err(error),
         }
         retry
-            .wait_or_exhaust(
+            .wait_or_exhaust_options(
                 if is_building {
                     Operation::StartBulkBuild
                 } else {
                     Operation::CreateIndex
                 },
                 &mut failed_attempts,
+                &context.options,
             )
             .await?;
     }
@@ -395,18 +458,23 @@ async fn read_named_manifest<T: ReadOps>(
 
 async fn recover_create<B: Backend>(
     backend: &B,
+    options: &OperationOptions,
+    retry: RetryPolicy,
     name: &IndexName,
     config: &IndexConfig,
     build_id: Option<LogicalIndexId>,
 ) -> Result<IndexManifest> {
-    let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-    let manifest =
-        read_named_manifest(&mut txn, name, ErrorKind::CommitOutcomeUnknown, build_id).await?;
-    if let Some(id) = build_id {
-        let stored = txn.get_raw(Bytes::from(keys::build_state_key(id))).await?;
-        return classify_build(manifest, config, stored);
-    }
-    classify_existing(manifest, config)
+    retry_read(options, retry, || async move {
+        let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+        let manifest =
+            read_named_manifest(&mut txn, name, ErrorKind::CommitOutcomeUnknown, build_id).await?;
+        if let Some(id) = build_id {
+            let stored = txn.get_raw(Bytes::from(keys::build_state_key(id))).await?;
+            return classify_build(manifest, config, stored);
+        }
+        classify_existing(manifest, config)
+    })
+    .await
 }
 
 /// Reopens only a matching `Building` reservation with the same immutable configuration.
@@ -475,7 +543,6 @@ pub(crate) async fn drop_index_bound<B: Backend>(
 ) -> Result<Option<LogicalIndexId>> {
     let name_key = Bytes::from(keys::name_directory_key(&name));
     let mut failed_attempts = 0_u32;
-    let mut unknown_attempts = 0_u32;
     // Bind before the first commit attempt, including attempts that abort or
     // have unknown outcomes. Only build aborts also forbid an Active target.
     let mut target_id = build_id;
@@ -519,15 +586,24 @@ pub(crate) async fn drop_index_bound<B: Backend>(
             Ok(DropAttempt::Complete) => return Ok(target_id),
             Err(error) if error.kind() == ErrorKind::RetryableAbort => {
                 retry
-                    .wait_or_exhaust(operation, &mut failed_attempts)
+                    .wait_or_exhaust_options(operation, &mut failed_attempts, &context.options)
                     .await?;
             }
             Ok(DropAttempt::Recover(id)) => {
-                unknown_attempts += 1;
-                if unknown_attempts >= retry.attempts {
-                    recover_drop_after_unknown(backend.as_ref(), &name_key, id).await?;
+                if retry.would_exhaust(failed_attempts) {
+                    recover_drop_after_unknown(
+                        backend.as_ref(),
+                        &context.options,
+                        retry,
+                        &name_key,
+                        id,
+                    )
+                    .await?;
                     return Ok(Some(id));
                 }
+                retry
+                    .wait_or_exhaust_options(operation, &mut failed_attempts, &context.options)
+                    .await?;
             }
             Err(error) => return Err(error),
         }
@@ -544,20 +620,25 @@ enum DropAttempt {
 /// A missing or replaced name proves completion because IDs are never reused.
 async fn recover_drop_after_unknown<B: Backend>(
     backend: &B,
+    options: &OperationOptions,
+    retry: RetryPolicy,
     name_key: &Bytes,
     target_id: LogicalIndexId,
 ) -> Result<()> {
-    let raw = backend.begin_read().await?;
-    let mut txn = ReadLogicalTxn::bootstrap(raw);
-    let Some(existing) = txn.get_raw(name_key.clone()).await? else {
-        return Ok(());
-    };
-    let entry = IndexNameEntry::decode(existing)?;
-    if target_id != entry.logical_index_id() {
-        return Ok(());
-    }
-    let _ = read_manifest(&mut txn, entry.logical_index_id()).await?;
-    Err(Error::new(ErrorKind::CommitOutcomeUnknown))
+    retry_read(options, retry, || async move {
+        let raw = backend.begin_read().await?;
+        let mut txn = ReadLogicalTxn::bootstrap(raw);
+        let Some(existing) = txn.get_raw(name_key.clone()).await? else {
+            return Ok(());
+        };
+        let entry = IndexNameEntry::decode(existing)?;
+        if target_id != entry.logical_index_id() {
+            return Ok(());
+        }
+        let _ = read_manifest(&mut txn, entry.logical_index_id()).await?;
+        Err(Error::new(ErrorKind::CommitOutcomeUnknown))
+    })
+    .await
 }
 
 async fn read_manifest<T: crate::storage::backend::ReadOps>(
@@ -745,6 +826,22 @@ mod tests {
         .await
         .expect("cancelled wait exits promptly");
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled);
+        assert_eq!(failed_attempts, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_or_exhaust_options_aborts_long_backoff_on_deadline() {
+        let retry = policy(4, Duration::from_secs(60), Duration::from_secs(60));
+        let options =
+            OperationOptions::default().with_deadline(Instant::now() + Duration::from_millis(20));
+        let mut failed_attempts = 0_u32;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            retry.wait_or_exhaust_options(Operation::DropIndex, &mut failed_attempts, &options),
+        )
+        .await
+        .expect("deadline wait exits promptly");
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::DeadlineExceeded);
         assert_eq!(failed_attempts, 0);
     }
 

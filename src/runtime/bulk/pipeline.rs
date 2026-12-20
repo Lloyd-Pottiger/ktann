@@ -10,9 +10,11 @@
 //! through [`super::units`], and publishes the collected receipts.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use tokio_util::sync::CancellationToken;
 
 use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
@@ -401,11 +403,26 @@ impl<B: Backend> PipelineContext<B> {
         }))
     }
 
+    fn current_limits(&self) -> ConcurrencyLimits {
+        ConcurrencyLimits {
+            in_memory: self.store.is_in_memory(),
+            ..self.limits
+        }
+    }
+
     async fn spawn_cpu<T: Send + 'static>(
         &self,
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.admission.run(&self.control, work).await
+    }
+
+    async fn spawn_cpu_with<T: Send + 'static>(
+        &self,
+        control: &OperationOptions,
+        work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.admission.run(control, work).await
     }
 
     /// Pass 2: streams `source.records()` into bounded chunks and scatters them across
@@ -704,7 +721,7 @@ impl<B: Backend> EmitContext<B> {
             &self.ctx.control,
             items.len() as u32,
             concurrency,
-            move |i| {
+            move |i, stage_control| {
                 let emit = Arc::clone(&emit);
                 let env = env.clone();
                 let sender = sender.clone();
@@ -716,7 +733,7 @@ impl<B: Backend> EmitContext<B> {
                     let sender_check = sender.clone();
                     let prepared = emit
                         .ctx
-                        .spawn_cpu(move |ctrl| {
+                        .spawn_cpu_with(&stage_control, move |ctrl| {
                             let check = || {
                                 crate::runtime::check_control(ctrl)?;
                                 sender_check.ensure_open()
@@ -724,15 +741,17 @@ impl<B: Backend> EmitContext<B> {
                             prepare(&emit_c, item, &check)
                         })
                         .await?;
+                    crate::runtime::check_control(&stage_control)?;
                     sender.ensure_open()?;
                     let attempt = env
                         .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
                         .await?;
+                    crate::runtime::check_control(&stage_control)?;
                     let unit_sender = sender.for_unit(unit, attempt);
                     let emit_c = Arc::clone(&emit);
                     let tally = emit
                         .ctx
-                        .spawn_cpu(move |ctrl| {
+                        .spawn_cpu_with(&stage_control, move |ctrl| {
                             let check = || crate::runtime::check_control(ctrl);
                             emit_fn(&emit_c, prepared, &unit_sender, &check)
                         })
@@ -904,8 +923,9 @@ impl<B: Backend> EmitContext<B> {
             return Ok(Vec::new());
         }
         let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
-        let staging_budget = self.ctx.limits.effective_mem / 8;
-        let (scatter_conc, chunk_rows) = self.ctx.limits.scatter_chunking(staging_budget);
+        let limits = self.ctx.current_limits();
+        let staging_budget = limits.effective_mem / 8;
+        let (scatter_conc, chunk_rows) = limits.scatter_chunking(staging_budget);
         let id_buckets = self.ctx.id_buckets;
         self.ctx
             .spawn_cpu(move |_| {
@@ -1220,6 +1240,8 @@ where
     let worker_count = workers.max(1).min(splits.len());
     let queue = Arc::new(Mutex::new(VecDeque::from(splits)));
     let remaining = exact_items.map(|n| Arc::new(AtomicU64::new(n)));
+    let failed = Arc::new(AtomicBool::new(false));
+    let first_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
     let init_state = Arc::new(init_state);
     let process_chunk = Arc::new(process_chunk);
     let mut tasks = tokio::task::JoinSet::<Result<State>>::new();
@@ -1227,25 +1249,52 @@ where
         let ctx = Arc::clone(ctx);
         let queue = Arc::clone(&queue);
         let remaining = remaining.clone();
+        let failed = Arc::clone(&failed);
+        let first_err = Arc::clone(&first_err);
         let init_state = Arc::clone(&init_state);
         let process_chunk = Arc::clone(&process_chunk);
         tasks.spawn(async move {
             let ctx_c = Arc::clone(&ctx);
             ctx.spawn_cpu(move |ctrl| {
-                let check = || crate::runtime::check_control(ctrl);
+                let check = || {
+                    crate::runtime::check_control(ctrl)?;
+                    if failed.load(Ordering::Acquire) {
+                        return Err(Error::new(ErrorKind::Cancelled));
+                    }
+                    Ok(())
+                };
                 let mut state = init_state();
-                loop {
-                    let Some(mut split) = lock_mutex(&queue).pop_front() else {
-                        return Ok(state);
-                    };
+                let res: Result<State> = (|| {
                     loop {
-                        check()?;
-                        let chunk = read_record_chunk(&mut split, chunk_rows)?;
-                        if chunk.is_empty() {
-                            break;
+                        if failed.load(Ordering::Acquire) {
+                            return Ok(state);
                         }
-                        consume_exact_budget(remaining.as_deref(), chunk.len())?;
-                        process_chunk(&ctx_c, &mut state, chunk, &check)?;
+                        let Some(mut split) = lock_mutex(&queue).pop_front() else {
+                            return Ok(state);
+                        };
+                        loop {
+                            if failed.load(Ordering::Acquire) {
+                                return Ok(state);
+                            }
+                            crate::runtime::check_control(ctrl)?;
+                            let chunk = read_record_chunk(&mut split, chunk_rows)?;
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            consume_exact_budget(remaining.as_deref(), chunk.len())?;
+                            process_chunk(&ctx_c, &mut state, chunk, &check)?;
+                        }
+                    }
+                })();
+                match res {
+                    Ok(state) => Ok(state),
+                    Err(err) => {
+                        let mut slot = lock_mutex(&first_err);
+                        if slot.is_none() {
+                            *slot = Some(err);
+                            failed.store(true, Ordering::Release);
+                        }
+                        Err(Error::new(ErrorKind::Cancelled))
                     }
                 }
             })
@@ -1253,18 +1302,19 @@ where
         });
     }
     let mut states = Vec::with_capacity(worker_count);
-    let mut first_err: Option<Error> = None;
     while let Some(res) = tasks.join_next().await {
         match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
             Ok(Ok(state)) => states.push(state),
             Ok(Err(err)) | Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
+                let mut slot = lock_mutex(&first_err);
+                if slot.is_none() {
+                    *slot = Some(err);
+                    failed.store(true, Ordering::Release);
                 }
             }
         }
     }
-    if let Some(err) = first_err {
+    if let Some(err) = lock_mutex(&first_err).take() {
         return Err(err);
     }
     Ok(states)
@@ -1406,6 +1456,10 @@ where
         limits,
         options,
     )?;
+    // Keep the outer `run_foreground` select from dropping `run_pipeline` while
+    // a `ScratchDir` (or spill fallback) is live so synchronous cleanup always
+    // finishes off Tokio before `complete()` returns.
+    let _defer_drop = bulk.defer_cancellation_drop();
     let mut result = run_pipeline_body(
         bulk,
         Arc::clone(&ctx),
@@ -1422,7 +1476,7 @@ where
     let scratch = ctx.store.take_scratch_dir();
     drop(ctx);
     if let Some(scratch) = scratch {
-        let removed = bulk.blocking(move || scratch.remove_now()).await;
+        let removed = bulk.cleanup_blocking(move || scratch.remove_now()).await;
         if let (Ok(_), Err(error)) = (&result, removed) {
             result = Err(error);
         }
@@ -1459,7 +1513,7 @@ where
     let (rows, ids, total_items) = if exact_items == Some(0) {
         (Vec::new(), Vec::new(), 0_u64)
     } else {
-        let (scatter_conc, chunk_rows) = ctx.limits.scatter_chunking(plan_footprint);
+        let (scatter_conc, chunk_rows) = ctx.current_limits().scatter_chunking(plan_footprint);
         let (rows, ids, total) = ctx
             .run_scatter_stage(
                 Arc::clone(&source),
@@ -1498,8 +1552,7 @@ where
     report.ingest = ingest_start.elapsed();
     // Pass 2 may have promoted an underestimated caller-sample build from `InMemory` to
     // `Spilled`; reflect the actual mode in both reporting and Wave 0/1 concurrency.
-    let mut limits = ctx.limits;
-    limits.in_memory = ctx.store.is_in_memory();
+    let limits = ctx.current_limits();
     report.in_memory_mode = limits.in_memory;
 
     let non_empty_shards = map.shard_rows().iter().filter(|&&n| n > 0).count();
@@ -1509,7 +1562,9 @@ where
     let shard_conc = limits.emit_shards(max_shard_rows, non_empty_shards, map_footprint);
     let records_conc = limits.records_emit(max_bucket_ids, map_footprint);
 
-    let fence = claim_epoch(bulk, index, &map).await?;
+    let fence = bulk
+        .run_commit_step(async |bulk| claim_epoch(bulk, index, &map).await)
+        .await?;
     let env = StageEnv::new(bulk, index, fence, options)?;
     let emit = Arc::new(EmitContext {
         ctx: Arc::clone(&ctx),
@@ -1534,7 +1589,9 @@ where
     report.emit = emit_start.elapsed();
 
     let publish_start = Instant::now();
-    let (active, totals) = super::publish::publish_receipts(bulk, index, receipts).await?;
+    let (active, totals) = bulk
+        .run_commit_step(async |bulk| super::publish::publish_receipts(bulk, index, receipts).await)
+        .await?;
     report.publish = publish_start.elapsed();
     report.records = totals.records;
     report.trees = totals.trees;
@@ -1558,29 +1615,68 @@ async fn drive_local_stage<T, F, Fut>(
 ) -> Result<Vec<T>>
 where
     T: Send + 'static,
-    F: Fn(u32) -> Fut + Send + Sync + 'static,
+    F: Fn(u32, OperationOptions) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<T>> + Send + 'static,
 {
+    let stage_token = match control.cancellation() {
+        Some(parent) => parent.child_token(),
+        None => CancellationToken::new(),
+    };
+    let _stage_drop = stage_token.clone().drop_guard();
+    let stage_control = control.clone().with_cancellation(stage_token.clone());
+    let first_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
     let work = Arc::new(work);
     let next_unit = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, T)>>>::new();
     for _ in 0..concurrency.max(1).min(unit_count as usize) {
-        let (counter, control, work) = (Arc::clone(&next_unit), control.clone(), Arc::clone(&work));
+        let (counter, stage_control, stage_token, first_err, work) = (
+            Arc::clone(&next_unit),
+            stage_control.clone(),
+            stage_token.clone(),
+            Arc::clone(&first_err),
+            Arc::clone(&work),
+        );
         tasks.spawn(async move {
             let mut local_done = Vec::new();
-            loop {
-                crate::runtime::check_control(&control)?;
-                let u = counter.fetch_add(1, Ordering::Relaxed);
-                if u >= unit_count {
-                    return Ok(local_done);
+            let res: Result<()> = async {
+                loop {
+                    crate::runtime::check_control(&stage_control)?;
+                    let u = counter.fetch_add(1, Ordering::Relaxed);
+                    if u >= unit_count {
+                        return Ok(());
+                    }
+                    local_done.push((u, work(u, stage_control.clone()).await?));
                 }
-                local_done.push((u, work(u).await?));
+            }
+            .await;
+            match res {
+                Ok(()) => Ok(local_done),
+                Err(err) => {
+                    let mut slot = lock_mutex(&first_err);
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    stage_token.cancel();
+                    Err(Error::new(ErrorKind::Cancelled))
+                }
             }
         });
     }
     let mut results = Vec::with_capacity(unit_count as usize);
     while let Some(res) = tasks.join_next().await {
-        results.extend(res.map_err(|e| Error::with_source(ErrorKind::Other, e))??);
+        match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
+            Ok(Ok(done)) => results.extend(done),
+            Ok(Err(err)) | Err(err) => {
+                let mut slot = lock_mutex(&first_err);
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+                stage_token.cancel();
+            }
+        }
+    }
+    if let Some(err) = lock_mutex(&first_err).take() {
+        return Err(err);
     }
     results.sort_unstable_by_key(|(u, _)| *u);
     Ok(results.into_iter().map(|(_, out)| out).collect())
@@ -1711,5 +1807,48 @@ mod tests {
             assert!(limits.fits_in_memory(max_n, 64, 512, plan_fp, map_fp));
             assert!(!limits.fits_in_memory(max_n + 1, 64, 512, plan_fp, map_fp));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drive_local_stage_cancels_and_joins_sibling_blocking_tasks_on_error() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        let sibling_started = Arc::new(Notify::new());
+        let sibling_exited = Arc::new(AtomicBool::new(false));
+        let started_c = Arc::clone(&sibling_started);
+        let exited_c = Arc::clone(&sibling_exited);
+
+        let err = drive_local_stage(&OperationOptions::default(), 4, 2, move |u, ctrl| {
+            let started = Arc::clone(&started_c);
+            let exited = Arc::clone(&exited_c);
+            async move {
+                if u == 0 {
+                    tokio::task::spawn_blocking(move || {
+                        started.notify_one();
+                        while crate::runtime::check_control(&ctrl).is_ok() {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        // Simulate finishing disk cleanup after noticing cancellation.
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        exited.store(true, Ordering::SeqCst);
+                        Err::<u32, _>(Error::new(ErrorKind::Cancelled))
+                    })
+                    .await
+                    .unwrap()
+                } else {
+                    started.notified().await;
+                    Err(Error::invalid_argument())
+                }
+            }
+        })
+        .await
+        .expect_err("unit 1 fails stage");
+
+        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        assert!(
+            sibling_exited.load(Ordering::SeqCst),
+            "sibling blocking task must be joined before drive_local_stage returns"
+        );
     }
 }
