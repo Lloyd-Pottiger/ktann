@@ -197,9 +197,21 @@ and [VectorDBBench integration](benchmarks/vdbbench.md).
 
 ### Cohere 1M benchmark (RocksDB)
 
-Embedded RocksDB on 8-vCPU / 16 GiB Xeon (`047a277` / #453, `VectorDBBench`,
-`VectorPrecision::F16`, `k=100`, `leaf_beam=196`, `refinement_rounds=2`,
-`PartitionCache=3.91 GiB`, `c=1..80`; ~1.66–1.68 GiB emitted to RocksDB):
+Embedded RocksDB on 8-vCPU / 16 GiB Xeon (`VectorDBBench`, `k=100`,
+`leaf_beam=196`, `refinement_rounds=2`, `PartitionCache=3.91 GiB`, `c=1..80`).
+
+Default `VectorPrecision::F32` (`d56c99d` / #454):
+
+| Case | Peak QPS (conc) | Recall@100 | Load: Insert / Opt (s) | Peak-conc p50 / p95 / p99 (ms) | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unfiltered (`Performance768D1M`) | **2,279.37** (c=10) | 0.9548 | 86.89 / 54.00 | 4.06 / 6.88 / 8.65 | 7.43 GiB |
+| `id >= 10000` (99% match, `1P`) | **1,930.13** (c=30) | 0.9548 | 87.53 / 42.18 | 15.12 / 21.86 / 25.96 | 7.62 GiB |
+| `id >= 990000` (1% match, `99P`) | **1,561.05** (c=20) | 0.9518 | 85.00 / 38.69 | 12.50 / 17.22 / 19.91 | 7.65 GiB |
+| `labels == "label_1p"` (1% match) | **1,332.17** (c=10) | 0.9576 | 80.97 / 39.13 | 7.07 / 10.79 / 13.09 | 7.36 GiB |
+| `labels == "label_50p"` (50% match) | **1,530.47** (c=20) | 0.9589 | 81.30 / 35.74 | 12.75 / 17.62 / 20.46 | 7.68 GiB |
+
+Opt-in `VectorPrecision::F16` (`047a277` / #453, ~1.66–1.68 GiB emitted to
+RocksDB):
 
 | Case | Peak QPS (conc) | Recall@100 | Load: Insert / Opt (s) | Peak-conc p50 / p95 / p99 (ms) | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -209,17 +221,23 @@ Embedded RocksDB on 8-vCPU / 16 GiB Xeon (`047a277` / #453, `VectorDBBench`,
 | `labels == "label_1p"` (1% match) | **1,358.99** (c=20) | 0.9538 | 86.00 / 45.21 | 14.44 / 19.07 / 21.73 | 7.50 GiB |
 | `labels == "label_50p"` (50% match) | **1,525.60** (c=20) | 0.9594 | 91.43 / 56.66 | 12.78 / 17.76 / 20.59 | 7.56 GiB |
 
+On 1M vectors with a 3.91 GiB `PartitionCache`, `F32` vectors (~3.07 GiB)
+already fit in memory, so `F16` delivers modest warm QPS gains while nearly
+halving persisted vector bytes and doubling `Record` cache capacity (with larger
+I/O and hit-rate gains under tighter cache budgets, larger datasets, or
+distributed FoundationDB).
+
 Compared with Milvus 2.6.27 Standalone (8-vCPU / 32 GiB Xeon, single segment,
 2026-12-13):
 
-| Metric | KTANN (`F16`) | Milvus `HNSW_SQ` (`SQ4U+FP16`) | Milvus `IVF_RABITQ` |
-| --- | ---: | ---: | ---: |
-| Unfiltered QPS @ Recall@100 | **2,325.7** @ 0.9546 | 2,015.8 @ 0.9549 | 1,022.1 @ 0.9510 (`p192`) |
-| `int1p` QPS @ Recall@100 | **2,146.9** @ 0.9546 | 1,910.1 @ 0.9542 | 806.7 @ 0.9689 (`p256`) |
-| `int99p` QPS @ Recall@100 | 1,596.3 @ 0.9557 | **1,797.8** @ 0.9976 | 1,137.4 @ 0.7351 (`p256`) |
-| `label1p` QPS @ Recall@100 | 1,359.0 @ 0.9538 | **1,363.7** @ 0.9976 | — |
-| Load (Insert + Optimize) | **118–148 s** | 1,020.8 s | 849.3 s |
-| Peak / Serving RSS | **7.4–7.6 GiB** / 3.91 GiB cache | 11.25 / **2.54 GiB** | 13.16 / 3.76 GiB |
+| Metric | KTANN (`F32`) | KTANN (`F16`) | Milvus `HNSW_SQ` (`SQ4U+FP16`) | Milvus `IVF_RABITQ` |
+| --- | ---: | ---: | ---: | ---: |
+| Unfiltered QPS @ Recall@100 | 2,279.4 @ 0.9548 | **2,325.7** @ 0.9546 | 2,015.8 @ 0.9549 | 1,022.1 @ 0.9510 (`p192`) |
+| `int1p` QPS @ Recall@100 | 1,930.1 @ 0.9548 | **2,146.9** @ 0.9546 | 1,910.1 @ 0.9542 | 806.7 @ 0.9689 (`p256`) |
+| `int99p` QPS @ Recall@100 | 1,561.0 @ 0.9518 | 1,596.3 @ 0.9557 | **1,797.8** @ 0.9976 | 1,137.4 @ 0.7351 (`p256`) |
+| `label1p` QPS @ Recall@100 | 1,332.2 @ 0.9576 | 1,359.0 @ 0.9538 | **1,363.7** @ 0.9976 | — |
+| Load (Insert + Optimize) | 120–141 s | **118–148 s** | 1,020.8 s | 849.3 s |
+| Peak / Serving RSS | 7.4–7.7 GiB / 3.91 GiB cache | **7.4–7.6 GiB** / 3.91 GiB cache | 11.25 / **2.54 GiB** | 13.16 / 3.76 GiB |
 
 Why KTANN pulls ahead on Cohere 1M:
 
@@ -227,16 +245,16 @@ Why KTANN pulls ahead on Cohere 1M:
   memory-bound, so even though KTANN executes more arithmetic than HNSW, wide
   internal partitions (`i8`/`u4` tiled SIMD) and leaf partitions (center-relative
   1/2-bit RaBitQ FastScan with error bounds) are scanned sequentially rather than
-  following HNSW's random graph hops, keeping hot partitions, compact `F16`
-  vectors, and norms in `PartitionCache` before exact `f64` reranking.
-- **No graph build or segment merge (6.9–8.6x faster load):** sharded K-means Bulk
+  following HNSW's random graph hops, keeping hot partitions, vectors (`F32` or
+  compact `F16`), and norms in `PartitionCache` before exact `f64` reranking.
+- **No graph build or segment merge (7–8.6x faster load):** sharded K-means Bulk
   Build emits RocksDB SSTs directly instead of building an HNSW graph or merging
   multi-segment indexes.
 - **Single-process execution:** embedded RocksDB serves reads directly with
   inline block-cache probing, without Standalone RPC or service-layer overhead.
 - **Filter-aware traversal:** exact columnar Leaf Entry filtering refills an
   effective-leaf beam instead of exhausting a fixed `nprobe` budget (keeping
-  `int99p` recall at `0.9557` vs `IVF_RABITQ`'s `0.7351`).
+  `int99p` recall at `0.9518–0.9557` vs `IVF_RABITQ`'s `0.7351`).
 - **Even wider gap under continuous updates:** KTANN updates records and leaf
   membership atomically in place and maintains partition balance via incremental
   splits and merges, without sealed-segment immutability, multi-segment search
