@@ -404,7 +404,9 @@ pub(super) fn train_centers_hierarchical_flat(
     // Allocate sub-cluster counts `>= 1` proportionally so `sum(sub_k) == k`.
     let mut sub_ks: Vec<usize> = buckets
         .iter()
-        .map(|b| ((b.len() * k) / total_entries).clamp(1, b.len()))
+        .map(|b| {
+            (((b.len() as u128 * k as u128) / total_entries as u128) as usize).clamp(1, b.len())
+        })
         .collect();
     let mut current_sum: usize = sub_ks.iter().sum();
     while current_sum != k {

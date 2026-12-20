@@ -8,7 +8,7 @@
 //! optional two-level `super_index` when `k >= SUPER_INDEX_MIN_CENTERS`, plus contiguous
 //! quantile light Tree Key bounds).
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt;
 
@@ -17,7 +17,9 @@ use xxhash_rust::xxh3::{xxh3_64_with_seed, xxh3_128_with_seed};
 
 use crate::api::{Error, ErrorKind, IndexConfig, Metric, Record, Result};
 use crate::search::numeric::{VectorKernel, compare_finite};
-use crate::search::rabitq::{self, CentroidDot, CentroidFormat, CentroidQuery, I8CodeRef};
+use crate::search::rabitq::{
+    self, CentroidDot, CentroidFormat, CentroidQuery, CodeData, CodeRef, I8CodeRef,
+};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, source};
 
@@ -380,22 +382,6 @@ impl HeavyTreePlan {
             let start = self.shard_offsets[center_idx];
             (start, self.shard_offsets[center_idx + 1] - start)
         }
-    }
-
-    /// Maps each local shard ordinal `0..shard_count` to its owning center index.
-    #[must_use]
-    pub(crate) fn shard_to_center_map(&self) -> Vec<usize> {
-        let total = self.shard_count as usize;
-        if self.shard_offsets.is_empty() {
-            return (0..total).collect();
-        }
-        let mut map = vec![0_usize; total];
-        for (center_idx, win) in self.shard_offsets.windows(2).enumerate() {
-            for slot in &mut map[win[0] as usize..win[1] as usize] {
-                *slot = center_idx;
-            }
-        }
-        map
     }
 }
 
@@ -2000,6 +1986,235 @@ pub(super) fn train_and_finalize_heavy_tree(
     })
 }
 
+/// Tracks active super-center populations during [`compute_shard_remap`] so cross-center
+/// merges narrow candidates via `heavy.super_centers` in `O(sqrt(K) * D)` instead of `O(K * D)`.
+struct SuperRemapState {
+    query: CentroidQuery,
+    super_active: Vec<u32>,
+    center_super_offsets: Vec<u32>,
+    center_super_ids: Vec<u32>,
+    super_dots: Vec<i32>,
+    cands: Vec<u32>,
+}
+
+impl SuperRemapState {
+    fn new(heavy: &HeavyTreePlan, center_first_active: &[u32]) -> Option<Self> {
+        let num_centers = heavy.centers.len();
+        let super_k = heavy.super_centers.len();
+        if num_centers == 0 || super_k == 0 || heavy.super_children.len() != super_k {
+            return None;
+        }
+        let mut super_active = vec![0_u32; super_k];
+        let mut counts = vec![0_u32; num_centers];
+        for (sc, list) in heavy.super_children.iter().enumerate() {
+            for &c in list {
+                let cu = c as usize;
+                if cu < num_centers {
+                    counts[cu] += 1;
+                    if center_first_active[cu] != u32::MAX {
+                        super_active[sc] += 1;
+                    }
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(num_centers + 1);
+        offsets.push(0);
+        let mut total = 0_u32;
+        for &cnt in &counts {
+            total += cnt;
+            offsets.push(total);
+        }
+        let mut write_pos = offsets[..num_centers].to_vec();
+        let mut ids = vec![0_u32; total as usize];
+        for (sc, list) in heavy.super_children.iter().enumerate() {
+            for &c in list {
+                let cu = c as usize;
+                if cu < num_centers {
+                    let pos = write_pos[cu] as usize;
+                    ids[pos] = sc as u32;
+                    write_pos[cu] += 1;
+                }
+            }
+        }
+        let query = CentroidQuery::from_i8_center(heavy.centers.code_ref(0));
+        Some(Self {
+            query,
+            super_active,
+            center_super_offsets: offsets,
+            center_super_ids: ids,
+            super_dots: vec![0_i32; super_k],
+            cands: Vec::new(),
+        })
+    }
+
+    fn deactivate_center(&mut self, center: usize) {
+        let start = self.center_super_offsets[center] as usize;
+        let end = self.center_super_offsets[center + 1] as usize;
+        for &sc in &self.center_super_ids[start..end] {
+            self.super_active[sc as usize] = self.super_active[sc as usize].saturating_sub(1);
+        }
+    }
+
+    fn nearest_active_center(
+        &mut self,
+        l2: bool,
+        heavy: &HeavyTreePlan,
+        origin_c: usize,
+        center_first_active: &[u32],
+        dots: &mut Vec<i32>,
+    ) -> Option<usize> {
+        let origin = heavy.centers.code_ref(origin_c);
+        self.query
+            .reload_code(CodeRef {
+                dimension: origin.codes.len(),
+                scale: origin.scale,
+                code_norm_squared: origin.code_norm_squared,
+                data: CodeData::I8(origin.codes),
+            })
+            .ok()?;
+
+        let super_k = heavy.super_centers.len();
+        self.query
+            .dot_batch_i8(heavy.super_centers.codes(), &mut self.super_dots);
+        let super_scales = heavy.super_centers.scales();
+        let super_norm_sqs = heavy.super_centers.norm_sqs();
+        let (mut b1d, mut b1i) = (f64::INFINITY, usize::MAX);
+        let (mut b2d, mut b2i) = (f64::INFINITY, usize::MAX);
+        for (sc, &dot) in self.super_dots.iter().enumerate() {
+            if self.super_active[sc] == 0 {
+                continue;
+            }
+            let d = self
+                .query
+                .argmin_score(l2, super_scales[sc], super_norm_sqs[sc], dot);
+            if compare_finite(d, b1d).is_lt() {
+                b2d = b1d;
+                b2i = b1i;
+                b1d = d;
+                b1i = sc;
+            } else if compare_finite(d, b2d).is_lt() {
+                b2d = d;
+                b2i = sc;
+            }
+        }
+        if b1i >= super_k {
+            return None;
+        }
+        let list0 = &heavy.super_children[b1i];
+        let list1: &[u32] = if b2i < super_k && b2i != b1i {
+            &heavy.super_children[b2i]
+        } else {
+            &[]
+        };
+        merge_active_sorted_dedup(list0, list1, center_first_active, &mut self.cands);
+        if self.cands.is_empty() {
+            return None;
+        }
+        dots.resize(self.cands.len(), 0);
+        self.query
+            .dot_batch_i8_indexed(heavy.centers.codes(), &self.cands, dots);
+        let scales = heavy.centers.scales();
+        let norm_sqs = heavy.centers.norm_sqs();
+        let mut best_c = None;
+        let mut best_d = f64::INFINITY;
+        for (&c, &dot) in self.cands.iter().zip(dots.iter()) {
+            let cu = c as usize;
+            let d = self.query.argmin_score(l2, scales[cu], norm_sqs[cu], dot);
+            if best_c.is_none() || compare_finite(d, best_d).is_lt() {
+                best_d = d;
+                best_c = Some(cu);
+            }
+        }
+        best_c
+    }
+}
+
+/// Merges two strictly ascending center index slices into `out`, deduplicating and retaining
+/// only centers that currently have an active shard in `center_first_active`.
+fn merge_active_sorted_dedup(
+    a: &[u32],
+    b: &[u32],
+    center_first_active: &[u32],
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    out.reserve(a.len() + b.len());
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let mut push_if_active = |c: u32| {
+        if center_first_active
+            .get(c as usize)
+            .is_some_and(|&s| s != u32::MAX)
+        {
+            out.push(c);
+        }
+    };
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => {
+                push_if_active(a[i]);
+                i += 1;
+            }
+            Ordering::Greater => {
+                push_if_active(b[j]);
+                j += 1;
+            }
+            Ordering::Equal => {
+                push_if_active(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    for &c in &a[i..] {
+        push_if_active(c);
+    }
+    for &c in &b[j..] {
+        push_if_active(c);
+    }
+}
+
+fn find_nearest_active_center(
+    l2: bool,
+    dot_kernel: CentroidDot,
+    heavy: &HeavyTreePlan,
+    origin_c: usize,
+    center_first_active: &[u32],
+    super_state: Option<&mut SuperRemapState>,
+    dots: &mut Vec<i32>,
+) -> Option<usize> {
+    if let Some(st) = super_state
+        && let Some(best_c) =
+            st.nearest_active_center(l2, heavy, origin_c, center_first_active, dots)
+    {
+        return Some(best_c);
+    }
+    let codes = heavy.centers.codes();
+    let scales = heavy.centers.scales();
+    let norm_sqs = heavy.centers.norm_sqs();
+    dots.resize(heavy.centers.len(), 0);
+    let origin = heavy.centers.code_ref(origin_c);
+    dot_kernel.dot_i8_ref_batch(origin, codes, dots);
+    let mut best_c = None;
+    let mut best_d = f64::INFINITY;
+    for (other_c, &first_active) in center_first_active.iter().enumerate() {
+        if first_active == u32::MAX {
+            continue;
+        }
+        let d = CentroidDot::argmin_score_with_scales(
+            l2,
+            origin.scale,
+            scales[other_c],
+            norm_sqs[other_c],
+            dots[other_c],
+        );
+        if best_c.is_none() || compare_finite(d, best_d).is_lt() {
+            best_d = d;
+            best_c = Some(other_c);
+        }
+    }
+    best_c
+}
+
 /// Remaps underfull heavy-tree coarse shards into their nearest sibling shard.
 ///
 /// For 2-level heavy trees (`tree_total <= three_level_threshold`), remaps shards below
@@ -2020,9 +2235,11 @@ pub(crate) fn compute_shard_remap(
     let l2 = matches!(kernel.clustering_metric(), Metric::L2);
     let dot_kernel = CentroidDot::detect();
     let mut dots = Vec::new();
+    let mut sibling_heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
     for heavy in &plan.heavy_trees {
         let start = heavy.shard_start as usize;
-        let end = start + heavy.shard_count as usize;
+        let shard_count = heavy.shard_count as usize;
+        let end = start + shard_count;
         let mut active: Vec<u64> = counts[start..end].to_vec();
         let tree_total: u64 = active.iter().sum();
         if tree_total == 0 {
@@ -2030,7 +2247,7 @@ pub(crate) fn compute_shard_remap(
         }
         if tree_total <= max_leaf {
             let target = active.iter().position(|&c| c > 0).unwrap_or(0);
-            for local in 0..heavy.shard_count as usize {
+            for local in 0..shard_count {
                 remap[start + local] = (start + target) as u32;
             }
             continue;
@@ -2040,62 +2257,125 @@ pub(crate) fn compute_shard_remap(
         } else {
             min_leaf
         };
-        let codes = heavy.centers.codes();
-        let scales = heavy.centers.scales();
-        let norm_sqs = heavy.centers.norm_sqs();
-        let center_of = heavy.shard_to_center_map();
-        while let Some(under) = active.iter().position(|&c| c > 0 && c < floor) {
-            let origin_c = center_of[under];
-            // Sibling shards sharing one salted center coalesce with each other first, always
-            // choosing the lightest active sibling so many underfull salted shards pack into
-            // balanced `~[floor, 2*floor)` groups instead of piling onto one shard.
-            let best_sibling = active
-                .iter()
-                .enumerate()
-                .filter(|&(other, &count)| {
-                    other != under && count > 0 && center_of[other] == origin_c
-                })
-                .min_by_key(|&(other, &count)| (count, other))
-                .map(|(other, _)| other);
-            let best_target = if let Some(sibling) = best_sibling {
-                Some(sibling)
-            } else {
-                dots.resize(heavy.centers.len(), 0);
-                let origin = heavy.centers.code_ref(origin_c);
-                dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
-                let mut best_target = None;
-                let mut best_d = f64::INFINITY;
-                for (other, &count) in active.iter().enumerate() {
-                    if other == under || count == 0 {
+        if !active.iter().any(|&c| c > 0 && c < floor) {
+            continue;
+        }
+
+        let num_centers = heavy.centers.len();
+        // Lowest active local shard ordinal per center (`u32::MAX` when inactive). Because
+        // centers and their salted spans are processed strictly ascending and surviving shards
+        // never become underfull after being passed, every `other_c != origin_c` keeps its
+        // exact lowest active shard throughout the pass.
+        let mut center_first_active = vec![u32::MAX; num_centers];
+        let mut active_center_count = 0_usize;
+        for (c, slot) in center_first_active.iter_mut().enumerate() {
+            let (s_start, span) = heavy.center_span(c);
+            let s_start = s_start as usize;
+            let s_end = s_start + span as usize;
+            if let Some(offset) = active[s_start..s_end].iter().position(|&cnt| cnt > 0) {
+                *slot = (s_start + offset) as u32;
+                active_center_count += 1;
+            }
+        }
+        let mut super_state = SuperRemapState::new(heavy, &center_first_active);
+        // Acyclic merge parent pointers flattened with path compression at the end (`O(K)` total).
+        let mut parent: Vec<u32> = (0..shard_count as u32).collect();
+
+        for origin_c in 0..num_centers {
+            if center_first_active[origin_c] == u32::MAX {
+                continue;
+            }
+            let (s_start_u32, span_u32) = heavy.center_span(origin_c);
+            let s_start = s_start_u32 as usize;
+            let s_end = s_start + span_u32 as usize;
+            let cross_under = if span_u32 > 1 {
+                if !active[s_start..s_end].iter().any(|&c| c > 0 && c < floor) {
+                    continue;
+                }
+                // Sibling shards sharing one salted center coalesce with each other first,
+                // always choosing the lightest active sibling `(count, shard)` so underfull
+                // salted shards pack into balanced `~[floor, 2*floor)` groups in `O(span log span)`.
+                sibling_heap.clear();
+                for (offset, &cnt) in active[s_start..s_end].iter().enumerate() {
+                    if cnt > 0 {
+                        sibling_heap.push(Reverse((cnt, s_start + offset)));
+                    }
+                }
+                let mut last_under = None;
+                for under in s_start..s_end {
+                    let under_cnt = active[under];
+                    if under_cnt == 0 || under_cnt >= floor {
                         continue;
                     }
-                    let other_c = center_of[other];
-                    let d = CentroidDot::argmin_score_with_scales(
-                        l2,
-                        origin.scale,
-                        scales[other_c],
-                        norm_sqs[other_c],
-                        dots[other_c],
-                    );
-                    if best_target.is_none() || compare_finite(d, best_d).is_lt() {
-                        best_d = d;
-                        best_target = Some(other);
+                    let mut best_sibling = None;
+                    while let Some(Reverse((cnt, other))) = sibling_heap.pop() {
+                        if other == under || active[other] != cnt || cnt == 0 {
+                            continue;
+                        }
+                        best_sibling = Some(other);
+                        break;
+                    }
+                    if let Some(sibling) = best_sibling {
+                        active[sibling] += under_cnt;
+                        active[under] = 0;
+                        parent[under] = sibling as u32;
+                        sibling_heap.push(Reverse((active[sibling], sibling)));
+                    } else {
+                        last_under = Some(under);
+                        break;
                     }
                 }
-                best_target
+                if last_under.is_none() {
+                    center_first_active[origin_c] = (s_start..s_end)
+                        .find(|&s| active[s] > 0)
+                        .map_or(u32::MAX, |s| s as u32);
+                }
+                last_under
+            } else {
+                let under_cnt = active[s_start];
+                (under_cnt > 0 && under_cnt < floor).then_some(s_start)
             };
-            let Some(target) = best_target else {
+
+            let Some(under) = cross_under else {
+                continue;
+            };
+            if active_center_count <= 1 {
+                break;
+            }
+            center_first_active[origin_c] = u32::MAX;
+            active_center_count -= 1;
+            if let Some(st) = super_state.as_mut() {
+                st.deactivate_center(origin_c);
+            }
+            let Some(target_c) = find_nearest_active_center(
+                l2,
+                dot_kernel,
+                heavy,
+                origin_c,
+                &center_first_active,
+                super_state.as_mut(),
+                &mut dots,
+            ) else {
                 break;
             };
+            let target = center_first_active[target_c] as usize;
             active[target] += active[under];
             active[under] = 0;
-            let dst_global = (start + target) as u32;
-            let src_global = (start + under) as u32;
-            for entry in &mut remap[start..end] {
-                if *entry == src_global {
-                    *entry = dst_global;
-                }
+            parent[under] = target as u32;
+        }
+
+        for local in 0..shard_count {
+            let mut root = local;
+            while parent[root] as usize != root {
+                root = parent[root] as usize;
             }
+            let mut cur = local;
+            while parent[cur] as usize != root {
+                let next = parent[cur] as usize;
+                parent[cur] = root as u32;
+                cur = next;
+            }
+            remap[start + local] = (start + root) as u32;
         }
     }
     remap
@@ -3447,5 +3727,188 @@ mod tests {
             MAX_TOTAL_SHARDS
         );
         assert!(spans_65k[0] > spans_65k[1] && spans_65k[1] > spans_65k[2]);
+    }
+
+    #[test]
+    fn compute_shard_remap_matches_naive_reference_and_uses_super_index() {
+        fn naive_remap(
+            kernel: &VectorKernel,
+            heavy: &HeavyTreePlan,
+            counts: &[u64],
+            floor: u64,
+        ) -> Vec<u32> {
+            let start = heavy.shard_start as usize;
+            let n = heavy.shard_count as usize;
+            let mut active = counts[start..start + n].to_vec();
+            let mut remap: Vec<u32> = (0..counts.len() as u32).collect();
+            let l2 = matches!(kernel.clustering_metric(), Metric::L2);
+            let dot_kernel = CentroidDot::detect();
+            let codes = heavy.centers.codes();
+            let scales = heavy.centers.scales();
+            let norm_sqs = heavy.centers.norm_sqs();
+            let mut center_of = vec![0_usize; n];
+            for c in 0..heavy.centers.len() {
+                let (cs, span) = heavy.center_span(c);
+                for slot in &mut center_of[cs as usize..(cs + span) as usize] {
+                    *slot = c;
+                }
+            }
+            let mut dots = vec![0_i32; heavy.centers.len()];
+            while let Some(under) = active.iter().position(|&c| c > 0 && c < floor) {
+                let origin_c = center_of[under];
+                let best_sibling = active
+                    .iter()
+                    .enumerate()
+                    .filter(|&(other, &c)| other != under && c > 0 && center_of[other] == origin_c)
+                    .min_by_key(|&(other, &c)| (c, other))
+                    .map(|(other, _)| other);
+                let best_target = if let Some(s) = best_sibling {
+                    Some(s)
+                } else {
+                    let origin = heavy.centers.code_ref(origin_c);
+                    dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
+                    let mut best = None;
+                    let mut best_d = f64::INFINITY;
+                    for (other, &c) in active.iter().enumerate() {
+                        if other == under || c == 0 {
+                            continue;
+                        }
+                        let oc = center_of[other];
+                        let d = CentroidDot::argmin_score_with_scales(
+                            l2,
+                            origin.scale,
+                            scales[oc],
+                            norm_sqs[oc],
+                            dots[oc],
+                        );
+                        if best.is_none() || compare_finite(d, best_d).is_lt() {
+                            best_d = d;
+                            best = Some(other);
+                        }
+                    }
+                    best
+                };
+                let Some(target) = best_target else {
+                    break;
+                };
+                active[target] += active[under];
+                active[under] = 0;
+                let src = (start + under) as u32;
+                let dst = (start + target) as u32;
+                for e in &mut remap[start..start + n] {
+                    if *e == src {
+                        *e = dst;
+                    }
+                }
+            }
+            remap
+        }
+
+        // 1. Exact parity against naive reference across salted spans, chained merges,
+        //    initially-empty shards, and both L2 and Cosine metrics.
+        for metric in [Metric::L2, Metric::Cosine] {
+            let dim = 8_usize;
+            let manifest = building_manifest(dim, metric, 31);
+            let kernel = manifest.vector_kernel().unwrap();
+            let mut flat = Vec::new();
+            for c in 0..12_usize {
+                for d in 0..dim {
+                    flat.push((((c * 37 + d * 19) % 23) as f32) - 11.0);
+                }
+            }
+            let centers = PackedI8Centers::from_flat_f32(dim, &flat).unwrap();
+            // Mixed salted spans (`1, 3, 1, 4, 2, 1, ...`) summing to 20 shards.
+            let offsets = vec![0, 1, 4, 5, 9, 11, 12, 14, 15, 16, 18, 19, 20];
+            let heavy = HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: 20,
+                centers,
+                shard_offsets: offsets,
+                super_centers: PackedI8Centers::empty(dim),
+                super_children: Vec::new(),
+            };
+            let counts = vec![
+                0, 4, 3, 5, // c0 empty, c1 all underfull -> cross-center merge
+                2, 7, 0, 8, 9, // c2 underfull, c3 salted w/ empty
+                6, 6, 40, // c4 salted packs to 12 (< floor 20) -> merges out, c5 full
+                5, 19, 0, 3, // c6 salted packs to 24 (>= floor), c7 empty, c8 underfull
+                1, 1, 2, 50, // c9..c11 chain merges into full c11
+            ];
+            let plan = ShardPlan {
+                id_bounds: vec![Bytes::from_static(b"m")],
+                heavy_trees: vec![heavy.clone()],
+                light_pool: None,
+                total_shards: 20,
+            };
+            let got = compute_shard_remap(kernel, &plan, &counts, 20, 64, 4, 100_000);
+            let expected = naive_remap(kernel, &heavy, &counts, 20);
+            assert_eq!(got, expected, "parity mismatch for {metric:?}");
+        }
+
+        // 2. Large `super_centers`-indexed heavy tree (`K = 512`, all shards underfull):
+        //    deterministic, idempotent, conserves all rows, and leaves every surviving shard >= floor.
+        let dim = 16_usize;
+        let k = 512_usize;
+        let manifest = building_manifest(dim, Metric::L2, 37);
+        let kernel = manifest.vector_kernel().unwrap();
+        let mut flat = Vec::with_capacity(k * dim);
+        for i in 0..k {
+            for d in 0..dim {
+                flat.push((((i * 2654435761 + d * 40503) % 1000) as f32) / 100.0 - 5.0);
+            }
+        }
+        let centers = PackedI8Centers::from_flat_f32(dim, &flat).unwrap();
+        let (super_centers, super_children) =
+            build_super_index(kernel, &centers, &flat, 2, &|| Ok(())).unwrap();
+        assert!(!super_centers.is_empty());
+        let plan = ShardPlan {
+            id_bounds: vec![Bytes::from_static(b"m")],
+            heavy_trees: vec![HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: k as u32,
+                centers,
+                shard_offsets: Vec::new(),
+                super_centers,
+                super_children,
+            }],
+            light_pool: None,
+            total_shards: k as u32,
+        };
+        let counts: Vec<u64> = (0..k).map(|i| ((i % 7) + 1) as u64).collect();
+        let floor = 30_u64;
+        let remap_a = compute_shard_remap(kernel, &plan, &counts, floor, 64, 4, 1_000_000);
+        let remap_b = compute_shard_remap(kernel, &plan, &counts, floor, 64, 4, 1_000_000);
+        assert_eq!(
+            remap_a, remap_b,
+            "super-indexed remap must be deterministic"
+        );
+
+        let mut dst_rows = vec![0_u64; k];
+        for (src, &dst) in remap_a.iter().enumerate() {
+            let du = dst as usize;
+            assert!(du < k);
+            assert_eq!(remap_a[du], dst, "remap must be idempotent");
+            dst_rows[du] += counts[src];
+        }
+        assert_eq!(
+            dst_rows.iter().sum::<u64>(),
+            counts.iter().sum::<u64>(),
+            "remap must conserve total rows"
+        );
+        for (s, &r) in dst_rows.iter().enumerate() {
+            if r > 0 {
+                assert!(
+                    r >= floor,
+                    "surviving shard {s} has {r} rows < floor {floor}"
+                );
+            } else {
+                assert_ne!(
+                    remap_a[s], s as u32,
+                    "non-empty source shard {s} must redirect to surviving destination"
+                );
+            }
+        }
     }
 }

@@ -390,10 +390,8 @@ impl UnitReceipt {
     }
 
     /// Canonical fixed-size encoding.
-    ///
-    /// # Errors
-    /// Currently infallible; returns `Result` for symmetry with other framed codecs.
-    pub fn to_bytes(&self) -> Result<Bytes> {
+    #[must_use]
+    pub fn to_bytes(&self) -> Bytes {
         let mut w = frame_writer(KIND_RECEIPT);
         w.u64(self.map_epoch);
         w.bytes(&self.shard_map);
@@ -408,7 +406,7 @@ impl UnitReceipt {
         w.u64(self.max_key_id.get());
         w.bytes(&self.membership_delta.to_be_bytes());
         w.bytes(&self.edge_delta.to_be_bytes());
-        Ok(finish_frame(w))
+        finish_frame(w)
     }
 
     /// Decodes [`Self::to_bytes`], rejecting malformed bytes or self-inconsistent fields.
@@ -934,9 +932,9 @@ mod tests {
     #[test]
     fn receipts_and_grants_round_trip_canonically() {
         let (_, receipts) = valid();
-        let expected_len = receipts[0].to_bytes().unwrap().len();
+        let expected_len = receipts[0].to_bytes().len();
         for receipt in &receipts {
-            let bytes = receipt.to_bytes().unwrap();
+            let bytes = receipt.to_bytes();
             assert_eq!(
                 bytes.len(),
                 expected_len,
@@ -1007,7 +1005,7 @@ mod tests {
             complete_few_parts,
             complete_with_edge,
         ] {
-            let bytes = bad.to_bytes().unwrap();
+            let bytes = bad.to_bytes();
             assert_eq!(
                 UnitReceipt::from_bytes(&bytes).unwrap_err().kind(),
                 ErrorKind::Corruption
@@ -1022,7 +1020,7 @@ mod tests {
             ErrorKind::Corruption
         );
         assert_eq!(
-            WriterGrant::from_bytes(&receipts[0].to_bytes().unwrap())
+            WriterGrant::from_bytes(&receipts[0].to_bytes())
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
@@ -1056,7 +1054,7 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
-        let mut trailing = receipts[0].to_bytes().unwrap().to_vec();
+        let mut trailing = receipts[0].to_bytes().to_vec();
         trailing.push(0);
         assert_eq!(
             UnitReceipt::from_bytes(&trailing).unwrap_err().kind(),

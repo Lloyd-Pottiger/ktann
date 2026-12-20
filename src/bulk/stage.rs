@@ -180,6 +180,9 @@ impl BuildPlan {
         let body_len = body.len();
         let mut r = Decoder::unbounded(body);
         let index_id = r.u64()?;
+        if index_id == 0 {
+            return Err(Error::corruption());
+        }
         let options = decode_build_options(&mut r)?;
         let scatter_units = r.u32()?;
         if scatter_units > MAX_SCATTER_UNITS {
@@ -1819,10 +1822,16 @@ impl ShardMapData {
         let mut r = Decoder::unbounded(body);
         let plan = r.array::<32>()?;
         let index_id = r.u64()?;
+        if index_id == 0 {
+            return Err(Error::corruption());
+        }
         let options = decode_build_options(&mut r)?;
         let id_bounds =
             decode_sorted_bounds(&mut r, 1, MAX_RECORD_ID_BYTES, (u32::MAX - 1) as usize)?;
         let n = r.count(13)?;
+        if n > MAX_TOTAL_SHARDS {
+            return Err(Error::corruption());
+        }
         let mut heavy_trees: Vec<HeavyTreeEntry> = Vec::new();
         heavy_trees
             .try_reserve_exact(n)
@@ -2894,5 +2903,54 @@ mod tests {
             w.u64(1 << 63);
             w.u64(1); // single run spanning bit 63..65
         });
+    }
+
+    #[test]
+    fn build_plan_and_shard_map_reject_zero_index_id_and_oversized_heavy_count() {
+        // 1. `BuildPlan::from_bytes` rejects `index_id == 0` as `Corruption`.
+        let zero_plan = build_frame(KIND_BUILD_PLAN, |w| {
+            w.u64(0);
+            encode_build_options(w, BulkBuildOptions::new());
+            w.u32(0);
+            encode_sorted_bounds(w, &[])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            BuildPlan::from_bytes(zero_plan).err().unwrap().kind(),
+            ErrorKind::Corruption
+        );
+
+        // 2. `ShardMap::from_bytes` rejects `index_id == 0` as `Corruption`.
+        let zero_map = build_frame(KIND_SHARD_MAP, |w| {
+            w.bytes(&[7; 32]);
+            encode_shard_map(w, 0, BulkBuildOptions::new(), &[], &[], &[], &[], &[], &[])
+        })
+        .unwrap();
+        assert_eq!(
+            ShardMap::from_bytes(zero_map).err().unwrap().kind(),
+            ErrorKind::Corruption
+        );
+
+        // 3. `ShardMap::from_bytes` rejects `heavy_trees` count > `MAX_TOTAL_SHARDS`
+        //    before reserving `heavy_trees` capacity.
+        let too_many_heavy = (MAX_TOTAL_SHARDS as u32) + 1;
+        let oversized_map = build_frame(KIND_SHARD_MAP, |w| {
+            w.bytes(&[7; 32]);
+            w.u64(1);
+            encode_build_options(w, BulkBuildOptions::new());
+            w.u32(0); // id_bounds len
+            w.u32(too_many_heavy);
+            // Provide enough trailing bytes so `r.count(13)` succeeds and the explicit
+            // `n > MAX_TOTAL_SHARDS` cap rejects it as `Corruption`.
+            let padding = vec![0_u8; (too_many_heavy as usize) * 13];
+            w.bytes(&padding);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ShardMap::from_bytes(oversized_map).err().unwrap().kind(),
+            ErrorKind::Corruption
+        );
     }
 }

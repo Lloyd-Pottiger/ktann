@@ -819,7 +819,7 @@ async fn mixed_heavy_and_many_light_tenants_emit_constant_size_receipts_and_veri
     );
     // Every receipt stays O(1) bytes even though shards own hundreds of light tenants each.
     for receipt in &receipts {
-        let encoded_len = receipt.to_bytes().unwrap().len();
+        let encoded_len = receipt.to_bytes().len();
         assert!(
             encoded_len <= 320,
             "UnitReceipt must be O(1) bytes, got {encoded_len} bytes for unit {}",

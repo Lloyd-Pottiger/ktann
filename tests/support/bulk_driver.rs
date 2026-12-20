@@ -512,7 +512,7 @@ impl<B: Backend> Engine<B> {
             false,
         )
         .await?;
-        out.receipt = UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap();
+        out.receipt = UnitReceipt::from_bytes(&out.receipt.to_bytes()).unwrap();
         Ok(out)
     }
 
@@ -565,9 +565,7 @@ impl<B: Backend> Engine<B> {
                 match out {
                     Ok(out) => {
                         succeeded.insert(spec.id);
-                        receipts.push(
-                            UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap(),
-                        );
+                        receipts.push(UnitReceipt::from_bytes(&out.receipt.to_bytes()).unwrap());
                         if let UnitKind::EmitShard { shard } = spec.kind {
                             p.store.put_shard_output(shard, &out);
                         }

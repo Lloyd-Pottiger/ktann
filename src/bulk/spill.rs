@@ -74,10 +74,11 @@ fn io_error(error: std::io::Error) -> Error {
 }
 
 /// Reads `buf.len()` bytes starting at `offset` from `file` without mutating the cursor on Unix.
-fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
+        let (mut buf, mut offset) = (buf, offset);
         while !buf.is_empty() {
             match file.read_at(buf, offset) {
                 Ok(0) => return Err(Error::corruption()),
@@ -93,6 +94,7 @@ fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()>
     }
     #[cfg(not(unix))]
     {
+        use std::io::{Seek, SeekFrom};
         let mut reader = file;
         reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
         reader.read_exact(buf).map_err(|e| {
@@ -185,6 +187,18 @@ impl Drop for TrackedReader {
 /// a process crash leaves a `ktann-bulk-*` directory behind for the caller to delete.
 pub(crate) struct ScratchDir(Option<PathBuf>);
 
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
 impl ScratchDir {
     pub(crate) fn create(root: &Path, id: LogicalIndexId) -> Result<Self> {
         if !fs::metadata(root).map_err(io_error)?.is_dir() {
@@ -193,7 +207,7 @@ impl ScratchDir {
         for _ in 0..16 {
             let suffix = crate::runtime::lifecycle::next_jitter_word();
             let path = root.join(format!("ktann-bulk-{}-{suffix:016x}", id.get()));
-            match fs::create_dir(&path) {
+            match create_private_dir(&path) {
                 Ok(()) => return Ok(Self(Some(path))),
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(io_error(err)),
@@ -2711,5 +2725,21 @@ mod tests {
         assert!(saw_oversized);
         assert_eq!(quota.live(), 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_dir_create_sets_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let scratch = ScratchDir::create(root.path(), LogicalIndexId::new(1).unwrap()).unwrap();
+        let path = scratch.path().unwrap();
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "bulk scratch dir must use owner-only 0o700 permissions, got 0o{mode:03o}"
+        );
+        scratch.remove_now().unwrap();
     }
 }
