@@ -30,6 +30,28 @@ curl --fail --location --continue-at - \
   'https://assets.zilliz.com/benchmark/cohere_medium_1m/neighbors.parquet?versionId=UCL_GDV5HL078p3o48ek7CZLMvCxHT1x'
 ```
 
+## Cohere 10M cosine
+
+KTANN pins the ten-million-vector Cohere dataset (`cohere-10m`, profile
+`xlarge`, manifest [cohere-10m.json](cohere-10m.json)): ten shuffled 1M-row
+`float64` base Parquet shards (~44 GiB total on disk), 1,000 held-out `float32`
+queries, and supplied exact neighbors. `ktann-bench` validates pinned lengths and
+S3 ETags, then streams base shards lazily into Bulk Build without loading all
+10M vectors into RAM.
+
+Download every pinned file in `cohere-10m.json` into `KTANN_BENCH_DATASET_CACHE`
+(requires `jq` and `curl`):
+
+```sh
+cache=${KTANN_BENCH_DATASET_CACHE:-/tmp/vectordb_bench/dataset}
+jq -r '.files[] | [.path, .url] | @tsv' benchmarks/datasets/cohere-10m.json |
+while IFS=$'\t' read -r path url; do
+  target="$cache/$path"
+  mkdir -p "$(dirname "$target")"
+  curl --fail --location --continue-at - --output "$target" "$url"
+done
+```
+
 ## SIFT1M L2
 
 The L2 curve uses the original TexMex SIFT1M corpus, including exact-neighbor

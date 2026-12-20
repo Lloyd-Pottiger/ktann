@@ -20,8 +20,8 @@ use crate::runner::lifecycle::run_lifecycle_case;
 use crate::runner::quality::run_quality_sweep;
 use crate::runner::workload::measure_steady_workload;
 use crate::scenario::{
-    CONVERGENCE_MAINTENANCE_WORKERS, ScenarioSpec, index_config, metric_name, runtime_config,
-    search_budget_configuration,
+    CONVERGENCE_MAINTENANCE_WORKERS, ScenarioSpec, index_config, is_large_profile, metric_name,
+    runtime_config, search_budget_configuration,
 };
 
 mod construction;
@@ -45,8 +45,8 @@ pub async fn run_scenario<B: Backend>(
     tokio_worker_threads: usize,
 ) -> Result<BenchmarkReport, String> {
     let dataset_started = phase_started(spec, "dataset load");
-    let mut dataset = if spec.profile == "large" {
-        dataset::load_large(spec.dataset)?
+    let mut dataset = if is_large_profile(spec.profile) {
+        dataset::load_large_for_scenario(spec.dataset, Some(spec.base_vectors), spec.reuse_index)?
     } else {
         dataset::load(
             spec.dataset,
@@ -58,7 +58,7 @@ pub async fn run_scenario<B: Backend>(
             spec.seed,
         )?
     };
-    if spec.base_vectors != dataset.base.len()
+    if spec.base_vectors != dataset.base_len()
         || spec.query_offset != 0
         || spec.query_vectors != dataset.queries.len()
     {
@@ -179,8 +179,9 @@ pub async fn run_scenario<B: Backend>(
             warmup_operations: spec.warmup_operations,
             measured_operations: spec.measured_operations,
             k: spec.k,
-            import_batch_size: (spec.lifecycle || spec.profile == "large")
-                .then_some(spec.import_batch_size),
+            import_batch_size: (spec.lifecycle
+                || (is_large_profile(spec.profile) && !spec.uses_bulk_build()))
+            .then_some(spec.import_batch_size),
         },
         dataset: dataset.metadata,
         topology,

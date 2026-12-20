@@ -270,19 +270,22 @@ fn parse_run_options(arguments: &[OsString]) -> Result<RunOptions, String> {
     let scenario = values.get("scenario").cloned();
     let execution = ExecutionOptions::parse(&values)?;
     if execution.rocksdb_path.is_some()
-        && ((profile != "large" && scenario.as_deref() != Some("quality-routing-smoke"))
+        && ((!scenario::is_large_profile(&profile)
+            && scenario.as_deref() != Some("quality-routing-smoke"))
             || scenario.is_none())
     {
-        return Err("--rocksdb-path requires --profile large and one --scenario".to_owned());
+        return Err("--rocksdb-path requires --profile large|xlarge and one --scenario".to_owned());
     }
-    if profile != "large"
+    if !scenario::is_large_profile(&profile)
         && scenario.as_deref() != Some("quality-routing-smoke")
         && (execution.query_concurrency.is_some() || execution.leaf_beam_size.is_some())
     {
-        return Err("--query-concurrency and --leaf-beam-size require --profile large".to_owned());
+        return Err(
+            "--query-concurrency and --leaf-beam-size require --profile large|xlarge".to_owned(),
+        );
     }
     if (execution.maintenance_workers.is_some() || execution.import_batch_size.is_some())
-        && profile != "large"
+        && !scenario::is_large_profile(&profile)
         && scenario.as_deref() != Some(IMPORT_LIFECYCLE_SCENARIO)
     {
         return Err(format!(
@@ -526,12 +529,9 @@ fn run_worker(options: WorkerOptions) -> Result<(), String> {
                 .with_refinement_rounds(r)
                 .is_ok()
         });
-        if !valid_rounds
-            || scenario.leaf_beam_sweep.is_empty()
-            || scenario.routing_experiment.is_none()
-        {
+        if !valid_rounds || scenario.leaf_beam_sweep.is_empty() || !scenario.uses_bulk_build() {
             return Err(
-                "--refinement-rounds requires --routing-experiment on a quality sweep and valid rounds"
+                "--refinement-rounds requires a Bulk Build quality sweep and valid rounds"
                     .to_owned(),
             );
         }
@@ -907,7 +907,7 @@ fn shell_quote(value: &OsStr) -> String {
 
 /// Returns the stable help shown for missing or unknown public commands.
 fn usage() -> String {
-    "usage:\n  ktann-bench run --backend rocksdb|foundationdb [--profile smoke|full|large|diagnostic] [--routing-experiment JSON] [--scenario NAME] [--worker-threads N] [--query-concurrency N,...] [--partition-cache-bytes N] [--leaf-beam-size N] [--warmup-operations N] [--measured-operations N] [--rocksdb-block-cache-bytes N] [--rocksdb-path PATH] [--reuse-index true|false] [--write-beam-size N] [--refinement-rounds 0..5] [--base-vectors N] [--query-vectors N] [--query-offset N] [--min-leaf-partition-entries N] [--max-leaf-partition-entries N] [--min-internal-partition-entries N] [--max-internal-partition-entries N] [--maintenance-workers N] [--import-batch-size N] [--output PATH]\n  ktann-bench summarize-routing --inputs PATH,PATH,...\n  ktann-bench compare --baseline PATH --candidate PATH [--maximum-relative-regression N] [--maximum-recall-drop N] [--maximum-rejection-rate-increase N] [--output PATH]".to_owned()
+    "usage:\n  ktann-bench run --backend rocksdb|foundationdb [--profile smoke|full|large|xlarge|diagnostic] [--routing-experiment JSON] [--scenario NAME] [--worker-threads N] [--query-concurrency N,...] [--partition-cache-bytes N] [--leaf-beam-size N] [--warmup-operations N] [--measured-operations N] [--rocksdb-block-cache-bytes N] [--rocksdb-path PATH] [--reuse-index true|false] [--write-beam-size N] [--refinement-rounds 0..5] [--base-vectors N] [--query-vectors N] [--query-offset N] [--min-leaf-partition-entries N] [--max-leaf-partition-entries N] [--min-internal-partition-entries N] [--max-internal-partition-entries N] [--maintenance-workers N] [--import-batch-size N] [--output PATH]\n  ktann-bench summarize-routing --inputs PATH,PATH,...\n  ktann-bench compare --baseline PATH --candidate PATH [--maximum-relative-regression N] [--maximum-recall-drop N] [--maximum-rejection-rate-increase N] [--output PATH]".to_owned()
 }
 
 /// Summarizes routing matrix rows without treating unequal recall as a speedup.
@@ -1167,5 +1167,35 @@ mod tests {
             "'two words'"
         );
         assert_eq!(shell_quote(std::ffi::OsStr::new("a'b")), "'a'\\''b'");
+    }
+
+    #[test]
+    fn xlarge_profile_accepts_persisted_fixture_and_refinement_options() {
+        let arguments = [
+            "--backend",
+            "rocksdb",
+            "--profile",
+            "xlarge",
+            "--scenario",
+            "quality-cohere-10m",
+            "--rocksdb-path",
+            "/tmp/cohere-10m-fixture",
+            "--reuse-index",
+            "true",
+            "--refinement-rounds",
+            "2",
+            "--leaf-beam-size",
+            "64",
+            "--query-concurrency",
+            "1,8",
+        ]
+        .map(std::ffi::OsString::from);
+        let options = parse_run_options(&arguments).expect("xlarge options");
+        assert_eq!(options.profile, "xlarge");
+        assert_eq!(options.scenario.as_deref(), Some("quality-cohere-10m"));
+        assert_eq!(options.execution.refinement_rounds, Some(2));
+        assert_eq!(options.execution.leaf_beam_size, Some(64));
+        assert_eq!(options.execution.query_concurrency, Some(vec![1, 8]));
+        assert!(options.execution.reuse_index);
     }
 }

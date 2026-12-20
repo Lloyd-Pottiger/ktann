@@ -9,6 +9,7 @@ use ktann::storage::backend::Backend;
 use crate::backend::{BackendCounters, MeasuredBackend};
 use crate::dataset::BenchmarkDataset;
 use crate::metrics::MetricCapture;
+use crate::oracle;
 use crate::report::{OperationClass, QualityPoint, QualitySweepMeasurements, Topology};
 use crate::resource::ResourceSnapshot;
 use crate::runner::construction::{
@@ -17,7 +18,6 @@ use crate::runner::construction::{
 use crate::runner::error_at;
 use crate::runner::workload::{ExactTruth, exact_truth, measure_steady_workload, search_request};
 use crate::scenario::{ScenarioSpec, index_config};
-use crate::{dataset, oracle};
 
 /// Measures an ordered beam curve over one loaded and converged Logical Index.
 pub(super) async fn run_quality_sweep<B: Backend>(
@@ -31,7 +31,7 @@ pub(super) async fn run_quality_sweep<B: Backend>(
     let identity = format!(
         "{:?};base={};write-beam={};refinement={:?};sample-items={:?}",
         index_config(spec)?,
-        dataset::checksum(&dataset.ids, &dataset.base, &[]),
+        dataset.base_identity(),
         spec.write_beam_size,
         spec.refinement_rounds,
         spec.routing_experiment.as_ref().map(|e| e.sample_items)
@@ -102,10 +102,11 @@ pub(super) async fn run_quality_sweep<B: Backend>(
     }
     // Compute exact truth before releasing the base vectors, including
     // bounded subsets whose full-corpus ground truth no longer applies.
-    let truth = exact_truth(dataset, spec.metric, spec.k);
-    // Release the imported million-vector corpus before measuring search.
+    let truth = exact_truth(dataset, spec.metric, spec.k)?;
+    // Release the imported corpus handle before measuring search.
     dataset.ids = Vec::new();
     dataset.base = Vec::new();
+    dataset.base_source = None;
     let concurrencies = if spec.query_concurrency_sweep.is_empty() {
         std::slice::from_ref(&spec.concurrency)
     } else {

@@ -11,7 +11,8 @@ use crate::report::DatasetMetadata;
 
 mod large;
 
-pub use large::load_large;
+pub use large::{StreamingParquetBase, load_large};
+pub(crate) use large::{load_large_for_scenario, streaming_dataset_checksum};
 
 #[path = "../../tests/support/dataset.rs"]
 #[expect(
@@ -31,16 +32,37 @@ type DatasetParts = (Vec<Bytes>, Vec<Arc<[f32]>>, Vec<Arc<[f32]>>);
 /// One benchmark dataset with held-out queries.
 #[derive(Clone, Debug)]
 pub struct BenchmarkDataset {
-    /// Stable Record IDs aligned with `base`.
+    /// Stable Record IDs aligned with `base` for resident datasets.
     pub ids: Vec<Bytes>,
-    /// Indexed vectors.
+    /// Resident indexed vectors; empty when `base_source` streams from disk.
     pub base: Vec<Arc<[f32]>>,
+    /// Streaming base corpus for multi-million-vector datasets that stay out of RAM.
+    pub base_source: Option<Arc<StreamingParquetBase>>,
     /// Held-out query vectors.
     pub queries: Vec<Arc<[f32]>>,
     /// Supplied ordered exact-neighbor IDs for each query, when available.
     pub ground_truth: Option<Vec<Vec<Bytes>>>,
     /// Reproducible identity and dimensions.
     pub metadata: DatasetMetadata,
+}
+
+impl BenchmarkDataset {
+    /// Returns the number of logical base vectors whether resident or streamed.
+    #[must_use]
+    pub fn base_len(&self) -> usize {
+        self.base_source
+            .as_ref()
+            .map_or_else(|| self.base.len(), |source| source.len())
+    }
+
+    /// Returns a deterministic identity covering the base vectors only.
+    #[must_use]
+    pub(crate) fn base_identity(&self) -> String {
+        self.base_source.as_ref().map_or_else(
+            || checksum(&self.ids, &self.base, &[]),
+            |source| source.identity().to_owned(),
+        )
+    }
 }
 
 /// Restricts a loaded dataset while selecting a query window.
@@ -54,21 +76,28 @@ pub fn limit_with_query_offset(
     query_offset: usize,
     query_count: usize,
 ) -> Result<BenchmarkDataset, String> {
+    let available_base = dataset.base_len();
     if base_count == 0
-        || base_count > dataset.base.len()
+        || base_count > available_base
         || query_count == 0
         || query_offset > dataset.queries.len()
         || query_count > dataset.queries.len() - query_offset
     {
         return Err(format!(
             "dataset limits must be within loaded data (base <= {}, queries <= {})",
-            dataset.base.len(),
+            available_base,
             dataset.queries.len()
         ));
     }
-    let full_base = base_count == dataset.base.len();
-    dataset.ids.truncate(base_count);
-    dataset.base.truncate(base_count);
+    let full_base = base_count == available_base;
+    if let Some(source) = dataset.base_source.as_ref() {
+        if !full_base {
+            dataset.base_source = Some(Arc::new(source.with_limit(base_count)?));
+        }
+    } else {
+        dataset.ids.truncate(base_count);
+        dataset.base.truncate(base_count);
+    }
     dataset.queries = dataset
         .queries
         .into_iter()
@@ -87,7 +116,11 @@ pub fn limit_with_query_offset(
     };
     dataset.metadata.base_vectors = base_count;
     dataset.metadata.query_vectors = query_count;
-    dataset.metadata.checksum_xxh3_128 = checksum(&dataset.ids, &dataset.base, &dataset.queries);
+    dataset.metadata.checksum_xxh3_128 = if let Some(source) = dataset.base_source.as_ref() {
+        streaming_dataset_checksum(source.identity(), &dataset.queries)
+    } else {
+        checksum(&dataset.ids, &dataset.base, &dataset.queries)
+    };
     Ok(dataset)
 }
 
@@ -139,6 +172,7 @@ pub fn load(
     Ok(BenchmarkDataset {
         ids,
         base,
+        base_source: None,
         queries,
         ground_truth: None,
         metadata,
@@ -239,7 +273,7 @@ pub(crate) fn checksum(ids: &[Bytes], base: &[Arc<[f32]>], queries: &[Arc<[f32]>
 }
 
 /// Adds a length-delimited vector using canonical IEEE-754 component bits.
-fn update_vector(hasher: &mut Xxh3, vector: &[f32]) {
+pub(crate) fn update_vector(hasher: &mut Xxh3, vector: &[f32]) {
     hasher.update(&(vector.len() as u64).to_le_bytes());
     let mut encoded = [0_u8; 4_096];
     for components in vector.chunks(encoded.len() / size_of::<f32>()) {

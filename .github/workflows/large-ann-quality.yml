@@ -88,7 +88,7 @@ jobs:
             [[ $(wc -c < "$target") -eq expected_bytes ]]
             checksum_matches "$target" "$algorithm" "$expected_checksum" "$part_bytes"
           }
-          for manifest in benchmarks/datasets/*.json; do
+          for manifest in benchmarks/datasets/cohere-1m.json benchmarks/datasets/sift-1m.json; do
             jq -r '.files[] | [.bytes, .path, .url, .checksum.algorithm, .checksum.value, (.checksum.part_bytes // "")] | @tsv' "$manifest" |
             while IFS=$'\t' read -r expected_bytes path url algorithm expected_checksum part_bytes; do
               target="$KTANN_BENCH_DATASET_CACHE/$path"

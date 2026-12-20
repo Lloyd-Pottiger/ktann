@@ -83,10 +83,26 @@ pub struct ScenarioSpec {
     pub max_internal_partition_entries: u32,
     /// Whether this scenario measures the import-to-search lifecycle.
     pub lifecycle: bool,
+    /// Whether index construction uses Bulk Build instead of online batch import.
+    pub bulk_build: bool,
     /// Records per atomic batch load batch in a lifecycle scenario.
     pub import_batch_size: usize,
     /// Background Structure Maintenance workers.
     pub maintenance_workers: usize,
+}
+
+/// Returns whether a profile uses external million-plus-vector quality datasets.
+#[must_use]
+pub(crate) fn is_large_profile(profile: &str) -> bool {
+    matches!(profile, "large" | "xlarge")
+}
+
+impl ScenarioSpec {
+    /// Returns whether index construction runs through Bulk Build.
+    #[must_use]
+    pub(crate) const fn uses_bulk_build(&self) -> bool {
+        self.bulk_build || self.routing_experiment.is_some()
+    }
 }
 
 /// Returns the complete deterministic scenario matrix for one scale profile.
@@ -100,8 +116,9 @@ pub fn scenarios(profile: &str) -> Result<Vec<ScenarioSpec>, String> {
         "full" => Ok(baseline_scenarios("full")),
         "diagnostic" => Ok(baseline_scenarios("diagnostic")),
         "large" => large_scenarios(),
+        "xlarge" => xlarge_scenarios(),
         _ => Err(format!(
-            "unknown profile `{profile}`; expected smoke, full, large, or diagnostic"
+            "unknown profile `{profile}`; expected smoke, full, large, xlarge, or diagnostic"
         )),
     }
 }
@@ -141,6 +158,7 @@ fn smoke_scenarios() -> Vec<ScenarioSpec> {
         min_internal_partition_entries: 8,
         max_internal_partition_entries: 32,
         lifecycle: false,
+        bulk_build: false,
         import_batch_size: 32,
         maintenance_workers: 2,
     };
@@ -235,6 +253,7 @@ fn baseline_scenarios(profile: &'static str) -> Vec<ScenarioSpec> {
         min_internal_partition_entries: 32,
         max_internal_partition_entries: 128,
         lifecycle: false,
+        bulk_build: false,
         import_batch_size: 50,
         maintenance_workers: 2,
     };
@@ -350,6 +369,7 @@ fn large_scenarios() -> Result<Vec<ScenarioSpec>, String> {
             min_internal_partition_entries: index.min_internal_partition_entries(),
             max_internal_partition_entries: index.max_internal_partition_entries(),
             lifecycle: false,
+            bulk_build: false,
             import_batch_size: 50,
             maintenance_workers: defaults.maintenance_workers(),
         })
@@ -360,13 +380,58 @@ fn large_scenarios() -> Result<Vec<ScenarioSpec>, String> {
     ])
 }
 
+/// Opt-in ten-million-vector quality curve built with streaming Bulk Build.
+fn xlarge_scenarios() -> Result<Vec<ScenarioSpec>, String> {
+    let defaults = RuntimeConfig::default();
+    let index = IndexConfig::new(768, Metric::Cosine)
+        .map_err(|error| error_at("configure xlarge index", error))?;
+    Ok(vec![ScenarioSpec {
+        name: "quality-cohere-10m",
+        dataset: "cohere-10m",
+        profile: "xlarge",
+        base_vectors: 10_000_000,
+        query_vectors: 1_000,
+        query_offset: 0,
+        dimension: 768,
+        metric: Metric::Cosine,
+        seed: 0x38_3001,
+        search_percent: 100,
+        hot_updates: false,
+        partition_cache_bytes: defaults.partition_cache_bytes(),
+        foreground_limit: defaults.foreground_operation_limit(),
+        blocking_resource_limit: None,
+        persisted_index: None,
+        reuse_index: false,
+        concurrency: 16,
+        dispatch: WorkloadDispatch::Continuous,
+        warmup_operations: 1_000,
+        measured_operations: 10_000,
+        k: 100,
+        search_options: SearchOptions::default(),
+        write_beam_size: defaults.write_beam_size(),
+        refinement_rounds: None,
+        routing_experiment: None,
+        query_concurrency_sweep: Vec::new(),
+        leaf_beam_sweep: vec![1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 192, 256, 384],
+        min_leaf_partition_entries: index.min_leaf_partition_entries(),
+        max_leaf_partition_entries: index.max_leaf_partition_entries(),
+        min_internal_partition_entries: index.min_internal_partition_entries(),
+        max_internal_partition_entries: index.max_internal_partition_entries(),
+        lifecycle: false,
+        bulk_build: true,
+        import_batch_size: 50,
+        // Bulk Build publishes a settled topology directly.
+        maintenance_workers: 0,
+    }])
+}
+
 /// Builds the complete process-local configuration used by benchmark workers.
 pub(crate) fn runtime_config(
     spec: &ScenarioSpec,
     maintenance_workers: usize,
 ) -> Result<RuntimeConfig, String> {
     let defaults = RuntimeConfig::default();
-    let fixup_queue_capacity = if spec.profile == "large" {
+    let fixup_queue_capacity = if is_large_profile(spec.profile) {
         defaults.fixup_queue_capacity()
     } else {
         FIXUP_QUEUE_CAPACITY
@@ -383,7 +448,7 @@ pub(crate) fn runtime_config(
         .and_then(|config| config.with_maintenance(maintenance_workers, fixup_queue_capacity))
         .and_then(|config| config.with_partition_cache_bytes(spec.partition_cache_bytes))
         .and_then(|config| config.with_write_beam_size(spec.write_beam_size));
-    let config = if spec.profile == "large" {
+    let config = if is_large_profile(spec.profile) {
         config
     } else {
         config.and_then(|config| config.with_attempts(32, 32))
@@ -434,7 +499,7 @@ pub(crate) fn index_config(spec: &ScenarioSpec) -> Result<IndexConfig, String> {
                 spec.max_internal_partition_entries,
             )
     });
-    let config = if spec.profile == "large" || spec.routing_experiment.is_some() {
+    let config = if is_large_profile(spec.profile) || spec.routing_experiment.is_some() {
         config
     } else {
         config
@@ -464,7 +529,7 @@ mod tests {
 
     #[test]
     fn every_scenario_has_a_jointly_valid_runtime_configuration() {
-        for profile in ["smoke", "full", "large", "diagnostic"] {
+        for profile in ["smoke", "full", "large", "xlarge", "diagnostic"] {
             for scenario in scenarios(profile).expect("known profile") {
                 for workers in [
                     scenario.maintenance_workers,
@@ -546,5 +611,24 @@ mod tests {
                     .expect("default index config")
             );
         }
+    }
+
+    #[test]
+    fn xlarge_profile_defines_cohere_10m_bulk_build_sweep() {
+        let list = scenarios("xlarge").expect("xlarge profile");
+        assert_eq!(list.len(), 1);
+        let cohere_10m = &list[0];
+        assert_eq!(cohere_10m.name, "quality-cohere-10m");
+        assert_eq!(cohere_10m.dataset, "cohere-10m");
+        assert_eq!(cohere_10m.base_vectors, 10_000_000);
+        assert_eq!(cohere_10m.dimension, 768);
+        assert_eq!(cohere_10m.metric, Metric::Cosine);
+        assert!(cohere_10m.uses_bulk_build());
+        assert_eq!(cohere_10m.maintenance_workers, 0);
+        assert_eq!(cohere_10m.k, 100);
+        assert_eq!(
+            super::index_config(cohere_10m).expect("xlarge index config"),
+            ktann::api::IndexConfig::new(768, Metric::Cosine).expect("default cosine config")
+        );
     }
 }

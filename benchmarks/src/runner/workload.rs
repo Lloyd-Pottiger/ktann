@@ -1,6 +1,7 @@
 //! Bounded workload execution and steady-state measurement.
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -53,8 +54,11 @@ pub(super) async fn measure_steady_workload<B: Backend>(
     dataset: &BenchmarkDataset,
     supplied_truth: Option<&[ExactTruth]>,
 ) -> Result<SteadyStateMeasurements, String> {
-    let computed_truth = (supplied_truth.is_none() && spec.search_percent == 100)
-        .then(|| exact_truth(dataset, spec.metric, spec.k));
+    let computed_truth = if supplied_truth.is_none() && spec.search_percent == 100 {
+        Some(exact_truth(dataset, spec.metric, spec.k)?)
+    } else {
+        None
+    };
     let truth = supplied_truth.or(computed_truth.as_deref());
     let warmup = work_items(dataset, None, spec, spec.warmup_operations, 0)?;
     let point = spec
@@ -450,10 +454,44 @@ async fn execute_item<B: Backend>(
     }
 }
 
+/// Max-heap entry ordered by the engine's total `(distance, id)` order so
+/// `BinaryHeap::peek` holds the worst retained candidate.
+#[derive(Clone, Debug)]
+struct Candidate {
+    distance: f64,
+    id: Bytes,
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Candidate {}
+
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
 /// Computes canonical exact top-k truth before warmup and measurement.
-pub(super) fn exact_truth(dataset: &BenchmarkDataset, metric: Metric, k: usize) -> Vec<ExactTruth> {
+pub(super) fn exact_truth(
+    dataset: &BenchmarkDataset,
+    metric: Metric,
+    k: usize,
+) -> Result<Vec<ExactTruth>, String> {
     if let Some(truth) = &dataset.ground_truth {
-        return truth
+        return Ok(truth
             .iter()
             .map(|neighbors| {
                 neighbors
@@ -463,9 +501,12 @@ pub(super) fn exact_truth(dataset: &BenchmarkDataset, metric: Metric, k: usize) 
                     .map(|id| (id, 0.0))
                     .collect()
             })
-            .collect();
+            .collect());
     }
-    dataset
+    if let Some(source) = dataset.base_source.as_ref() {
+        return streaming_exact_truth(source, &dataset.queries, metric, k);
+    }
+    Ok(dataset
         .queries
         .iter()
         .map(|query| {
@@ -477,7 +518,48 @@ pub(super) fn exact_truth(dataset: &BenchmarkDataset, metric: Metric, k: usize) 
                 k,
             ))
         })
-        .collect()
+        .collect())
+}
+
+/// Streams a disk-backed base corpus to compute exact top-`k` truth in `O(queries * k)` RAM.
+fn streaming_exact_truth(
+    source: &crate::dataset::StreamingParquetBase,
+    queries: &[Arc<[f32]>],
+    metric: Metric,
+    k: usize,
+) -> Result<Vec<ExactTruth>, String> {
+    if k == 0 {
+        return Ok(vec![Arc::from([]); queries.len()]);
+    }
+    let mut heaps: Vec<BinaryHeap<Candidate>> = (0..queries.len())
+        .map(|_| BinaryHeap::with_capacity(k))
+        .collect();
+    for item in source.iter_id_vectors() {
+        let (id, vector) = item?;
+        for (query, heap) in queries.iter().zip(&mut heaps) {
+            let candidate = Candidate {
+                distance: oracle::exact_distance(metric, query, &vector),
+                id: id.clone(),
+            };
+            if heap.len() < k {
+                heap.push(candidate);
+            } else if heap.peek().is_some_and(|worst| candidate < *worst) {
+                heap.pop();
+                heap.push(candidate);
+            }
+        }
+    }
+    Ok(heaps
+        .into_iter()
+        .map(|heap| {
+            let mut ranked = heap.into_vec();
+            ranked.sort();
+            ranked
+                .into_iter()
+                .map(|candidate| (candidate.id, candidate.distance))
+                .collect()
+        })
+        .collect())
 }
 
 /// Summarizes recall without turning a measured baseline into a pass/fail SLA.
@@ -523,7 +605,7 @@ mod tests {
 
     #[test]
     fn measured_windows_preserve_each_declared_operation_mix() {
-        for profile in ["smoke", "full", "large", "diagnostic"] {
+        for profile in ["smoke", "full", "large", "xlarge", "diagnostic"] {
             for scenario in scenarios(profile).expect("known profile") {
                 let searches = (scenario.warmup_operations
                     ..scenario.warmup_operations + scenario.measured_operations)
@@ -559,5 +641,65 @@ mod tests {
             *summary = operation_summary(500, 100, 400);
         }
         assert!(validate_admission_target(&operations, &scenario).is_err());
+    }
+
+    #[test]
+    fn streaming_exact_truth_matches_in_memory_oracle() {
+        use std::fs::File;
+
+        use arrow_array::types::Float64Type;
+        use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("base.parquet");
+        let raw_rows: Vec<(i64, Vec<f64>)> = (0..64_i64)
+            .map(|i| {
+                (
+                    i,
+                    vec![
+                        (i as f64 * 0.17).sin() + 1.5,
+                        (i as f64 * 0.31).cos(),
+                        ((i % 9) as f64) * 0.25,
+                        1.0,
+                    ],
+                )
+            })
+            .collect();
+        let ids_col: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            raw_rows.iter().map(|(id, _)| *id),
+        ));
+        let emb_col: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(
+            raw_rows
+                .iter()
+                .map(|(_, v)| Some(v.iter().copied().map(Some).collect::<Vec<_>>())),
+        ));
+        let batch = RecordBatch::try_from_iter([("id", ids_col), ("emb", emb_col)]).unwrap();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let ids: Vec<Bytes> = raw_rows
+            .iter()
+            .map(|(id, _)| Bytes::copy_from_slice(&(*id as u64).to_be_bytes()))
+            .collect();
+        let base: Vec<Arc<[f32]>> = raw_rows
+            .iter()
+            .map(|(_, v)| Arc::from(v.iter().map(|&x| x as f32).collect::<Vec<_>>()))
+            .collect();
+        let queries: Vec<Arc<[f32]>> = vec![
+            Arc::from([1.0_f32, 0.5, 0.25, 1.0]),
+            Arc::from([2.0_f32, -0.5, 1.0, 0.5]),
+        ];
+        let source = crate::dataset::StreamingParquetBase::from_test_files(vec![path], 4, 64);
+
+        for metric in [Metric::Cosine, Metric::L2] {
+            let streamed = streaming_exact_truth(&source, &queries, metric, 10).unwrap();
+            for (query, actual) in queries.iter().zip(&streamed) {
+                let expected = oracle::truth_vectors(&ids, &base, metric, query, 10);
+                assert_eq!(actual.as_ref(), expected.as_slice());
+            }
+        }
     }
 }
