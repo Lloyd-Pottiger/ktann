@@ -55,7 +55,7 @@ mutually compatible.
   persistent format.
 - Redis, durable maintenance jobs, repair on read, automatic repair, or
   staging/multi-generation serving indexes.
-- Compatibility with any implementation predating the first stable format.
+- Backward compatibility across pre-1.0 (`0.x`) APIs or persistent formats.
 
 ## 4. Authoritative invariants
 

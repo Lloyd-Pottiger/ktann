@@ -384,7 +384,7 @@ Exhausting object/issue/memory caps stops the audit with `complete: false`.
 | Exact membership | model-based transactional histories and crash injection |
 | Searchability | traversal tests at every split/merge state and queue-loss histories |
 | Predicate safety | SQL truth oracle and Tree Key range planning property tests |
-| Numeric safety | 8-byte RaBitQ signed-code & `i8` query quantization properties, ADR 0031 routing bit-determinism, exact `f64` rerank oracle |
+| Numeric safety | 20-byte header 1/2-bit RaBitQ signed-code & `i8` query quantization properties, ADR 0031 routing bit-determinism, exact `f64` rerank oracle |
 | Bounded resources | boundary tests for every logical/backend budget and queue/permit cap |
 | Lifecycle | create/drop unknown-outcome histories, shutdown/future-drop races, redaction audits |
 | ANN behavior | reproducible recall/latency/contention/memory/write-amplification benchmarks |

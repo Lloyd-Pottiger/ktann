@@ -3,8 +3,8 @@
 `ktann-vdbbench-bridge` (`benchmarks/src/bridge.rs` and
 `benchmarks/src/bridge/bulk.rs`) owns one `Runtime`, backend, and Logical Index
 across VectorDBBench's loader, optimizer, and search workers. The Python adapter
-and process tests live in the
-[VectorDBBench repository](https://github.com/Lloyd-Pottiger/VectorDBBench).
+and process tests live in KTANN's
+[VectorDBBench fork](https://github.com/Lloyd-Pottiger/VectorDBBench).
 
 For general benchmark profiles and report rules, see the
 [benchmark guide](README.md).
@@ -114,8 +114,8 @@ query set, or wait until storage disk reads fall to about zero. Until the
 cache is warm, searches with a `PartitionCache` smaller than the working set
 are bound by random disk reads. They can take seconds and fail with `Backend`
 (`1007 transaction_too_old`) when the snapshot outlives FoundationDB's
-read window. On the local redwood setup with 8c32g offload disks, warming took
-4–7 minutes.
+read window. Warming duration depends on storage throughput and dataset size,
+typically taking several minutes on multi-core SSD/NVMe clusters.
 
 ## Private wire protocol
 

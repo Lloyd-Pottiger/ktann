@@ -210,7 +210,7 @@ Configuration, option, and getter-backed structs (`IndexConfig`,
 `Default` where meaningful, validated consuming `with_*` builders, and
 read-only getters. Data-bearing outcome and report structs (`SearchOutcome`,
 `SearchBudgetUsage`, `SearchBudgetExhaustion`, `VerifyReport`, `VerifyIssue`,
-`VerifyObjectCounts`, `VerifyPartitionStateCounts`, `VerifyTopologySummary`,
+`VerifyObjectCounts`, `VerifyPartitionStateCounts`, `VerifyTopology`,
 `BulkBuildReport`, `ShardOutput`) expose `pub` fields with `#[non_exhaustive]`, and opaque
 wire-codec summary/status types (`BulkBuildStatus`, `VerifyMode`,
 `VerifyIssueKind`, `VerifyShardRange`, `VerifyShardSummary`) are likewise
@@ -637,7 +637,7 @@ impl UnitReceipt {
     pub fn records(&self) -> u64;
     pub fn leaf_entries(&self) -> u64;
     pub fn kvs(&self) -> u64;
-    pub fn to_bytes(&self) -> Result<Bytes>;
+    pub fn to_bytes(&self) -> Bytes;
     pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
 }
 ```

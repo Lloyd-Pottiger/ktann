@@ -26,7 +26,7 @@ help:
 	  '  test-fdb         Run integration tests against a local FDB cluster' \
 	  '  bench / bench-fdb Run optimized RocksDB / FoundationDB benchmarks' \
 	  '' \
-	  'Overrides: CARGO, PACKAGES, PROFILE=smoke|full|large, REPORT_DIR, BENCH_ARGS' \
+	  'Overrides: CARGO, PACKAGES, PROFILE=smoke|full|large|xlarge|diagnostic, REPORT_DIR, BENCH_ARGS' \
 	  'Example: make bench PROFILE=full BENCH_ARGS="--scenario import-to-search-lifecycle"' \
 	  'See adapter READMEs for native dependencies and cluster setup.'
 

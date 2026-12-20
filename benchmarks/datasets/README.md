@@ -10,8 +10,9 @@ Cohere paths match VectorDBBench, so an existing cache can be reused.
 
 ## Cohere 1M cosine
 
-KTANN pins the dataset contract from
-`Lloyd-Pottiger/VectorDBBench@08fabb2df7436bbaffb549f6d1144d66f14b9fb2`:
+KTANN pins the dataset contract from KTANN's VectorDBBench fork
+(`Lloyd-Pottiger/VectorDBBench@08fabb2df7436bbaffb549f6d1144d66f14b9fb2`,
+which hosts the Python adapter):
 one million 768-dimensional base vectors, 1,000 held-out queries, and supplied
 exact neighbors. KTANN verifies file lengths and pinned S3 ETag checksums before
 decoding Parquet.

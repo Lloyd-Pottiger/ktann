@@ -214,8 +214,7 @@ and [VectorDBBench integration](benchmarks/vdbbench.md).
 
 Embedded RocksDB on 8-vCPU / 16 GiB Xeon (`VectorDBBench`, `k=100`,
 `leaf_beam=196`, `refinement_rounds=2`, `PartitionCache=3.91 GiB`, `c=1..80`;
-default `F32` on `d56c99d` / #454, opt-in `F16` on `047a277` / #453 with
-~1.66–1.68 GiB emitted to RocksDB):
+default `F32` vs opt-in `F16`, which emits ~1.66–1.68 GiB to RocksDB):
 
 | Case | Precision | Peak QPS (conc) | Recall@100 | Load: Insert / Opt (s) | Peak-conc p50 / p95 / p99 (ms) | Peak RSS |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

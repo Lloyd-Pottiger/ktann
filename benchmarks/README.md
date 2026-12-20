@@ -118,8 +118,9 @@ GitHub Actions.
 - **Concurrency, beams, & counts**: `--query-concurrency 1,4,16,4,1`,
   `--leaf-beam-size N`, `--measured-operations N`, and `--warmup-operations N`.
 - **Caches & IO**: `--partition-cache-bytes N` (`0` disables `PartitionCache`,
-  which caches decoded partition bodies, leaf validated `Arc<[f32]>` record
-  vectors, and immutable `LeafCenter`s, independently of RocksDB's block cache
+  which caches decoded partition bodies, snapshot-validated canonical
+  little-endian `f32`/`f16` `Arc<[u8]>` record vectors paired with exact `f64`
+  norms, and immutable `LeafCenter`s, independently of RocksDB's block cache
   and FoundationDB's server cache); `--rocksdb-block-cache-bytes N`
   (default `8 MiB`). Process `physical_read_bytes` and `physical_write_bytes`
   come from OS accounting (excluding separate FoundationDB server processes and
