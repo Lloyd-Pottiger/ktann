@@ -190,6 +190,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let count: usize = args.get(2).map_or(Ok(65536), |s| s.parse())?;
+    if count < 2 {
+        return Err("RECORDS must be at least 2".into());
+    }
     let rounds: usize = args.get(3).map_or(Ok(8), |s| s.parse())?;
     let (internal_min, internal_max): (u32, u32) = if let Some(bounds) = args.get(4) {
         let (minimum, maximum) = bounds
@@ -220,6 +223,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let data = limit_with_query_offset(loaded, count, 100, 100)?;
     let mut corpus: Corpus = data.ids.into_iter().zip(data.base).collect();
+    if corpus.len() < 2 {
+        return Err("dataset has fewer than 2 records".into());
+    }
     let mut options = Options::default();
     options.create_if_missing(true);
     let database = ktann_rocksdb::open_database(&options, output.join("database"))?;
@@ -310,8 +316,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         // Reserve vectors outside the initial prefix so repeated updates preserve
         // the real dataset distribution without recursively cloning live vectors.
+        // `corpus.len() >= 2` and `stride = (corpus.len() / 10).max(1)` guarantee
+        // that `[delete_start, delete_start + stride)` and
+        // `[update_start, update_start + stride)` are strictly disjoint.
         let delete_start = round * stride % (corpus.len() - stride + 1);
         let update_start = (delete_start + corpus.len() / 2) % (corpus.len() - stride + 1);
+        debug_assert!(
+            delete_start + stride <= update_start || update_start + stride <= delete_start
+        );
         let replacement: Vec<_> = (0..stride)
             .map(|i| replacement_pool[(round * stride + i) % replacement_pool.len()].clone())
             .collect();

@@ -251,6 +251,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let residual_pcts = env_list("RESIDUAL_PCTS", "100,10");
     let beams = env_list("BEAMS", "16,32,64,128,192");
 
+    if tenants == 0 {
+        return Err("TENANTS must be greater than 0".into());
+    }
+    if query_count == 0 {
+        return Err("QUERIES must be greater than 0".into());
+    }
+    if concurrency == 0 {
+        return Err("CONCURRENCY must be greater than 0".into());
+    }
+    if measured_ops == 0 {
+        return Err("MEASURED_OPS must be greater than 0".into());
+    }
+    if tree_counts.is_empty() || tree_counts.contains(&0) {
+        return Err("TREE_COUNTS entries must be greater than 0".into());
+    }
+
     let data = load_large(&args[0])?;
     let metric = if args[0] == "cohere-1m" {
         Metric::Cosine
@@ -298,18 +314,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
             })
         };
-        let workspace = std::path::absolute(db_dir.with_extension("bulk"))?;
-        std::fs::create_dir_all(&workspace)?;
+        let canonical_db_dir = std::fs::canonicalize(db_dir)?;
+        let workspace_dir = match canonical_db_dir.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => tempfile::Builder::new()
+                .prefix("ktann-multi-tenant-bulk-")
+                .tempdir_in(parent)?,
+            _ => tempfile::Builder::new()
+                .prefix("ktann-multi-tenant-bulk-")
+                .tempdir()?,
+        };
+        let workspace = std::path::absolute(workspace_dir.path())?;
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        job.complete(
-            source,
-            BulkBuildOptions::new(),
-            BulkWorkerOptions::new()
-                .with_workspace(workspace)?
-                .with_parallelism(parallelism)?
-                .with_memory_bytes(env_or("BULK_MEMORY_BYTES", 4_usize << 30))?,
-        )
-        .await?
+        let index = job
+            .complete(
+                source,
+                BulkBuildOptions::new(),
+                BulkWorkerOptions::new()
+                    .with_workspace(workspace)?
+                    .with_parallelism(parallelism)?
+                    .with_memory_bytes(env_or("BULK_MEMORY_BYTES", 4_usize << 30))?,
+            )
+            .await?;
+        workspace_dir.close()?;
+        index
     };
     let build_seconds = build_started.elapsed().as_secs_f64();
     let verify = index

@@ -40,7 +40,7 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use ktann::api::{Error, ErrorKind, Result};
@@ -227,7 +227,11 @@ struct PublishGuard<'tracker, P> {
 impl<P> PublishGuard<'_, P> {
     fn finish(mut self, outcome: Result<()>) -> Result<()> {
         self.finished = true;
-        let state = self.tracker.lock()?;
+        let state = self
+            .tracker
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // A commit of unknown outcome may have applied, so its writes and range
         // clears stay conflict evidence; a definite failure applied nothing.
         let maybe_applied = !outcome
@@ -1334,5 +1338,38 @@ mod tests {
         let state = tracker.lock().unwrap();
         assert!(state.pending.is_empty());
         assert!(state.history.is_idle());
+    }
+
+    #[tokio::test]
+    async fn publish_guard_finish_settles_followers_even_when_mutex_is_poisoned() {
+        let tracker = Arc::new(ConflictTracker::<()>::default());
+        let mut follower = begin(&tracker);
+        let revision = follower.revision;
+        follower.disarm();
+        let (tx, mut rx) = oneshot::channel();
+
+        let poison_tracker = Arc::clone(&tracker);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_tracker.state.lock().unwrap();
+            panic!("poison tracker mutex");
+        })
+        .join();
+        assert!(tracker.state.is_poisoned());
+
+        let baton = tracker.publish_mutex.lock().await;
+        let guard = PublishGuard {
+            tracker: &tracker,
+            _baton: baton,
+            accepted: vec![(revision, Some(tx))],
+            written: key_vec(&[b"k"]),
+            ranges: Vec::new(),
+            finished: false,
+        };
+        guard.finish(Ok(())).expect("finish preserves outcome");
+        assert!(
+            rx.try_recv()
+                .expect("follower received settlement instead of RecvError")
+                .is_ok()
+        );
     }
 }

@@ -82,7 +82,7 @@ implementation with deterministic controls:
 
 ```toml
 [dev-dependencies]
-ktann-memory = { path = "../ktann-memory", features = ["test-support"] }
+ktann-memory = { git = "https://github.com/Lloyd-Pottiger/ktann", tag = "v0.1.0", features = ["test-support"] }
 ```
 
 `MemoryBackend::with_test_config(TestConfig)` accepts simulated hard limits,

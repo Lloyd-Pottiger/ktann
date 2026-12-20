@@ -56,6 +56,7 @@ async fn foundationdb_adapter_emits_bounded_commit_metrics() {
                     ("outcome".to_owned(), "committed".to_owned()),
                 ]
     });
+    clear_test_keys(&backend).await;
     assert!(
         committed,
         "missing bounded commit series; captured: {series:?}"

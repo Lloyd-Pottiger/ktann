@@ -153,7 +153,7 @@ not honor that tier (it still reads uncached first data blocks). The probe stops
 at the first key or range it cannot serve; unresolved misses (or a whole point
 batch exceeding 1,024 keys) are read from the same snapshot under one blocking
 permit, so results are unchanged. The batch-size cap and fallback read sizes are
-specified in the [storage design](../docs/design/storage.md#33-rocksdb). With
+specified in the [storage design](https://github.com/Lloyd-Pottiger/ktann/blob/main/docs/design/storage.md#33-rocksdb). With
 `allow_mmap_reads`, a probe of a memory-mapped SST may still page-fault, so
 leave mmap reads off when async workers must not block on storage.
 `RocksDbConfig::blocking_resource_limit` bounds concurrent in-flight native
