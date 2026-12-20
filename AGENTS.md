@@ -55,9 +55,6 @@ code, designs, and decisions explicitly; do not silently choose one as authority
   `Amendment` or changelog patches across any document, and do not rewrite
   accepted rationale silently in code.
 
-Any local `refwiki/` material is background reading, not an authoritative KTANN
-contract. Do not edit or depend on it unless the task explicitly requires it.
-
 ## Commands
 
 `make help` lists convenient targets. Default Makefile targets exclude the

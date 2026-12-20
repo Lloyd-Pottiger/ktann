@@ -269,10 +269,16 @@ pub fn ranges_overlap_any(ranges: &[KeyRange], sorted_targets: &[KeyRange]) -> b
     })
 }
 
-/// Adds `added` to sorted, disjoint `ranges`, coalescing overlapping or
-/// touching ranges, and returns the new inventory.
+/// Adds `added` to sorted, disjoint, non-empty `ranges`, coalescing
+/// overlapping or touching ranges, and returns the new inventory.
+///
+/// Empty or inverted ranges (`added.is_empty()`, i.e. `start >= end`) are
+/// ignored and return `ranges.to_vec()` unchanged.
 #[must_use]
 pub fn coalesce_range(ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
+    if added.is_empty() {
+        return ranges.to_vec();
+    }
     let mut merged = Vec::with_capacity(ranges.len().saturating_add(1));
     let mut start = added.start().to_vec();
     let mut end = added.end().to_vec();
@@ -430,6 +436,22 @@ mod tests {
         assert!(sorted_ranges_contain(&ranges, b"d"));
         assert!(!sorted_ranges_contain(&ranges, b"e"));
         assert!(!sorted_ranges_contain(&ranges, b"zz"));
+    }
+
+    #[test]
+    fn coalesce_range_ignores_empty_and_inverted_ranges() {
+        let base = vec![range(b"b", b"d"), range(b"m", b"p")];
+        // Empty (`start == end`) and inverted (`start > end`) inputs must not
+        // corrupt the sorted, disjoint, non-empty inventory.
+        assert_eq!(coalesce_range(&[], &range(b"c", b"c")), Vec::new());
+        assert_eq!(coalesce_range(&[], &range(b"z", b"a")), Vec::new());
+        assert_eq!(coalesce_range(&base, &range(b"c", b"c")), base);
+        assert_eq!(coalesce_range(&base, &range(b"e", b"e")), base);
+        assert_eq!(coalesce_range(&base, &range(b"z", b"a")), base);
+        assert_eq!(coalesce_range(&base, &range(b"n", b"a")), base);
+        assert!(ranges_overlap_any(&[range(b"c", b"e")], &base));
+        assert!(sorted_ranges_contain(&base, b"c"));
+        assert!(!sorted_ranges_contain(&base, b"e"));
     }
 
     #[test]

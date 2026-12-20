@@ -932,3 +932,205 @@ async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
     );
     cloned.abort().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_unknown_outcome_shares_attempt_budget_and_honors_backoff_control() {
+    use std::time::{Duration, Instant};
+
+    use ktann::api::OperationOptions;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Alternating `Abort` and `UnknownNotApplied` share one bounded attempt
+    //    budget (`foreground_attempts = 2`), executing 2 write attempts instead
+    //    of up to `2 * attempts - 1 = 3`.
+    let shared = backend(durable_config());
+    seed_named_index(
+        &shared,
+        &name("docs"),
+        id(7),
+        IndexLifecycle::Active,
+        config(),
+    )
+    .await;
+    shared
+        .set_fault_plan(vec![
+            CommitFault::Abort,
+            CommitFault::UnknownNotApplied,
+            CommitFault::Abort,
+        ])
+        .expect("fault plan");
+    shared.reset_operation_counts();
+    let runtime = ktann::runtime::Runtime::new(
+        shared.clone(),
+        RuntimeConfig::read_only()
+            .with_attempts(2, 2)
+            .expect("attempts")
+            .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+            .expect("backoff"),
+    )
+    .expect("runtime");
+
+    assert_eq!(
+        runtime
+            .drop_index("docs")
+            .await
+            .expect_err("exhausted unknown drop")
+            .kind(),
+        ErrorKind::CommitOutcomeUnknown
+    );
+    assert_eq!(
+        shared.operation_counts().begin_write,
+        2,
+        "Abort + UnknownNotApplied must share one total attempt counter"
+    );
+    runtime.shutdown().await.expect("shutdown");
+
+    // 2. Retry backoff after `CommitFault::UnknownNotApplied` honors both
+    //    `CancellationToken` and `deadline`.
+    for deadline in [false, true] {
+        let shared = backend(durable_config());
+        seed_named_index(
+            &shared,
+            &name("docs"),
+            id(8),
+            IndexLifecycle::Active,
+            config(),
+        )
+        .await;
+        shared
+            .set_fault_plan(vec![CommitFault::UnknownNotApplied; 4])
+            .expect("fault plan");
+        shared.reset_operation_counts();
+        let runtime = ktann::runtime::Runtime::new(
+            shared.clone(),
+            RuntimeConfig::read_only()
+                .with_attempts(4, 4)
+                .expect("attempts")
+                .with_retry_backoff(Duration::from_secs(60), Duration::from_secs(60))
+                .expect("backoff"),
+        )
+        .expect("runtime");
+
+        let cancel = CancellationToken::new();
+        let options = if deadline {
+            OperationOptions::default().with_deadline(Instant::now() + Duration::from_millis(60))
+        } else {
+            OperationOptions::default().with_cancellation(cancel.clone())
+        };
+        let interrupt = async {
+            while shared.operation_counts().begin_write == 0 {
+                tokio::task::yield_now().await;
+            }
+            if !deadline {
+                cancel.cancel();
+            }
+        };
+        let scoped = runtime.with_operation(options);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(scoped.drop_index("docs"), interrupt)
+        })
+        .await
+        .expect("unknown-drop backoff interrupted promptly");
+        assert_eq!(
+            result.unwrap_err().kind(),
+            if deadline {
+                ErrorKind::DeadlineExceeded
+            } else {
+                ErrorKind::Cancelled
+            }
+        );
+        runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_outcome_recovery_reads_retry_transient_aborts() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::support::hook_backend::HookBackend;
+
+    // 1. `recover_create` retries transient `RetryableAbort` on its recovery read.
+    {
+        let shared = backend(durable_config());
+        shared
+            .set_fault_plan(vec![CommitFault::UnknownApplied])
+            .expect("fault plan");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_c = Arc::clone(&reads);
+        let hooked = HookBackend::new(shared.clone()).on_before_read(move || {
+            let reads = Arc::clone(&reads_c);
+            async move {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ktann::api::Error::new(ErrorKind::RetryableAbort));
+                }
+                Ok(())
+            }
+        });
+        let runtime = ktann::runtime::Runtime::new(
+            hooked,
+            RuntimeConfig::read_only()
+                .with_attempts(3, 3)
+                .expect("attempts")
+                .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+                .expect("backoff"),
+        )
+        .expect("runtime");
+
+        let recovered = runtime
+            .create_index("docs", config())
+            .await
+            .expect("recover_create retries transient read abort");
+        assert_eq!(recovered.logical_index_id(), id(1));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 2. `recover_drop_after_unknown` retries transient `RetryableAbort` on its recovery read.
+    {
+        let shared = backend(durable_config());
+        seed_named_index(
+            &shared,
+            &name("docs"),
+            id(9),
+            IndexLifecycle::Active,
+            config(),
+        )
+        .await;
+        shared
+            .set_fault_plan(vec![
+                CommitFault::UnknownNotApplied,
+                CommitFault::UnknownApplied,
+            ])
+            .expect("fault plan");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reads_c = Arc::clone(&reads);
+        let hooked = HookBackend::new(shared.clone()).on_before_read(move || {
+            let reads = Arc::clone(&reads_c);
+            async move {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(ktann::api::Error::new(ErrorKind::RetryableAbort));
+                }
+                Ok(())
+            }
+        });
+        let runtime = ktann::runtime::Runtime::new(
+            hooked,
+            RuntimeConfig::read_only()
+                .with_attempts(2, 2)
+                .expect("attempts")
+                .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+                .expect("backoff"),
+        )
+        .expect("runtime");
+
+        runtime
+            .drop_index("docs")
+            .await
+            .expect("recover_drop_after_unknown retries transient read abort");
+        assert_drop_complete(&shared, &name("docs")).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        runtime.shutdown().await.expect("shutdown");
+    }
+}

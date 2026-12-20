@@ -4,6 +4,8 @@
 //! admission budgets, scan ceiling resumption, fault-plan bounds, commit
 //! history redaction/replay, and transactional range-clear conflict/union rules.
 
+#![cfg(feature = "test-support")]
+
 use bytes::Bytes;
 use ktann::api::ErrorKind;
 use ktann::storage::backend::{

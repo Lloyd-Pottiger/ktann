@@ -9,6 +9,7 @@ def documentation_only(path):
     """Unknown paths and the Memory README's compiled examples need Rust CI."""
     return path in {
         "README.md",
+        "CHANGELOG.md",
         "CONTEXT.md",
         "AGENTS.md",
         "ktann-rocksdb/README.md",

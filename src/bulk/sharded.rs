@@ -367,7 +367,8 @@ pub(crate) fn scatter_records_stream(
 }
 
 /// Validates and sorts a bucket's `ShardLocations` in strict ascending Record-ID order,
-/// rejecting duplicate Record IDs with `RecordAlreadyExists` before any backend write.
+/// rejecting misrouted buckets with `Corruption` and duplicate Record IDs with
+/// `RecordAlreadyExists` before any backend write.
 pub(crate) fn verify_bucket_locations(
     bucket: u32,
     map: &ShardMap,
@@ -378,11 +379,16 @@ pub(crate) fn verify_bucket_locations(
         return Err(Error::corruption());
     }
     locs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let (Some(first), Some(last)) = (locs.first(), locs.last()) else {
+        return Err(Error::corruption());
+    };
+    // `locs` is sorted ascending by raw Record ID and `id_bucket` is monotone, so
+    // validating the endpoints checks every row in O(log B) before duplicate detection.
+    if map.id_bucket(&first.0) != bucket || map.id_bucket(&last.0) != bucket {
+        return Err(Error::corruption());
+    }
     if locs.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(Error::new(ErrorKind::RecordAlreadyExists));
-    }
-    if locs.iter().any(|(id, ..)| map.id_bucket(id) != bucket) {
-        return Err(Error::corruption());
     }
     Ok(())
 }
@@ -673,11 +679,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         } else {
             Vec::new()
         };
-        let rows_max_abs = if refinement_rounds > 0 {
-            max_abs_finite(&rows_ref.vectors)
-        } else {
-            0.0
-        };
+        let is_single_heavy = matches!(ownership, ShardTreeOwnership::SingleHeavy(_));
         let mut build_one_tree =
             |tree_key: &TreeKey, mut tagged: Vec<(usize, LeafMember<'_>)>| -> Result<()> {
                 check()?;
@@ -705,10 +707,27 @@ pub(crate) fn build_shard_leaves_with_parallelism(
                     check,
                 )?;
                 if refinement_rounds > 0 && tree_leaves.len() >= 2 {
+                    // Single-heavy shards own one Tree Key so a single slab pass suffices;
+                    // Light shards pack unrelated Tree Keys, so compute `max_abs` per tree
+                    // to avoid cross-tree `f32` underflow or `f64` fallback coupling.
+                    let tree_max_abs = if is_single_heavy {
+                        max_abs_finite(&rows_ref.vectors)
+                    } else {
+                        let mut m = 0.0_f32;
+                        for leaf in &tree_leaves {
+                            for &row_idx in &leaf.members {
+                                let v = max_abs_finite(rows_ref.vector(row_idx));
+                                if v > m {
+                                    m = v;
+                                }
+                            }
+                        }
+                        m
+                    };
                     refine_tree_leaves_flat(
                         kernel,
                         rows_ref,
-                        rows_max_abs,
+                        tree_max_abs,
                         &mut tree_leaves,
                         &mut owner,
                         min_leaf as usize,
@@ -1983,5 +2002,233 @@ mod tests {
             .kind(),
             ErrorKind::Corruption
         );
+    }
+
+    #[test]
+    fn light_shard_refinement_computes_max_abs_per_tree() {
+        use crate::api::FieldId;
+
+        let config = IndexConfig::new(4, Metric::L2)
+            .unwrap()
+            .with_fields(vec![FieldSchema::new("tenant", DataType::String).unwrap()])
+            .unwrap()
+            .with_tree_key_fields(vec![FieldId(0)])
+            .unwrap()
+            .with_leaf_partition_entries(2, 4)
+            .unwrap();
+        let manifest = test_manifest(config, 19);
+        let kernel = manifest.vector_kernel().unwrap();
+        let opts = BulkBuildOptions::new()
+            .with_sample_items(64)
+            .unwrap()
+            .with_refinement_rounds(4)
+            .unwrap();
+        let any_light = || ShardTreeOwnership::Light {
+            bounds: LightShardBounds { lo: None, hi: None },
+            heavy_in_bounds: &[],
+        };
+
+        let tk_tiny =
+            TreeKey::encode(&[DataType::String], &[Value::string("a_tiny").unwrap()]).unwrap();
+        let tk_unit =
+            TreeKey::encode(&[DataType::String], &[Value::string("b_unit").unwrap()]).unwrap();
+        let tk_huge =
+            TreeKey::encode(&[DataType::String], &[Value::string("c_huge").unwrap()]).unwrap();
+
+        // Tiny symmetric tree (`~1e-20`): paired +/- vectors whose cluster centroids can cancel
+        // toward zero while individual components underflow `f32` squaring if mixed with `~1.0`.
+        let tiny_vecs: [[f32; 4]; 12] = [
+            [1.0e-20, 0.0, 0.0, 0.0],
+            [-1.0e-20, 0.0, 0.0, 0.0],
+            [0.0, 1.0e-20, 0.0, 0.0],
+            [0.0, -1.0e-20, 0.0, 0.0],
+            [0.0, 0.0, 1.0e-20, 0.0],
+            [0.0, 0.0, -1.0e-20, 0.0],
+            [0.0, 0.0, 0.0, 1.0e-20],
+            [0.0, 0.0, 0.0, -1.0e-20],
+            [1.5e-20, 0.5e-20, 0.0, 0.0],
+            [-1.5e-20, -0.5e-20, 0.0, 0.0],
+            [0.5e-20, -1.5e-20, 0.0, 0.0],
+            [-0.5e-20, 1.5e-20, 0.0, 0.0],
+        ];
+        let unit_vecs: [[f32; 4]; 12] = [
+            [1.0, 0.1, 0.0, 0.0],
+            [1.1, -0.1, 0.2, 0.0],
+            [-1.0, 0.2, 0.0, 0.1],
+            [-0.9, -0.2, 0.1, 0.0],
+            [0.1, 1.0, 0.0, -0.1],
+            [-0.1, 1.2, 0.1, 0.0],
+            [0.0, -1.0, 0.2, 0.1],
+            [0.2, -1.1, -0.1, 0.0],
+            [0.0, 0.1, 1.0, 0.2],
+            [0.1, 0.0, 1.1, -0.2],
+            [0.0, -0.1, -1.0, 0.1],
+            [-0.1, 0.1, -1.2, 0.0],
+        ];
+        let huge_vecs: [[f32; 4]; 4] = [
+            [1.0e17, 0.0, 0.0, 0.0],
+            [-1.0e17, 0.0, 0.0, 0.0],
+            [0.0, 1.0e17, 0.0, 0.0],
+            [0.0, -1.0e17, 0.0, 0.0],
+        ];
+
+        let push_tree = |rows: &mut ShardRows, tk: &TreeKey, base_id: u32, vecs: &[[f32; 4]]| {
+            for (i, v) in vecs.iter().enumerate() {
+                rows.push_packed(
+                    row_meta(tk, base_id + i as u32),
+                    &kernel.preprocess(v).unwrap(),
+                );
+            }
+        };
+        let extract_tree = |built: &BuiltShard, tk: &TreeKey| -> Vec<(Vec<Bytes>, Vec<u32>)> {
+            built
+                .leaves
+                .iter()
+                .filter(|l| l.tree_key == *tk)
+                .map(|l| {
+                    let ids = l
+                        .members
+                        .iter()
+                        .map(|&idx| built.rows.rows[idx].id.clone())
+                        .collect();
+                    let bits = l
+                        .centroid
+                        .components()
+                        .iter()
+                        .map(|c| c.to_bits())
+                        .collect();
+                    (ids, bits)
+                })
+                .collect()
+        };
+
+        // 1. Tiny symmetric tree (`~1e-20`) alone vs paired with `~1.0` tree in a Light shard.
+        let mut tiny_alone = ShardRows::new(4);
+        push_tree(&mut tiny_alone, &tk_tiny, 100, &tiny_vecs);
+        let built_tiny_alone = build_shard_leaves_with_parallelism(
+            &manifest,
+            kernel,
+            opts,
+            tiny_alone,
+            any_light(),
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let tiny_expected = extract_tree(&built_tiny_alone, &tk_tiny);
+        assert!(tiny_expected.len() >= 2);
+
+        let mut tiny_with_unit = ShardRows::new(4);
+        push_tree(&mut tiny_with_unit, &tk_tiny, 100, &tiny_vecs);
+        push_tree(&mut tiny_with_unit, &tk_unit, 200, &unit_vecs);
+        let built_tiny_with_unit = build_shard_leaves_with_parallelism(
+            &manifest,
+            kernel,
+            opts,
+            tiny_with_unit,
+            any_light(),
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(extract_tree(&built_tiny_with_unit, &tk_tiny), tiny_expected);
+
+        // 2. Unit-scale tree (`~1.0`) alone vs paired with extreme-scale (`~1e17`) tree.
+        let mut unit_alone = ShardRows::new(4);
+        push_tree(&mut unit_alone, &tk_unit, 200, &unit_vecs);
+        let built_unit_alone = build_shard_leaves_with_parallelism(
+            &manifest,
+            kernel,
+            opts,
+            unit_alone,
+            any_light(),
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let unit_expected = extract_tree(&built_unit_alone, &tk_unit);
+        assert!(unit_expected.len() >= 2);
+
+        let mut unit_with_huge = ShardRows::new(4);
+        push_tree(&mut unit_with_huge, &tk_unit, 200, &unit_vecs);
+        push_tree(&mut unit_with_huge, &tk_huge, 300, &huge_vecs);
+        let built_unit_with_huge = build_shard_leaves_with_parallelism(
+            &manifest,
+            kernel,
+            opts,
+            unit_with_huge,
+            any_light(),
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(extract_tree(&built_unit_with_huge, &tk_unit), unit_expected);
+    }
+
+    #[test]
+    fn verify_bucket_locations_checks_bucket_bounds_before_duplicates() {
+        use super::super::plan::LightPool;
+        use super::super::stage::{BuildPlan, ShardMapData};
+
+        let cfg = IndexConfig::new(2, Metric::L2).unwrap();
+        let manifest = test_manifest(cfg, 29);
+        let kernel = manifest.vector_kernel().unwrap();
+        let shard_plan = ShardPlan {
+            id_bounds: vec![Bytes::from_static(b"m")],
+            heavy_trees: Vec::new(),
+            light_pool: Some(LightPool::new(0, Vec::new()).unwrap()),
+            total_shards: 1,
+        };
+        let plan =
+            BuildPlan::new(&manifest, BulkBuildOptions::new(), 1, shard_plan.clone()).unwrap();
+        let map =
+            ShardMapData::build(&plan, &shard_plan, &manifest, kernel, &[2], vec![2, 0]).unwrap();
+
+        let pk = PartitionKey::new(2).unwrap();
+        // Misrouted chunk carrying a duplicate ID in bucket 1's key range fails as `Corruption`,
+        // not `RecordAlreadyExists`.
+        let mut misrouted_dup = vec![
+            (Bytes::from_static(b"z1"), TreeId::INITIAL, pk, 1),
+            (Bytes::from_static(b"z1"), TreeId::INITIAL, pk, 1),
+        ];
+        assert_eq!(
+            verify_bucket_locations(0, &map, &mut misrouted_dup)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Mixed valid + misrouted duplicate also fails as `Corruption`.
+        let mut mixed_misrouted = vec![
+            (Bytes::from_static(b"a1"), TreeId::INITIAL, pk, 1),
+            (Bytes::from_static(b"z1"), TreeId::INITIAL, pk, 2),
+        ];
+        assert_eq!(
+            verify_bucket_locations(0, &map, &mut mixed_misrouted)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Properly routed duplicate fails as `RecordAlreadyExists`.
+        let mut routed_dup = vec![
+            (Bytes::from_static(b"a1"), TreeId::INITIAL, pk, 1),
+            (Bytes::from_static(b"a1"), TreeId::INITIAL, pk, 2),
+        ];
+        assert_eq!(
+            verify_bucket_locations(0, &map, &mut routed_dup)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::RecordAlreadyExists
+        );
+
+        // Distinct properly routed locations succeed sorted ascending.
+        let mut ok_locs = vec![
+            (Bytes::from_static(b"b1"), TreeId::INITIAL, pk, 2),
+            (Bytes::from_static(b"a1"), TreeId::INITIAL, pk, 1),
+        ];
+        verify_bucket_locations(0, &map, &mut ok_locs).unwrap();
+        assert_eq!(ok_locs[0].0.as_ref(), b"a1");
+        assert_eq!(ok_locs[1].0.as_ref(), b"b1");
     }
 }

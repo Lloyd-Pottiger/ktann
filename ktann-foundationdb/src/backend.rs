@@ -44,6 +44,7 @@ const FDB_MAX_VALUE_BYTES: usize = 100_000;
 const DEFAULT_MAX_MUTATIONS: usize = 10_000;
 const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
 const MAX_SCAN_PAGE_BYTES: usize = 4 << 20;
+const MAX_SCAN_TARGET_BYTES: usize = MAX_SCAN_PAGE_BYTES * 2;
 const MAX_CONCURRENT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann";
 
@@ -505,6 +506,9 @@ async fn batch_get(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    for key in &keys {
+        prefix.check_key_len(key)?;
+    }
     let mut values = Vec::with_capacity(keys.len());
     let mut slab = BytesMut::new();
     let mut spans = Vec::with_capacity(keys.len().min(MAX_CONCURRENT_READS));
@@ -649,6 +653,32 @@ async fn read_snapshot_consecutive(
     Ok(values)
 }
 
+fn scan_range_option<'a>(
+    prefix: &PhysicalPrefix,
+    start: &'a [u8],
+    end: &'a [u8],
+    limits: ScanLimits,
+) -> RangeOption<'a> {
+    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
+    // FoundationDB's C API narrows `limit` and `target_bytes` to `c_int` (`i32`);
+    // clamp both to positive `i32` bounds and cap `target_bytes` so wide scans
+    // with long namespace prefixes never ask for ~1 GiB in one range request.
+    let item_limit = limits.item_limit.saturating_add(1).min(i32::MAX as usize);
+    let candidate_items = item_limit.min(byte_limit.saturating_add(1));
+    let target_bytes = prefix
+        .len()
+        .saturating_mul(candidate_items)
+        .saturating_add(byte_limit)
+        .min(MAX_SCAN_TARGET_BYTES)
+        .min(i32::MAX as usize);
+    RangeOption {
+        limit: Some(item_limit),
+        target_bytes,
+        mode: StreamingMode::WantAll,
+        ..RangeOption::from(start..end)
+    }
+}
+
 async fn scan(
     transaction: &Transaction,
     prefix: &PhysicalPrefix,
@@ -666,20 +696,7 @@ async fn scan(
     let start = prefix.encode_key(range.start())?;
     let end = prefix.encode_key(range.end())?;
 
-    let candidate_items = limits
-        .item_limit
-        .saturating_add(1)
-        .min(byte_limit.saturating_add(1));
-    let target_bytes = prefix
-        .len()
-        .saturating_mul(candidate_items)
-        .saturating_add(byte_limit);
-    let options = RangeOption {
-        limit: Some(limits.item_limit.saturating_add(1)),
-        target_bytes,
-        mode: StreamingMode::WantAll,
-        ..RangeOption::from(start.as_ref()..end.as_ref())
-    };
+    let options = scan_range_option(prefix, start.as_ref(), end.as_ref(), limits);
     let mut batches = transaction.get_ranges(options, true);
 
     while let Some(batch) = batches.try_next().await.map_err(map_operation_error)? {
@@ -730,6 +747,9 @@ async fn batch_get_and_scan(
     limits: ScanLimits,
 ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
     limits.validate()?;
+    for key in &keys {
+        prefix.check_key_len(key)?;
+    }
     if keys.is_empty() {
         let pages = batch_scan(transaction, prefix, ranges, limits).await?;
         return Ok((Vec::new(), pages));
@@ -778,7 +798,7 @@ fn map_operation_error(error: FdbError) -> Error {
 fn map_commit_error(error: FdbError) -> Error {
     let kind = if error.is_maybe_committed() {
         ErrorKind::CommitOutcomeUnknown
-    } else if error.is_retryable_not_committed() {
+    } else if error.code() != FDB_TRANSACTION_TOO_OLD && error.is_retryable_not_committed() {
         ErrorKind::RetryableAbort
     } else {
         map_non_commit_error_kind(error.code())
@@ -856,6 +876,56 @@ mod tests {
             map_commit_error(FdbError::from_code(1021)).kind(),
             ErrorKind::CommitOutcomeUnknown,
         );
+        assert_eq!(
+            map_commit_error(FdbError::from_code(FDB_TRANSACTION_TOO_OLD)).kind(),
+            ErrorKind::Backend,
+        );
+    }
+
+    #[test]
+    fn scan_range_option_clamps_c_int_limit_and_target_bytes() {
+        let max_namespace = "n".repeat(255);
+        let prefix = fdb_prefix(&BackendNamespace::new(max_namespace).expect("max namespace"));
+        let start = prefix.encode_key(b"a").expect("start");
+        let end = prefix.encode_key(b"z").expect("end");
+
+        let huge = scan_range_option(
+            &prefix,
+            &start,
+            &end,
+            ScanLimits {
+                item_limit: usize::MAX,
+                byte_limit: usize::MAX,
+            },
+        );
+        assert_eq!(huge.limit, Some(i32::MAX as usize));
+        assert!(i32::try_from(huge.limit.unwrap()).is_ok_and(|n| n > 0));
+        assert_eq!(huge.target_bytes, MAX_SCAN_TARGET_BYTES);
+        assert!(i32::try_from(huge.target_bytes).is_ok_and(|n| n > 0));
+
+        let at_i32_max = scan_range_option(
+            &prefix,
+            &start,
+            &end,
+            ScanLimits {
+                item_limit: i32::MAX as usize,
+                byte_limit: MAX_SCAN_PAGE_BYTES,
+            },
+        );
+        assert_eq!(at_i32_max.limit, Some(i32::MAX as usize));
+        assert_eq!(at_i32_max.target_bytes, MAX_SCAN_TARGET_BYTES);
+
+        let small = scan_range_option(
+            &prefix,
+            &start,
+            &end,
+            ScanLimits {
+                item_limit: 10,
+                byte_limit: 1_024,
+            },
+        );
+        assert_eq!(small.limit, Some(11));
+        assert_eq!(small.target_bytes, prefix.len() * 11 + 1_024);
     }
 
     #[test]

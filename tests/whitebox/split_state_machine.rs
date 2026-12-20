@@ -2963,3 +2963,136 @@ async fn settle_by_hand(backend: &MemoryBackend, manifest: &IndexManifest) {
     }
     panic!("manual maintenance did not settle");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_collapse_root_and_non_root_split_re_reserves_root_and_succeeds() {
+    let backend = backend();
+    let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
+    let mut records = seed_records(&index, 1, 6).await;
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
+
+    // Split the initial root leaf so we have a level-2 root with two level-1
+    // children `[left, right]`.
+    let (left, right, old_root) =
+        complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+    let old_root = old_root.expect("root split installs new root");
+    assert_eq!(root_of(&backend, &manifest, &key).await, old_root);
+
+    // Grow `left` above `max_leaf` (4) while emptying `right` so `right` can
+    // merge out of `old_root` and `old_root` collapses, promoting the
+    // oversized `left` leaf to tree root.
+    insert_records(
+        &index,
+        &mut records,
+        &[(100, 0.05), (101, 0.10), (102, 0.15)],
+    )
+    .await;
+    let right_ids: Vec<Bytes> = scan_leaf_entries(&backend, &manifest, &key, right)
+        .await
+        .into_iter()
+        .map(|(rid_bytes, _)| rid_bytes)
+        .collect();
+    for rid_bytes in &right_ids {
+        index
+            .delete(rid_bytes.clone())
+            .await
+            .expect("delete right record");
+    }
+    records.retain(|(id, _)| !right_ids.contains(id));
+    assert!(
+        header_of(&backend, &manifest, &key, left)
+            .await
+            .expect("left header")
+            .entry_count()
+            > 4
+    );
+    assert_eq!(
+        header_of(&backend, &manifest, &key, right)
+            .await
+            .expect("right header")
+            .entry_count(),
+        0
+    );
+
+    // Merge empty `right` out of `old_root`, then collapse `old_root` so
+    // `left` becomes the tree's active root while still oversized.
+    let merge_epoch = header_of(&backend, &manifest, &key, right)
+        .await
+        .expect("right header")
+        .cache_epoch();
+    let mut txn = write_txn(&backend, &manifest).await;
+    let merged = topology::atomic_merge(
+        &mut txn,
+        tree_id,
+        right,
+        topology::AtomicMergePlan::Leaf {
+            snapshot_epoch: merge_epoch,
+            moves: &[],
+        },
+        &[],
+    )
+    .await
+    .expect("merge empty sibling");
+    assert!(matches!(
+        merged,
+        topology::AtomicMergeOutcome::Completed { .. }
+    ));
+    txn.commit().await.expect("commit merge");
+
+    let mut txn = write_txn(&backend, &manifest).await;
+    let collapsed = topology::collapse_root(&mut txn, tree_id, old_root)
+        .await
+        .expect("collapse root");
+    assert!(matches!(
+        collapsed,
+        topology::CollapseRootOutcome::Collapsed { new_root, .. } if new_root == left
+    ));
+    txn.commit().await.expect("commit collapse_root");
+    assert_eq!(root_of(&backend, &manifest, &key).await, left);
+    assert!(
+        header_of(&backend, &manifest, &key, left)
+            .await
+            .expect("left header")
+            .is_root()
+    );
+
+    // A non-root split reservation prepared before `collapse_root` must report
+    // `NeedsRootReservation` rather than failing with `InvalidArgument`.
+    let read = read_txn(&backend, &manifest).await;
+    let centroids = train_split_centroids(read, tree_id, left)
+        .await
+        .expect("train split centroids");
+    let non_root_keys = reserve_split_keys(&backend, &manifest, false).await;
+    let mut txn = write_txn(&backend, &manifest).await;
+    let stale_outcome = topology::split_or_expose(
+        &mut txn,
+        tree_id,
+        left,
+        non_root_keys,
+        [centroids.left(), centroids.right()],
+        None,
+        centroids.leaf_centers(),
+        None,
+        &[],
+    )
+    .await
+    .expect("stale non-root split reservation must not return InvalidArgument");
+    assert_eq!(
+        stale_outcome,
+        topology::SplitStart::Exposure(topology::ExposeOutcome::NeedsRootReservation)
+    );
+    txn.rollback().await;
+
+    // Re-driving the split completes cleanly and preserves exact membership.
+    let (new_left, new_right, new_root) =
+        complete_split_via_advance(&backend, &manifest, &key, left).await;
+    assert_ne!(new_left, new_right);
+    assert_ne!(new_root, Some(left));
+    assert_exact_membership(&backend, &manifest, &key, &records).await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+    runtime.shutdown().await.expect("shutdown");
+}

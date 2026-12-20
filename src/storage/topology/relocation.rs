@@ -383,13 +383,18 @@ async fn stage_leaf_moves<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let source = targets.source();
+    let mut seen_ids = BTreeSet::new();
     let mut moved: BTreeMap<PartitionKey, u64> = BTreeMap::new();
     for entry in moves {
+        if !seen_ids.insert(entry.record_id.as_ref()) {
+            return Err(Error::corruption());
+        }
         if entry.target == source || targets.header(entry.target).is_none() {
             return Err(Error::corruption());
         }
         *moved.entry(entry.target).or_default() += 1;
     }
+    drop(seen_ids);
     // Every moved code is re-encoded against its target's `LeafCenter`.
     let missing: Vec<PartitionKey> = moved
         .keys()
@@ -545,14 +550,6 @@ pub(crate) async fn relocate_raw_leaf_entries_with_centers<T: WriteTxn>(
         return Err(Error::corruption());
     }
     let index = txn.require_manifest()?.logical_index_id();
-
-    let mut seen_ids = BTreeSet::new();
-    for entry in moves {
-        if !seen_ids.insert(entry.record_id.as_ref()) {
-            return Err(Error::corruption());
-        }
-    }
-    drop(seen_ids);
 
     let moved = moves.len();
     let moved_count = u64::try_from(moved).map_err(|_| Error::corruption())?;
@@ -1019,6 +1016,66 @@ mod tests {
                     .await
                     .unwrap_err()
                     .kind(),
+                ErrorKind::Corruption
+            );
+
+            // Duplicate `record_id`s in `stage_merge_leaf_moves` fail closed
+            // with `Corruption` so `LeafCounter` cannot double-count a coalesced write.
+            let mut merge_raw = RecordingWriteTxn::default();
+            merge_raw.insert(
+                Bytes::from(keys::leaf_center_key(id(7), tree_id, pk(2))),
+                Bytes::from(
+                    LeafCenterValue::quantize(&[0.5, 0.5])
+                        .unwrap()
+                        .encode(&manifest)
+                        .unwrap(),
+                ),
+            );
+            let mut merge_txn = WriteLogicalTxn::for_index(merge_raw, &manifest, limits, bud);
+            let mut mutations = merge_txn.mutations();
+            let mut ready_targets = std::collections::BTreeMap::new();
+            ready_targets.insert(
+                pk(2),
+                PartitionHeader::new(1, 1, 1, Some(pk(10)), PartitionTransition::Ready).unwrap(),
+            );
+            let merge_targets = super::ReadyMergeTargets {
+                source: pk(1),
+                source_header: PartitionHeader::new(
+                    1,
+                    2,
+                    1,
+                    Some(pk(10)),
+                    PartitionTransition::Ready,
+                )
+                .unwrap(),
+                targets: ready_targets,
+            };
+            let dup = Bytes::from_static(b"dup");
+            let dup_moves = [
+                RawLeafDrainEntry {
+                    record_id: dup.clone(),
+                    raw_leaf_entry: raw_e1.clone(),
+                    target: pk(2),
+                    routing: &[1.0, 0.5],
+                },
+                RawLeafDrainEntry {
+                    record_id: dup,
+                    raw_leaf_entry: raw_e1,
+                    target: pk(2),
+                    routing: &[1.0, 0.5],
+                },
+            ];
+            assert_eq!(
+                super::stage_merge_leaf_moves(
+                    &mut merge_txn,
+                    &mut mutations,
+                    tree_id,
+                    &merge_targets,
+                    &dup_moves,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
                 ErrorKind::Corruption
             );
         }

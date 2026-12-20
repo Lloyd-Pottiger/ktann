@@ -752,7 +752,9 @@ impl BodyWave {
                                 },
                             )
                         }
-                        _ => unreachable!(),
+                        _ => unreachable!(
+                            "outer match only enters this arm for GroupLeg::Scan or GroupLeg::CatchUp"
+                        ),
                     };
                     match &loaded {
                         LoadedBody::Leaf(leaf) => {

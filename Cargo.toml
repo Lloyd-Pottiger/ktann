@@ -29,14 +29,11 @@ description = "K-means Tree Approximate Nearest Neighbor library"
 exclude = [
     "/.github",
     "/AGENTS.md",
-    "/AGENTS.override.md",
     "/CONTEXT.md",
-    "/GEMINI.md",
     "/Makefile",
     "/docs",
     "/examples",
     "/proptest-regressions",
-    "/refwiki",
     "/rust-toolchain.toml",
     "/tests",
 ]

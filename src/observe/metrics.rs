@@ -65,11 +65,6 @@ fn record_histogram(key: &Key, value: f64) {
 }
 
 #[inline]
-fn set_gauge(key: &Key, value: f64) {
-    metrics::with_recorder(|recorder| recorder.register_gauge(key, &METADATA)).set(value);
-}
-
-#[inline]
 fn adjust_gauge(key: &Key, delta: isize) {
     match delta.cmp(&0) {
         std::cmp::Ordering::Greater => {
@@ -479,9 +474,27 @@ pub(crate) fn cache_install_batch(level: PartitionKind, result: CacheInstallResu
     increment_counter(&keys::CACHE_INSTALL[level.index()][result.index()], count);
 }
 
-/// Publishes the currently accounted bytes of all cached bodies.
-pub(crate) fn cache_bytes(bytes: u64) {
-    set_gauge(&keys::CACHE_BYTES, bytes as f64);
+/// Adjusts the currently accounted bytes of all cached bodies by
+/// `current - previous`.
+///
+/// Additive gauge deltas allow multiple `Runtime` instances in one process to
+/// compose cleanly and converge to zero as caches drop.
+pub(crate) fn cache_bytes_delta(current: u64, previous: u64) {
+    match current.cmp(&previous) {
+        std::cmp::Ordering::Greater => {
+            metrics::with_recorder(|recorder| {
+                recorder.register_gauge(&keys::CACHE_BYTES, &METADATA)
+            })
+            .increment((current - previous) as f64);
+        }
+        std::cmp::Ordering::Less => {
+            metrics::with_recorder(|recorder| {
+                recorder.register_gauge(&keys::CACHE_BYTES, &METADATA)
+            })
+            .decrement((previous - current) as f64);
+        }
+        std::cmp::Ordering::Equal => {}
+    }
 }
 
 /// Counts Fixup queue offers by admission outcome.
@@ -826,7 +839,7 @@ mod tests {
             drop(MutationStageAccumulator::started(MutationStage::Routing));
             cache_lookup_batch(PartitionKind::Leaf, CacheLookupResult::Hit, 1);
             cache_install_batch(PartitionKind::Internal, CacheInstallResult::SkippedStale, 1);
-            cache_bytes(512);
+            cache_bytes_delta(512, 0);
             fixup_admission(FixupAdmission::Duplicate, 2);
             fixup_backlog_delta(3);
             fixup_backlog_delta(-1);

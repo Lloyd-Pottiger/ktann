@@ -264,6 +264,9 @@ impl CoarsePlan {
         let body_len = body.len();
         let mut r = Decoder::unbounded(body);
         let index_id = r.u64()?;
+        if index_id == 0 {
+            return Err(Error::corruption());
+        }
         let options = decode_build_options(&mut r)?;
         let memory_bytes = r.u64()?;
         let scatter_units = r.u32()?;
@@ -689,6 +692,9 @@ where
             0,
             empty,
         );
+    }
+    if scatter_units == 0 {
+        return Err(Error::invalid_argument());
     }
 
     let SampleReservoir {
@@ -1839,8 +1845,23 @@ mod tests {
             );
         }
 
-        // Noncanonical `CoarsePlan` header (`plan_buckets > 0` with zero `target_sample_rows`
-        // or zero `sample_threshold`) fails closed as `Corruption`.
+        // Noncanonical `CoarsePlan` header (`index_id == 0`, or `plan_buckets > 0` with zero
+        // `target_sample_rows` or zero `sample_threshold`) fails closed as `Corruption`.
+        let zero_id_coarse = build_frame(KIND_COARSE_PLAN, |w| {
+            w.u64(0);
+            encode_build_options(w, BulkBuildOptions::new());
+            w.u64(8 << 20);
+            w.u32(0);
+            w.u32(0);
+            w.u64(0);
+            w.bytes(&0_u128.to_be_bytes());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            CoarsePlan::from_bytes(zero_id_coarse).err().unwrap().kind(),
+            ErrorKind::Corruption
+        );
         for (target_rows, thresh) in [(0_u64, 1_u128), (10_u64, 0_u128)] {
             let bad_coarse = build_frame(KIND_COARSE_PLAN, |w| {
                 w.u64(spec.logical_index_id().get());
@@ -1858,6 +1879,21 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
+
+        // Non-empty sample with `scatter_units == 0` fails fast as `InvalidArgument`.
+        assert_eq!(
+            spec.plan_coarse(
+                recs[..4].iter().cloned().map(Ok),
+                None,
+                0,
+                BulkBuildOptions::new(),
+                &worker,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            ErrorKind::InvalidArgument
+        );
 
         // Noncanonical `PlanBucket` (all-1s salted flag or wrong `sub_k`) fails closed.
         let good_center = PackedI8Centers::from_flat_f32(4, &[1.0, 2.0, 3.0, 4.0]).unwrap();

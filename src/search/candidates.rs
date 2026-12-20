@@ -587,7 +587,8 @@ impl GlobalCandidatePool {
     /// table to only the survivors, bounding memory across repeated scans.
     fn compact(&mut self) {
         self.trim_to_cap();
-        let mut ids = Vec::with_capacity(self.ids.capacity());
+        let survivor_id_bytes: usize = self.candidates.iter().map(|c| c.id().len()).sum();
+        let mut ids = Vec::with_capacity(survivor_id_bytes);
         let mut remap = vec![u32::MAX; self.leaves.len()];
         let mut leaves = Vec::with_capacity(self.leaves.len().min(self.candidates.len()));
         for pending in &mut self.candidates {
@@ -1193,5 +1194,37 @@ mod tests {
             bitmap[row / 64] |= 1 << (row % 64);
         }
         bitmap
+    }
+
+    #[test]
+    fn compact_shrinks_id_arena_capacity_to_survivor_bytes() {
+        let mut pool = GlobalCandidatePool::new(2, 2).expect("valid pool");
+        // Admit many large-ID candidates with decreasing bounds so only the
+        // last two survive trimming and peak capacity far exceeds survivors.
+        let mut id_buf = [b'x'; 256];
+        for i in 0..64_u32 {
+            id_buf[..4].copy_from_slice(&i.to_be_bytes());
+            let d = 100.0 - f64::from(i);
+            pool.admit(
+                &id_buf,
+                DistanceBounds {
+                    optimistic: d,
+                    pessimistic: d,
+                },
+                test_leaf(),
+            );
+        }
+        let peak_cap = pool.ids.capacity();
+        assert!(peak_cap >= 1024);
+
+        pool.compact();
+        assert_eq!(pool.candidates.len(), 2);
+        assert_eq!(pool.ids.len(), 512);
+        assert!(
+            pool.ids.capacity() < peak_cap,
+            "compacted arena must drop peak capacity (got {}, peak {})",
+            pool.ids.capacity(),
+            peak_cap
+        );
     }
 }

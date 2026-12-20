@@ -5,9 +5,10 @@ invariants, and the end-to-end flow. The [domain glossary](../CONTEXT.md) define
 shared terminology. Module designs hold the authoritative current contracts;
 ADRs record the rationale behind hard-to-reverse architectural choices.
 
-KTANN has no stable release. Check public types and defaults against the current
-source; the [repository guide](../AGENTS.md) defines engineering and validation
-requirements.
+KTANN is in pre-1.0 early preview (`0.x`); public APIs and persistent formats
+may change without backward compatibility. Check public types and defaults
+against the current source; the [repository guide](../AGENTS.md) defines
+engineering and validation requirements.
 
 ## Module designs
 

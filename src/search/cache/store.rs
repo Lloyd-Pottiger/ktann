@@ -11,9 +11,10 @@
 //!   (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup warm-wave
 //!   reuse (`resolve_leaf_batch_with_peeked`).
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
-//!   `f32` rerank vectors using only residual capacity left after `Internal`
-//!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
-//!   heap allocations and shard write locks.
+//!   little-endian `f32`/`f16` rerank vectors (`Arc<[u8]>`) with exact `f64`
+//!   norms using only residual capacity left after `Internal` and `Leaf`, gated
+//!   lock-free before decoding so 1-hit rerank misses avoid heap allocations
+//!   and shard write locks.
 //!
 //! Three metadata tiers use independent clamped budgets (no global-tier
 //! eviction cascades or cross-tier atomic checks):
@@ -33,8 +34,8 @@
 //! Lock ordering: at most one shard lock is ever held at a time, and evicted
 //! payloads are always dropped outside every lock.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use xxhash_rust::xxh3::{Xxh3, xxh3_64, xxh3_64_with_seed};
 
@@ -629,6 +630,10 @@ pub(crate) struct PartitionCache {
     internal: ShardedClock<BodyKey, (u32, Arc<InternalBody>), NUM_SHARDS>,
     leaves: ShardedClock<BodyKey, Arc<LeafBody>, NUM_SHARDS>,
     records: ShardedClock<RecordKey, CachedRecord, NUM_SHARDS>,
+    /// Last byte total published to the process-global `ktann.cache.bytes`
+    /// additive gauge; synchronized on install/evict and subtracted on drop so
+    /// multiple `Runtime` instances in one process compose without overwriting.
+    published_bytes: Mutex<u64>,
     leaf_center_capacity_bytes: u64,
     leaf_centers: ShardedClock<BodyKey, Arc<LeafCenter>, NUM_SHARDS>,
     root_hint_capacity_bytes: u64,
@@ -662,6 +667,7 @@ impl PartitionCache {
             internal: ShardedClock::new(),
             leaves: ShardedClock::new(),
             records: ShardedClock::new(),
+            published_bytes: Mutex::new(0),
             leaf_center_capacity_bytes,
             leaf_centers: ShardedClock::new(),
             root_hint_capacity_bytes: tier_capacity(
@@ -750,8 +756,23 @@ impl PartitionCache {
         metrics::cache_install_batch(kind, CacheInstallResult::Installed, installed);
         metrics::cache_install_batch(kind, CacheInstallResult::SkippedStale, skipped_stale);
         metrics::cache_install_batch(kind, CacheInstallResult::SkippedOversized, oversized);
-        if installed > 0 {
-            metrics::cache_bytes(self.current_total_bytes());
+        if !slots.is_empty() {
+            self.sync_cache_bytes_metric();
+        }
+    }
+
+    /// Publishes the exact delta between `self.current_total_bytes()` and this
+    /// cache's last published contribution to the process-global
+    /// `ktann.cache.bytes` gauge.
+    fn sync_cache_bytes_metric(&self) {
+        let mut published = self
+            .published_bytes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let current = self.current_total_bytes();
+        if current != *published {
+            metrics::cache_bytes_delta(current, *published);
+            *published = current;
         }
     }
 
@@ -1496,6 +1517,18 @@ impl PartitionCache {
     }
 }
 
+impl Drop for PartitionCache {
+    fn drop(&mut self) {
+        let published = *self
+            .published_bytes
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if published > 0 {
+            metrics::cache_bytes_delta(0, published);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tree_directory_tests {
     use super::*;
@@ -1541,5 +1574,102 @@ mod tree_directory_tests {
             cache.note_root(id(1), &i64_tree_key(tenant), tid(2), pk(1));
         }
         assert!(cache.root_hints.used_bytes() <= cap);
+    }
+
+    #[test]
+    fn cache_bytes_gauge_tracks_eviction_only_installs_multiple_caches_and_drop() {
+        use ::metrics::{
+            Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString,
+            Unit,
+        };
+
+        struct AdditiveGauge(Arc<Mutex<f64>>);
+
+        impl GaugeFn for AdditiveGauge {
+            fn increment(&self, value: f64) {
+                *self.0.lock().unwrap() += value;
+            }
+
+            fn decrement(&self, value: f64) {
+                *self.0.lock().unwrap() -= value;
+            }
+
+            fn set(&self, _value: f64) {
+                panic!("ktann.cache.bytes must use additive deltas, never set()");
+            }
+        }
+
+        struct TestRecorder {
+            cache_bytes: Arc<Mutex<f64>>,
+        }
+
+        impl Recorder for TestRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+            fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
+                Counter::noop()
+            }
+
+            fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+                if key.name() == "ktann.cache.bytes" {
+                    Gauge::from_arc(Arc::new(AdditiveGauge(Arc::clone(&self.cache_bytes))))
+                } else {
+                    Gauge::noop()
+                }
+            }
+
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+        }
+
+        let cache_bytes = Arc::new(Mutex::new(0.0_f64));
+        let recorder = TestRecorder {
+            cache_bytes: Arc::clone(&cache_bytes),
+        };
+        let gauge_bytes = || *cache_bytes.lock().unwrap();
+
+        let make_record = |partition: u64, record_id: &[u8], epoch: u64| CachedRecordInstall {
+            index: id(1),
+            tree_id: tid(1),
+            partition: pk(partition),
+            record_id: RecordIdKey::from_slice(record_id),
+            epoch,
+            record: CachedRecord::new(Arc::from([0_u8; 16]), 1.0),
+        };
+        let entry_bytes = record_entry_bytes(2, 16);
+
+        ::metrics::with_local_recorder(&recorder, || {
+            // Budget fits two entries: pre-eviction frees one entry even if the
+            // incoming slot is `SkippedStale` (`installed == 0`).
+            let cache_a = PartitionCache::new(entry_bytes * 2);
+            cache_a.install_admitted_record_batch(vec![
+                make_record(1, b"r1", 5),
+                make_record(2, b"r2", 5),
+            ]);
+            assert_eq!(cache_a.total_bytes(), entry_bytes * 2);
+            assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
+
+            // Installing a stale epoch for `r1` alongside a full cache triggers
+            // pre-eviction (freeing one slot), then `install_slots` skips `r1`
+            // as stale (`installed == 0`): the gauge must drop to actual bytes.
+            cache_a.install_admitted_record_batch(vec![make_record(1, b"r1", 1)]);
+            assert_eq!(cache_a.total_bytes(), entry_bytes);
+            assert_eq!(gauge_bytes(), entry_bytes as f64);
+
+            // A second `PartitionCache` adds its own bytes instead of overwriting.
+            let cache_b = PartitionCache::new(entry_bytes * 2);
+            cache_b.install_admitted_record_batch(vec![make_record(3, b"r3", 1)]);
+            assert_eq!(cache_b.total_bytes(), entry_bytes);
+            assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
+
+            // Dropping caches subtracts only their own published bytes.
+            drop(cache_a);
+            assert_eq!(gauge_bytes(), entry_bytes as f64);
+            drop(cache_b);
+            assert_eq!(gauge_bytes(), 0.0);
+        });
     }
 }

@@ -197,7 +197,7 @@ async fn bulk_build_crash_child() {
     let encoded: Vec<u8> = receipts
         .iter()
         .flat_map(|receipt| {
-            let bytes = receipt.to_bytes().expect("encode receipt");
+            let bytes = receipt.to_bytes();
             let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
             framed.extend_from_slice(&bytes);
             framed

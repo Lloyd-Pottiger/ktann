@@ -1270,7 +1270,12 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 |permit, group| permit.run(|| publish_group(database, default_cf, prefix, group)),
             )
             .await;
-        observe::commit(&result);
+        // Pre-commit cancellation fails `CommitStart::begin` before native
+        // publication; exclude it from commit outcome metrics to match
+        // FoundationDB.
+        if !matches!(&result, Err(error) if error.kind() == ErrorKind::Cancelled) {
+            observe::commit(&result);
+        }
         result
     }
 

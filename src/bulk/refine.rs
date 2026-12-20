@@ -613,7 +613,7 @@ fn score_leaf_members(
 pub(super) fn refine_tree_leaves_flat(
     kernel: &VectorKernel,
     rows: &ShardRows,
-    rows_max_abs: f32,
+    tree_max_abs: f32,
     leaves: &mut [ShardLeaf],
     owner: &mut [u32],
     min_leaf: usize,
@@ -651,7 +651,7 @@ pub(super) fn refine_tree_leaves_flat(
     for round in 0..rounds {
         check()?;
         let use_f32 =
-            clustering::safe_for_f32_pair(kernel, rows_max_abs, max_abs_finite(&flat_centers));
+            clustering::safe_for_f32_pair(kernel, tree_max_abs, max_abs_finite(&flat_centers));
         let neighbors =
             compute_intra_shard_neighbors(kernel, &flat_centers, use_f32, parallelism, check)?;
 

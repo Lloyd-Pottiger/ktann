@@ -571,6 +571,9 @@ async fn load_internal_source<T: ReadOps>(
             .scan_raw(&range, cursor.as_ref(), INTERNAL_MERGE_SCAN_LIMITS)
             .await?;
         for (raw_key, raw_value) in items {
+            if children.len() >= expected {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
             let child = keys::parse_raw_child_key(prefix, &raw_key)?;
             let entry = ChildEntry::decode(manifest, &raw_value)?;
             if entry.model().format() != expected_format {
@@ -627,4 +630,63 @@ fn merge_followups(
     }
     followups.extend(target_followups);
     followups
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, TreeId};
+    use crate::storage::ReadLogicalTxn;
+    use crate::storage::keys;
+    use crate::storage::test_support::MockReadTxn;
+    use crate::storage::values::{
+        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
+    };
+
+    use super::load_internal_source;
+
+    fn pk(raw: u64) -> PartitionKey {
+        PartitionKey::new(raw).expect("nonzero partition key")
+    }
+
+    #[tokio::test]
+    async fn load_internal_source_fails_closed_early_on_excess_child_entries() {
+        let index = LogicalIndexId::new(1).expect("nonzero index");
+        let config = IndexConfig::new(2, Metric::L2).expect("valid config");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
+        let tree_id = TreeId::INITIAL;
+        let source = pk(2);
+        let child_val = ChildEntry::new(vec![1.0, 0.0]).encode(&manifest).unwrap();
+        let header = PartitionHeader::new_internal(
+            2,
+            1,
+            1,
+            Some(pk(1)),
+            PartitionTransition::Ready,
+            [1; 16],
+        )
+        .unwrap();
+
+        let mut data = BTreeMap::new();
+        data.insert(
+            keys::child_entry_key(index, tree_id, source, pk(10)),
+            child_val,
+        );
+        // Second entry exceeds `header.entry_count() == 1`; even with an
+        // invalid payload, `load_internal_source` must reject immediately.
+        data.insert(
+            keys::child_entry_key(index, tree_id, source, pk(11)),
+            vec![0xff; 3],
+        );
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        assert_eq!(
+            load_internal_source(&mut txn, &manifest, tree_id, source, header)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
 }

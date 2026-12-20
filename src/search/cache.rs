@@ -2,10 +2,11 @@
 //! bodies and leaf canonical record vectors.
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
-//! Validated canonical `f32` vectors from leaves are cached under
-//! [`PartitionKind::Record`] keyed by `(index, tree_id, partition, record_id)`
-//! and validated against the leaf's monotonic `cache_epoch`; `OpaquePayload`
-//! and filter fields are never cached.
+//! Validated canonical little-endian `f32`/`f16` vectors (`Arc<[u8]>`) and
+//! exact `f64` norms from leaves are cached under [`PartitionKind::Record`]
+//! keyed by `(index, tree_id, partition, record_id)` and validated against the
+//! leaf's monotonic `cache_epoch`; `OpaquePayload` and filter fields are never
+//! cached.
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
 //! Older cached epochs are reported as stale misses under the shard read lock

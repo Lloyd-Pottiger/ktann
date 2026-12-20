@@ -180,10 +180,13 @@ fn quantize_i8_validated(
     if !raw_scale.is_finite() || raw_scale.is_sign_negative() {
         return Err(Error::invalid_argument());
     }
-    let scale = if raw_scale == 0.0 { 0.0 } else { raw_scale };
+    if raw_scale == 0.0 {
+        codes_out.fill(0);
+        return Ok((zero, 0));
+    }
     Ok((
         CodeHeader {
-            scale,
+            scale: raw_scale,
             code_norm_squared,
         },
         code_sum,
@@ -256,7 +259,7 @@ pub(super) fn validate_i8(encoded: &[u8], dimension: usize) -> Result<CodeHeader
     if !canonical_nonnegative(header.scale) {
         return Err(corrupt());
     }
-    if header.code_norm_squared == 0 && header.scale.to_bits() != 0 {
+    if (header.code_norm_squared == 0) != (header.scale.to_bits() == 0) {
         return Err(corrupt());
     }
 
@@ -585,4 +588,41 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
 
 const fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i8_scale_underflow_canonicalizes_to_zero_and_validate_rejects_nonzero_norm() {
+        // Tiny subnormal underflows `exact_scale as f32` to `0.0`: must
+        // canonicalize to zero scale, zero norm, zero codes, and zero sum.
+        let tiny = [f32::from_bits(1); 4];
+        let (header, codes, sum) = quantize_i8_with_sum(&tiny).expect("subnormal quantizes");
+        assert_eq!(header.scale.to_bits(), 0);
+        assert_eq!(header.code_norm_squared, 0);
+        assert_eq!(sum, 0);
+        assert!(codes.iter().all(|&c| c == 0));
+
+        // Direct in-place quantization also clears pre-existing non-zero slots.
+        let mut dirty = [7_i8; 4];
+        let (in_place_header, in_place_sum) =
+            quantize_i8_into(&tiny, &mut dirty).expect("in-place subnormal quantizes");
+        assert_eq!(in_place_header.scale.to_bits(), 0);
+        assert_eq!(in_place_header.code_norm_squared, 0);
+        assert_eq!(in_place_sum, 0);
+        assert_eq!(dirty, [0_i8; 4]);
+
+        // Persisted payload with `scale == 0.0` and `code_norm_squared != 0`
+        // must fail closed with `Corruption`.
+        let mut encoded = Vec::with_capacity(HEADER_BYTES + 1);
+        encoded.extend_from_slice(&0.0_f32.to_le_bytes());
+        encoded.extend_from_slice(&(127_u32 * 127_u32).to_le_bytes());
+        encoded.push(127_u8);
+        assert_eq!(
+            validate_i8(&encoded, 1).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+    }
 }

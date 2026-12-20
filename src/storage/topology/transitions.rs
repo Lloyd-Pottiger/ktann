@@ -1,6 +1,8 @@
 //! Atomic split and merge state transitions.
 //! Each operation leaves committed topology searchable and rolls back on error.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
@@ -131,6 +133,10 @@ pub enum ExposeOutcome {
     SourceAdvanced,
     /// The source's current parent cannot accept new children right now.
     ParentNotAccepting,
+    /// The source was concurrently promoted to tree root (e.g. by
+    /// [`collapse_root`]) after the caller reserved non-root keys, so the
+    /// caller must reserve a fresh `new_root` key and supply `source_centroid`.
+    NeedsRootReservation,
 }
 
 /// Outcome of [`finalize_split`], retaining the committed Headers of the
@@ -243,15 +249,19 @@ pub async fn split_or_expose<T: WriteTxn>(
         && split.source_header.cache_epoch() == plan.snapshot_epoch
     {
         let manifest = txn.require_manifest()?;
+        let counter_key: Bytes =
+            keys::leaf_counter_key(manifest.logical_index_id(), tree_id, source).into();
         match stage_atomic_leaf_split(txn, manifest, tree_id, &split, plan) {
             Ok((mut mutations, clear_range, outcome))
-                if txn.can_apply_with_clear(&mutations, Some(&clear_range)) =>
+                if txn.can_protect_and_apply_with_clear(
+                    &[counter_key.as_ref()],
+                    &mutations,
+                    Some(&clear_range),
+                ) =>
             {
                 // The atomic split moves exactly the snapshot entries, so it fences the
                 // source's counter: any concurrent membership change aborts it.
-                txn.protect(vec![
-                    keys::leaf_counter_key(manifest.logical_index_id(), tree_id, source).into(),
-                ])?;
+                txn.protect(vec![counter_key])?;
                 mutations.clear_range(clear_range)?;
                 txn.apply_final(mutations).await?;
                 return Ok(outcome);
@@ -385,7 +395,9 @@ async fn lock_split_source<'c, T: WriteTxn>(
     }
 
     let parent = if source_header.is_root() {
-        let new_root = new_root.ok_or_else(Error::invalid_argument)?;
+        let Some(new_root) = new_root else {
+            return Ok(Err(ExposeOutcome::NeedsRootReservation));
+        };
         let tree_key = lock_root_tree_manifest(txn, manifest, tree_id, source).await?;
         SplitParent::NewRoot { new_root, tree_key }
     } else {
@@ -646,12 +658,16 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     // Relocate every snapshot LeafEntry, re-encoded against its target's
     // center, and repoint its RecordLocation (establishing write conflicts
     // against any racing remote mutation).
+    let mut seen_ids = BTreeSet::new();
     for (((record_id, raw_leaf_entry), &go_left), routing) in plan
         .entries
         .iter()
         .zip(plan.assign_left)
         .zip(plan.routings.chunks_exact(dimension))
     {
+        if !seen_ids.insert(record_id.as_ref()) {
+            return Err(Error::corruption());
+        }
         let entry = RawLeafDrainEntry {
             record_id: record_id.clone(),
             raw_leaf_entry: raw_leaf_entry.clone(),
@@ -1243,10 +1259,10 @@ pub async fn collapse_root<T: WriteTxn>(
             },
         )
         .await?;
-    let Some((items, _)) = pages.pop() else {
+    let Some((items, next_cursor)) = pages.pop() else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    if items.len() != 1 {
+    if items.len() != 1 || next_cursor.is_some() {
         return Err(Error::corruption());
     }
     let (raw_child_key, raw_child_val) = &items[0];
@@ -1452,12 +1468,12 @@ mod tests {
     use bytes::Bytes;
 
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, TreeId, Value};
-    use crate::search::rabitq::{CentroidFormat, ValidatedRaBitQ};
+    use crate::search::rabitq::{CentroidFormat, LeafCenter, ValidatedRaBitQ};
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::digest::MultisetDigest;
     use crate::storage::keys::{self, TreeKey};
-    use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk};
+    use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk, test_manifest};
     use crate::storage::values::{
         ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafCounter,
         LeafEntry, MAINTENANCE_HINT_VALUE, PartitionCentroid, PartitionHeader, PartitionTransition,
@@ -1565,7 +1581,6 @@ mod tests {
             ReservedSplitKeys::root(pk(9), pk(2), pk(1)),
             ReservedSplitKeys::root(pk(1), pk(2), pk(3)),
             ReservedSplitKeys::root(pk(2), pk(2), pk(3)),
-            ReservedSplitKeys::non_root(pk(2), pk(3)),
         ] {
             assert_eq!(
                 split_or_expose(
@@ -1585,6 +1600,26 @@ mod tests {
                 ErrorKind::InvalidArgument
             );
         }
+
+        // A non-root reservation observing a concurrently promoted root reports
+        // `NeedsRootReservation` so the split driver can reserve a `new_root`
+        // key instead of failing with a non-retryable `InvalidArgument`.
+        assert_eq!(
+            split_or_expose(
+                &mut txn,
+                tree_id,
+                pk(1),
+                ReservedSplitKeys::non_root(pk(2), pk(3)),
+                [&left_c, &right_c],
+                None,
+                Some([&left_lc, &right_lc]),
+                None,
+                &[],
+            )
+            .await
+            .unwrap(),
+            SplitStart::Exposure(ExposeOutcome::NeedsRootReservation)
+        );
 
         // First call installs `new_root` (pk 9, level 2, Ready, 3 children),
         // updates `TreeManifest.root = pk(9)`, transitions `pk(1)` to non-root
@@ -2390,5 +2425,153 @@ mod tests {
         assert!(!after_collapse.contains(&keys::header_key(id(1), tree_id, pk(1))));
         assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(1))));
         assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(3))));
+    }
+
+    #[tokio::test]
+    async fn atomic_leaf_split_rejects_duplicate_record_ids() {
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(1, 2)
+            .unwrap();
+        let manifest = test_manifest(1, config, [7; 32]);
+        let tree_id = TreeId::INITIAL;
+        let tree_key = empty_tree_key();
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 65_536,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 64,
+            max_mutation_bytes: 256 * 1024,
+            mutation_key_overhead_bytes: 0,
+        };
+        let mut raw = RecordingWriteTxn::default();
+        raw.insert(
+            Bytes::from(keys::tree_manifest_key(id(1), &tree_key)),
+            Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
+        );
+        let (stored, counter) = PartitionHeader::new(1, 3, 1, None, PartitionTransition::Ready)
+            .unwrap()
+            .into_stored();
+        raw.insert(
+            Bytes::from(keys::header_key(id(1), tree_id, pk(1))),
+            Bytes::from(stored.encode().unwrap()),
+        );
+        raw.insert(
+            Bytes::from(keys::leaf_counter_key(id(1), tree_id, pk(1))),
+            Bytes::from(counter.unwrap().encode()),
+        );
+        let source_center = LeafCenter::quantize(&[0.5, 0.5]).unwrap();
+        let raw_entry = Bytes::from(
+            LeafEntry::new(
+                Vec::new(),
+                ValidatedRaBitQ::encode(&[0.0, 0.0], &source_center)
+                    .unwrap()
+                    .as_bytes()
+                    .clone(),
+            )
+            .encode(&manifest)
+            .unwrap(),
+        );
+        let dup_id = Bytes::from_static(b"dup");
+        let entries = vec![
+            (dup_id.clone(), raw_entry.clone()),
+            (dup_id, raw_entry.clone()),
+            (Bytes::from_static(b"other"), raw_entry),
+        ];
+        let plan = AtomicLeafSplitPlan {
+            snapshot_epoch: 1,
+            entries: &entries,
+            assign_left: &[true, true, false],
+            routings: &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        };
+        let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
+        let right_c = PartitionCentroid::new(&[1.0_f32, 1.0]).unwrap();
+        let source_c = PartitionCentroid::new(&[0.5_f32, 0.5]).unwrap();
+        let left_lc = LeafCenterValue::quantize(&[0.0_f32, 0.0]).unwrap();
+        let right_lc = LeafCenterValue::quantize(&[1.0_f32, 1.0]).unwrap();
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        assert_eq!(
+            split_or_expose(
+                &mut txn,
+                tree_id,
+                pk(1),
+                ReservedSplitKeys::root(pk(9), pk(10), pk(11)),
+                [&left_c, &right_c],
+                Some(&source_c),
+                Some([&left_lc, &right_lc]),
+                Some(&plan),
+                &[],
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corruption
+        );
+    }
+
+    #[tokio::test]
+    async fn collapse_root_rejects_extra_oversized_child_page() {
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(1, 2)
+            .unwrap()
+            .with_internal_partition_entries(2, 4)
+            .unwrap();
+        let manifest = test_manifest(1, config, [7; 32]);
+        let tree_id = TreeId::INITIAL;
+        let tree_key = empty_tree_key();
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 512 * 1024,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 64,
+            max_mutation_bytes: 512 * 1024,
+            mutation_key_overhead_bytes: 0,
+        };
+        let c0 = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
+        let d0 = child_entry_digest(pk(2), &c0);
+        let mut raw = RecordingWriteTxn::default();
+        raw.insert(
+            Bytes::from(keys::tree_manifest_key(id(1), &tree_key)),
+            Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
+        );
+        raw.insert(
+            Bytes::from(keys::header_key(id(1), tree_id, pk(1))),
+            Bytes::from(
+                StoredHeader::from(
+                    PartitionHeader::new_internal(
+                        2,
+                        1,
+                        1,
+                        None,
+                        PartitionTransition::Ready,
+                        d0.to_be_bytes(),
+                    )
+                    .unwrap(),
+                )
+                .encode()
+                .unwrap(),
+            ),
+        );
+        raw.insert(
+            Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(2))),
+            Bytes::from(ChildEntry::from_centroid(c0).encode(&manifest).unwrap()),
+        );
+        // A second corrupt key > 256 KiB forces `ScanPageBuilder` to return
+        // `items.len() == 1` with `next_cursor = Some(...)`.
+        raw.insert(
+            Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(3))),
+            Bytes::from(vec![0xff_u8; 300 * 1024]),
+        );
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        assert_eq!(
+            collapse_root(&mut txn, tree_id, pk(1))
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 }

@@ -24,7 +24,7 @@ use crate::storage::keys;
 use crate::storage::values::{BuildState, IndexLifecycle, IndexManifest};
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn};
 
-use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
+use super::{CancellationDropGuard, CpuAdmission, OperationContext, lifecycle::RetryPolicy};
 
 pub(crate) mod pipeline;
 pub(crate) mod primitives;
@@ -81,6 +81,37 @@ impl<'a, B: Backend> BulkContext<'a, B> {
     ) -> Result<T> {
         self.context.compute(|_options| work()).await
     }
+
+    /// Runs synchronous cleanup work off Tokio while retaining foreground
+    /// admission, even after caller cancellation or deadline expiry.
+    pub(crate) async fn cleanup_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.context.cleanup_blocking(work).await
+    }
+
+    /// Defers outer `run_foreground` future-drop on cancellation/deadline while
+    /// the returned guard is held so local scratch cleanup always completes
+    /// before returning.
+    pub(crate) fn defer_cancellation_drop(&self) -> CancellationDropGuard {
+        self.context.defer_cancellation_drop()
+    }
+
+    /// Runs one inner commit step under `self.options()` cancellation/deadline
+    /// with a fresh re-armable commit boundary.
+    pub(crate) async fn run_commit_step<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut BulkContext<'_, B>) -> Result<T>,
+    ) -> Result<T> {
+        let retry = self.retry;
+        self.context
+            .run_commit_step(async |ctx| {
+                let mut step_bulk = BulkContext::new(ctx, retry);
+                work(&mut step_bulk).await
+            })
+            .await
+    }
 }
 
 /// Commit target for [`retry_write_loop`]: either a foreground [`BulkContext`]
@@ -92,6 +123,13 @@ pub(super) enum BulkWriteCommit<'a, 'b, B: Backend> {
 }
 
 impl<B: Backend> BulkWriteCommit<'_, '_, B> {
+    fn options(&self) -> &OperationOptions {
+        match self {
+            Self::Context(bulk) => bulk.options(),
+            Self::Direct(options) => options,
+        }
+    }
+
     fn checkpoint(&self) -> Result<()> {
         match self {
             Self::Context(bulk) => bulk.checkpoint(),
@@ -143,10 +181,16 @@ where
                 {
                     return Err(e);
                 }
-                Err(e) => retry.after_commit_error(op, &mut attempts, e).await?,
+                Err(e) => {
+                    retry
+                        .after_commit_error(op, &mut attempts, e, commit.options())
+                        .await?;
+                }
             },
             Err(e) if e.kind() == ErrorKind::RetryableAbort => {
-                retry.wait_or_exhaust(op, &mut attempts).await?;
+                retry
+                    .wait_or_exhaust_options(op, &mut attempts, commit.options())
+                    .await?;
             }
             Err(e) => return Err(e),
         }
@@ -334,7 +378,7 @@ where
                 if error.kind() == ErrorKind::BulkBuildSuperseded
                     && !retry.would_exhaust(attempts) =>
             {
-                retry.wait(attempts).await;
+                retry.wait_options(attempts, bulk.options()).await?;
                 attempts += 1;
             }
             Err(error) => return Err(error),

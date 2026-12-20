@@ -361,6 +361,7 @@ impl PartitionHeader {
         child_digest: [u8; 16],
     ) -> Result<Self> {
         validate_transition(transition)?;
+        validate_root_transition(parent_hint, transition)?;
         if level <= 1 || (entry_count == 0 && child_digest != [0; 16]) {
             return Err(Error::invalid_argument());
         }
@@ -429,6 +430,7 @@ impl PartitionHeader {
     /// preserving `parent_hint` and `child_digest`.
     pub fn with_transition(mut self, transition: PartitionTransition) -> Result<Self> {
         validate_transition(transition)?;
+        validate_root_transition(self.parent_hint, transition)?;
         self.transition = transition;
         Ok(self)
     }
@@ -441,9 +443,7 @@ impl PartitionHeader {
         transition: PartitionTransition,
     ) -> Result<Self> {
         validate_transition(transition)?;
-        if parent_hint.is_none() && transition != PartitionTransition::Ready {
-            return Err(Error::invalid_argument());
-        }
+        validate_root_transition(parent_hint, transition)?;
         self.parent_hint = parent_hint;
         self.transition = transition;
         Ok(self)
@@ -687,6 +687,7 @@ impl LeafHeader {
     /// Creates a leaf structure value.
     pub fn new(parent_hint: Option<PartitionKey>, transition: PartitionTransition) -> Result<Self> {
         validate_transition(transition)?;
+        validate_root_transition(parent_hint, transition)?;
         Ok(Self {
             parent_hint,
             transition,
@@ -1424,6 +1425,7 @@ fn decode_partition_header<B: AsRef<[u8]>>(decoder: &mut Decoder<B>) -> Result<S
         },
     };
     validate_transition(transition).map_err(|_| Error::corruption())?;
+    validate_root_transition(parent_hint, transition).map_err(|_| Error::corruption())?;
     match level {
         0 => Err(Error::corruption()),
         1 => Ok(StoredHeader::Leaf(
@@ -1530,6 +1532,16 @@ fn validate_transition(transition: PartitionTransition) -> Result<()> {
     }
 }
 
+fn validate_root_transition(
+    parent_hint: Option<PartitionKey>,
+    transition: PartitionTransition,
+) -> Result<()> {
+    if parent_hint.is_none() && transition != PartitionTransition::Ready {
+        return Err(Error::invalid_argument());
+    }
+    Ok(())
+}
+
 const fn encode_state_kind(kind: PartitionState) -> u8 {
     match kind {
         PartitionState::Ready => 0,
@@ -1544,5 +1556,73 @@ fn decode_state_kind(tag: u8) -> Result<PartitionState> {
         1 => Ok(PartitionState::ReceivingSplit),
         2 => Ok(PartitionState::DrainingSplit),
         _ => Err(Error::corruption()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ErrorKind;
+
+    fn pk(raw: u64) -> PartitionKey {
+        PartitionKey::new(raw).expect("nonzero partition key")
+    }
+
+    #[test]
+    fn root_must_be_ready_in_constructors_and_decode() {
+        let non_ready = [
+            PartitionTransition::ReceivingSplit { source: pk(2) },
+            PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(3),
+            },
+        ];
+        let ready_root_leaf =
+            PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).unwrap();
+        let ready_root_internal =
+            PartitionHeader::new_internal(2, 1, 1, None, PartitionTransition::Ready, [1; 16])
+                .unwrap();
+
+        for transition in non_ready {
+            assert_eq!(
+                LeafHeader::new(None, transition).unwrap_err().kind(),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(
+                PartitionHeader::new_internal(2, 1, 1, None, transition, [1; 16])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(
+                ready_root_leaf
+                    .with_transition(transition)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+            assert_eq!(
+                ready_root_internal
+                    .with_transition(transition)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+
+            // Corrupt wire bytes encoding `parent_hint == 0` with a non-Ready
+            // transition must fail closed in `StoredHeader::decode` as well as
+            // `decode_for_partition`.
+            for level in [1, 2] {
+                let raw_header = StoredHeader::from(
+                    PartitionHeader::new(level, 0, 0, None, transition).unwrap(),
+                )
+                .encode()
+                .unwrap();
+                assert_eq!(
+                    StoredHeader::decode(&raw_header).unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+            }
+        }
     }
 }

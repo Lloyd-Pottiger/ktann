@@ -9,6 +9,7 @@ keywords.workspace = true
 categories.workspace = true
 description = "In-memory transactional storage adapter for KTANN"
 readme = "README.md"
+exclude = ["/tests"]
 
 [features]
 default = []
@@ -21,10 +22,6 @@ ktann = { version = "0.1.0", path = ".." }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-
-[[test]]
-name = "test_controls"
-required-features = ["test-support"]
 
 [lints]
 workspace = true

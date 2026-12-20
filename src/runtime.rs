@@ -387,16 +387,147 @@ impl<B: Backend> CpuAdmission<B> {
     }
 }
 
+/// Shared pre-commit cancellation gate between [`run_with_commit_gate`] and
+/// [`OperationContext::commit`].
+///
+/// Each commit attempt arms a fresh `(CommitCancellation, CommitStart)` pair.
+/// A definite [`ErrorKind::RetryableAbort`] resets the gate to `Idle` so
+/// retry attempts keep full `tokio::select!` and `CommitStart` enforcement.
+/// Non-retryable outcomes (`Ok`, `CommitOutcomeUnknown`, or fatal error) latch
+/// the gate permanently.
+struct CommitGate {
+    state: std::sync::Mutex<CommitGateInner>,
+}
+
+struct CommitGateInner {
+    phase: CommitGatePhase,
+    /// Non-zero while an active local cleanup scope (such as Bulk Build's
+    /// `ScratchDir`) requires unwinding through its cleanup handler instead of
+    /// being dropped directly by `tokio::select!`.
+    defer_drop: usize,
+}
+
+enum CommitGatePhase {
+    Idle,
+    InFlight(CommitCancellation),
+    Latched,
+    Cancelled,
+}
+
+impl CommitGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CommitGateInner {
+                phase: CommitGatePhase::Idle,
+                defer_drop: 0,
+            }),
+        }
+    }
+
+    fn begin_attempt(&self) -> Option<CommitStart> {
+        let mut guard = lock_mutex(&self.state);
+        match guard.phase {
+            CommitGatePhase::Idle => {
+                let (cancel, start) = CommitCancellation::pair();
+                guard.phase = CommitGatePhase::InFlight(cancel);
+                Some(start)
+            }
+            CommitGatePhase::Cancelled => None,
+            CommitGatePhase::Latched => Some(CommitStart::uncontrolled()),
+            CommitGatePhase::InFlight(_) => {
+                debug_assert!(false, "commit requires exclusive &mut OperationContext");
+                Some(CommitStart::uncontrolled())
+            }
+        }
+    }
+
+    fn try_cancel(&self) -> bool {
+        let mut guard = lock_mutex(&self.state);
+        if guard.defer_drop > 0 {
+            return false;
+        }
+        match &guard.phase {
+            CommitGatePhase::Idle => {
+                guard.phase = CommitGatePhase::Cancelled;
+                true
+            }
+            CommitGatePhase::InFlight(cancel) => {
+                if cancel.cancel() {
+                    guard.phase = CommitGatePhase::Cancelled;
+                    true
+                } else {
+                    false
+                }
+            }
+            CommitGatePhase::Latched => false,
+            CommitGatePhase::Cancelled => true,
+        }
+    }
+
+    fn rearm_after_abort(&self) {
+        let mut guard = lock_mutex(&self.state);
+        if matches!(guard.phase, CommitGatePhase::InFlight(_)) {
+            guard.phase = CommitGatePhase::Idle;
+        }
+    }
+
+    fn latch(&self) {
+        let mut guard = lock_mutex(&self.state);
+        if !matches!(guard.phase, CommitGatePhase::Cancelled) {
+            guard.phase = CommitGatePhase::Latched;
+        }
+    }
+
+    fn inc_defer_drop(&self) {
+        let mut guard = lock_mutex(&self.state);
+        guard.defer_drop = guard.defer_drop.saturating_add(1);
+    }
+
+    fn dec_defer_drop(&self) {
+        let mut guard = lock_mutex(&self.state);
+        guard.defer_drop = guard.defer_drop.saturating_sub(1);
+    }
+}
+
+/// RAII guard returned by [`OperationContext::defer_cancellation_drop`] that
+/// prevents an outer `run_foreground` `tokio::select!` from dropping an
+/// operation before its synchronous cleanup handler finishes.
+pub(crate) struct CancellationDropGuard {
+    gate: Option<Arc<CommitGate>>,
+}
+
+impl Drop for CancellationDropGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.dec_defer_drop();
+        }
+    }
+}
+
+/// Fail-closed drop guard for an in-flight [`OperationContext::commit`] future:
+/// if dropped before returning without cancellation winning, latches the gate.
+struct InFlightCommitGuard {
+    gate: Option<Arc<CommitGate>>,
+}
+
+impl Drop for InFlightCommitGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.latch();
+        }
+    }
+}
+
 /// Commit-cancellation boundary attached to one [`OperationContext`].
 ///
 /// Read-only operations fail closed if [`OperationContext::commit`] is ever
-/// invoked. Mutating operations arm one one-shot [`CommitStart`] for their
-/// first native commit (uncontrolled when no cancellation token or deadline is
-/// configured) and switch to uncontrolled starts for later resumable steps once
-/// the caller cancellation race has already been decided.
+/// invoked. Mutating operations arm a re-armable [`CommitGate`] when a
+/// cancellation token or deadline is configured (`None` otherwise), re-arming
+/// after definite [`ErrorKind::RetryableAbort`] outcomes and latching
+/// [`Self::Committed`] on non-retryable commit outcomes.
 enum CommitBoundary {
     ReadOnly,
-    Armed(CommitStart),
+    Armed(Option<Arc<CommitGate>>),
     Committed,
 }
 
@@ -481,30 +612,93 @@ impl<B: Backend> OperationContext<B> {
         self.cpu_admission().run(&self.options, work).await
     }
 
+    /// Runs synchronous cleanup work off Tokio while retaining foreground
+    /// admission, without failing on caller cancellation or deadline expiry.
+    pub(crate) async fn cleanup_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let admission = self.cpu_admission();
+        tokio::task::spawn_blocking(move || {
+            let _keep_alive = admission;
+            work()
+        })
+        .await
+        .map_err(|error| Error::with_source(ErrorKind::Other, error))?
+    }
+
+    /// Defers outer `run_foreground` future-drop on cancellation/deadline while
+    /// the returned guard is held so local synchronous cleanup (such as Bulk
+    /// Build `ScratchDir` removal) always executes before returning.
+    pub(crate) fn defer_cancellation_drop(&self) -> CancellationDropGuard {
+        let gate = match &self.commit_boundary {
+            CommitBoundary::Armed(Some(gate)) => {
+                gate.inc_defer_drop();
+                Some(Arc::clone(gate))
+            }
+            CommitBoundary::Armed(None) | CommitBoundary::Committed | CommitBoundary::ReadOnly => {
+                None
+            }
+        };
+        CancellationDropGuard { gate }
+    }
+
+    /// Runs one inner commit step under `self.options` cancellation/deadline
+    /// with a fresh re-armable [`CommitGate`], restoring the previous boundary
+    /// when the step completes.
+    pub(crate) async fn run_commit_step<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let prev = std::mem::replace(&mut self.commit_boundary, CommitBoundary::Armed(None));
+        let result = run_with_commit_gate(self, work).await;
+        self.commit_boundary = prev;
+        result
+    }
+
     /// Starts one commit attempt at the Runtime's cancellation boundary.
     ///
-    /// The first attempt consumes the guarded boundary. A resumable lifecycle
-    /// operation may perform several bounded transactions; after the first
-    /// native commit has started, the caller-side cancellation race is already
-    /// decided and later attempts commit without re-arming that one-shot
-    /// boundary. Callers still call [`OperationContext::checkpoint`] before
-    /// every attempt through [`OperationContext::commit`]. Read-only contexts
-    /// fail closed because they never run behind a detached commit boundary.
+    /// Each attempt claims a fresh [`CommitStart`] when controlled. A definite
+    /// [`ErrorKind::RetryableAbort`] (nothing committed) re-arms the boundary
+    /// so retry attempts retain `tokio::select!` and `CommitStart`
+    /// cancellation/deadline enforcement. Non-retryable outcomes (`Ok`,
+    /// `CommitOutcomeUnknown`, or fatal error) latch [`CommitBoundary::Committed`].
+    /// Read-only contexts fail closed.
     pub(crate) async fn commit<T, F, Fut>(&mut self, commit: F) -> Result<T>
     where
         F: FnOnce(CommitStart) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         self.checkpoint()?;
-        let start = match std::mem::replace(&mut self.commit_boundary, CommitBoundary::Committed) {
-            CommitBoundary::Armed(start) => start,
-            CommitBoundary::Committed => CommitStart::uncontrolled(),
-            CommitBoundary::ReadOnly => {
-                self.commit_boundary = CommitBoundary::ReadOnly;
-                return Err(Error::new(ErrorKind::Other));
+        let (start, gate) = match &self.commit_boundary {
+            CommitBoundary::ReadOnly => return Err(Error::new(ErrorKind::Other)),
+            CommitBoundary::Committed | CommitBoundary::Armed(None) => {
+                (CommitStart::uncontrolled(), None)
+            }
+            CommitBoundary::Armed(Some(gate)) => {
+                let Some(start) = gate.begin_attempt() else {
+                    return Err(control_error_or_cancelled(&self.options));
+                };
+                (start, Some(Arc::clone(gate)))
             }
         };
-        commit(start).await
+        let mut in_flight = InFlightCommitGuard { gate };
+        let result = commit(start).await;
+        let gate = in_flight.gate.take();
+
+        if matches!(&result, Err(error) if error.kind() == ErrorKind::RetryableAbort) {
+            if let Some(gate) = gate {
+                gate.rearm_after_abort();
+            }
+        } else {
+            if let Some(gate) = gate {
+                gate.latch();
+            }
+            if !matches!(self.commit_boundary, CommitBoundary::ReadOnly) {
+                self.commit_boundary = CommitBoundary::Committed;
+            }
+        }
+        result
     }
 }
 
@@ -806,48 +1000,12 @@ impl<B: Backend> RuntimeInner<B> {
                 return Err(error);
             }
         };
-        let cancellation = options.cancellation().cloned();
-        let deadline = options.deadline();
-        let (commit_cancellation, commit_start) = if cancellation.is_some() || deadline.is_some() {
-            let (cancel, start) = CommitCancellation::pair();
-            (Some(cancel), start)
-        } else {
-            (None, CommitStart::uncontrolled())
-        };
         let span = trace::operation_span(operation, index);
         async move {
-            let context = self.build_context(backend, options, CommitBoundary::Armed(commit_start));
+            let context = self.build_context(backend, options, CommitBoundary::Armed(None));
             let mut guard = InlineOperationGuard::new(operation, started, Some(context), admission);
             let ctx = guard.context.as_mut().expect("guard owns context");
-            let result = match ctx.checkpoint() {
-                Err(error) => Err(error),
-                Ok(()) => {
-                    if let Some(commit_cancellation) = commit_cancellation {
-                        let work_fut = work(ctx);
-                        tokio::pin!(work_fut);
-                        tokio::select! {
-                            biased;
-                            () = wait_for_cancellation(cancellation.as_ref()) => {
-                                if commit_cancellation.cancel() {
-                                    Err(Error::new(ErrorKind::Cancelled))
-                                } else {
-                                    work_fut.await
-                                }
-                            }
-                            () = wait_for_deadline(deadline) => {
-                                if commit_cancellation.cancel() {
-                                    Err(Error::new(ErrorKind::DeadlineExceeded))
-                                } else {
-                                    work_fut.await
-                                }
-                            }
-                            result = &mut work_fut => result,
-                        }
-                    } else {
-                        work(ctx).await
-                    }
-                }
-            };
+            let result = run_with_commit_gate(ctx, work).await;
             guard.finish(&result);
             result
         }
@@ -1125,6 +1283,46 @@ impl<B: Backend> Drop for InlineAdmission<'_, B> {
     }
 }
 
+async fn run_with_commit_gate<T, B: Backend>(
+    ctx: &mut OperationContext<B>,
+    work: impl AsyncFnOnce(&mut OperationContext<B>) -> Result<T>,
+) -> Result<T> {
+    ctx.checkpoint()?;
+    let cancellation = ctx.options.cancellation().cloned();
+    let deadline = ctx.options.deadline();
+    if cancellation.is_none() && deadline.is_none() {
+        return work(ctx).await;
+    }
+    let gate = Arc::new(CommitGate::new());
+    ctx.commit_boundary = CommitBoundary::Armed(Some(Arc::clone(&gate)));
+    let work_fut = work(ctx);
+    tokio::pin!(work_fut);
+    tokio::select! {
+        biased;
+        () = wait_for_cancellation(cancellation.as_ref()) => {
+            if gate.try_cancel() {
+                Err(Error::new(ErrorKind::Cancelled))
+            } else {
+                work_fut.await
+            }
+        }
+        () = wait_for_deadline(deadline) => {
+            if gate.try_cancel() {
+                Err(Error::new(ErrorKind::DeadlineExceeded))
+            } else {
+                work_fut.await
+            }
+        }
+        result = &mut work_fut => result,
+    }
+}
+
+fn control_error_or_cancelled(options: &OperationOptions) -> Error {
+    check_control(options)
+        .err()
+        .unwrap_or_else(|| Error::new(ErrorKind::Cancelled))
+}
+
 async fn run_with_control<T>(
     options: &OperationOptions,
     work: impl Future<Output = Result<T>>,
@@ -1192,14 +1390,14 @@ pub(crate) fn check_control(options: &OperationOptions) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_cancellation(cancellation: Option<&CancellationToken>) {
+pub(crate) async fn wait_for_cancellation(cancellation: Option<&CancellationToken>) {
     match cancellation {
         Some(cancellation) => cancellation.cancelled().await,
         None => pending().await,
     }
 }
 
-async fn wait_for_deadline(deadline: Option<Instant>) {
+pub(crate) async fn wait_for_deadline(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
         None => pending().await,
@@ -2521,5 +2719,106 @@ mod tests {
             reader.config().foreground_operation_limit()
         );
         reader.shutdown().await.expect("reader shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_boundary_rearms_after_retryable_abort_for_select_and_commit_start() {
+        for use_deadline in [false, true] {
+            for interrupt_in_commit in [false, true] {
+                let (runtime, _drops) = test_runtime(1);
+                let cancel = CancellationToken::new();
+                let options = if use_deadline {
+                    OperationOptions::default()
+                        .with_deadline(Instant::now() + Duration::from_millis(80))
+                } else {
+                    OperationOptions::default().with_cancellation(cancel.clone())
+                };
+                let entered_attempt2 = Arc::new(Notify::new());
+                let release_attempt2 = Arc::new(Notify::new());
+                let commit_start_rejected = Arc::new(AtomicBool::new(false));
+                let passed = Arc::new(AtomicBool::new(false));
+
+                let op = tokio::spawn({
+                    let runtime = runtime.clone();
+                    let entered_attempt2 = Arc::clone(&entered_attempt2);
+                    let release_attempt2 = Arc::clone(&release_attempt2);
+                    let commit_start_rejected = Arc::clone(&commit_start_rejected);
+                    let passed = Arc::clone(&passed);
+                    async move {
+                        runtime
+                            .run_foreground(Operation::Insert, None, options, async |ctx| {
+                                // Attempt 1 starts native commit and fails with definite RetryableAbort.
+                                let first = ctx
+                                    .commit(|start| async move {
+                                        start.begin()?;
+                                        Err::<(), _>(Error::new(ErrorKind::RetryableAbort))
+                                    })
+                                    .await;
+                                assert_eq!(first.unwrap_err().kind(), ErrorKind::RetryableAbort);
+                                // Attempt 2 must still be armed for both `select!` and `CommitStart`.
+                                if interrupt_in_commit {
+                                    let entered = Arc::clone(&entered_attempt2);
+                                    let release = Arc::clone(&release_attempt2);
+                                    let rejected = Arc::clone(&commit_start_rejected);
+                                    let passed = Arc::clone(&passed);
+                                    ctx.commit(move |start| async move {
+                                        // Hold `start` on a separate task so we verify `start.begin()`
+                                        // rejects after cancellation wins the race.
+                                        let handle = tokio::spawn(async move {
+                                            entered.notify_one();
+                                            release.notified().await;
+                                            if start.begin().is_err() {
+                                                rejected.store(true, Ordering::SeqCst);
+                                            }
+                                        });
+                                        let _ = handle.await;
+                                        passed.store(true, Ordering::SeqCst);
+                                        Ok(())
+                                    })
+                                    .await
+                                } else {
+                                    entered_attempt2.notify_one();
+                                    release_attempt2.notified().await;
+                                    passed.store(true, Ordering::SeqCst);
+                                    Ok(())
+                                }
+                            })
+                            .await
+                    }
+                });
+
+                tokio::time::timeout(Duration::from_secs(2), entered_attempt2.notified())
+                    .await
+                    .expect("attempt 2 entered");
+                if !use_deadline {
+                    cancel.cancel();
+                }
+                let err = tokio::time::timeout(Duration::from_secs(2), op)
+                    .await
+                    .expect("attempt 2 interrupted promptly")
+                    .expect("task did not panic")
+                    .expect_err("cancelled or timed out");
+                assert_eq!(
+                    err.kind(),
+                    if use_deadline {
+                        ErrorKind::DeadlineExceeded
+                    } else {
+                        ErrorKind::Cancelled
+                    }
+                );
+                assert!(!passed.load(Ordering::SeqCst));
+                release_attempt2.notify_one();
+                if interrupt_in_commit {
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while !commit_start_rejected.load(Ordering::SeqCst) {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("attempt 2 CommitStart rejected after cancel");
+                }
+                runtime.shutdown().await.expect("shutdown");
+            }
+        }
     }
 }

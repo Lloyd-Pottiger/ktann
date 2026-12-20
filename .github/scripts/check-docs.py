@@ -53,12 +53,12 @@ def destinations(markdown):
 
 
 def check():
-    """Check tracked docs only; ignored research notes are not CI inputs."""
+    """Check tracked Markdown documentation files only."""
     paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "docs", "benchmarks", "README.md", "CONTEXT.md",
-         "AGENTS.md", "ktann-memory/README.md", "ktann-rocksdb/README.md",
-         "ktann-foundationdb/README.md", "tests/README.md",
-         "tests/datadriven/data/README.md"]
+        ["git", "ls-files", "-z", "docs", "benchmarks", "README.md",
+         "CHANGELOG.md", "CONTEXT.md", "AGENTS.md", "ktann-memory/README.md",
+         "ktann-rocksdb/README.md", "ktann-foundationdb/README.md",
+         "tests/README.md", "tests/datadriven/data/README.md"]
     ).decode().split("\0")
     failures = []
     count = 0

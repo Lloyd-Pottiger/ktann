@@ -11,24 +11,24 @@ fixed across query comparisons while using production Bulk Build (including
 intra-shard balanced Lloyd refinement). Indexes built by these runs still support
 online writes after publication; the frozen workload is an experimental control.
 
-Supported on `large` quality scenarios and `quality-routing-smoke`. JSON rejects
+Supported on `large` and `xlarge` quality scenarios and `quality-routing-smoke`. JSON rejects
 unknown fields and records every resolved setting in the report:
 
 ```sh
 cargo build --release -p ktann-benchmarks --bin ktann-bench
-mkdir -p .benchmark-data/results
+mkdir -p /tmp/ktann-routing
 B=target/release/ktann-bench
 $B run --backend rocksdb --profile smoke --scenario quality-routing-smoke \
   --routing-experiment '{"sample_items":1024}' \
-  --rocksdb-path .benchmark-data/results/routing-fixture \
+  --rocksdb-path /tmp/ktann-routing/routing-fixture \
   --leaf-beam-size 4 --refinement-rounds 0 \
-  --output .benchmark-data/results/routing-beam4.json
+  --output /tmp/ktann-routing/routing-beam4.json
 $B run --backend rocksdb --profile smoke --scenario quality-routing-smoke \
   --routing-experiment '{"sample_items":1024}' \
-  --rocksdb-path .benchmark-data/results/routing-fixture --reuse-index true \
+  --rocksdb-path /tmp/ktann-routing/routing-fixture --reuse-index true \
   --leaf-beam-size 8 --refinement-rounds 0 \
-  --output .benchmark-data/results/routing-beam8.json
-$B summarize-routing --inputs .benchmark-data/results/routing-beam4.json,.benchmark-data/results/routing-beam8.json
+  --output /tmp/ktann-routing/routing-beam8.json
+$B summarize-routing --inputs /tmp/ktann-routing/routing-beam4.json,/tmp/ktann-routing/routing-beam8.json
 ```
 
 Use a **new** fixture directory per construction configuration; `--reuse-index
@@ -61,9 +61,9 @@ comparisons (without automatically declaring a winner).
 split/merge maintenance on a bounded prefix of `sift-1m` or `cohere-1m`:
 
 ```sh
-KTANN_BENCH_DATASET_CACHE=.benchmark-data/vectordb_bench/dataset \
+KTANN_BENCH_DATASET_CACHE=/tmp/vectordb_bench/dataset \
   cargo run --release -p ktann-benchmarks --bin ktann-mutable-tree -- \
-  sift-1m .benchmark-data/results/mutable-sift-65536 65536 8
+  sift-1m /tmp/ktann-mutable-sift-65536 65536 8
 ```
 
 The output directory must be new. Defaults are `65,536` records and `8` rounds,

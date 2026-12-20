@@ -309,15 +309,26 @@ impl PartitionFacts {
                 let deltas_valid = if ce == 0 {
                     self.child_delta_count == 0
                 } else if self.child_delta_count == 0 {
-                    // Bulk-built internal partitions start at `cache_epoch = 1`
-                    // with zero `ChildDelta`s; every subsequent epoch writes one.
+                    // New roots and bulk-built internal partitions start at
+                    // `cache_epoch = 1` with zero `ChildDelta`s; every
+                    // subsequent epoch writes one.
                     ce == 1
                 } else {
                     let min_epoch = ce.saturating_sub(CHILD_DELTA_WINDOW).saturating_add(1);
+                    // Internal partitions start at `cache_epoch = 0` (split
+                    // targets, first delta at epoch 1) or `cache_epoch = 1`
+                    // (new roots / bulk-built, first delta at epoch 2). Once
+                    // `ce > CHILD_DELTA_WINDOW`, epoch 1 has been pruned, so
+                    // both origins require `first == min_epoch`.
+                    let max_first = if ce <= CHILD_DELTA_WINDOW {
+                        2.min(ce)
+                    } else {
+                        min_epoch
+                    };
                     !self.child_delta_noncontiguous
                         && self
                             .child_delta_first
-                            .is_some_and(|first| first >= min_epoch)
+                            .is_some_and(|first| first >= min_epoch && first <= max_first)
                         && self.child_delta_last == Some(ce)
                 };
                 if !deltas_valid {

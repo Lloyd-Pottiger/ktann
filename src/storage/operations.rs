@@ -528,9 +528,11 @@ pub struct MutationBuilder<'manifest> {
     binding: LogicalBinding<'manifest>,
     hard_limits: HardLimits,
     budget: AdmissionBudget,
+    max_affected_bytes: usize,
     entries: BTreeMap<Bytes, MutationOp>,
     clear_ranges: Vec<KeyRange>,
     size: TransactionSize,
+    affected_bytes: usize,
 }
 
 impl MutationBuilder<'static> {
@@ -555,19 +557,57 @@ impl<'manifest> MutationBuilder<'manifest> {
         Self::new(LogicalBinding::for_index(manifest), hard_limits, budget)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn new(
         binding: LogicalBinding<'manifest>,
         hard_limits: HardLimits,
         budget: AdmissionBudget,
     ) -> Self {
+        Self::with_max_affected(binding, hard_limits, budget, MAX_TXN_AFFECTED_BYTES)
+    }
+
+    fn with_max_affected(
+        binding: LogicalBinding<'manifest>,
+        hard_limits: HardLimits,
+        budget: AdmissionBudget,
+        max_affected_bytes: usize,
+    ) -> Self {
         Self {
             binding,
             hard_limits,
             budget,
+            max_affected_bytes,
             entries: BTreeMap::new(),
             clear_ranges: Vec::new(),
             size: TransactionSize::default(),
+            affected_bytes: 0,
         }
+    }
+
+    fn check_budget_with(
+        budget: AdmissionBudget,
+        max_affected_bytes: usize,
+        next: TransactionSize,
+        next_clear_ranges: usize,
+        next_affected: usize,
+    ) -> Result<()> {
+        let limit = || Error::new(ErrorKind::LimitExceeded);
+        if next_affected > max_affected_bytes {
+            return Err(limit());
+        }
+        let endpoints = next
+            .mutations
+            .checked_add(next_clear_ranges)
+            .ok_or_else(limit)?;
+        let physical_bytes = endpoints
+            .checked_mul(budget.mutation_key_overhead_bytes)
+            .and_then(|overhead| next.bytes.checked_add(overhead))
+            .ok_or_else(limit)?;
+        TransactionSize {
+            mutations: next.mutations,
+            bytes: physical_bytes,
+        }
+        .check_budget(budget)
     }
 
     /// Returns the exact final size of this builder's queued mutations.
@@ -591,30 +631,7 @@ impl<'manifest> MutationBuilder<'manifest> {
     /// Conservative affected-data cost of this builder's queued writes and range
     /// clears, including physical key prefixes, conflict endpoints, and framing.
     pub(crate) fn affected_bytes(&self) -> Result<usize> {
-        let mut total = self
-            .entries
-            .iter()
-            .try_fold(0_usize, |total, (key, write)| {
-                let item = mutation_affected_bytes(
-                    key.len(),
-                    op_value(write).map_or(0, Bytes::len),
-                    self.budget.mutation_key_overhead_bytes,
-                )?;
-                total
-                    .checked_add(item)
-                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-            })?;
-        for range in &self.clear_ranges {
-            let item = clear_range_affected_bytes(
-                range.start().len(),
-                range.end().len(),
-                self.budget.mutation_key_overhead_bytes,
-            )?;
-            total = total
-                .checked_add(item)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        }
-        Ok(total)
+        Ok(self.affected_bytes)
     }
 
     /// Queues a scope-validated put of canonical bytes, superseding an earlier
@@ -665,19 +682,42 @@ impl<'manifest> MutationBuilder<'manifest> {
     }
 
     /// Queues a scope-validated transactional range clear, charging its exact
-    /// endpoint bytes against the builder's hard limits and admission budget.
+    /// endpoint bytes, per-endpoint key overhead, and conservative affected
+    /// bytes against the builder's hard limits and admission budget.
     pub fn clear_range(&mut self, range: KeyRange) -> Result<()> {
         self.binding.validate_range(&range)?;
         check_hard_limits(self.hard_limits, range.start(), None)?;
         check_hard_limits(self.hard_limits, range.end(), None)?;
+        let limit = || Error::new(ErrorKind::LimitExceeded);
         let bytes = range
             .start()
             .len()
             .checked_add(range.end().len())
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let next = self.size.with_charge(1, bytes, self.budget)?;
+            .ok_or_else(limit)?;
+        let delta_affected = clear_range_affected_bytes(
+            range.start().len(),
+            range.end().len(),
+            self.budget.mutation_key_overhead_bytes,
+        )?;
+        let next = TransactionSize {
+            mutations: self.size.mutations.checked_add(1).ok_or_else(limit)?,
+            bytes: self.size.bytes.checked_add(bytes).ok_or_else(limit)?,
+        };
+        let next_clear_ranges = self.clear_ranges.len().checked_add(1).ok_or_else(limit)?;
+        let next_affected = self
+            .affected_bytes
+            .checked_add(delta_affected)
+            .ok_or_else(limit)?;
+        Self::check_budget_with(
+            self.budget,
+            self.max_affected_bytes,
+            next,
+            next_clear_ranges,
+            next_affected,
+        )?;
         self.clear_ranges.push(range);
         self.size = next;
+        self.affected_bytes = next_affected;
         Ok(())
     }
 
@@ -685,31 +725,68 @@ impl<'manifest> MutationBuilder<'manifest> {
     /// Admission failure leaves both the previous mutation and its accounting unchanged.
     fn queue(&mut self, key: Bytes, write: MutationOp) -> Result<()> {
         check_hard_limits(self.hard_limits, &key, op_value(&write))?;
+        let limit = || Error::new(ErrorKind::LimitExceeded);
         let new_bytes = mutation_bytes(&key, op_value(&write))?;
-        let next = match self.entries.entry(key) {
+        let new_affected = mutation_affected_bytes(
+            key.len(),
+            op_value(&write).map_or(0, Bytes::len),
+            self.budget.mutation_key_overhead_bytes,
+        )?;
+        let (next, next_affected) = match self.entries.entry(key) {
             Entry::Occupied(mut entry) => {
                 let old_bytes = mutation_bytes(entry.key(), op_value(entry.get()))?;
+                let old_affected = mutation_affected_bytes(
+                    entry.key().len(),
+                    op_value(entry.get()).map_or(0, Bytes::len),
+                    self.budget.mutation_key_overhead_bytes,
+                )?;
                 let bytes = self
                     .size
                     .bytes
                     .checked_sub(old_bytes)
                     .and_then(|bytes| bytes.checked_add(new_bytes))
-                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                    .ok_or_else(limit)?;
+                let affected = self
+                    .affected_bytes
+                    .checked_sub(old_affected)
+                    .and_then(|bytes| bytes.checked_add(new_affected))
+                    .ok_or_else(limit)?;
                 let next = TransactionSize {
                     mutations: self.size.mutations,
                     bytes,
                 };
-                next.check_budget(self.budget)?;
+                Self::check_budget_with(
+                    self.budget,
+                    self.max_affected_bytes,
+                    next,
+                    self.clear_ranges.len(),
+                    affected,
+                )?;
                 entry.insert(write);
-                next
+                (next, affected)
             }
             Entry::Vacant(entry) => {
-                let next = self.size.with_charge(1, new_bytes, self.budget)?;
+                let next = TransactionSize {
+                    mutations: self.size.mutations.checked_add(1).ok_or_else(limit)?,
+                    bytes: self.size.bytes.checked_add(new_bytes).ok_or_else(limit)?,
+                };
+                let affected = self
+                    .affected_bytes
+                    .checked_add(new_affected)
+                    .ok_or_else(limit)?;
+                Self::check_budget_with(
+                    self.budget,
+                    self.max_affected_bytes,
+                    next,
+                    self.clear_ranges.len(),
+                    affected,
+                )?;
                 entry.insert(write);
-                next
+                (next, affected)
             }
         };
         self.size = next;
+        self.affected_bytes = next_affected;
         Ok(())
     }
 
@@ -920,7 +997,7 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         self.affected_bytes
     }
 
-    fn affected_key_bytes(&self, key: &Bytes, copies: usize) -> Result<usize> {
+    fn affected_key_bytes(&self, key: &[u8], copies: usize) -> Result<usize> {
         key.len()
             .checked_add(self.budget.mutation_key_overhead_bytes)
             .and_then(|n| n.checked_mul(copies))
@@ -929,9 +1006,22 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
     }
 
     fn add_affected(&self, bytes: usize) -> Result<usize> {
-        self.affected_bytes
+        let next = self
+            .affected_bytes
             .checked_add(bytes)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        if next > MAX_TXN_AFFECTED_BYTES {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
+        Ok(next)
+    }
+
+    fn physical_bytes(&self) -> usize {
+        self.size
+            .mutations
+            .saturating_add(self.clear_ranges)
+            .saturating_mul(self.budget.mutation_key_overhead_bytes)
+            .saturating_add(self.size.bytes)
     }
 
     /// Returns the Index Manifest this transaction is bound to, if any.
@@ -969,10 +1059,60 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
             max_mutation_bytes: self
                 .budget
                 .max_mutation_bytes
-                .saturating_sub(self.size.bytes),
+                .saturating_sub(self.physical_bytes()),
             mutation_key_overhead_bytes: self.budget.mutation_key_overhead_bytes,
         };
-        MutationBuilder::new(self.binding, self.hard_limits, remaining)
+        let remaining_affected = MAX_TXN_AFFECTED_BYTES.saturating_sub(self.affected_bytes);
+        MutationBuilder::with_max_affected(
+            self.binding,
+            self.hard_limits,
+            remaining,
+            remaining_affected,
+        )
+    }
+
+    fn check_stage(
+        &self,
+        extra_mutations: usize,
+        extra_logical_bytes: usize,
+        extra_key_endpoints: usize,
+        extra_affected_bytes: usize,
+    ) -> Result<(TransactionSize, usize)> {
+        let limit = || Error::new(ErrorKind::LimitExceeded);
+        let next_mutations = self
+            .size
+            .mutations
+            .checked_add(extra_mutations)
+            .ok_or_else(limit)?;
+        if next_mutations > self.budget.max_mutations {
+            return Err(limit());
+        }
+        let next_logical_bytes = self
+            .size
+            .bytes
+            .checked_add(extra_logical_bytes)
+            .ok_or_else(limit)?;
+        let total_endpoints = self
+            .size
+            .mutations
+            .checked_add(self.clear_ranges)
+            .and_then(|n| n.checked_add(extra_key_endpoints))
+            .ok_or_else(limit)?;
+        let total_physical = total_endpoints
+            .checked_mul(self.budget.mutation_key_overhead_bytes)
+            .and_then(|overhead| next_logical_bytes.checked_add(overhead))
+            .ok_or_else(limit)?;
+        if total_physical > self.budget.max_mutation_bytes {
+            return Err(limit());
+        }
+        let next_affected = self.add_affected(extra_affected_bytes)?;
+        Ok((
+            TransactionSize {
+                mutations: next_mutations,
+                bytes: next_logical_bytes,
+            },
+            next_affected,
+        ))
     }
 
     fn can_stage(
@@ -982,29 +1122,13 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         extra_key_endpoints: usize,
         extra_affected_bytes: usize,
     ) -> bool {
-        let overhead = self.budget.mutation_key_overhead_bytes;
-        let check = || -> Option<bool> {
-            let total_mutations = self.size.mutations.checked_add(extra_mutations)?;
-            if total_mutations > self.budget.max_mutations {
-                return Some(false);
-            }
-            let total_endpoints = self
-                .size
-                .mutations
-                .checked_add(self.clear_ranges)?
-                .checked_add(extra_key_endpoints)?;
-            let total_physical = self
-                .size
-                .bytes
-                .checked_add(extra_logical_bytes)?
-                .checked_add(total_endpoints.checked_mul(overhead)?)?;
-            if total_physical > self.budget.max_mutation_bytes {
-                return Some(false);
-            }
-            let total_affected = self.affected_bytes.checked_add(extra_affected_bytes)?;
-            Some(total_affected <= MAX_TXN_AFFECTED_BYTES)
-        };
-        check().unwrap_or(false)
+        self.check_stage(
+            extra_mutations,
+            extra_logical_bytes,
+            extra_key_endpoints,
+            extra_affected_bytes,
+        )
+        .is_ok()
     }
 
     fn clear_range_cost(&self, range: &KeyRange) -> Result<(usize, usize)> {
@@ -1030,7 +1154,26 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         builder: &MutationBuilder<'_>,
         clear_range: Option<&KeyRange>,
     ) -> bool {
+        self.can_protect_and_apply_with_clear(&[], builder, clear_range)
+    }
+
+    /// Like [`Self::can_apply_with_clear`], also accounting for the affected-data
+    /// cost of protecting `protect_keys` before applying `builder`.
+    pub(crate) fn can_protect_and_apply_with_clear(
+        &self,
+        protect_keys: &[&[u8]],
+        builder: &MutationBuilder<'_>,
+        clear_range: Option<&KeyRange>,
+    ) -> bool {
         let check = || -> Option<bool> {
+            let mut protect_affected = 0_usize;
+            for (idx, &key) in protect_keys.iter().enumerate() {
+                if self.protected.contains(key) || protect_keys[..idx].contains(&key) {
+                    continue;
+                }
+                protect_affected =
+                    protect_affected.checked_add(self.affected_key_bytes(key, 2).ok()?)?;
+            }
             let clear_count = usize::from(clear_range.is_some());
             let extra_mutations = builder.size.mutations.checked_add(clear_count)?;
             let (clear_bytes, clear_endpoints, clear_affected) = match clear_range {
@@ -1046,7 +1189,11 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
                 .mutations
                 .checked_add(builder.clear_ranges.len())?
                 .checked_add(clear_endpoints)?;
-            let extra_affected = builder.affected_bytes().ok()?.checked_add(clear_affected)?;
+            let extra_affected = builder
+                .affected_bytes()
+                .ok()?
+                .checked_add(clear_affected)?
+                .checked_add(protect_affected)?;
             Some(self.can_stage(
                 extra_mutations,
                 extra_logical_bytes,
@@ -1143,11 +1290,12 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         if fresh.is_empty() {
             return Ok(());
         }
-        let next_affected = fresh.iter().try_fold(self.affected_bytes, |total, key| {
+        let delta_affected = fresh.iter().try_fold(0_usize, |total, key| {
             total
                 .checked_add(self.affected_key_bytes(key, 2)?)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
         })?;
+        let next_affected = self.add_affected(delta_affected)?;
         self.raw.protect(&fresh)?;
         self.affected_bytes = next_affected;
         self.protected.extend(fresh);
@@ -1341,10 +1489,17 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
                 check_hard_limits(self.hard_limits, range.end(), None)?;
             }
         }
-        let next =
-            self.size
-                .with_charge(builder.size.mutations, builder.size.bytes, self.budget)?;
-        let next_affected = self.add_affected(builder.affected_bytes()?)?;
+        let extra_endpoints = builder
+            .size
+            .mutations
+            .checked_add(builder.clear_ranges.len())
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let (next, next_affected) = self.check_stage(
+            builder.size.mutations,
+            builder.size.bytes,
+            extra_endpoints,
+            builder.affected_bytes()?,
+        )?;
         Ok(Some((next, next_affected, builder.clear_ranges.len())))
     }
 
@@ -1404,8 +1559,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
                 .checked_add(item_affected)
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         }
-        let next = self.size.with_charge(kvs.len(), total_bytes, self.budget)?;
-        let next_affected = self.add_affected(total_affected)?;
+        let (next, next_affected) =
+            self.check_stage(kvs.len(), total_bytes, kvs.len(), total_affected)?;
         self.raw.put_sorted_run(kvs).await?;
         self.read_cache.retain(|cached, _| {
             cached < first || cached > last || kvs.binary_search_by(|(k, _)| k.cmp(cached)).is_err()
@@ -1439,8 +1594,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         check_hard_limits(self.hard_limits, range.start(), None)?;
         check_hard_limits(self.hard_limits, range.end(), None)?;
         let (bytes, range_affected) = self.clear_range_cost(range)?;
-        let next = self.size.with_charge(1, bytes, self.budget)?;
-        let next_affected = self.add_affected(range_affected)?;
+        let (next, next_affected) = self.check_stage(1, bytes, 2, range_affected)?;
         self.raw.clear_range(range).await?;
         self.affected_bytes = next_affected;
         self.read_cache.retain(|k, _| !range.contains(k.as_ref()));
@@ -2058,5 +2212,58 @@ mod tests {
         aff_txn.affected_bytes = MAX_TXN_AFFECTED_BYTES;
         assert!(!aff_txn.can_clear_range(&r1));
         assert!(!aff_txn.can_delete(&del_key));
+        assert_eq!(
+            aff_txn.clear_range(&r1).await.unwrap_err().kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            aff_txn
+                .protect(vec![del_key.clone().into()])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        // `MutationBuilder` and `WriteLogicalTxn` enforce `mutation_key_overhead_bytes`
+        // consistently with `can_stage`, and `can_protect_and_apply_with_clear`
+        // includes the extra protected key's affected bytes.
+        let mut overhead_builder = MutationBuilder::for_index(
+            &manifest,
+            limits,
+            AdmissionBudget {
+                max_mutations: 16,
+                max_mutation_bytes: del_phys - 1,
+                mutation_key_overhead_bytes: overhead,
+            },
+        );
+        assert_eq!(
+            overhead_builder
+                .delete_bytes(del_key.clone())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
+        );
+        let mut exact_builder = MutationBuilder::for_index(
+            &manifest,
+            limits,
+            AdmissionBudget {
+                max_mutations: 16,
+                max_mutation_bytes: del_phys,
+                mutation_key_overhead_bytes: overhead,
+            },
+        );
+        exact_builder.delete_bytes(del_key.clone()).unwrap();
+
+        let mut near_cap =
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, generous);
+        let empty_builder = near_cap.mutations();
+        let protect_cost = near_cap.affected_key_bytes(&del_key, 2).unwrap();
+        near_cap.affected_bytes = MAX_TXN_AFFECTED_BYTES - protect_cost + 1;
+        assert!(near_cap.can_apply_with_clear(&empty_builder, None));
+        assert!(!near_cap.can_protect_and_apply_with_clear(
+            &[del_key.as_slice()],
+            &empty_builder,
+            None,
+        ));
     }
 }
