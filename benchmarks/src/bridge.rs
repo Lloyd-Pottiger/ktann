@@ -8,6 +8,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, FieldId, FieldSchema, Index, IndexConfig, Metric, OperationOptions,
     Predicate, Record, RuntimeConfig, SearchOptions, SearchRequest, Value as FieldValue,
+    VectorPrecision,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
@@ -42,6 +43,26 @@ struct Options {
     /// Optional `PartitionCache` budget overriding the Runtime default, for
     /// measuring cold or undersized-cache serving.
     partition_cache_bytes: Option<u64>,
+    /// Persistent element precision for stored `VectorRecord` vectors.
+    vector_precision: VectorPrecision,
+}
+
+fn parse_vector_precision(value: &str) -> Result<VectorPrecision, String> {
+    match value {
+        "f32" => Ok(VectorPrecision::F32),
+        "f16" => Ok(VectorPrecision::F16),
+        _ => Err(format!(
+            "invalid --vector-precision {value:?}; expected f32 or f16"
+        )),
+    }
+}
+
+fn format_vector_precision(precision: VectorPrecision) -> &'static str {
+    match precision {
+        VectorPrecision::F32 => "f32",
+        VectorPrecision::F16 => "f16",
+        _ => "unknown",
+    }
 }
 
 /// Runs a single bridge until shutdown or SIGINT, then closes the Runtime.
@@ -58,6 +79,7 @@ pub fn run() -> Result<(), String> {
         backend: "rocksdb".into(),
         preserve_index: false,
         partition_cache_bytes: None,
+        vector_precision: VectorPrecision::F32,
     };
     while let Some(arg) = args.next() {
         let value = args.next().ok_or(
@@ -80,6 +102,9 @@ pub fn run() -> Result<(), String> {
             "--partition-cache-bytes" => {
                 options.partition_cache_bytes =
                     Some(value.parse::<u64>().map_err(|e| e.to_string())?)
+            }
+            "--vector-precision" => {
+                options.vector_precision = parse_vector_precision(&value)?;
             }
             _ => return Err(format!("unknown argument {arg}")),
         }
@@ -360,6 +385,7 @@ impl Default for Measurements {
 /// Shared process owner. No KTANN handle crosses the Python process boundary.
 struct Service<B: Backend> {
     experiment: Option<crate::routing::Experiment>,
+    vector_precision: VectorPrecision,
     runtime: Runtime<MeasuredBackend<B>>,
     bulk_workspace: PathBuf,
     state: RwLock<State<B>>,
@@ -405,6 +431,7 @@ async fn serve<B: Backend>(
         .map_err(|e| e.to_string())?;
     let service = Arc::new(Service {
         experiment: options.experiment.clone(),
+        vector_precision: options.vector_precision,
         runtime: Runtime::new(backend, config).map_err(|e| e.to_string())?,
         bulk_workspace: workspace.path().join("bulk"),
         state: RwLock::new(State::default()),
@@ -617,6 +644,7 @@ impl<B: Backend> Service<B> {
                     _ => return Err(invalid("only L2 and COSINE are supported")),
                 };
                 let config = IndexConfig::new(dimension, metric_kind)
+                    .map(|c| c.with_vector_precision(self.vector_precision))
                     .and_then(|c| {
                         let minimum =
                             min_leaf_partition_entries.unwrap_or(c.min_leaf_partition_entries());
@@ -846,6 +874,8 @@ impl<B: Backend> Service<B> {
             "ready": state.ready,
             "configuration": {
                 "routing_experiment": self.experiment,
+                "vector_precision": index_config
+                    .map(|config| format_vector_precision(config.vector_precision())),
                 "min_leaf_partition_entries": index_config.map(IndexConfig::min_leaf_partition_entries),
                 "max_leaf_partition_entries": index_config.map(IndexConfig::max_leaf_partition_entries),
                 "min_internal_partition_entries": index_config.map(IndexConfig::min_internal_partition_entries),
@@ -984,6 +1014,21 @@ mod tests {
             r#"{"op":"insert","ids":[9223372036854775808],"vectors":[[1]]}"#,
         ] {
             assert!(serde_json::from_str::<Operation>(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn vector_precision_parser_accepts_canonical_names_only() {
+        assert_eq!(
+            super::parse_vector_precision("f32").unwrap(),
+            ktann::api::VectorPrecision::F32
+        );
+        assert_eq!(
+            super::parse_vector_precision("f16").unwrap(),
+            ktann::api::VectorPrecision::F16
+        );
+        for invalid in ["", "F16", "F32", "bf16", "int8"] {
+            assert!(super::parse_vector_precision(invalid).is_err(), "{invalid}");
         }
     }
 }

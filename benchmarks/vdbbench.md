@@ -94,7 +94,8 @@ vectordbbench ktann --socket-path /tmp/ktann-bench.sock \
 
 This queries `labels == "label_1p"` against `neighbors_labels_label_1p.parquet`
 with labels from `scalar_labels.parquet`. The bridge accepts `--routing-experiment
-JSON` ([routing experiments](routing-experiments.md)) at startup.
+JSON` ([routing experiments](routing-experiments.md)) and `--vector-precision
+f32|f16` (default `f32`) at startup.
 
 ### Reusing a frozen index
 
