@@ -677,8 +677,10 @@ cross-attempt byte determinism to avoid partial-attempt orphans.
 implements `BulkSource` with full-scan Pass 1 sampling, while sources returning
 `Some((sample, estimated_items))` from `BulkSource::sample`—such as
 `SampledSource`—supply a bounded Pass 1 sample and approximate total record
-count). It returns the index immediately without reading `source` (neither
-`sample` nor `records`) if the index is already `Active`. Otherwise Pass 1
+count, and sources returning `Some(splits)` with `>= 2` disjoint iterators from
+`BulkSource::splits` feed Pass 2 and Wave 1b record scatter concurrently across
+worker threads). It returns the index immediately without reading `source` (neither
+`sample`, `splits`, nor `records`) if the index is already `Active`. Otherwise Pass 1
 builds `ShardPlan` from either the caller-supplied sample (`estimated_items == 0`,
 an empty sample, or any malformed sample record fails closed with
 `InvalidArgument`) or a full scan of `source.records()`, selects `InMemory` or

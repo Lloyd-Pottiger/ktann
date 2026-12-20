@@ -1071,3 +1071,112 @@ async fn underestimated_caller_sample_promotes_to_spill_or_fails_closed() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_bulk_source_splits_complete_and_reject_surplus_or_duplicates() {
+    struct SplitSource {
+        parts: Vec<Arc<Vec<Record>>>,
+        split_calls: Arc<AtomicUsize>,
+    }
+
+    impl BulkSource for SplitSource {
+        type Records = std::vec::IntoIter<Result<Record>>;
+        type Sample = std::vec::IntoIter<Result<Record>>;
+
+        fn records(&self) -> Self::Records {
+            let all: Vec<Result<Record>> = self
+                .parts
+                .iter()
+                .flat_map(|p| p.iter().cloned().map(Ok))
+                .collect();
+            all.into_iter()
+        }
+
+        fn sample(&self) -> Option<(Self::Sample, u64)> {
+            let sample: Vec<Result<Record>> = self
+                .parts
+                .iter()
+                .flat_map(|p| p.iter().step_by(2).cloned().map(Ok))
+                .collect();
+            let total: u64 = self.parts.iter().map(|p| p.len() as u64).sum();
+            Some((sample.into_iter(), total))
+        }
+
+        fn splits(&self) -> Option<Vec<Box<dyn Iterator<Item = Result<Record>> + Send>>> {
+            self.split_calls.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.parts
+                    .iter()
+                    .map(|p| {
+                        let items: Vec<Result<Record>> = p.iter().cloned().map(Ok).collect();
+                        Box::new(items.into_iter())
+                            as Box<dyn Iterator<Item = Result<Record>> + Send>
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = worker_options(&dir)
+        .with_parallelism(4)
+        .unwrap()
+        .with_memory_bytes(2 * 1024 * 1024)
+        .unwrap();
+    let rt = runtime(MemoryBackend::new());
+
+    let payload = Bytes::from(vec![0xCD_u8; 1024]);
+    let p0 = Arc::new(
+        (0..900)
+            .map(|i| record(i).with_payload(payload.clone()).unwrap())
+            .collect::<Vec<_>>(),
+    );
+    let p1 = Arc::new(
+        (900..1800)
+            .map(|i| record(i).with_payload(payload.clone()).unwrap())
+            .collect::<Vec<_>>(),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let src = SplitSource {
+        parts: vec![Arc::clone(&p0), Arc::clone(&p1)],
+        split_calls: Arc::clone(&calls),
+    };
+    let job = rt
+        .start_bulk_build("split-ok", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let (index, report) = job
+        .complete_with_report(src, construction_options(), opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(report.records, 1800);
+    assert!(!report.in_memory_mode);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_verified(&index, Some(1800)).await;
+
+    // Duplicate Record ID spanning two splits fails closed with `RecordAlreadyExists`.
+    let dup = SplitSource {
+        parts: vec![
+            p0,
+            Arc::new(
+                (899..1799)
+                    .map(|i| record(i).with_payload(payload.clone()).unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+        ],
+        split_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let dup_job = rt
+        .start_bulk_build("split-dup", config(Metric::L2, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_job
+            .complete(dup, construction_options(), opts)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::RecordAlreadyExists
+    );
+    rt.shutdown().await.unwrap();
+}

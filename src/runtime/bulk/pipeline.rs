@@ -9,7 +9,8 @@
 //! an epoch, runs Wave 0 (`EmitShard`) and Wave 1 (`EmitTreeTop` + Pass 3 `EmitRecords`)
 //! through [`super::units`], and publishes the collected receipts.
 
-use std::sync::atomic::Ordering;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -505,6 +506,44 @@ impl<B: Backend> PipelineContext<B> {
             return Ok(res);
         }
 
+        if scatter_conc > 1 {
+            let source_c = Arc::clone(&source);
+            let parallel_splits = self.spawn_cpu(move |_| Ok(source_c.splits())).await?;
+            if let Some(splits) = parallel_splits
+                && splits.len() >= 2
+            {
+                let shard_c = Arc::clone(&shard);
+                let states = run_parallel_splits(
+                    self,
+                    splits,
+                    exact_items,
+                    scatter_conc,
+                    chunk_rows,
+                    move || (vec![0_u64; total_shards], vec![0_u64; id_buckets], 0_u64),
+                    move |ctx, (s_rows, b_ids, tot), chunk, check| {
+                        ingest_and_put_chunk(ctx, &shard_c, chunk, s_rows, b_ids, tot, check)
+                    },
+                )
+                .await?;
+                let mut shard_rows = vec![0_u64; total_shards];
+                let mut bucket_ids = vec![0_u64; id_buckets];
+                let mut total = 0_u64;
+                for (r, b, n) in states {
+                    accumulate_scatter_counts(
+                        &mut shard_rows,
+                        &mut bucket_ids,
+                        &mut total,
+                        r,
+                        b,
+                        n,
+                    )?;
+                }
+                let ctx = Arc::clone(self);
+                self.spawn_cpu(move |_| ctx.store.finish_scatter()).await?;
+                return Ok((shard_rows, bucket_ids, total));
+            }
+        }
+
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<Record>>(scatter_conc);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let mut workers = tokio::task::JoinSet::<Result<(Vec<u64>, Vec<u64>, u64)>>::new();
@@ -905,90 +944,127 @@ impl<B: Backend> EmitContext<B> {
                 })
                 .await?
         } else {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<Record>>(scatter_conc);
-            let rx = Arc::new(tokio::sync::Mutex::new(rx));
-            let mut workers = tokio::task::JoinSet::<Result<u64>>::new();
-            for _ in 0..scatter_conc {
-                let (ctx, map, rx) = (
-                    Arc::clone(&self.ctx),
-                    Arc::clone(&self.map),
-                    Arc::clone(&rx),
-                );
-                workers.spawn(async move {
-                    let mut total = 0_u64;
-                    let mut frame_buf = Some(crate::storage::values::wire::Encoder::raw());
-                    let res: Result<()> = async {
+            let source_c = Arc::clone(&source);
+            let parallel_splits = self.ctx.spawn_cpu(move |_| Ok(source_c.splits())).await?;
+            if let Some(splits) = parallel_splits
+                && splits.len() >= 2
+            {
+                let map_c = Arc::clone(&self.map);
+                let states = run_parallel_splits(
+                    &self.ctx,
+                    splits,
+                    Some(total_items),
+                    scatter_conc,
+                    chunk_rows,
+                    || (0_u64, crate::storage::values::wire::Encoder::raw()),
+                    move |ctx, (tot, frame_buf), chunk, check| {
+                        let added = ctx.store.append_record_chunk(
+                            &ctx.manifest,
+                            &map_c,
+                            chunk,
+                            frame_buf,
+                            check,
+                        )?;
+                        *tot = tot
+                            .checked_add(added)
+                            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                        Ok(())
+                    },
+                )
+                .await?;
+                let mut total = 0_u64;
+                for (n, _) in states {
+                    total = total
+                        .checked_add(n)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                total
+            } else {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Vec<Record>>(scatter_conc);
+                let rx = Arc::new(tokio::sync::Mutex::new(rx));
+                let mut workers = tokio::task::JoinSet::<Result<u64>>::new();
+                for _ in 0..scatter_conc {
+                    let (ctx, map, rx) = (
+                        Arc::clone(&self.ctx),
+                        Arc::clone(&self.map),
+                        Arc::clone(&rx),
+                    );
+                    workers.spawn(async move {
+                        let mut total = 0_u64;
+                        let mut frame_buf = Some(crate::storage::values::wire::Encoder::raw());
+                        let res: Result<()> = async {
+                            loop {
+                                let Some(chunk) = rx.lock().await.recv().await else {
+                                    return Ok(());
+                                };
+                                let (ctx_c, map_c) = (Arc::clone(&ctx), Arc::clone(&map));
+                                let mut buf = frame_buf.take().ok_or_else(Error::corruption)?;
+                                let (added, returned_buf) = ctx
+                                    .spawn_cpu(move |ctrl| {
+                                        let check = || crate::runtime::check_control(ctrl);
+                                        let added = ctx_c.store.append_record_chunk(
+                                            &ctx_c.manifest,
+                                            &map_c,
+                                            chunk,
+                                            &mut buf,
+                                            &check,
+                                        )?;
+                                        Ok((added, buf))
+                                    })
+                                    .await?;
+                                frame_buf = Some(returned_buf);
+                                total = total
+                                    .checked_add(added)
+                                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                            }
+                        }
+                        .await;
+                        if res.is_err() {
+                            rx.lock().await.close();
+                        }
+                        res.map(|()| total)
+                    });
+                }
+
+                let producer = self
+                    .ctx
+                    .spawn_cpu(move |ctrl| {
+                        let mut iter = bounded_source(source.records(), Some(total_items));
                         loop {
-                            let Some(chunk) = rx.lock().await.recv().await else {
+                            crate::runtime::check_control(ctrl)?;
+                            let chunk = read_record_chunk(&mut iter, chunk_rows)?;
+                            if chunk.is_empty() {
                                 return Ok(());
-                            };
-                            let (ctx_c, map_c) = (Arc::clone(&ctx), Arc::clone(&map));
-                            let mut buf = frame_buf.take().ok_or_else(Error::corruption)?;
-                            let (added, returned_buf) = ctx
-                                .spawn_cpu(move |ctrl| {
-                                    let check = || crate::runtime::check_control(ctrl);
-                                    let added = ctx_c.store.append_record_chunk(
-                                        &ctx_c.manifest,
-                                        &map_c,
-                                        chunk,
-                                        &mut buf,
-                                        &check,
-                                    )?;
-                                    Ok((added, buf))
-                                })
-                                .await?;
-                            frame_buf = Some(returned_buf);
+                            }
+                            if tx.blocking_send(chunk).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    })
+                    .await;
+
+                let mut total = 0_u64;
+                let mut worker_err: Option<Error> = None;
+                while let Some(res) = workers.join_next().await {
+                    match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
+                        Ok(Ok(n)) => {
                             total = total
-                                .checked_add(added)
+                                .checked_add(n)
                                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                         }
-                    }
-                    .await;
-                    if res.is_err() {
-                        rx.lock().await.close();
-                    }
-                    res.map(|()| total)
-                });
-            }
-
-            let producer = self
-                .ctx
-                .spawn_cpu(move |ctrl| {
-                    let mut iter = bounded_source(source.records(), Some(total_items));
-                    loop {
-                        crate::runtime::check_control(ctrl)?;
-                        let chunk = read_record_chunk(&mut iter, chunk_rows)?;
-                        if chunk.is_empty() {
-                            return Ok(());
-                        }
-                        if tx.blocking_send(chunk).is_err() {
-                            return Ok(());
-                        }
-                    }
-                })
-                .await;
-
-            let mut total = 0_u64;
-            let mut worker_err: Option<Error> = None;
-            while let Some(res) = workers.join_next().await {
-                match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
-                    Ok(Ok(n)) => {
-                        total = total
-                            .checked_add(n)
-                            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                    }
-                    Ok(Err(e)) | Err(e) => {
-                        if worker_err.is_none() {
-                            worker_err = Some(e);
+                        Ok(Err(e)) | Err(e) => {
+                            if worker_err.is_none() {
+                                worker_err = Some(e);
+                            }
                         }
                     }
                 }
+                producer?;
+                if let Some(err) = worker_err {
+                    return Err(err);
+                }
+                total
             }
-            producer?;
-            if let Some(err) = worker_err {
-                return Err(err);
-            }
-            total
         };
         if seen != total_items {
             return Err(Error::invalid_argument());
@@ -1095,6 +1171,103 @@ fn read_record_chunk(
         chunk.push(item?);
     }
     Ok(chunk)
+}
+
+/// Decrements a shared exact-item budget across parallel split readers, failing closed with
+/// `InvalidArgument` as soon as a split produces a record past Pass 1/2's exact count.
+fn consume_exact_budget(remaining: Option<&AtomicU64>, count: usize) -> Result<()> {
+    let Some(rem) = remaining else {
+        return Ok(());
+    };
+    let n = count as u64;
+    let mut cur = rem.load(Ordering::Relaxed);
+    loop {
+        if cur < n {
+            return Err(Error::invalid_argument());
+        }
+        match rem.compare_exchange_weak(cur, cur - n, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Drives up to `workers` concurrent split readers over `splits`, invoking `process_chunk`
+/// with each worker's local accumulator state and returning all worker states on success.
+async fn run_parallel_splits<B, State, Init, Work>(
+    ctx: &Arc<PipelineContext<B>>,
+    splits: Vec<Box<dyn Iterator<Item = Result<Record>> + Send>>,
+    exact_items: Option<u64>,
+    workers: usize,
+    chunk_rows: usize,
+    init_state: Init,
+    process_chunk: Work,
+) -> Result<Vec<State>>
+where
+    B: Backend,
+    State: Send + 'static,
+    Init: Fn() -> State + Send + Sync + 'static,
+    Work: Fn(
+            &PipelineContext<B>,
+            &mut State,
+            Vec<Record>,
+            &(dyn Fn() -> Result<()> + Sync),
+        ) -> Result<()>
+        + Send
+        + Sync
+        + 'static,
+{
+    let worker_count = workers.max(1).min(splits.len());
+    let queue = Arc::new(Mutex::new(VecDeque::from(splits)));
+    let remaining = exact_items.map(|n| Arc::new(AtomicU64::new(n)));
+    let init_state = Arc::new(init_state);
+    let process_chunk = Arc::new(process_chunk);
+    let mut tasks = tokio::task::JoinSet::<Result<State>>::new();
+    for _ in 0..worker_count {
+        let ctx = Arc::clone(ctx);
+        let queue = Arc::clone(&queue);
+        let remaining = remaining.clone();
+        let init_state = Arc::clone(&init_state);
+        let process_chunk = Arc::clone(&process_chunk);
+        tasks.spawn(async move {
+            let ctx_c = Arc::clone(&ctx);
+            ctx.spawn_cpu(move |ctrl| {
+                let check = || crate::runtime::check_control(ctrl);
+                let mut state = init_state();
+                loop {
+                    let Some(mut split) = lock_mutex(&queue).pop_front() else {
+                        return Ok(state);
+                    };
+                    loop {
+                        check()?;
+                        let chunk = read_record_chunk(&mut split, chunk_rows)?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        consume_exact_budget(remaining.as_deref(), chunk.len())?;
+                        process_chunk(&ctx_c, &mut state, chunk, &check)?;
+                    }
+                }
+            })
+            .await
+        });
+    }
+    let mut states = Vec::with_capacity(worker_count);
+    let mut first_err: Option<Error> = None;
+    while let Some(res) = tasks.join_next().await {
+        match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
+            Ok(Ok(state)) => states.push(state),
+            Ok(Err(err)) | Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(states)
 }
 
 /// Runs the local driver over a finite, immutable, re-iterable [`BulkSource`] through atomic

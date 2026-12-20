@@ -145,6 +145,19 @@ pub trait BulkSource: Send + Sync + 'static {
     fn sample(&self) -> Option<(Self::Sample, u64)> {
         None
     }
+
+    /// Returns optional disjoint record-stream splits covering the exact same
+    /// finite dataset as [`records`](Self::records) so local completion can
+    /// read multi-file sources concurrently across worker threads.
+    ///
+    /// Returning `None` (the default) or fewer than two splits reads
+    /// [`records`](Self::records) sequentially through one producer thread.
+    /// Like [`records`](Self::records), `splits` must be repeatable across
+    /// passes and attempts, and every record (payloads included) must appear
+    /// in exactly one split.
+    fn splits(&self) -> Option<Vec<Box<dyn Iterator<Item = Result<Record>> + Send>>> {
+        None
+    }
 }
 
 impl<F, I> BulkSource for F

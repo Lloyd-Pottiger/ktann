@@ -210,6 +210,25 @@ impl BulkSource for ParquetBulkSource {
             self.base.limit as u64,
         ))
     }
+
+    fn splits(&self) -> Option<Vec<Box<dyn Iterator<Item = ktann::api::Result<Record>> + Send>>> {
+        if !self.base.is_full_corpus() || self.base.files.len() < 2 {
+            return None;
+        }
+        let splits = self
+            .base
+            .files
+            .iter()
+            .map(|path| {
+                let iter = ParquetRecordIter::new(ParquetRowIter::single_file(
+                    path.clone(),
+                    self.base.dimension,
+                ));
+                Box::new(iter) as Box<dyn Iterator<Item = ktann::api::Result<Record>> + Send>
+            })
+            .collect();
+        Some(splits)
+    }
 }
 
 /// Streams `(id, vector)` rows lazily across one or more Parquet shard files.
@@ -217,14 +236,61 @@ pub(crate) struct ParquetRowIter {
     files: Vec<PathBuf>,
     file_index: usize,
     dimension: usize,
-    remaining: usize,
+    remaining: Option<usize>,
     per_file_limit: Option<usize>,
     file_remaining: usize,
     reader: Option<ParquetRecordBatchReader>,
     current_path: Option<PathBuf>,
-    current_batch: Option<RecordBatch>,
+    current_batch: Option<BatchView>,
+    scratch_vec: Vec<f32>,
     batch_row: usize,
     failed: bool,
+}
+
+/// Pre-resolved column handles for one Arrow `RecordBatch` so per-row decoding skips
+/// column-name lookups, `ArrayRef` clones, and repeated Arrow downcasts.
+struct BatchView {
+    batch: RecordBatch,
+    id_index: usize,
+    emb_index: usize,
+    num_rows: usize,
+}
+
+impl BatchView {
+    fn new(batch: RecordBatch, path: &Path) -> Result<Self, String> {
+        let schema = batch.schema();
+        let id_index = schema
+            .index_of("id")
+            .map_err(|_| format!("{} has no id column", path.display()))?;
+        let emb_index = schema
+            .index_of("emb")
+            .map_err(|_| format!("{} has no emb column", path.display()))?;
+        let num_rows = batch.num_rows();
+        Ok(Self {
+            batch,
+            id_index,
+            emb_index,
+            num_rows,
+        })
+    }
+
+    fn decode_row(
+        &self,
+        row: usize,
+        dimension: usize,
+        path: &Path,
+        scratch: &mut Vec<f32>,
+    ) -> Result<(Bytes, Arc<[f32]>), String> {
+        let id = integer_at(self.batch.column(self.id_index).as_ref(), row, path)?;
+        let emb = vector_at_into(
+            self.batch.column(self.emb_index).as_ref(),
+            row,
+            dimension,
+            path,
+            scratch,
+        )?;
+        Ok((encoded_id(id), emb))
+    }
 }
 
 impl ParquetRowIter {
@@ -233,12 +299,30 @@ impl ParquetRowIter {
             files,
             file_index: 0,
             dimension,
-            remaining: limit,
+            remaining: Some(limit),
             per_file_limit: None,
             file_remaining: 0,
             reader: None,
             current_path: None,
             current_batch: None,
+            scratch_vec: Vec::with_capacity(dimension),
+            batch_row: 0,
+            failed: false,
+        }
+    }
+
+    fn single_file(path: PathBuf, dimension: usize) -> Self {
+        Self {
+            files: vec![path],
+            file_index: 0,
+            dimension,
+            remaining: None,
+            per_file_limit: None,
+            file_remaining: 0,
+            reader: None,
+            current_path: None,
+            current_batch: None,
+            scratch_vec: Vec::with_capacity(dimension),
             batch_row: 0,
             failed: false,
         }
@@ -249,12 +333,13 @@ impl ParquetRowIter {
             files,
             file_index: 0,
             dimension,
-            remaining: total_limit,
+            remaining: Some(total_limit),
             per_file_limit: Some(per_file),
             file_remaining: 0,
             reader: None,
             current_path: None,
             current_batch: None,
+            scratch_vec: Vec::with_capacity(dimension),
             batch_row: 0,
             failed: false,
         }
@@ -269,7 +354,11 @@ impl ParquetRowIter {
                             if batch.num_rows() == 0 {
                                 continue;
                             }
-                            self.current_batch = Some(batch);
+                            let path = self
+                                .current_path
+                                .as_deref()
+                                .unwrap_or_else(|| Path::new("<parquet>"));
+                            self.current_batch = Some(BatchView::new(batch, path)?);
                             self.batch_row = 0;
                             return Ok(true);
                         }
@@ -287,17 +376,21 @@ impl ParquetRowIter {
                 self.current_path = None;
             }
             if self.file_index >= self.files.len() {
-                if self.per_file_limit.is_none() && self.remaining > 0 {
+                if self.per_file_limit.is_none()
+                    && let Some(rem) = self.remaining
+                    && rem > 0
+                {
                     return Err(format!(
-                        "streaming Parquet base ended with {} rows missing",
-                        self.remaining
+                        "streaming Parquet base ended with {rem} rows missing"
                     ));
                 }
                 return Ok(false);
             }
             let path = self.files[self.file_index].clone();
             self.file_index += 1;
-            let file_limit = self.per_file_limit.map(|cap| cap.min(self.remaining));
+            let file_limit = self
+                .per_file_limit
+                .map(|cap| self.remaining.map_or(cap, |rem| cap.min(rem)));
             if file_limit == Some(0) {
                 return Ok(false);
             }
@@ -313,15 +406,17 @@ impl Iterator for ParquetRowIter {
     type Item = Result<(Bytes, Arc<[f32]>), String>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.failed || self.remaining == 0 {
+        if self.failed || self.remaining == Some(0) {
             return None;
         }
         loop {
             if let Some(batch) = self.current_batch.as_ref() {
-                if self.batch_row < batch.num_rows() && self.file_remaining > 0 {
+                if self.batch_row < batch.num_rows && self.file_remaining > 0 {
                     let row = self.batch_row;
                     self.batch_row += 1;
-                    self.remaining -= 1;
+                    if let Some(rem) = self.remaining.as_mut() {
+                        *rem -= 1;
+                    }
                     if self.per_file_limit.is_some() {
                         self.file_remaining -= 1;
                     }
@@ -329,7 +424,8 @@ impl Iterator for ParquetRowIter {
                         .current_path
                         .as_deref()
                         .unwrap_or_else(|| Path::new("<parquet>"));
-                    let decoded = decode_parquet_row(batch, row, self.dimension, path);
+                    let decoded =
+                        batch.decode_row(row, self.dimension, path, &mut self.scratch_vec);
                     if decoded.is_err() {
                         self.failed = true;
                     }
@@ -897,11 +993,77 @@ fn vector_at(
     dimension: usize,
     path: &Path,
 ) -> Result<Arc<[f32]>, String> {
-    float_values(
-        list_value(array, row, path, "emb")?.as_ref(),
-        dimension,
-        path,
-    )
+    let mut scratch = Vec::with_capacity(dimension);
+    vector_at_into(array, row, dimension, path, &mut scratch)
+}
+
+fn vector_at_into(
+    array: &dyn Array,
+    row: usize,
+    dimension: usize,
+    path: &Path,
+    scratch: &mut Vec<f32>,
+) -> Result<Arc<[f32]>, String> {
+    let (values_arr, start, len) = if let Some(list) = array.as_any().downcast_ref::<ListArray>() {
+        if list.is_null(row) {
+            return Err(format!("{} contains a NULL vector", path.display()));
+        }
+        let offsets = list.value_offsets();
+        let start = offsets[row] as usize;
+        let end = offsets[row + 1] as usize;
+        (list.values().as_ref(), start, end - start)
+    } else if let Some(list) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+        if list.is_null(row) {
+            return Err(format!("{} contains a NULL vector", path.display()));
+        }
+        let len = list.value_length() as usize;
+        (list.values().as_ref(), row * len, len)
+    } else if let Some(list) = array.as_any().downcast_ref::<LargeListArray>() {
+        if list.is_null(row) {
+            return Err(format!("{} contains a NULL vector", path.display()));
+        }
+        let offsets = list.value_offsets();
+        let start = offsets[row] as usize;
+        let end = offsets[row + 1] as usize;
+        (list.values().as_ref(), start, end - start)
+    } else {
+        return Err(format!("{} has a non-list emb column", path.display()));
+    };
+    if len != dimension {
+        return Err(format!("{} has an invalid vector shape", path.display()));
+    }
+    if let Some(values) = values_arr.as_any().downcast_ref::<Float32Array>() {
+        let slice = &values.values()[start..start + len];
+        if values.null_count() != 0 && (start..start + len).any(|i| values.is_null(i)) {
+            return Err(format!("{} has an invalid vector shape", path.display()));
+        }
+        if slice.iter().any(|value| !value.is_finite()) {
+            return Err(format!(
+                "{} contains a non-finite vector component",
+                path.display()
+            ));
+        }
+        return Ok(Arc::from(slice));
+    }
+    if let Some(values) = values_arr.as_any().downcast_ref::<Float64Array>() {
+        let slice = &values.values()[start..start + len];
+        if values.null_count() != 0 && (start..start + len).any(|i| values.is_null(i)) {
+            return Err(format!("{} has an invalid vector shape", path.display()));
+        }
+        scratch.clear();
+        for &value in slice {
+            let narrowed = value as f32;
+            if !narrowed.is_finite() {
+                return Err(format!(
+                    "{} contains a non-finite vector component",
+                    path.display()
+                ));
+            }
+            scratch.push(narrowed);
+        }
+        return Ok(Arc::from(scratch.as_slice()));
+    }
+    Err(format!("{} has non-floating vectors", path.display()))
 }
 
 /// Reads a row from any Arrow list representation used by the source files.
@@ -921,39 +1083,6 @@ fn list_value(
         return Ok(list.value(row));
     }
     Err(format!("{} has a non-list {column} column", path.display()))
-}
-
-fn float_values(array: &dyn Array, dimension: usize, path: &Path) -> Result<Arc<[f32]>, String> {
-    if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
-        if values.len() != dimension || values.null_count() != 0 {
-            return Err(format!("{} has an invalid vector shape", path.display()));
-        }
-        if values.values().iter().any(|value| !value.is_finite()) {
-            return Err(format!(
-                "{} contains a non-finite vector component",
-                path.display()
-            ));
-        }
-        return Ok(Arc::from(values.values().as_ref()));
-    }
-    if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
-        if values.len() != dimension || values.null_count() != 0 {
-            return Err(format!("{} has an invalid vector shape", path.display()));
-        }
-        let mut converted = Vec::with_capacity(dimension);
-        for &value in values.values() {
-            let narrowed = value as f32;
-            if !narrowed.is_finite() {
-                return Err(format!(
-                    "{} contains a non-finite vector component",
-                    path.display()
-                ));
-            }
-            converted.push(narrowed);
-        }
-        return Ok(Arc::from(converted));
-    }
-    Err(format!("{} has non-floating vectors", path.display()))
 }
 
 fn integer_list_at(
@@ -1317,6 +1446,15 @@ mod tests {
             [1_u8; 16],
         ));
         let source = base.bulk_source(&config, bulk_opts, &worker);
+        let splits = source
+            .splits()
+            .expect("multi-file source must expose splits");
+        assert_eq!(splits.len(), 2);
+        let split_count: usize = splits
+            .into_iter()
+            .map(|it| it.collect::<ktann::api::Result<Vec<_>>>().unwrap().len())
+            .sum();
+        assert_eq!(split_count, 200);
         let job = runtime
             .start_bulk_build("streaming-test", config)
             .await
