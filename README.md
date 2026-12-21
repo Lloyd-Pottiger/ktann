@@ -21,26 +21,8 @@ cargo run --example bulk_build
 cargo run -p ktann-rocksdb --example persistent_index
 ```
 
-Core usage (from [examples/basic.rs](examples/basic.rs)):
-
-```rust
-let runtime = Runtime::new(MemoryBackend::new(), RuntimeConfig::default())?;
-let index = runtime
-    .create_index("vectors", IndexConfig::new(3, Metric::L2)?)
-    .await?;
-
-index
-    .insert(Record::new(
-        Bytes::from_static(b"first"),
-        vec![1.0, 0.0, 0.0],
-        vec![],
-    )?)
-    .await?;
-
-let result = index
-    .search(SearchRequest::new(vec![1.0, 0.0, 0.0], 1)?)
-    .await?;
-```
+[examples/basic.rs](examples/basic.rs) shows the core flow: create a
+`Runtime` over a backend, create an index, insert a `Record`, and search it.
 
 To embed KTANN `v0.1.0`, depend on `ktann` and a storage adapter:
 
@@ -141,25 +123,11 @@ portable between backends.
 
 ## Benchmarks
 
-Cohere 1M (`768d`, `k=100`, `leaf_beam=196`, `PartitionCache=3.91 GiB`) on
-embedded RocksDB (8-vCPU / 16 GiB Xeon) vs Milvus 2.6.27 Standalone (8-vCPU /
-32 GiB Xeon, single segment, 2026-12-13):
-
-| Metric | KTANN (`F32`) | KTANN (`F16`) | Milvus `HNSW_SQ` (`SQ4U+FP16`) | Milvus `IVF_RABITQ` |
-| --- | ---: | ---: | ---: | ---: |
-| Unfiltered QPS @ Recall@100 | 2,279.4 @ 0.9548 | **2,325.7** @ 0.9546 | 2,015.8 @ 0.9549 | 1,022.1 @ 0.9510 (`p192`) |
-| `int1p` QPS @ Recall@100 | 1,930.1 @ 0.9548 | **2,146.9** @ 0.9546 | 1,910.1 @ 0.9542 | 806.7 @ 0.9689 (`p256`) |
-| `int99p` QPS @ Recall@100 | 1,561.0 @ 0.9518 | 1,596.3 @ 0.9557 | **1,797.8** @ 0.9976 | 1,137.4 @ 0.7351 (`p256`) |
-| `label1p` QPS @ Recall@100 | 1,332.2 @ 0.9576 | 1,359.0 @ 0.9538 | **1,363.7** @ 0.9976 | — |
-| Load (Insert + Optimize) | 120–141 s | **118–148 s** | 1,020.8 s | 849.3 s |
-| Peak / Serving RSS | 7.4–7.7 GiB / 3.91 GiB cache | **7.4–7.6 GiB** / 3.91 GiB cache | 11.25 / **2.54 GiB** | 13.16 / 3.76 GiB |
-
-Sequential SIMD/RaBitQ partition scans avoid HNSW's random graph hops on a
-memory-bound path, direct SST Bulk Build loads 7–8.6x faster without graph
-construction or segment merges, and filter-aware traversal preserves recall
-under selective predicates. See
-[Cohere 1M results](benchmarks/vdbbench.md#cohere-1m-results-rocksdb) for full
-`F32`/`F16` latency breakdowns and analysis, and the
+On Cohere 1M (`768d`, `k=100`) over embedded RocksDB, KTANN serves 2,280–2,330
+unfiltered QPS at Recall@100 ≈ 0.955 and loads 7–8.6x faster than Milvus 2.6.27
+Standalone `HNSW_SQ`. See
+[Cohere 1M results](benchmarks/vdbbench.md#cohere-1m-results-rocksdb) for the
+full comparison, filtered workloads, latency, and memory, and the
 [benchmark guide](benchmarks/README.md) for reproducible harnesses.
 
 ## Development and documentation

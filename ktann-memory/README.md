@@ -63,17 +63,8 @@ retain old tree nodes and values. Keep transactions short. Dataset size and
 the number of live snapshots are application-managed; there is no total-memory
 quota or automatic eviction. Runtime admission limits bound Runtime operations.
 
-The adapter enforces 10,000-byte keys, 100,000-byte values, and transaction
-budgets of 10,000 mutations and 9,000,000 bytes of mutated key/value bytes (including
-repeated writes). A rejected batch stages none of its mutations. Scan pages
-respect item/byte limits, with the contract's single oversized first-item
-exception.
-
-Conflict history is reclaimed as writers finish and capped at 100,000 changed
-key references and 8 MiB of key bytes, excluding container overhead. A commit
-may transiently add one transaction before trimming. A write snapshot older
-than retained history returns `RetryableAbort` if it has protected reads, even
-if those keys were unchanged. Read-only snapshots do not expire.
+Key, value, and transaction limits and the bounded conflict history are
+specified in the [storage design](https://github.com/Lloyd-Pottiger/ktann/blob/main/docs/design/storage.md#34-limits-and-budgets).
 
 ## Optional test controls
 

@@ -51,10 +51,8 @@ are the single source of truth for current contracts and constants.
 | 0018 | [Share one persistent format version across index storage and bulk artifacts](adr/0018-version-the-persistent-index-format.md) |
 | 0019 | [Fail closed and verify invariants outside hot paths](adr/0019-fail-closed-and-verify-offline.md) |
 | 0020 | [Use Tree Manifests as the forest directory and root authority](adr/0020-tree-manifest-directory.md) |
-| 0023 | [Reuse committed internal bodies during foreground routing](adr/0023-committed-internal-routing-cache.md) |
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |
-| 0027 | [Private spill scratch and receipt-verified Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
 | 0030 | [Sharded Bulk Build as deterministic stage primitives](adr/0030-sharded-bulk-build-stage-primitives.md) |
 | 0031 | [Intra-shard Bulk Build refinement and fixed-order `f32` clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
 | 0032 | [Protect structure, update aggregates commutatively](adr/0032-protect-structure-add-aggregates.md) |

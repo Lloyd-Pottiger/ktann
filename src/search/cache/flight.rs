@@ -7,7 +7,7 @@
 //!
 //! Safety and isolation invariants:
 //! - Never applied to `Leaf` scans, disabled caches (`capacity_bytes == 0`),
-//!   or uncommitted write-transaction reads (`cache == None`, ADR 0023).
+//!   or uncommitted write-transaction reads (`cache == None`, ADR 0010).
 //! - Drop-safe and error-isolated: dropping [`FlightLeader`] removes its map
 //!   entry and closes its watch channel without publishing a body, waking
 //!   waiting followers with `None` so one healthy follower takes over (bounded

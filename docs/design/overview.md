@@ -63,8 +63,8 @@ mutually compatible.
    Location and one corresponding Leaf Entry in each committed state. Building
    data remains inaccessible until receipt-verified publication.
 2. A foreground mutation atomically changes the Vector Record, Record Location,
-   Leaf Entry, and exact Partition Header counts (commutative Leaf Counter
-   additions with their `MaintenanceHint` marks). Partition structure is
+   Leaf Entry, and exact partition counts (commutative Leaf Counter additions
+   with their `MaintenanceHint` marks). Partition structure is
    protected; aggregates change commutatively, so concurrent membership changes
    to one leaf never conflict.
 3. Every non-root partition has exactly one incoming Child Entry in one parent
@@ -73,20 +73,19 @@ mutually compatible.
    level is immutable from creation to retirement.
 4. Moving an entry atomically inserts the target, removes the source, updates
    exact counts and cache epochs, and, for a leaf entry, changes Record Location.
-5. Partition Header count is exact. A zero count is sufficient to complete
-   structural removal; completion does not rescan to prove emptiness.
+5. Every partition count is exact (a leaf's Leaf Counter, an internal
+   partition's Header). A zero count is sufficient to complete structural
+   removal; completion does not rescan to prove emptiness.
 6. Every committed Active topology state is searchable. Advisory index-scoped
    `MaintenanceHint` keys cover every actionable partition at every commit:
    topology transitions maintain them, every unprotected Leaf Counter change
    marks its leaf, and maintenance clears a hint only after exact
    revalidation. Search remains strictly read-only while restarts and queue
    overflows recover via bounded hint scans.
-7. `LeafEntry` is keyed by Record ID and persists exact non-Tree-Key filter
-   fields alongside a center-relative dimension-adaptive 1/2-bit RaBitQ code
-   relative to its leaf's immutable encoding center; Tree Key fields are omitted
-   because each tree's `TreeManifest`/`TreeReverse` binds its `TreeId` to the
-   Tree Key and predicates fold Tree Key fields away per tree before leaf
-   traversal.
+7. A Leaf Entry persists its record's exact non-Tree-Key filter fields, so
+   leaf filtering never loads the Vector Record; Tree Key fields are bound per
+   tree instead ([Storage](storage.md#61-manifests-and-serving-values),
+   [Filtering](filtering.md)).
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs, Tree IDs, and Partition Keys are never reused.
@@ -167,11 +166,9 @@ epoch-validated cache hits or batched record reads). See
 [Search](search.md#6-search-algorithm) for traversal, routing, and rerank
 details.
 
-Success may contain fewer than `k` hits. The response reports actual budget
-usage (including observational `exact_rerank_candidates`) and exhausted caller
-budget dimensions (`scanned_tree_keys`, `visited_partitions`). Callers may retry
-with larger traversal budgets or a wider beam; exact-rerank sizing remains
-engine-owned for `k`.
+Success may contain fewer than `k` hits; the response reports budget usage and
+which caller budget dimensions were exhausted
+([Search](search.md#7-search-budgets-and-response)).
 
 ### 6.4 Structure maintenance
 
@@ -200,36 +197,19 @@ Drop atomically range-clears the Logical Index's entire owned keyspace
 Retries recover from persistent lifecycle state without affecting a same-name
 replacement.
 
-Verify provides bounded, read-only audits (`verify`, `verify_tree`,
-`verify_partition`, and distributed `plan_verify_shards` / `verify_shard` /
-`merge_verify_shards`) and never repairs data. Full-index and single-tree
-audits stream directory, topology, transition, and record conservation in
-`O(1)` resident RAM and support both single-snapshot live audits and
-`Quiescent` page-boundary snapshot renewal for paused or read-only large
-clusters; `verify_partition` verifies 100% bit-exact RaBitQ codes per leaf
-within one short snapshot for live sampling.
+[Verification](runtime-operations.md#6-verification) provides bounded,
+read-only audits of the whole index, one tree, one partition, or distributed
+shards, and never repairs data.
 
 ### 6.7 Bulk Build
 
 [Bulk Build](bulk-build.md) constructs a new Logical Index from finite,
-source-agnostic record streams. Reservation hides it in Building state with an
-index-scoped Build State. Deterministic stage primitives partition work into
-Coarse Shards, Record-ID buckets, and the two-wave Build Units of one Shard Map;
-they run bounded intra-shard balanced Lloyd refinement and shard-local level-2
-planning inside single-pass shard emission without whole-tree residency, and emit
-canonical serving KV records directly across fenced pipelined writer lanes.
-Publication verifies the Shard Map generation's complete set of O(1) Unit
-Receipts against stored unit attempt counters and the
-[publication equations](bulk-build.md#35-unit-receipts-and-publication) in
-O(units) memory — complementing unit-local emitter checks — and atomically
-publishes the original identity as Active. The
-local driver runs every primitive in one process: builds that fit in memory
-perform zero filesystem I/O; larger builds spill to a process-private local
-directory removed when the attempt ends. External engines schedule the same
-primitives across machines; KTANN embeds no scheduler.
-Public options and methods live in [Public API](api.md#72-bulk-build) and
-persistent layouts in [Storage](storage.md#63-build-metadata-and-bulk-artifact-formats).
-Bulk Build does not replace an existing Active index.
+source-agnostic record streams. Reservation hides it in Building state; the
+same deterministic stage primitives run in one process (in memory or spilling
+to private local scratch) or across an external engine's workers, write serving
+data directly, and publish the original identity as Active only after
+receipt-verified exact membership. KTANN embeds no scheduler, and Bulk Build
+does not replace an existing Active index.
 
 ## 7. Performance and operational constraints
 

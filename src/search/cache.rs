@@ -21,7 +21,7 @@
 //! drop-safe singleflight when caching is enabled. Cache warmth does not change
 //! logical budget accounting. Foreground preparation may reuse committed
 //! internal bodies; write transactions must never publish read-your-writes
-//! bodies (ADR 0023).
+//! bodies (ADR 0010).
 
 mod clock;
 mod flight;

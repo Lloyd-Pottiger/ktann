@@ -58,10 +58,8 @@ limited to 255 bytes. Length delimiting keeps adjacent namespace values
 disjoint, and the adapter subtracts the complete prefix length from
 FoundationDB's 10,000-byte physical-key limit.
 
-The adapter exposes FoundationDB's 100,000-byte value limit and applies the
-accepted conservative defaults of 10,000 mutations, 9,000,000 bytes of physical mutation
-bytes, and 4 MiB per scan page. Native affected-data accounting remains the
-final authority and maps an oversized transaction to `TransactionTooLarge`.
+Value, transaction, and scan-page limits are specified in the
+[storage design](https://github.com/Lloyd-Pottiger/ktann/blob/main/docs/design/storage.md#34-limits-and-budgets).
 
 ## Configuration and transaction options
 

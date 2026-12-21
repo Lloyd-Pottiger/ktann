@@ -136,8 +136,8 @@ Build families promote to external SST files (`Backend::begin_bulk_run` /
 (`move_files`, `snapshot_consistency`, `allow_global_seqno`,
 `allow_blocking_flush`), bypassing the WAL and memtable while staying
 crash-durable (`SstFileWriter::finish` syncs each SST and ingestion syncs the DB
-directory and `MANIFEST`). The adapter uses conservative defaults of 10,000
-mutations, 9,000,000 bytes of physical mutation bytes, and 4 MiB per scan page.
+directory and `MANIFEST`). Transaction and scan-page limits are specified in
+the [storage design](https://github.com/Lloyd-Pottiger/ktann/blob/main/docs/design/storage.md#34-limits-and-budgets).
 Transactional `clear_range` is supported natively via
 `WriteBatch::delete_range_cf` in the same synced WAL write as puts and deletes.
 
