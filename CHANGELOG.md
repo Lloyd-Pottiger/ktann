@@ -58,7 +58,7 @@ Neighbor**).
 - **`ktann-foundationdb`**: FoundationDB 7.3 distributed transactional KV
   adapter (primary large-scale target) with `PriorityBatch` background hints,
   `ReadYourWritesDisable` bulk writes, native `ADD`, covering write-conflict
-  ranges for sorted bulk runs, and opt-in GRV cache.
+  ranges for sorted bulk runs.
 - **`ktann-rocksdb`**: Embedded single-node RocksDB adapter with inline
   block-cache probes, bounded blocking pool, WAL-synced leader-follower group
   commits, transactional `delete_range_cf`, and direct external SST ingestion
