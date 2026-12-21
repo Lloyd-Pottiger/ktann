@@ -17,6 +17,17 @@ singleflight; committed `InternalBody` misses coalesce through drop-safe
 singleflight (cancelling a leader transfers leadership cleanly; errors are
 never cached or cross-propagated; every follower validates the shared body
 against its own snapshot Header). Corruption is never cached, and cache warmth
-never alters search results or logical budget accounting. Tier sharding,
-doorkeeper gating, and `ChildDelta` catch-up live in
-[Search](../design/search.md#8-partition-cache).
+never alters search results or logical budget accounting.
+
+Foreground write routing and maintenance planning reuse the same cache and
+body loader as search instead of keeping a second decoded-body path. This is
+safe because the cache holds only committed bodies: write routing loads
+internal bodies before staging any mutation, so every scanned Child Entry is
+committed snapshot data even if the mutation later aborts, and a write
+transaction never publishes a read-your-writes body. Each consumer still reads
+its own snapshot Headers and update-protects what it commits against, so a
+cache hit never substitutes for conflict protection.
+
+Tier sharding, doorkeeper gating, and `ChildDelta` catch-up live in
+[Search](../design/search.md#8-partition-cache); write-routing use lives in
+[Maintenance](../design/maintenance.md#1-foreground-mutation-protocol).

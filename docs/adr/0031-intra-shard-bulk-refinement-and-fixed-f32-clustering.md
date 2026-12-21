@@ -23,7 +23,7 @@ ISA-dependent rounding differences.
    centers use quantized `i8`/`u4` codes scored with exact integer dots, which
    are bit-identical by construction and 4x–8x smaller to read, broadcast,
    cache, and scan than `f32` centroids. Cosine normalization, preprocessing,
-   RaBitQ quantization, centroid means, `leaf_dispersion`, and `ExactQuery`
+   RaBitQ quantization, centroid means, Cosine leaf dispersion, and `ExactQuery`
    reranking remain strictly in `f64`.
 
 Refinement bounds, neighbor thresholds, and level/dimension centroid format

@@ -121,11 +121,11 @@ A successful search response containing Search Hits, observational work usage, a
 _Avoid_: Exact top-k result, timeout error
 
 **Partition Header**:
-Small mutable operational metadata recording a partition's structural identity, advisory parent hint, transition state, exact entry count, and monotonic cache epoch. Only Structure Maintenance changes a partition's structure.
+Small mutable operational metadata recording a partition's structural identity, advisory parent hint, and transition state; an internal partition's header also records its exact entry count and monotonic cache epoch. Only Structure Maintenance changes a partition's structure.
 _Avoid_: Weak count hint, separate state key
 
 **Leaf Counter**:
-The part of a Leaf Partition's Partition Header holding its exact entry count and cache epoch, changed only by commutative additions so concurrent membership changes to one leaf never conflict.
+A Leaf Partition's exact entry count and monotonic cache epoch, stored apart from its Partition Header and changed only by commutative additions so concurrent membership changes to one leaf never conflict.
 _Avoid_: Approximate count, sharded counter
 
 **Partition Cache**:
@@ -184,7 +184,7 @@ _Avoid_: Signed token, checkpoint
 - A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest** binding it to a unique immutable **Tree ID** and current root.
 - A **Vector Record** belongs to one tree selected by its **Tree Key**, has zero or one **Opaque Payload**, and in every committed Active state has one **Record Location** and one corresponding **Leaf Entry** (**Foreground Mutations** update all of them atomically).
 - Every **Leaf Partition** holds **Leaf Entries** at the lowest tree level; internal partitions above it hold **Child Entries**. Every non-root partition has exactly one incoming **Child Entry** in one parent partition, and each **Tree Manifest** names its tree's current `Ready` root.
-- A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
+- Every partition has an exact entry count (a **Leaf Counter** for a **Leaf Partition**, its **Partition Header** for an internal partition); reaching zero is sufficient for structural removal without rescanning entries.
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Tree Keys** conservatively select trees before exact per-entry evaluation in leaves.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.

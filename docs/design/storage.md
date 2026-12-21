@@ -90,10 +90,9 @@ Memory (`ktann-memory`) uses an `imbl` structurally shared ordered map with
 immutable read snapshots and optimistic write transactions under an `RwLock`.
 Each `MemoryBackend::new()` creates an isolated Backend Namespace; clones share
 it. Commits validate protected point reads and protected key ranges (including
-absent-key ABA changes) and support transactional `clear_range`. Adapter key,
-value, transaction, and conflict-history limits live in the
-[Memory adapter guide](../../ktann-memory/README.md); rationale is in
-[ADR 0024](../adr/0024-production-memory-adapter.md).
+absent-key ABA changes) and support transactional `clear_range`. Rationale is
+in [ADR 0024](../adr/0024-production-memory-adapter.md); usage and test
+controls are in the [Memory adapter guide](../../ktann-memory/README.md).
 
 ### 3.2 FoundationDB
 
@@ -112,7 +111,7 @@ retains read-your-writes for `WriteMode::Standard` and disables it for
 `WriteMode::BlindBulk`. Snapshot expiry (`1007 transaction_too_old`, 5s native
 window) surfaces directly as `Backend` rather than `RetryableAbort`; native
 affected-data accounting maps oversized transactions to `TransactionTooLarge`.
-Physical key format and adapter limits live in the
+The physical key format and setup live in the
 [FoundationDB adapter guide](../../ktann-foundationdb/README.md).
 
 ### 3.3 RocksDB
@@ -141,6 +140,32 @@ commits. `Runtime::shutdown` awaits `BlockingPool::wait_for_idle`. Full database
 options, physical prefix, and operational constraints live in the
 [RocksDB adapter guide](../../ktann-rocksdb/README.md).
 
+### 3.4 Limits and budgets
+
+Each adapter declares hard limits (rejected per key or value) and an admission
+budget (checked per write transaction). Mutation bytes count every staged key
+and value, including repeated writes to one key; a rejected batch stages none
+of its mutations. Scan pages honor the caller's item and byte limits, capped by
+the adapter's page ceiling, with the single oversized-first-item exception.
+
+| Limit | Memory | FoundationDB | RocksDB |
+| --- | --- | --- | --- |
+| Key bytes | 10,000 logical | 10,000 physical, minus the namespace prefix | `u32::MAX` physical |
+| Value bytes | 100,000 | 100,000 | `u32::MAX` |
+| Mutations per transaction | 10,000 | 10,000 | 10,000 |
+| Mutation bytes per transaction | 9,000,000 | 9,000,000 physical; native affected-data accounting is final (`TransactionTooLarge`) | 9,000,000 physical |
+| Scan page bytes | caller limit | 4 MiB | 4 MiB |
+
+The FoundationDB key and value limits are native, and every adapter's
+transaction budget stays below FoundationDB's native 10 MB transaction limit;
+physical budgets charge each key's namespace prefix. Memory and
+RocksDB validate conflicts against in-process evidence retained only while a
+live writer could still conflict with it, capped at 100,000 written-key and
+range-endpoint references and 8 MiB of their bytes. A writer whose snapshot
+predates evicted evidence fails its commit with `RetryableAbort` if it has
+protected reads, even when those keys did not change; read-only snapshots
+never expire.
+
 ## 4. Persistent identity and lifecycle
 
 A Backend Namespace contains name mappings and never-reused Logical Index IDs.
@@ -164,8 +189,13 @@ Manifest read. Each `IndexManifest` precomputes its canonical Active wire bytes
 Manifest with a zero-allocation `memcmp` and fall back to full decoding only on
 mismatch to classify `IndexBuilding` or `Corruption`.
 
-Unknown outcomes recover by reading the lifecycle records (`IndexNameDirectory`
-and `Manifest`).
+Create is idempotent on `(name, config)`: an identical retry returns the
+current ID and a different configuration returns `IndexAlreadyExists`. Unknown
+outcomes recover by reading the lifecycle records (`IndexNameDirectory` and
+`Manifest`) in a fresh snapshot: after an unknown create, an Active manifest
+with the identical configuration recovers the index, a different one returns
+`IndexAlreadyExists`, and absence returns `CommitOutcomeUnknown` without
+allocating another ID.
 
 ## 5. Logical keyspace
 

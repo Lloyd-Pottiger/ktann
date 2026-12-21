@@ -46,7 +46,11 @@ superseded worker can leave stray KVs behind.
    map switch); each unit claims a monotonic per-unit `UnitAttempt` fence,
    clears its disjoint slice on retry, and conflict-protects its manifest,
    build state, and unit attempt on every write.
-4. **Publish from fixed-size opaque Unit Receipts.** Unit-local emitters verify
+4. **Publish from fixed-size opaque Unit Receipts.** Like online mutations,
+   publication trusts the transactional durability of the serving writes its
+   fenced units committed rather than rescanning them; offline
+   [`Index::verify`](0019-fail-closed-and-verify-offline.md) audits persistent
+   invariants on demand. Unit-local emitters verify
    root binding and self-contained edge closure before returning flat fixed-size
    role-tagged receipts. Publication validates the complete receipt set in one
    `O(units)` pass against per-role counts and 128-bit membership/edge
@@ -57,7 +61,12 @@ superseded worker can leave stray KVs behind.
 5. **Run the single-machine build as a local driver over the same primitives.**
    `complete` passes typed values directly when resident while sharing stage
    code, unit planning, fencing, receipts, and publication verification with
-   external drivers.
+   external drivers. Filesystem scratch cannot commit atomically with KV
+   transactions, so spill scratch is process-private: one directory per
+   attempt under the caller's workspace root, read by no other attempt or
+   process and removed when the attempt ends. It needs no KV ledger, lock,
+   `fsync`, or redundant checksums; only a process crash leaves a directory for
+   the caller to delete, and caller-owned workspace roots are never removed.
 
 ## Consequences
 

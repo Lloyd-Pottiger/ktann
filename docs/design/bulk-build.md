@@ -29,7 +29,6 @@ Public types, builders, defaults, and job methods belong to
 artifact formats belong to
 [Storage](storage.md#63-build-metadata-and-bulk-artifact-formats). Architectural
 rationale is recorded in [ADR 0026](../adr/0026-building-reservations.md),
-[ADR 0027](../adr/0027-bulk-workspace-and-publication.md),
 [ADR 0030](../adr/0030-sharded-bulk-build-stage-primitives.md), and
 [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md).
 
@@ -823,71 +822,10 @@ worker memory stays bounded even under extreme data skew.
 
 ## 6. Verification
 
-- `src/api/bulk.rs`,
-  `src/bulk/{artifact,clustering,plan,plan_two_stage,receipt,refine,sharded,spec,spill,stage}.rs`,
-  and `src/runtime/bulk/` unit tests:
-  `SampledSource` and `BulkBuildOptions::recommended_sample_items` bounds,
-  `BuildSpec`, boundary token (`CoarsePlan`, `PlanBucket`, `BuildPlan`,
-  `ScatterSummary`, `ShardMap`, `ShardUpper`, `WriterGrant`, `UnitReceipt`), and
-  receipt codecs (tamper, version, redaction, and noncanonical rejection),
-  stateless `BuildSpec` pure stages including filtered-empty normalization,
-  unknown-`N` threshold reservoir sampling parity, zero-Tree-Key 1B
-  `sample_cap_for` sizing, 1B/10B two-stage plan sizing and memory bounds,
-  two-stage arrival-order determinism and Stage 0a/0b fallbacks, post-`i8`
-  exact/tangential-near-duplicate collapse salting and sibling-first shard
-  remap, concatenable plain row/location chunk decoding and truncation
-  rejection, every publication equation against forged receipt sets,
-  `ConcurrencyLimits::max_resident_items`, and unified 2-level `ShuffleStore`
-  (`<= 256` direct, `<= 65,536` 2-level, `> 65,536` rejection, cross-group
-  remapping, peak open FDs `<= 256`, mid-scatter `InMemory -> Spilled` promotion
-  and quota-failure scratch cleanup, `SortedSpillRecords` sorted streaming, and
-  `ScratchQuota` enforcement and release).
-- `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:
-  Scatter and `EmitRecords` (direct and spill-frame) fingerprints agree and
-  change with the vector, a Tree Key or leaf field, or payload presence or
-  bytes, and malformed spill frames fail as `Corruption`.
-- `tests/bulk_build/distributed.rs` with the reference external engine in
-  `tests/support/bulk_driver.rs` (pure stages executed purely from serialized
-  `BuildSpec` bytes with zero `Runtime`, and concurrent emit workers with
-  separate Runtimes over one backend exchanging plain shuffle rows and
-  serialized `ShardUpper`/grant/receipt bytes over source-agnostic record
-  streams): byte-identical serving KVs to `complete` for light and 3+-level
-  heavy trees across workers of different parallelism with duplicated and
-  interrupted units; lost receipts blocking publication until units re-run; a
-  new claim clearing an old epoch, switching `total_items`, and fencing its
-  writers; filtered-empty builds; a foreign Shard Map refused before writing;
-  misrouted, missing, truncated, double-counted, conflicting, tampered, wrong-
-  unit-kind, and foreign-version inputs rejected without failing the build;
-  incomplete or stale-epoch receipts rejected before `Active`; and Tree Key,
-  vector, and payload drift in `emit_records` streams failing with
-  `InvalidArgument` before writing (where
-  `payload_drift_fails_and_leaves_no_stale_payload` also shows a failed retry
-  bumps `UnitAttempt` and a clean retry wipes any stale `OpaquePayload`);
-  per-unit retry orphan cleanup across all six roles (`MultiShardHeavy`,
-  `HeavySingleShard`, keyed `Light` with an interior heavy tree, zero-Tree-Key
-  `Light`, `EmitTreeTop`, `EmitRecords`) without touching siblings; tight-budget
-  multi-transaction chunked clearing with mid-clear preemption; `publish`
-  `protect_range` write-skew abort against a concurrent unit retry;
-  same-map re-claim reuse plus `M -> M' -> M` ABA rejection; and
-  `distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards`
-  exercising end-to-end distributed two-stage planning (`Engine::prepare_two_stage`)
-  with speculative duplicates, interrupted retries, `Index::verify`, and
-  bounded salted shard distribution under 50% exact + 25% tangential near-duplicate skew;
-  and `sampled_local_complete_matches_distributed_plan_from_sample_byte_for_byte`
-  confirming local `SampledSource` matches distributed
-  `BuildSpec::plan_from_sample` byte-for-byte.
-- `tests/bulk_build/` (`parity.rs`, `complete.rs`, `load.rs`, `mips.rs`,
-  `routing.rs`): direct activation, resident vs. 2-level spill layout parity,
-  multi-level single-pass shard-local level-2 trees, writer fencing and
-  takeover, unknown commits, spill-directory removal on success, failure, and
-  cancellation, MIPS geometry, filtered multi-level routing, and abort;
-  `source_drift_between_passes_fails_alike_in_resident_and_spill_modes` covers
-  Pass 3 field, vector, payload, and repeated-Record-ID drift;
-  `caller_supplied_sample_skips_pass_one_and_enforces_validation` and
-  `underestimated_caller_sample_promotes_to_spill_or_fails_closed` cover
-  `BulkSource` / `SampledSource` 2-pass execution, empty/zero-estimate/malformed
-  sample rejection, filtered-empty normalization, and mid-scatter spill
-  promotion / `LimitExceeded`.
-- `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
-  reopen of a claimed epoch, idempotent unit re-runs, receipt publication,
-  `Index::verify`, and spill-directory removal.
+| Contract | Evidence layer |
+| --- | --- |
+| Boundary token, receipt, and spill-frame codecs (canonical, tamper, version, truncation, and redaction rejection); record fingerprints; every publication equation against forged receipt sets | Unit tests in `src/bulk/`, `src/api/bulk.rs`, and `src/storage/values/source.rs` |
+| Planning and sizing: reservoir sampling, 1B/10B two-stage plan bounds, arrival-order determinism, duplicate and near-duplicate salting, `ShuffleStore` FD and fanout bounds, resident-to-spill promotion, scratch quota | Unit tests in `src/bulk/` and `src/runtime/bulk/` |
+| Local driver: resident vs. spill parity, multi-level trees, writer fencing and takeover, unknown commits, source drift between passes, caller-supplied samples, spill-directory removal on success, failure, and cancellation, abort | `tests/bulk_build/` |
+| External drivers: byte-identical serving KVs to `complete` across worker parallelism with duplicated and interrupted units; epoch and Shard Map fencing (including `M -> M' -> M`); misrouted, missing, tampered, or foreign inputs rejected without writes; per-unit retry orphan cleanup for every unit role; publication write-skew abort; distributed two-stage planning under skew | `tests/bulk_build/distributed.rs` with the reference engine in `tests/support/bulk_driver.rs` |
+| Durable reopen, idempotent unit re-runs, publication, and `Index::verify` on production adapters | `tests/support/bulk_load_adapter.rs` (RocksDB and FoundationDB) |
