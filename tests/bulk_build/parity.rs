@@ -129,8 +129,8 @@ async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resident_build_round_trips_records_and_matches_online_leaf_values() {
     // Cover all three metrics and both keyed (0 leaf fields) and unkeyed (projected leaf
-    // fields) layouts. Resident vs. spill serving-byte parity is covered by
-    // `distributed::drivers_write_identical_serving_bytes`.
+    // fields) layouts. `distributed::drivers_write_identical_serving_bytes` checks that each
+    // local build, resident or spilled, matches the external engine byte for byte.
     for (metric, keyed) in [
         (Metric::L2, false),
         (Metric::L2, true),

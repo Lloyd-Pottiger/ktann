@@ -33,8 +33,9 @@ struct Cluster {
 }
 
 impl Cluster {
-    /// `keyed` builds many light trees; unkeyed with `8 KiB` builds one grouped heavy tree.
-    async fn new(metric: Metric, keyed: bool, count: u64) -> Self {
+    /// `keyed` builds many light trees and unkeyed one grouped heavy tree; `spill` gives
+    /// workers `8 KiB` (the local driver spills) instead of `8 MiB` (it stays resident).
+    async fn new(metric: Metric, keyed: bool, spill: bool, count: u64) -> Self {
         let memory = MemoryBackend::new();
         let records: Arc<Vec<Record>> = Arc::new((0..count).rev().map(record).collect());
         let first = runtime(memory.clone());
@@ -49,7 +50,7 @@ impl Cluster {
             workers.push(rt.open_bulk_build("bulk").await.unwrap());
             runtimes.push(rt);
         }
-        let memory_bytes = if keyed { 8 << 20 } else { 8 * 1024 };
+        let memory_bytes = if spill { 8 * 1024 } else { 8 << 20 };
         // Workers differ in parallelism; output bytes must not.
         let options = [1, 2, 4]
             .map(|p| {
@@ -144,21 +145,22 @@ enum LocalPlan {
 
 /// The engine, with speculative duplicates and interrupted retries across workers of
 /// different parallelism, and the local driver write identical serving bytes for the same
-/// plan input across metrics, keyed (resident, many light trees) and unkeyed (spilled,
-/// grouped heavy tree) layouts, and full-scan, full-sample, and bounded-sample planning.
+/// plan input across metrics, keyed (many light trees, Tree Keys with embedded NUL strings)
+/// and unkeyed (grouped heavy tree) layouts, resident and spilled local builds, and
+/// full-scan, full-sample, and bounded-sample planning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drivers_write_identical_serving_bytes() {
-    for (metric, keyed, plan) in [
-        (Metric::L2, true, LocalPlan::FullScan),
-        (Metric::L2, false, LocalPlan::FullScan),
-        (Metric::Cosine, false, LocalPlan::FullScan),
-        (Metric::InnerProduct, true, LocalPlan::FullScan),
-        (Metric::L2, false, LocalPlan::FullSample),
-        (Metric::L2, true, LocalPlan::Sampled),
-        (Metric::L2, false, LocalPlan::Sampled),
+    for (metric, keyed, spill, plan) in [
+        (Metric::L2, true, false, LocalPlan::FullScan),
+        (Metric::L2, false, true, LocalPlan::FullScan),
+        (Metric::Cosine, false, true, LocalPlan::FullScan),
+        (Metric::InnerProduct, true, true, LocalPlan::FullScan),
+        (Metric::L2, false, true, LocalPlan::FullSample),
+        (Metric::L2, true, false, LocalPlan::Sampled),
+        (Metric::L2, false, true, LocalPlan::Sampled),
     ] {
         let count = if keyed { 300 } else { 1_500 };
-        let cluster = Cluster::new(metric, keyed, count).await;
+        let cluster = Cluster::new(metric, keyed, spill, count).await;
         let records = Arc::clone(&cluster.engine.records);
         let faults = Faults {
             duplicate: true,
@@ -217,7 +219,7 @@ async fn drivers_write_identical_serving_bytes() {
             }
         }
         .unwrap();
-        assert_eq!(report.in_memory_mode, keyed, "{metric:?} {plan:?}");
+        assert_eq!(report.in_memory_mode, !spill, "{metric:?} {plan:?}");
         assert_eq!(cluster.serving().await, engine_bytes, "{metric:?} {plan:?}");
         let verified = local
             .verify(ktann::api::VerifyOptions::default())
@@ -251,7 +253,7 @@ async fn drivers_write_identical_serving_bytes() {
 /// Lost receipts and lost tasks block publication until the engine re-runs those units.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_receipts_block_publication_until_units_rerun() {
-    let cluster = Cluster::new(Metric::L2, true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let lost: Vec<u32> = (0..prepared.map.units().len() as u32).step_by(3).collect();
     let kept: Vec<UnitReceipt> = receipts
@@ -290,7 +292,7 @@ async fn lost_receipts_block_publication_until_units_rerun() {
 /// genuine set then publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adversarial_receipts_fail_before_activation() {
-    let cluster = Cluster::new(Metric::L2, true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let map = &prepared.map;
 
@@ -403,7 +405,7 @@ async fn adversarial_receipts_fail_before_activation() {
 /// the successful attempt (blind puts, no deletes) never overwrites.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn payload_drift_fails_and_leaves_no_stale_payload() {
-    let cluster = Cluster::new(Metric::L2, true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let map = &prepared.map;
     let (unit, records, bare, full) = map
@@ -493,7 +495,7 @@ async fn payload_drift_fails_and_leaves_no_stale_payload() {
 /// before any write, without failing the build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_reject_bad_artifacts_before_writing() {
-    let cluster = Cluster::new(Metric::L2, false, 1_500).await;
+    let cluster = Cluster::new(Metric::L2, false, true, 1_500).await;
     let mut prepared = cluster.engine.prepare().await.unwrap();
     let job = cluster.job();
     let options = &cluster.engine.options[0];
@@ -1759,7 +1761,7 @@ async fn publish_protect_range_aborts_on_concurrent_unit_retry() {
 /// attempt state and bumps `map_epoch`, blocking ABA reuse of pre-switch receipts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_map_reclaim_reuses_completed_units_and_map_switch_prevents_aba() {
-    let cluster = Cluster::new(Metric::L2, true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let mut prep_a = cluster.engine.prepare().await.unwrap();
     let engine_b = Engine {
         workers: cluster.engine.workers.clone(),

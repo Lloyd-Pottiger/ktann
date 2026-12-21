@@ -1453,7 +1453,12 @@ mod tests {
     /// Runs Lloyd from `init` with 1 and 4 workers and asserts bit-identical centers, finite
     /// components, at least `min_count` rows per cluster, and (when `exact_means`) every final
     /// centroid equal to the exact `f64` mean of its rows. Returns the per-cluster counts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test harness binds the case label, dataset, initial centers, and expectations"
+    )]
     fn check_lloyd(
+        label: &str,
         kernel: &VectorKernel,
         vecs: &[f32],
         init: &[f32],
@@ -1481,13 +1486,20 @@ mod tests {
             centers
         };
         let centers = run(1);
-        assert_bits_eq(&centers, &run(4), "Lloyd centers across thread counts");
-        assert!(centers.iter().all(|x| x.is_finite()));
+        assert_bits_eq(
+            &centers,
+            &run(4),
+            &format!("{label}: Lloyd centers across threads"),
+        );
+        assert!(
+            centers.iter().all(|x| x.is_finite()),
+            "{label}: non-finite center"
+        );
         let dim = kernel.dimension();
         let (labels, counts) = assignments(kernel, vecs, &centers);
         assert!(
             counts.iter().all(|&c| c >= min_count),
-            "expected >= {min_count} rows per cluster, got {counts:?}"
+            "{label}: expected >= {min_count} rows per cluster, got {counts:?}"
         );
         if exact_means {
             for (c, center) in centers.chunks_exact(dim).enumerate() {
@@ -1499,7 +1511,7 @@ mod tests {
                 assert_bits_eq(
                     center,
                     expected.components(),
-                    "final centroid vs exact f64 mean",
+                    &format!("{label}: centroid {c} vs exact f64 mean"),
                 );
             }
         }
@@ -1538,7 +1550,17 @@ mod tests {
                 })
                 .collect();
             assert!(assignments(&kernel, &vecs, &init).1.contains(&0));
-            check_lloyd(&kernel, &vecs, &init, 6, RevivalPolicy::EmptyOnly, 1, true);
+            let label = format!("{metric:?} dead clusters");
+            check_lloyd(
+                &label,
+                &kernel,
+                &vecs,
+                &init,
+                6,
+                RevivalPolicy::EmptyOnly,
+                1,
+                true,
+            );
 
             // Outlier skew: two dense clusters plus four distant singletons, initialized with
             // every outlier captured as its own center.
@@ -1563,14 +1585,32 @@ mod tests {
                 .chain((0..4).map(|d| d * 17))
                 .flat_map(|row| vecs[row * dim..(row + 1) * dim].to_vec())
                 .collect();
-            let empty_only =
-                check_lloyd(&kernel, &vecs, &init, 8, RevivalPolicy::EmptyOnly, 1, false);
+            let label = format!("{metric:?} outliers");
+            let empty_only = check_lloyd(
+                &label,
+                &kernel,
+                &vecs,
+                &init,
+                8,
+                RevivalPolicy::EmptyOnly,
+                1,
+                false,
+            );
             assert_eq!(
                 empty_only.iter().filter(|&&c| c == 1).count(),
                 n_outliers,
                 "EmptyOnly must leave genuine outlier singletons intact for {metric:?}"
             );
-            let starved = check_lloyd(&kernel, &vecs, &init, 8, RevivalPolicy::Starved, 2, true);
+            let starved = check_lloyd(
+                &label,
+                &kernel,
+                &vecs,
+                &init,
+                8,
+                RevivalPolicy::Starved,
+                2,
+                true,
+            );
             assert!(
                 starved.iter().max() < empty_only.iter().max(),
                 "Starved revival must reduce peak cluster size for {metric:?}: {starved:?} vs {empty_only:?}"
@@ -1581,7 +1621,7 @@ mod tests {
             assert_bits_eq(
                 &trained,
                 &trained_par,
-                "Coarse training across thread counts",
+                &format!("{label}: Coarse training across threads"),
             );
             let (_, counts) = assignments(&kernel, &vecs, &trained);
             assert!(counts.iter().all(|&c| c >= 2), "{metric:?}: {counts:?}");
@@ -1590,12 +1630,22 @@ mod tests {
         let l2 = VectorKernel::new(2, Metric::L2, [31; 32]).unwrap();
         // Symmetric pairs around the origin: the donor mean is the exact zero vector.
         let sym = [-2.0_f32, 0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 3.0];
-        check_lloyd(&l2, &sym, &[0.0; 6], 4, RevivalPolicy::EmptyOnly, 1, false);
+        check_lloyd(
+            "zero-mean L2 donor",
+            &l2,
+            &sym,
+            &[0.0; 6],
+            4,
+            RevivalPolicy::EmptyOnly,
+            1,
+            false,
+        );
         // Axis-aligned Cosine donor (`mean = [1, 0]`): the normalized split collapses back.
         let cos = VectorKernel::new(2, Metric::Cosine, [37; 32]).unwrap();
         let (c, s) = (0.2_f32.cos(), 0.2_f32.sin());
         let cos_vecs = [c, s, c, -s, c, s, c, -s];
         check_lloyd(
+            "axis-aligned Cosine donor",
             &cos,
             &cos_vecs,
             &[1.0, 0.0, 1.0, 0.0],
@@ -1617,6 +1667,7 @@ mod tests {
             .collect();
         let dup_init: Vec<f32> = [big, [f32::MAX / 2.0, -f32::MAX / 2.0], big, big].concat();
         check_lloyd(
+            "all-duplicate f32::MAX donor",
             &l2,
             &dup_vecs,
             &dup_init,
