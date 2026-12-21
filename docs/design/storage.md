@@ -47,6 +47,8 @@ commit durable before returning `Ok` from `commit`.
 Every adapter provides:
 
 - one consistent read snapshot and atomic multi-key writes;
+- each new transaction's snapshot observes every commit acknowledged before
+  the transaction began (no stale or cached read versions);
 - read-your-writes behavior, including adds (except `WriteMode::BlindBulk`
   transactions after staging mutations);
 - protected keys and protected key ranges as the only source of conflicts;
@@ -109,7 +111,9 @@ retains read-your-writes for `WriteMode::Standard` and disables it for
 `WriteMode::BlindBulk`. Snapshot expiry (`1007 transaction_too_old`, 5s native
 window) surfaces directly as `Backend` rather than `RetryableAbort`; native
 affected-data accounting maps oversized transactions to `TransactionTooLarge`.
-The physical key format and setup live in the
+Callers must not set causal-read-risky or GRV-cache options on the `Database`
+they pass in, because those options let a new transaction miss acknowledged
+commits. The physical key format and setup live in the
 [FoundationDB adapter guide](../../ktann-foundationdb/README.md).
 
 ### 3.3 RocksDB

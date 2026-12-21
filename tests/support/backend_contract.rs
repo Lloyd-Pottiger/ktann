@@ -233,7 +233,9 @@ async fn case_declared_limits<H: BackendHarness>(harness: &H, ctx: &str) {
     );
 }
 
-/// An open read snapshot stays isolated from later commits.
+/// An open read snapshot stays isolated from later commits, while every
+/// transaction begun after a commit is acknowledged observes it (no stale or
+/// cached read versions).
 async fn case_snapshot_consistency<H: BackendHarness>(harness: &H, ctx: &str) {
     let backend = harness.backend();
     let key = case_key(ctx, "snapshot");
@@ -267,6 +269,24 @@ async fn case_snapshot_consistency<H: BackendHarness>(harness: &H, ctx: &str) {
         later.as_deref(),
         None,
     );
+
+    let mut fresh = backend.begin_read().await.expect("begin fresh read");
+    let fresh_value = fresh.get(case_key(ctx, "snapshot")).await.expect("read");
+    check_value(
+        ctx,
+        "new read sees acknowledged commit",
+        fresh_value.as_deref(),
+        Some(b"new"),
+    );
+    let mut writer = backend.begin_write().await.expect("begin fresh write");
+    let fresh_later = writer.get(case_key(ctx, "later")).await.expect("read");
+    check_value(
+        ctx,
+        "new write sees acknowledged commit",
+        fresh_later.as_deref(),
+        Some(b"visible"),
+    );
+    writer.rollback().await;
 }
 
 /// A write transaction reads its own uncommitted writes.

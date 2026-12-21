@@ -6,7 +6,9 @@ FoundationDB 7.3 client library at build and runtime.
 
 The embedding process must start the FoundationDB network exactly once, keep
 its network guard alive longer than every `FoundationDbBackend`, and pass an
-already-open `foundationdb::Database` to the adapter. Each adapter instance
+already-open `foundationdb::Database` to the adapter, configured as the
+[storage design](https://github.com/Lloyd-Pottiger/ktann/blob/main/docs/design/storage.md#32-foundationdb)
+requires. Each adapter instance
 adds a physical prefix containing its caller-selected Backend
 Namespace; logical codecs and index algorithms remain in `ktann`.
 
