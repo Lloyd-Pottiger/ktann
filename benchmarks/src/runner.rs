@@ -46,7 +46,7 @@ pub async fn run_scenario<B: Backend>(
 ) -> Result<BenchmarkReport, String> {
     let dataset_started = phase_started(spec, "dataset load");
     let mut dataset = if is_large_profile(spec.profile) {
-        dataset::load_large_for_scenario(spec.dataset, Some(spec.base_vectors), spec.reuse_index)?
+        dataset::load_large_for_scenario(spec.dataset, spec.base_vectors, spec.reuse_index)?
     } else {
         dataset::load(
             spec.dataset,

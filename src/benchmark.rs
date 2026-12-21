@@ -17,8 +17,7 @@ use crate::search::candidates::SelectedCandidates;
 use crate::storage::backend::{Backend, ScanLimits};
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafCounter, PartitionState, PartitionTransition, RecordLocation,
-    TreeManifest,
+    ChildEntry, IndexManifest, LeafCounter, RecordLocation, TreeManifest,
 };
 use crate::storage::{ReadLogicalTxn, topology};
 
@@ -114,35 +113,6 @@ pub async fn truth_leaves<B: Backend>(
     index
         .run_borrowed_read_inline(Operation::Search, async |backend, _opts| {
             truth_leaves_from_backend(backend, manifest, &ids).await
-        })
-        .await
-}
-
-/// Summary of reachable partition readiness for benchmark settlement polling.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PartitionSettlement {
-    /// Total reachable partitions across all trees.
-    pub partitions: usize,
-    /// Reachable partitions not yet `Ready` or still above their Split Threshold.
-    pub unfinished: usize,
-}
-
-impl PartitionSettlement {
-    /// Returns whether every reachable partition is `Ready` and within its
-    /// configured Split Threshold.
-    #[must_use]
-    pub const fn is_settled(self) -> bool {
-        self.unfinished == 0
-    }
-}
-
-/// Audits reachable partition readiness across an index's trees for benchmark
-/// settlement polling.
-pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<PartitionSettlement> {
-    let manifest = index.manifest();
-    index
-        .run_borrowed_read_inline(Operation::Search, async |backend, _opts| {
-            partition_settlement_from_backend(backend, manifest).await
         })
         .await
 }
@@ -367,87 +337,4 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
         }
     }
     Ok(hash.finalize().into())
-}
-
-/// Walks every reachable partition in one snapshot to count total and
-/// unfinished partitions without scanning leaf entries.
-async fn partition_settlement_from_backend<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-) -> Result<PartitionSettlement> {
-    const SCAN: ScanLimits = ScanLimits {
-        item_limit: 256,
-        byte_limit: 1 << 20,
-    };
-    let raw = backend.begin_read().await?;
-    let mut txn = ReadLogicalTxn::for_index(raw, manifest);
-    let index = manifest.logical_index_id();
-    let config = manifest.config();
-
-    let (tree_types, tree_type_count) = manifest.tree_key_types();
-    let tree_key_types = &tree_types[..tree_type_count];
-    let mut trees = Vec::new();
-    let tree_range = keys::tree_manifest_range(index);
-    let mut cursor = None;
-    loop {
-        let (items, next) = txn.scan_raw(&tree_range, cursor.as_ref(), SCAN).await?;
-        for (raw_key, raw_value) in items {
-            let _ = keys::parse_tree_manifest_key(index, tree_key_types, &raw_key)?;
-            let tree = TreeManifest::decode(manifest, &raw_value)?;
-            trees.push((tree.tree_id(), tree.root()));
-        }
-        cursor = next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-
-    let mut partitions = 0_usize;
-    let mut unfinished = 0_usize;
-    for (tree_id, root) in trees {
-        let mut seen = HashSet::new();
-        let mut stack = vec![root];
-        seen.insert(root);
-        while let Some(partition) = stack.pop() {
-            let header = topology::read_header(&mut txn, index, tree_id, partition).await?;
-            partitions += 1;
-            if header.state() != PartitionState::Ready
-                || header.entry_count() > config.max_partition_entries(header.level())
-            {
-                unfinished += 1;
-            }
-            if let PartitionTransition::DrainingSplit { left, right } = header.transition() {
-                for target in [left, right] {
-                    if seen.insert(target) {
-                        stack.push(target);
-                    }
-                }
-            }
-            if header.level() > 1 {
-                let child_range = keys::child_entry_range(index, tree_id, partition);
-                let mut child_cursor = None;
-                loop {
-                    let (items, next) = txn
-                        .scan_raw(&child_range, child_cursor.as_ref(), SCAN)
-                        .await?;
-                    for (raw_key, raw_value) in items {
-                        let child = keys::parse_raw_child_key(child_range.start(), &raw_key)?;
-                        let _ = ChildEntry::decode(manifest, &raw_value)?;
-                        if seen.insert(child) {
-                            stack.push(child);
-                        }
-                    }
-                    child_cursor = next;
-                    if child_cursor.is_none() {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(PartitionSettlement {
-        partitions,
-        unfinished,
-    })
 }
