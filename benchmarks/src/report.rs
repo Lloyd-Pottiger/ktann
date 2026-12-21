@@ -362,6 +362,7 @@ pub struct PartitionStateCounts {
     pub draining_split: u64,
 }
 
+#[cfg(feature = "backend")]
 impl PartitionStateCounts {
     /// Returns the number of partitions outside the Ready state.
     pub const fn transitional(self) -> u64 {
@@ -800,6 +801,7 @@ pub struct Distribution {
     pub max: f64,
 }
 
+#[cfg(feature = "backend")]
 impl Distribution {
     /// Summarizes finite samples in their current unit.
     #[must_use]
@@ -839,6 +841,7 @@ impl Distribution {
     }
 }
 
+#[cfg(feature = "backend")]
 /// Returns the nearest-rank percentile from finite samples sorted ascending.
 fn percentile(samples: &[f64], percentile: usize) -> f64 {
     let rank = percentile
@@ -968,6 +971,7 @@ pub struct WriteAmplification {
     pub write_retries: u64,
 }
 
+#[cfg(feature = "backend")]
 /// Records the resolved Bulk Build settings used by either benchmark entrypoint.
 /// Capture before transferring worker ownership to the build job.
 pub(crate) fn bulk_build_settings(
@@ -991,11 +995,12 @@ pub(crate) fn bulk_build_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendIo, Distribution, LifecycleMeasurements};
+    use super::{BackendIo, LifecycleMeasurements};
 
+    #[cfg(feature = "backend")]
     #[test]
     fn distribution_uses_nearest_rank_percentiles() {
-        let distribution = Distribution::from_samples((1..=100).map(|n| n as f64).collect());
+        let distribution = super::Distribution::from_samples((1..=100).map(|n| n as f64).collect());
         assert_eq!(distribution.count, 100);
         assert_eq!(distribution.p50, 50.0);
         assert_eq!(distribution.p95, 95.0);

@@ -147,7 +147,7 @@ impl StreamingParquetBase {
 
     /// Opens a streaming pass over `(id, vector)` pairs for bounded exact-truth computation.
     pub(crate) fn iter_id_vectors(&self) -> ParquetRowIter {
-        ParquetRowIter::full(self.files.clone(), self.dimension, self.limit)
+        ParquetRowIter::new(self.files.clone(), self.dimension, Some(self.limit), None)
     }
 
     /// Wraps this streaming base corpus as a [`BulkSource`] with bounded
@@ -184,10 +184,11 @@ impl BulkSource for ParquetBulkSource {
     type Sample = ParquetRecordIter;
 
     fn records(&self) -> Self::Records {
-        ParquetRecordIter::new(ParquetRowIter::full(
+        ParquetRecordIter::new(ParquetRowIter::new(
             self.base.files.clone(),
             self.base.dimension,
-            self.base.limit,
+            Some(self.base.limit),
+            None,
         ))
     }
 
@@ -201,11 +202,11 @@ impl BulkSource for ParquetBulkSource {
         }
         let per_file = self.sample_target.div_ceil(self.base.files.len());
         Some((
-            ParquetRecordIter::new(ParquetRowIter::sampled(
+            ParquetRecordIter::new(ParquetRowIter::new(
                 self.base.files.clone(),
                 self.base.dimension,
-                self.sample_target,
-                per_file,
+                Some(self.sample_target),
+                Some(per_file),
             )),
             self.base.limit as u64,
         ))
@@ -220,9 +221,11 @@ impl BulkSource for ParquetBulkSource {
             .files
             .iter()
             .map(|path| {
-                let iter = ParquetRecordIter::new(ParquetRowIter::single_file(
-                    path.clone(),
+                let iter = ParquetRecordIter::new(ParquetRowIter::new(
+                    vec![path.clone()],
                     self.base.dimension,
+                    None,
+                    None,
                 ));
                 Box::new(iter) as Box<dyn Iterator<Item = ktann::api::Result<Record>> + Send>
             })
@@ -294,47 +297,21 @@ impl BatchView {
 }
 
 impl ParquetRowIter {
-    fn full(files: Vec<PathBuf>, dimension: usize, limit: usize) -> Self {
+    /// Streams `files` in order. `remaining` caps the total row count; without
+    /// `per_file_limit` a capped stream must deliver exactly that many rows,
+    /// while with it each file contributes at most `per_file_limit` rows.
+    fn new(
+        files: Vec<PathBuf>,
+        dimension: usize,
+        remaining: Option<usize>,
+        per_file_limit: Option<usize>,
+    ) -> Self {
         Self {
             files,
             file_index: 0,
             dimension,
-            remaining: Some(limit),
-            per_file_limit: None,
-            file_remaining: 0,
-            reader: None,
-            current_path: None,
-            current_batch: None,
-            scratch_vec: Vec::with_capacity(dimension),
-            batch_row: 0,
-            failed: false,
-        }
-    }
-
-    fn single_file(path: PathBuf, dimension: usize) -> Self {
-        Self {
-            files: vec![path],
-            file_index: 0,
-            dimension,
-            remaining: None,
-            per_file_limit: None,
-            file_remaining: 0,
-            reader: None,
-            current_path: None,
-            current_batch: None,
-            scratch_vec: Vec::with_capacity(dimension),
-            batch_row: 0,
-            failed: false,
-        }
-    }
-
-    fn sampled(files: Vec<PathBuf>, dimension: usize, total_limit: usize, per_file: usize) -> Self {
-        Self {
-            files,
-            file_index: 0,
-            dimension,
-            remaining: Some(total_limit),
-            per_file_limit: Some(per_file),
+            remaining,
+            per_file_limit,
             file_remaining: 0,
             reader: None,
             current_path: None,
@@ -875,44 +852,15 @@ fn open_parquet_vector_reader(
         .map_err(|error| format!("read {}: {error}", path.display()))
 }
 
-fn decode_parquet_row(
-    batch: &RecordBatch,
-    row: usize,
-    dimension: usize,
-    path: &Path,
-) -> Result<(Bytes, Arc<[f32]>), String> {
-    let id = batch
-        .column_by_name("id")
-        .ok_or_else(|| format!("{} has no id column", path.display()))?;
-    let emb = batch
-        .column_by_name("emb")
-        .ok_or_else(|| format!("{} has no emb column", path.display()))?;
-    Ok((
-        encoded_id(integer_at(id.as_ref(), row, path)?),
-        vector_at(emb.as_ref(), row, dimension, path)?,
-    ))
-}
-
+/// Reads every row of one Parquet vector file, or only its first `limit` rows.
 fn read_parquet_vectors(
     path: &Path,
     limit: Option<usize>,
     dimension: usize,
 ) -> Result<IdVectors, String> {
-    let reader = open_parquet_vector_reader(path, limit)?;
-    let mut ids = Vec::new();
-    let mut vectors = Vec::new();
-    for batch in reader {
-        let batch = batch.map_err(|error| format!("read {}: {error}", path.display()))?;
-        for row in 0..batch.num_rows() {
-            if limit.is_some_and(|limit| vectors.len() >= limit) {
-                return Ok((ids, vectors));
-            }
-            let (id, vector) = decode_parquet_row(&batch, row, dimension, path)?;
-            ids.push(id);
-            vectors.push(vector);
-        }
-    }
-    Ok((ids, vectors))
+    // A per-file cap equal to the total cap yields up to `limit` rows without
+    // requiring the file to contain that many.
+    ParquetRowIter::new(vec![path.to_path_buf()], dimension, limit, limit).collect()
 }
 
 fn read_parquet_truth(
@@ -972,16 +920,6 @@ fn integer_at(array: &dyn Array, row: usize, path: &Path) -> Result<u64, String>
 
 fn encoded_id(id: u64) -> Bytes {
     Bytes::copy_from_slice(&id.to_be_bytes())
-}
-
-fn vector_at(
-    array: &dyn Array,
-    row: usize,
-    dimension: usize,
-    path: &Path,
-) -> Result<Arc<[f32]>, String> {
-    let mut scratch = Vec::with_capacity(dimension);
-    vector_at_into(array, row, dimension, path, &mut scratch)
 }
 
 fn vector_at_into(

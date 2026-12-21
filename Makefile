@@ -53,6 +53,7 @@ fmt-check:
 
 lint:
 	$(CARGO) clippy $(PACKAGES) --all-targets -- -D warnings
+	$(CARGO) clippy -p ktann-benchmarks --no-default-features --all-targets -- -D warnings
 
 doc:
 	RUSTDOCFLAGS='-Dwarnings' $(CARGO) doc $(PACKAGES) --no-deps

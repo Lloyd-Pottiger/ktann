@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::report::{
     AdmissionSummary, BackendIo, BenchmarkReport, BenchmarkSuite, BudgetSummary, CacheSummary,
     Distribution, LifecycleMeasurements, OperationClass, OperationSummary, PhaseResources,
-    QualitySweepMeasurements, RecallSummary, ReportMeasurements, SearchPhase,
+    QualityPoint, QualitySweepMeasurements, RecallSummary, ReportMeasurements, SearchPhase,
     SteadyStateMeasurements, WriteAttribution, aggregate_rejection_rate,
 };
 
@@ -84,7 +84,12 @@ pub fn compare(
             .get(&key)
             .ok_or_else(|| format!("candidate is missing scenario {key}"))?;
         ensure_comparable(baseline, candidate)?;
-        compare_report(&key, baseline, candidate, policy, &mut result);
+        Comparison {
+            result: &mut result,
+            key: &key,
+            policy,
+        }
+        .report(baseline, candidate);
     }
     Ok(result)
 }
@@ -136,808 +141,649 @@ fn ensure_comparable(
     Ok(())
 }
 
-/// Applies every supported comparison family to one comparable scenario pair.
-fn compare_report(
-    key: &str,
-    baseline: &BenchmarkReport,
-    candidate: &BenchmarkReport,
-    policy: ComparisonPolicy,
-    result: &mut ComparisonReport,
-) {
-    match (&baseline.measurements, &candidate.measurements) {
-        (ReportMeasurements::SteadyState(baseline), ReportMeasurements::SteadyState(candidate)) => {
-            compare_steady_state(result, key, baseline, candidate, policy);
-        }
-        (ReportMeasurements::Lifecycle(baseline), ReportMeasurements::Lifecycle(candidate)) => {
-            compare_lifecycle(result, key, baseline, candidate, policy);
-        }
-        (
-            ReportMeasurements::QualitySweep(baseline),
-            ReportMeasurements::QualitySweep(candidate),
-        ) => compare_quality_sweep(result, key, baseline, candidate, policy),
-        _ => result
-            .regressions
-            .push(format!("{key}: measurement kind changed")),
-    }
+/// Converts an optional byte count to the floating-point comparison domain.
+fn bytes(value: Option<u64>) -> Option<f64> {
+    value.map(|value| value as f64)
 }
 
-/// Compares like-for-like points on one explicitly ordered quality curve.
-fn compare_quality_sweep(
-    result: &mut ComparisonReport,
-    key: &str,
-    baseline: &QualitySweepMeasurements,
-    candidate: &QualitySweepMeasurements,
+/// Returns whether `candidate` is a material relative increase over `baseline`.
+fn increased(baseline: f64, candidate: f64, threshold: f64) -> bool {
+    (baseline == 0.0 && candidate > 0.0)
+        || (baseline > 0.0 && candidate > baseline * (1.0 + threshold))
+}
+
+/// Compares one scenario (or quality-sweep point) under one policy.
+///
+/// Every finding is labeled with `key`; relative comparisons use the policy's
+/// `maximum_relative_regression` unless a method states otherwise.
+struct Comparison<'a> {
+    result: &'a mut ComparisonReport,
+    key: &'a str,
     policy: ComparisonPolicy,
-) {
-    if baseline.construction.is_some() != candidate.construction.is_some() {
-        result
+}
+
+impl Comparison<'_> {
+    /// Records a failing finding for this key.
+    fn regression(&mut self, detail: impl std::fmt::Display) {
+        self.result
             .regressions
-            .push(format!("{key}: index reuse changed"));
-        return;
+            .push(format!("{}: {detail}", self.key));
     }
-    if let (Some(baseline), Some(candidate)) = (&baseline.construction, &candidate.construction) {
-        relative_regression(
-            result,
-            key,
-            "construction wall seconds",
-            baseline.wall_seconds,
-            candidate.wall_seconds,
-            policy.maximum_relative_regression,
-        );
-        compare_optional_resource(
-            result,
-            key,
-            "construction CPU seconds",
-            baseline.cpu_seconds,
-            candidate.cpu_seconds,
-            policy.maximum_relative_regression,
-        );
-        compare_optional_resource(
-            result,
-            key,
-            "construction peak RSS bytes",
-            baseline.peak_rss_bytes.map(|bytes| bytes as f64),
-            candidate.peak_rss_bytes.map(|bytes| bytes as f64),
-            policy.maximum_relative_regression,
-        );
+
+    /// Records an availability change once, even when several families report it.
+    fn availability_changed(&mut self, metric: &str) {
+        let message = format!("{}: {metric} availability changed", self.key);
+        if !self.result.regressions.contains(&message) {
+            self.result.regressions.push(message);
+        }
     }
-    if baseline.points.len() != candidate.points.len()
-        || baseline
+
+    /// Applies every supported comparison family to one comparable scenario pair.
+    fn report(&mut self, baseline: &BenchmarkReport, candidate: &BenchmarkReport) {
+        match (&baseline.measurements, &candidate.measurements) {
+            (
+                ReportMeasurements::SteadyState(baseline),
+                ReportMeasurements::SteadyState(candidate),
+            ) => self.steady_state(baseline, candidate),
+            (ReportMeasurements::Lifecycle(baseline), ReportMeasurements::Lifecycle(candidate)) => {
+                self.lifecycle(baseline, candidate);
+            }
+            (
+                ReportMeasurements::QualitySweep(baseline),
+                ReportMeasurements::QualitySweep(candidate),
+            ) => self.quality_sweep(baseline, candidate),
+            _ => self.regression("measurement kind changed"),
+        }
+    }
+
+    /// Compares like-for-like points on one explicitly ordered quality curve.
+    fn quality_sweep(
+        &mut self,
+        baseline: &QualitySweepMeasurements,
+        candidate: &QualitySweepMeasurements,
+    ) {
+        if baseline.construction.is_some() != candidate.construction.is_some() {
+            return self.regression("index reuse changed");
+        }
+        if let (Some(baseline), Some(candidate)) = (&baseline.construction, &candidate.construction)
+        {
+            self.increase(
+                "construction wall seconds",
+                baseline.wall_seconds,
+                candidate.wall_seconds,
+            );
+            self.optional(
+                "construction CPU seconds",
+                baseline.cpu_seconds,
+                candidate.cpu_seconds,
+            );
+            self.optional(
+                "construction peak RSS bytes",
+                bytes(baseline.peak_rss_bytes),
+                bytes(candidate.peak_rss_bytes),
+            );
+        }
+        let point = |point: &QualityPoint| (point.concurrency, point.leaf_beam_size);
+        if baseline
             .points
             .iter()
-            .map(|point| (point.concurrency, point.leaf_beam_size))
-            .ne(candidate
-                .points
-                .iter()
-                .map(|point| (point.concurrency, point.leaf_beam_size)))
-    {
-        result
-            .regressions
-            .push(format!("{key}: quality sweep points changed"));
-        return;
+            .map(point)
+            .ne(candidate.points.iter().map(point))
+        {
+            return self.regression("quality sweep points changed");
+        }
+        for (baseline, candidate) in baseline.points.iter().zip(&candidate.points) {
+            let key = format!(
+                "{}/concurrency={}/leaf_beam={}",
+                self.key, baseline.concurrency, baseline.leaf_beam_size
+            );
+            Comparison {
+                result: &mut *self.result,
+                key: &key,
+                policy: self.policy,
+            }
+            .steady_state(&baseline.measurements, &candidate.measurements);
+        }
     }
-    for (baseline, candidate) in baseline.points.iter().zip(&candidate.points) {
-        let point_key = format!(
-            "{key}/concurrency={}/leaf_beam={}",
-            baseline.concurrency, baseline.leaf_beam_size
-        );
-        compare_steady_state(
-            result,
-            &point_key,
-            &baseline.measurements,
-            &candidate.measurements,
-            policy,
-        );
-    }
-}
 
-/// Compares one pair of steady-state scenario measurements.
-fn compare_steady_state(
-    result: &mut ComparisonReport,
-    key: &str,
-    baseline: &SteadyStateMeasurements,
-    candidate: &SteadyStateMeasurements,
-    policy: ComparisonPolicy,
-) {
-    compare_operations(
-        result,
-        key,
-        &baseline.operations,
-        &candidate.operations,
-        policy,
-    );
-    relative_decrease(
-        result,
-        key,
-        "throughput",
-        baseline.throughput_per_second,
-        candidate.throughput_per_second,
-        policy.maximum_relative_regression,
-    );
-    compare_optional_resource(
-        result,
-        key,
-        "CPU seconds",
-        baseline.cpu_seconds,
-        candidate.cpu_seconds,
-        policy.maximum_relative_regression,
-    );
-    relative_regression(
-        result,
-        key,
-        "maintenance drain seconds",
-        baseline.maintenance_drain_seconds,
-        candidate.maintenance_drain_seconds,
-        policy.maximum_relative_regression,
-    );
-    compare_distributions(
-        result,
-        key,
-        "search stage",
-        &baseline.search_stages_ms,
-        &candidate.search_stages_ms,
-        policy.maximum_relative_regression,
-    );
-    compare_budgets(
-        result,
-        key,
-        &baseline.search_budgets,
-        &candidate.search_budgets,
-        policy.maximum_relative_regression,
-    );
-    compare_cache(
-        result,
-        key,
-        &baseline.cache,
-        &candidate.cache,
-        policy.maximum_relative_regression,
-    );
-    compare_admission(
-        result,
-        key,
-        &baseline.backend_admission,
-        &candidate.backend_admission,
-        policy.maximum_relative_regression,
-    );
-    compare_backend_io(
-        result,
-        key,
-        &baseline.backend_io,
-        &candidate.backend_io,
-        policy.maximum_relative_regression,
-    );
-    compare_optional_resource(
-        result,
-        key,
-        "peak RSS bytes",
-        baseline.peak_rss_bytes.map(|value| value as f64),
-        candidate.peak_rss_bytes.map(|value| value as f64),
-        policy.maximum_relative_regression,
-    );
-    compare_recall(
-        result,
-        key,
-        "",
-        baseline.recall_at_k.as_ref(),
-        candidate.recall_at_k.as_ref(),
-        policy.maximum_recall_drop,
-    );
-    match (
-        baseline.write_amplification.as_ref(),
-        candidate.write_amplification.as_ref(),
+    /// Compares one pair of steady-state scenario measurements.
+    fn steady_state(
+        &mut self,
+        baseline: &SteadyStateMeasurements,
+        candidate: &SteadyStateMeasurements,
     ) {
-        (Some(baseline), Some(candidate)) => {
-            relative_regression(
-                result,
-                key,
-                "logical mutations/write",
-                baseline.logical_mutations_per_write,
-                candidate.logical_mutations_per_write,
-                policy.maximum_relative_regression,
-            );
-            relative_regression(
-                result,
-                key,
-                "write retries",
-                baseline.write_retries as f64,
-                candidate.write_retries as f64,
-                policy.maximum_relative_regression,
-            );
-            relative_regression(
-                result,
-                key,
-                "logical bytes/write",
-                baseline.logical_bytes_per_write,
-                candidate.logical_bytes_per_write,
-                policy.maximum_relative_regression,
+        self.operations(&baseline.operations, &candidate.operations);
+        self.decrease(
+            "throughput",
+            baseline.throughput_per_second,
+            candidate.throughput_per_second,
+        );
+        self.optional("CPU seconds", baseline.cpu_seconds, candidate.cpu_seconds);
+        self.increase(
+            "maintenance drain seconds",
+            baseline.maintenance_drain_seconds,
+            candidate.maintenance_drain_seconds,
+        );
+        self.distributions(
+            "search stage",
+            &baseline.search_stages_ms,
+            &candidate.search_stages_ms,
+        );
+        self.budgets(&baseline.search_budgets, &candidate.search_budgets);
+        self.cache(&baseline.cache, &candidate.cache);
+        self.admission(&baseline.backend_admission, &candidate.backend_admission);
+        self.backend_io(&baseline.backend_io, &candidate.backend_io);
+        self.optional(
+            "peak RSS bytes",
+            bytes(baseline.peak_rss_bytes),
+            bytes(candidate.peak_rss_bytes),
+        );
+        self.recall(
+            "",
+            baseline.recall_at_k.as_ref(),
+            candidate.recall_at_k.as_ref(),
+        );
+        match (
+            baseline.write_amplification.as_ref(),
+            candidate.write_amplification.as_ref(),
+        ) {
+            (Some(baseline), Some(candidate)) => {
+                for (metric, baseline, candidate) in [
+                    (
+                        "logical mutations/write",
+                        baseline.logical_mutations_per_write,
+                        candidate.logical_mutations_per_write,
+                    ),
+                    (
+                        "write retries",
+                        baseline.write_retries as f64,
+                        candidate.write_retries as f64,
+                    ),
+                    (
+                        "logical bytes/write",
+                        baseline.logical_bytes_per_write,
+                        candidate.logical_bytes_per_write,
+                    ),
+                ] {
+                    self.increase(metric, baseline, candidate);
+                }
+            }
+            (None, None) => {}
+            _ => self.regression("write amplification availability changed"),
+        }
+    }
+
+    /// Compares the phase boundaries unique to import-to-search lifecycle cases.
+    fn lifecycle(&mut self, baseline: &LifecycleMeasurements, candidate: &LifecycleMeasurements) {
+        self.increase(
+            "lifecycle case wall seconds",
+            baseline.case_wall_seconds,
+            candidate.case_wall_seconds,
+        );
+        self.optional(
+            "lifecycle case CPU seconds",
+            baseline.case_cpu_seconds,
+            candidate.case_cpu_seconds,
+        );
+        self.optional(
+            "lifecycle case peak RSS bytes",
+            bytes(baseline.case_peak_rss_bytes),
+            bytes(candidate.case_peak_rss_bytes),
+        );
+        let (base_import, cand_import) = (&baseline.import, &candidate.import);
+        self.decrease(
+            "import records/second",
+            base_import.records_per_second,
+            cand_import.records_per_second,
+        );
+        self.distribution(
+            "import batch latency",
+            &base_import.batch_latency_ms,
+            &cand_import.batch_latency_ms,
+        );
+        self.count_maps(
+            "import batch failure",
+            &base_import.batch_failures,
+            &cand_import.batch_failures,
+        );
+        // Any loss of accepted records is material, independent of the policy.
+        self.decrease_beyond(
+            "import accepted records",
+            base_import.accepted_records as f64,
+            cand_import.accepted_records as f64,
+            0.0,
+        );
+        self.admission(&base_import.admission, &cand_import.admission);
+        self.phase_resources("import", &base_import.resources, &cand_import.resources);
+        self.increase(
+            "finish-to-stable seconds",
+            baseline.convergence.from_import_finish_seconds,
+            candidate.convergence.from_import_finish_seconds,
+        );
+        self.phase_resources(
+            "convergence",
+            &baseline.convergence.resources,
+            &candidate.convergence.resources,
+        );
+        self.phase_resources("cache reset", &baseline.cache_reset, &candidate.cache_reset);
+        self.increase(
+            "convergence maintenance drain seconds",
+            baseline.convergence.maintenance_drain_seconds,
+            candidate.convergence.maintenance_drain_seconds,
+        );
+        for (name, baseline, candidate) in [
+            (
+                "immediate search",
+                &baseline.immediate_search,
+                &candidate.immediate_search,
+            ),
+            (
+                "stable cold search",
+                &baseline.stable_cold_search,
+                &candidate.stable_cold_search,
+            ),
+            (
+                "stable warm search",
+                &baseline.stable_warm_search,
+                &candidate.stable_warm_search,
+            ),
+        ] {
+            self.lifecycle_search(name, baseline, candidate);
+        }
+    }
+
+    /// Compares one fixed lifecycle query pass without mixing cache states.
+    fn lifecycle_search(&mut self, phase: &str, baseline: &SearchPhase, candidate: &SearchPhase) {
+        self.distribution(
+            &format!("{phase} latency"),
+            &baseline.search.latency_ms,
+            &candidate.search.latency_ms,
+        );
+        self.increase(
+            &format!("{phase} admission rejections"),
+            baseline.search.rejected as f64,
+            candidate.search.rejected as f64,
+        );
+        self.non_admission_errors(
+            &format!("{phase} error"),
+            &baseline.search.errors,
+            &candidate.search.errors,
+        );
+        self.optional(
+            &format!("{phase} first-query latency"),
+            baseline.first_query_latency_ms,
+            candidate.first_query_latency_ms,
+        );
+        self.decrease(
+            &format!("{phase} throughput"),
+            baseline.throughput_per_second,
+            candidate.throughput_per_second,
+        );
+        self.recall(
+            &format!("{phase} "),
+            baseline.recall_at_k.as_ref(),
+            candidate.recall_at_k.as_ref(),
+        );
+        self.budgets(&baseline.search_budgets, &candidate.search_budgets);
+        self.distributions(
+            &format!("{phase} search stage"),
+            &baseline.search_stages_ms,
+            &candidate.search_stages_ms,
+        );
+        self.cache(&baseline.cache, &candidate.cache);
+        self.admission(&baseline.backend_admission, &candidate.backend_admission);
+        let (base_truncation, cand_truncation) = (&baseline.truncation, &candidate.truncation);
+        for (name, baseline, candidate) in [
+            (
+                "scanned Tree Keys",
+                base_truncation.scanned_tree_keys,
+                cand_truncation.scanned_tree_keys,
+            ),
+            (
+                "visited partitions",
+                base_truncation.visited_partitions,
+                cand_truncation.visited_partitions,
+            ),
+        ] {
+            self.increase(
+                &format!("{phase} {name} truncation"),
+                baseline as f64,
+                candidate as f64,
             );
         }
-        (None, None) => {}
-        _ => result
-            .regressions
-            .push(format!("{key}: write amplification availability changed")),
+        self.phase_resources(phase, &baseline.resources, &candidate.resources);
     }
-}
 
-/// Compares the phase boundaries unique to import-to-search lifecycle cases.
-fn compare_lifecycle(
-    result: &mut ComparisonReport,
-    key: &str,
-    baseline: &LifecycleMeasurements,
-    candidate: &LifecycleMeasurements,
-    policy: ComparisonPolicy,
-) {
-    relative_regression(
-        result,
-        key,
-        "lifecycle case wall seconds",
-        baseline.case_wall_seconds,
-        candidate.case_wall_seconds,
-        policy.maximum_relative_regression,
-    );
-    compare_optional_resource(
-        result,
-        key,
-        "lifecycle case CPU seconds",
-        baseline.case_cpu_seconds,
-        candidate.case_cpu_seconds,
-        policy.maximum_relative_regression,
-    );
-    compare_optional_resource(
-        result,
-        key,
-        "lifecycle case peak RSS bytes",
-        baseline.case_peak_rss_bytes.map(|value| value as f64),
-        candidate.case_peak_rss_bytes.map(|value| value as f64),
-        policy.maximum_relative_regression,
-    );
-    relative_decrease(
-        result,
-        key,
-        "import records/second",
-        baseline.import.records_per_second,
-        candidate.import.records_per_second,
-        policy.maximum_relative_regression,
-    );
-    compare_distribution(
-        result,
-        key,
-        "import batch latency",
-        &baseline.import.batch_latency_ms,
-        &candidate.import.batch_latency_ms,
-        policy.maximum_relative_regression,
-    );
-    compare_count_maps(
-        result,
-        key,
-        "import batch failure",
-        &baseline.import.batch_failures,
-        &candidate.import.batch_failures,
-        policy.maximum_relative_regression,
-    );
-    relative_decrease(
-        result,
-        key,
-        "import accepted records",
-        baseline.import.accepted_records as f64,
-        candidate.import.accepted_records as f64,
-        0.0,
-    );
-    compare_admission(
-        result,
-        key,
-        &baseline.import.admission,
-        &candidate.import.admission,
-        policy.maximum_relative_regression,
-    );
-    compare_phase_resources(
-        result,
-        key,
-        "import",
-        &baseline.import.resources,
-        &candidate.import.resources,
-        policy,
-    );
-    relative_regression(
-        result,
-        key,
-        "finish-to-stable seconds",
-        baseline.convergence.from_import_finish_seconds,
-        candidate.convergence.from_import_finish_seconds,
-        policy.maximum_relative_regression,
-    );
-    compare_phase_resources(
-        result,
-        key,
-        "convergence",
-        &baseline.convergence.resources,
-        &candidate.convergence.resources,
-        policy,
-    );
-    compare_phase_resources(
-        result,
-        key,
-        "cache reset",
-        &baseline.cache_reset,
-        &candidate.cache_reset,
-        policy,
-    );
-    relative_regression(
-        result,
-        key,
-        "convergence maintenance drain seconds",
-        baseline.convergence.maintenance_drain_seconds,
-        candidate.convergence.maintenance_drain_seconds,
-        policy.maximum_relative_regression,
-    );
-    for (name, baseline, candidate) in [
-        (
-            "immediate search",
-            &baseline.immediate_search,
-            &candidate.immediate_search,
-        ),
-        (
-            "stable cold search",
-            &baseline.stable_cold_search,
-            &candidate.stable_cold_search,
-        ),
-        (
-            "stable warm search",
-            &baseline.stable_warm_search,
-            &candidate.stable_warm_search,
-        ),
-    ] {
-        compare_lifecycle_search(result, key, name, baseline, candidate, policy);
+    /// Compares recall availability and its absolute mean and minimum drop.
+    fn recall(
+        &mut self,
+        prefix: &str,
+        baseline: Option<&RecallSummary>,
+        candidate: Option<&RecallSummary>,
+    ) {
+        let maximum_drop = self.policy.maximum_recall_drop;
+        match (baseline, candidate) {
+            (Some(baseline), Some(candidate)) => {
+                if baseline.mean - candidate.mean > maximum_drop {
+                    self.regression(format_args!(
+                        "{prefix}mean recall dropped from {:.4} to {:.4}",
+                        baseline.mean, candidate.mean
+                    ));
+                }
+                if baseline.min - candidate.min > maximum_drop {
+                    self.regression(format_args!(
+                        "{prefix}minimum recall dropped from {:.4} to {:.4}",
+                        baseline.min, candidate.min
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => self.regression(format_args!("{prefix}recall availability changed")),
+        }
     }
-}
 
-/// Compares one fixed lifecycle query pass without mixing cache states.
-fn compare_lifecycle_search(
-    result: &mut ComparisonReport,
-    key: &str,
-    phase_name: &str,
-    baseline: &SearchPhase,
-    candidate: &SearchPhase,
-    policy: ComparisonPolicy,
-) {
-    compare_distribution(
-        result,
-        key,
-        &format!("{phase_name} latency"),
-        &baseline.search.latency_ms,
-        &candidate.search.latency_ms,
-        policy.maximum_relative_regression,
-    );
-    relative_regression(
-        result,
-        key,
-        &format!("{phase_name} admission rejections"),
-        baseline.search.rejected as f64,
-        candidate.search.rejected as f64,
-        policy.maximum_relative_regression,
-    );
-    compare_non_admission_errors(
-        result,
-        key,
-        &format!("{phase_name} error"),
-        &baseline.search.errors,
-        &candidate.search.errors,
-        policy.maximum_relative_regression,
-    );
-    compare_optional_resource(
-        result,
-        key,
-        &format!("{phase_name} first-query latency"),
-        baseline.first_query_latency_ms,
-        candidate.first_query_latency_ms,
-        policy.maximum_relative_regression,
-    );
-    relative_decrease(
-        result,
-        key,
-        &format!("{phase_name} throughput"),
-        baseline.throughput_per_second,
-        candidate.throughput_per_second,
-        policy.maximum_relative_regression,
-    );
-    compare_recall(
-        result,
-        key,
-        &format!("{phase_name} "),
-        baseline.recall_at_k.as_ref(),
-        candidate.recall_at_k.as_ref(),
-        policy.maximum_recall_drop,
-    );
-    compare_budgets(
-        result,
-        key,
-        &baseline.search_budgets,
-        &candidate.search_budgets,
-        policy.maximum_relative_regression,
-    );
-    compare_distributions(
-        result,
-        key,
-        &format!("{phase_name} search stage"),
-        &baseline.search_stages_ms,
-        &candidate.search_stages_ms,
-        policy.maximum_relative_regression,
-    );
-    compare_cache(
-        result,
-        key,
-        &baseline.cache,
-        &candidate.cache,
-        policy.maximum_relative_regression,
-    );
-    compare_admission(
-        result,
-        key,
-        &baseline.backend_admission,
-        &candidate.backend_admission,
-        policy.maximum_relative_regression,
-    );
-    for (name, baseline, candidate) in [
-        (
-            "scanned Tree Keys",
-            baseline.truncation.scanned_tree_keys,
-            candidate.truncation.scanned_tree_keys,
-        ),
-        (
-            "visited partitions",
-            baseline.truncation.visited_partitions,
-            candidate.truncation.visited_partitions,
-        ),
-    ] {
-        relative_regression(
-            result,
-            key,
-            &format!("{phase_name} {name} truncation"),
-            baseline as f64,
-            candidate as f64,
-            policy.maximum_relative_regression,
+    /// Compares phase-local CPU, Backend IO, and maintenance work.
+    fn phase_resources(
+        &mut self,
+        phase: &str,
+        baseline: &PhaseResources,
+        candidate: &PhaseResources,
+    ) {
+        self.increase(
+            &format!("{phase} wall seconds"),
+            baseline.wall_seconds,
+            candidate.wall_seconds,
+        );
+        self.optional(
+            &format!("{phase} CPU seconds"),
+            baseline.cpu_seconds,
+            candidate.cpu_seconds,
+        );
+        self.backend_io(&baseline.backend_io, &candidate.backend_io);
+        self.write_attribution(phase, &baseline.writes, &candidate.writes);
+        let (base_maintenance, cand_maintenance) = (&baseline.maintenance, &candidate.maintenance);
+        for (name, baseline, candidate) in [
+            (
+                "admission",
+                &base_maintenance.admission,
+                &cand_maintenance.admission,
+            ),
+            (
+                "execution",
+                &base_maintenance.execution,
+                &cand_maintenance.execution,
+            ),
+            ("step", &base_maintenance.steps, &cand_maintenance.steps),
+        ] {
+            self.count_maps(&format!("{phase} Fixup {name}"), baseline, candidate);
+        }
+    }
+
+    /// Compares operation-attributed write attempts, work, retries, and commit wait.
+    fn write_attribution(
+        &mut self,
+        phase: &str,
+        baseline: &WriteAttribution,
+        candidate: &WriteAttribution,
+    ) {
+        for (name, baseline, candidate) in [
+            ("attempt", &baseline.attempts, &candidate.attempts),
+            ("retry", &baseline.retries, &candidate.retries),
+            (
+                "mutation operation",
+                &baseline.mutation_operations,
+                &candidate.mutation_operations,
+            ),
+            (
+                "mutation byte",
+                &baseline.mutation_bytes,
+                &candidate.mutation_bytes,
+            ),
+        ] {
+            self.count_maps(&format!("{phase} write {name}"), baseline, candidate);
+        }
+        self.distributions(
+            &format!("{phase} write commit wait"),
+            &baseline.commit_wait_ms,
+            &candidate.commit_wait_ms,
         );
     }
-    compare_phase_resources(
-        result,
-        key,
-        phase_name,
-        &baseline.resources,
-        &candidate.resources,
-        policy,
-    );
-}
 
-/// Compares recall availability and its absolute mean drop.
-fn compare_recall(
-    result: &mut ComparisonReport,
-    key: &str,
-    prefix: &str,
-    baseline: Option<&RecallSummary>,
-    candidate: Option<&RecallSummary>,
-    maximum_drop: f64,
-) {
-    match (baseline, candidate) {
-        (Some(baseline), Some(candidate)) => {
-            if baseline.mean - candidate.mean > maximum_drop {
-                result.regressions.push(format!(
-                    "{key}: {prefix}mean recall dropped from {:.4} to {:.4}",
-                    baseline.mean, candidate.mean
-                ));
-            }
-            if baseline.min - candidate.min > maximum_drop {
-                result.regressions.push(format!(
-                    "{key}: {prefix}minimum recall dropped from {:.4} to {:.4}",
-                    baseline.min, candidate.min
-                ));
+    /// Compares each stable outcome category without hiding shifts in equal totals.
+    fn count_maps(
+        &mut self,
+        metric: &str,
+        baseline: &BTreeMap<String, u64>,
+        candidate: &BTreeMap<String, u64>,
+    ) {
+        for category in baseline
+            .keys()
+            .chain(candidate.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            self.increase(
+                &format!("{metric} {category}"),
+                baseline.get(category).copied().unwrap_or_default() as f64,
+                candidate.get(category).copied().unwrap_or_default() as f64,
+            );
+        }
+    }
+
+    /// Compares stable operation errors while admission uses its aggregate policy.
+    fn non_admission_errors(
+        &mut self,
+        metric: &str,
+        baseline: &BTreeMap<String, u64>,
+        candidate: &BTreeMap<String, u64>,
+    ) {
+        let without_admission = |errors: &BTreeMap<String, u64>| {
+            errors
+                .iter()
+                .filter(|(category, _)| category.as_str() != "LimitExceeded")
+                .map(|(category, count)| (category.clone(), *count))
+                .collect::<BTreeMap<_, _>>()
+        };
+        self.count_maps(
+            metric,
+            &without_admission(baseline),
+            &without_admission(candidate),
+        );
+    }
+
+    /// Compares accepted latency and admission outcomes without amplifying count noise.
+    fn operations(
+        &mut self,
+        baseline: &BTreeMap<OperationClass, OperationSummary>,
+        candidate: &BTreeMap<OperationClass, OperationSummary>,
+    ) {
+        for (class, base_summary) in baseline {
+            let class_name = class.as_str();
+            let cand_summary = candidate
+                .get(class)
+                .expect("validated reports have identical operation classes");
+            self.distribution(
+                &format!("{class_name} latency"),
+                &base_summary.latency_ms,
+                &cand_summary.latency_ms,
+            );
+            self.non_admission_errors(
+                &format!("{class_name} error"),
+                &base_summary.errors,
+                &cand_summary.errors,
+            );
+        }
+        let baseline_rate = aggregate_rejection_rate(baseline);
+        let candidate_rate = aggregate_rejection_rate(candidate);
+        if candidate_rate > baseline_rate + self.policy.maximum_rejection_rate_increase {
+            self.regression(format_args!(
+                "aggregate rejection rate increased from {baseline_rate:.4} to {candidate_rate:.4}"
+            ));
+        }
+    }
+
+    /// Compares named p95 distributions and treats a missing series as regression.
+    fn distributions(
+        &mut self,
+        family: &str,
+        baseline: &BTreeMap<String, Distribution>,
+        candidate: &BTreeMap<String, Distribution>,
+    ) {
+        let names: BTreeSet<_> = baseline.keys().chain(candidate.keys()).collect();
+        for name in names {
+            let metric = format!("{family} {name}");
+            match (baseline.get(name), candidate.get(name)) {
+                (Some(baseline), Some(candidate)) => {
+                    self.distribution(&metric, baseline, candidate);
+                }
+                _ => self.availability_changed(&metric),
             }
         }
-        (None, None) => {}
-        _ => result
-            .regressions
-            .push(format!("{key}: {prefix}recall availability changed")),
     }
-}
 
-/// Compares phase-local CPU, Backend IO, and maintenance work.
-fn compare_phase_resources(
-    result: &mut ComparisonReport,
-    key: &str,
-    phase_name: &str,
-    baseline: &PhaseResources,
-    candidate: &PhaseResources,
-    policy: ComparisonPolicy,
-) {
-    relative_regression(
-        result,
-        key,
-        &format!("{phase_name} wall seconds"),
-        baseline.wall_seconds,
-        candidate.wall_seconds,
-        policy.maximum_relative_regression,
-    );
-    compare_optional_resource(
-        result,
-        key,
-        &format!("{phase_name} CPU seconds"),
-        baseline.cpu_seconds,
-        candidate.cpu_seconds,
-        policy.maximum_relative_regression,
-    );
-    compare_backend_io(
-        result,
-        key,
-        &baseline.backend_io,
-        &candidate.backend_io,
-        policy.maximum_relative_regression,
-    );
-    compare_write_attribution(
-        result,
-        key,
-        phase_name,
-        &baseline.writes,
-        &candidate.writes,
-        policy.maximum_relative_regression,
-    );
-    compare_count_maps(
-        result,
-        key,
-        &format!("{phase_name} Fixup admission"),
-        &baseline.maintenance.admission,
-        &candidate.maintenance.admission,
-        policy.maximum_relative_regression,
-    );
-    compare_count_maps(
-        result,
-        key,
-        &format!("{phase_name} Fixup execution"),
-        &baseline.maintenance.execution,
-        &candidate.maintenance.execution,
-        policy.maximum_relative_regression,
-    );
-    compare_count_maps(
-        result,
-        key,
-        &format!("{phase_name} Fixup step"),
-        &baseline.maintenance.steps,
-        &candidate.maintenance.steps,
-        policy.maximum_relative_regression,
-    );
-}
+    /// Compares both usage and exhaustion for every public Search Budget.
+    fn budgets(
+        &mut self,
+        baseline: &BTreeMap<String, BudgetSummary>,
+        candidate: &BTreeMap<String, BudgetSummary>,
+    ) {
+        let names: BTreeSet<_> = baseline.keys().chain(candidate.keys()).collect();
+        for name in names {
+            match (baseline.get(name), candidate.get(name)) {
+                (Some(baseline), Some(candidate)) => {
+                    self.increase(
+                        &format!("search budget {name} usage p95"),
+                        baseline.usage.p95,
+                        candidate.usage.p95,
+                    );
+                    self.increase(
+                        &format!("search budget {name} exhausted searches"),
+                        baseline.exhausted_searches as f64,
+                        candidate.exhausted_searches as f64,
+                    );
+                }
+                _ => self.availability_changed(&format!("search budget {name}")),
+            }
+        }
+    }
 
-/// Compares operation-attributed write attempts, work, retries, and commit wait.
-fn compare_write_attribution(
-    result: &mut ComparisonReport,
-    key: &str,
-    phase_name: &str,
-    baseline: &WriteAttribution,
-    candidate: &WriteAttribution,
-    threshold: f64,
-) {
-    for (name, baseline, candidate) in [
-        ("attempt", &baseline.attempts, &candidate.attempts),
-        ("retry", &baseline.retries, &candidate.retries),
-        (
-            "mutation operation",
-            &baseline.mutation_operations,
-            &candidate.mutation_operations,
-        ),
-        (
-            "mutation byte",
-            &baseline.mutation_bytes,
-            &candidate.mutation_bytes,
-        ),
-    ] {
-        compare_count_maps(
-            result,
-            key,
-            &format!("{phase_name} write {name}"),
+    /// Compares miss/stale-miss ratio, installation work, and accounted capacity.
+    fn cache(&mut self, baseline: &CacheSummary, candidate: &CacheSummary) {
+        self.increase(
+            "cache miss ratio",
+            cache_miss_ratio(&baseline.lookups),
+            cache_miss_ratio(&candidate.lookups),
+        );
+        self.increase(
+            "cache installations",
+            baseline.installs.values().sum::<u64>() as f64,
+            candidate.installs.values().sum::<u64>() as f64,
+        );
+        self.optional(
+            "cache accounted bytes",
+            bytes(baseline.accounted_bytes),
+            bytes(candidate.accounted_bytes),
+        );
+    }
+
+    /// Compares Backend blocking admission p95 distributions.
+    fn admission(&mut self, baseline: &AdmissionSummary, candidate: &AdmissionSummary) {
+        self.distribution(
+            "blocking wait",
+            &baseline.blocking_wait_ms,
+            &candidate.blocking_wait_ms,
+        );
+        self.distribution(
+            "blocking held",
+            &baseline.blocking_held_ms,
+            &candidate.blocking_held_ms,
+        );
+    }
+
+    /// Compares one distribution without treating a missing series as zero work.
+    ///
+    /// Material p95 movement must clear both the relative threshold and
+    /// [`MINIMUM_LATENCY_REGRESSION_MS`].
+    fn distribution(&mut self, metric: &str, baseline: &Distribution, candidate: &Distribution) {
+        match (baseline.count > 0, candidate.count > 0) {
+            (true, true) => {
+                if candidate.p95 - baseline.p95 >= MINIMUM_LATENCY_REGRESSION_MS {
+                    self.increase(&format!("{metric} p95"), baseline.p95, candidate.p95);
+                }
+            }
+            (false, false) => {}
+            _ => self.regression(format_args!("{metric} availability changed")),
+        }
+    }
+
+    /// Compares every Backend-boundary logical IO and commit outcome counter.
+    fn backend_io(&mut self, baseline: &BackendIo, candidate: &BackendIo) {
+        let counters = |io: &BackendIo| {
+            [
+                ("read transactions", io.read_transactions),
+                ("write transactions", io.write_transactions),
+                ("point-read keys", io.point_read_keys),
+                ("scans", io.scans),
+                ("items read", io.items_read),
+                ("bytes read", io.bytes_read),
+                ("mutation operations", io.mutation_operations),
+                ("mutation bytes", io.mutation_bytes),
+                ("range clears", io.range_clears),
+                ("commits", io.commits),
+                ("retryable commits", io.retryable_commits),
+                ("unknown commits", io.unknown_commits),
+                ("failed commits", io.failed_commits),
+            ]
+        };
+        for ((name, baseline), (_, candidate)) in
+            counters(baseline).into_iter().zip(counters(candidate))
+        {
+            self.increase(
+                &format!("Backend {name}"),
+                baseline as f64,
+                candidate as f64,
+            );
+        }
+    }
+
+    /// Compares an optional host observation and reports availability changes.
+    fn optional(&mut self, metric: &str, baseline: Option<f64>, candidate: Option<f64>) {
+        match (baseline, candidate) {
+            (Some(baseline), Some(candidate)) => self.increase(metric, baseline, candidate),
+            (None, None) => self.result.notes.push(format!(
+                "{}: {metric} unavailable in both reports",
+                self.key
+            )),
+            _ => self.regression(format_args!("{metric} availability changed")),
+        }
+    }
+
+    /// Records a material increase in a metric where lower is better.
+    fn increase(&mut self, metric: &str, baseline: f64, candidate: f64) {
+        if increased(baseline, candidate, self.policy.maximum_relative_regression) {
+            self.regression(format_args!(
+                "{metric} increased from {baseline:.4} to {candidate:.4}"
+            ));
+        }
+    }
+
+    /// Records a material decrease in a metric where higher is better.
+    fn decrease(&mut self, metric: &str, baseline: f64, candidate: f64) {
+        self.decrease_beyond(
+            metric,
             baseline,
             candidate,
-            threshold,
+            self.policy.maximum_relative_regression,
         );
     }
-    compare_distributions(
-        result,
-        key,
-        &format!("{phase_name} write commit wait"),
-        &baseline.commit_wait_ms,
-        &candidate.commit_wait_ms,
-        threshold,
-    );
-}
 
-/// Compares each stable outcome category without hiding shifts in equal totals.
-fn compare_count_maps(
-    result: &mut ComparisonReport,
-    key: &str,
-    metric: &str,
-    baseline: &BTreeMap<String, u64>,
-    candidate: &BTreeMap<String, u64>,
-    threshold: f64,
-) {
-    for category in baseline
-        .keys()
-        .chain(candidate.keys())
-        .collect::<BTreeSet<_>>()
-    {
-        relative_regression(
-            result,
-            key,
-            &format!("{metric} {category}"),
-            baseline.get(category).copied().unwrap_or_default() as f64,
-            candidate.get(category).copied().unwrap_or_default() as f64,
-            threshold,
-        );
-    }
-}
-
-/// Compares stable operation errors while admission uses its aggregate policy.
-fn compare_non_admission_errors(
-    result: &mut ComparisonReport,
-    key: &str,
-    metric: &str,
-    baseline: &BTreeMap<String, u64>,
-    candidate: &BTreeMap<String, u64>,
-    threshold: f64,
-) {
-    let without_admission = |errors: &BTreeMap<String, u64>| {
-        errors
-            .iter()
-            .filter(|(category, _)| category.as_str() != "LimitExceeded")
-            .map(|(category, count)| (category.clone(), *count))
-            .collect::<BTreeMap<_, _>>()
-    };
-    compare_count_maps(
-        result,
-        key,
-        metric,
-        &without_admission(baseline),
-        &without_admission(candidate),
-        threshold,
-    );
-}
-
-/// Compares accepted latency and admission outcomes without amplifying count noise.
-fn compare_operations(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    baseline: &BTreeMap<OperationClass, OperationSummary>,
-    candidate: &BTreeMap<OperationClass, OperationSummary>,
-    policy: ComparisonPolicy,
-) {
-    for (class, baseline) in baseline {
-        let class_name = class.as_str();
-        let candidate = candidate
-            .get(class)
-            .expect("validated reports have identical operation classes");
-        compare_distribution(
-            result,
-            scenario,
-            &format!("{class_name} latency"),
-            &baseline.latency_ms,
-            &candidate.latency_ms,
-            policy.maximum_relative_regression,
-        );
-        compare_non_admission_errors(
-            result,
-            scenario,
-            &format!("{class_name} error"),
-            &baseline.errors,
-            &candidate.errors,
-            policy.maximum_relative_regression,
-        );
-    }
-    let baseline_rate = aggregate_rejection_rate(baseline);
-    let candidate_rate = aggregate_rejection_rate(candidate);
-    if candidate_rate > baseline_rate + policy.maximum_rejection_rate_increase {
-        result.regressions.push(format!(
-            "{scenario}: aggregate rejection rate increased from {baseline_rate:.4} to {candidate_rate:.4}"
-        ));
-    }
-}
-
-/// Compares named p95 distributions and treats a missing series as regression.
-fn compare_distributions(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    family: &str,
-    baseline: &BTreeMap<String, Distribution>,
-    candidate: &BTreeMap<String, Distribution>,
-    threshold: f64,
-) {
-    let names: BTreeSet<_> = baseline.keys().chain(candidate.keys()).collect();
-    for name in names {
-        match (baseline.get(name), candidate.get(name)) {
-            (Some(baseline), Some(candidate)) => compare_distribution(
-                result,
-                scenario,
-                &format!("{family} {name}"),
-                baseline,
-                candidate,
-                threshold,
-            ),
-            _ => {
-                let message = format!("{scenario}: {family} {name} availability changed");
-                if !result.regressions.contains(&message) {
-                    result.regressions.push(message);
-                }
-            }
+    /// Records a decrease larger than `threshold` in a metric where higher is better.
+    fn decrease_beyond(&mut self, metric: &str, baseline: f64, candidate: f64, threshold: f64) {
+        if baseline > 0.0 && candidate < baseline * (1.0 - threshold) {
+            self.regression(format_args!(
+                "{metric} decreased from {baseline:.4} to {candidate:.4}"
+            ));
         }
     }
-}
-
-/// Compares both usage and exhaustion for every public Search Budget.
-fn compare_budgets(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    baseline: &BTreeMap<String, BudgetSummary>,
-    candidate: &BTreeMap<String, BudgetSummary>,
-    threshold: f64,
-) {
-    let names: BTreeSet<_> = baseline.keys().chain(candidate.keys()).collect();
-    for name in names {
-        match (baseline.get(name), candidate.get(name)) {
-            (Some(baseline), Some(candidate)) => {
-                relative_regression(
-                    result,
-                    scenario,
-                    &format!("search budget {name} usage p95"),
-                    baseline.usage.p95,
-                    candidate.usage.p95,
-                    threshold,
-                );
-                relative_regression(
-                    result,
-                    scenario,
-                    &format!("search budget {name} exhausted searches"),
-                    baseline.exhausted_searches as f64,
-                    candidate.exhausted_searches as f64,
-                    threshold,
-                );
-            }
-            _ => {
-                let message = format!("{scenario}: search budget {name} availability changed");
-                if !result.regressions.contains(&message) {
-                    result.regressions.push(message);
-                }
-            }
-        }
-    }
-}
-
-/// Compares miss/stale-miss ratio, installation work, and accounted capacity.
-fn compare_cache(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    baseline: &CacheSummary,
-    candidate: &CacheSummary,
-    threshold: f64,
-) {
-    relative_regression(
-        result,
-        scenario,
-        "cache miss ratio",
-        cache_miss_ratio(&baseline.lookups),
-        cache_miss_ratio(&candidate.lookups),
-        threshold,
-    );
-    relative_regression(
-        result,
-        scenario,
-        "cache installations",
-        baseline.installs.values().sum::<u64>() as f64,
-        candidate.installs.values().sum::<u64>() as f64,
-        threshold,
-    );
-    compare_optional_resource(
-        result,
-        scenario,
-        "cache accounted bytes",
-        baseline.accounted_bytes.map(|value| value as f64),
-        candidate.accounted_bytes.map(|value| value as f64),
-        threshold,
-    );
 }
 
 /// Returns the fraction of lookups that failed to yield a reusable entry.
@@ -956,202 +802,6 @@ fn cache_miss_ratio(lookups: &BTreeMap<String, u64>) -> f64 {
     misses as f64 / total as f64
 }
 
-/// Compares Backend blocking admission p95 distributions.
-fn compare_admission(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    baseline: &AdmissionSummary,
-    candidate: &AdmissionSummary,
-    threshold: f64,
-) {
-    for (name, baseline, candidate) in [
-        (
-            "blocking wait",
-            &baseline.blocking_wait_ms,
-            &candidate.blocking_wait_ms,
-        ),
-        (
-            "blocking held",
-            &baseline.blocking_held_ms,
-            &candidate.blocking_held_ms,
-        ),
-    ] {
-        compare_distribution(result, scenario, name, baseline, candidate, threshold);
-    }
-}
-
-/// Compares one distribution without treating a missing series as zero work.
-fn compare_distribution(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    metric: &str,
-    baseline: &Distribution,
-    candidate: &Distribution,
-    threshold: f64,
-) {
-    match (baseline.count > 0, candidate.count > 0) {
-        (true, true) => relative_regression_with_floor(
-            result,
-            scenario,
-            &format!("{metric} p95"),
-            baseline.p95,
-            candidate.p95,
-            threshold,
-            MINIMUM_LATENCY_REGRESSION_MS,
-        ),
-        (false, false) => {}
-        _ => result
-            .regressions
-            .push(format!("{scenario}: {metric} availability changed")),
-    }
-}
-
-/// Records a regression only when both relative and absolute movement matter.
-fn relative_regression_with_floor(
-    result: &mut ComparisonReport,
-    key: &str,
-    metric: &str,
-    baseline: f64,
-    candidate: f64,
-    relative_threshold: f64,
-    absolute_threshold: f64,
-) {
-    if candidate - baseline >= absolute_threshold
-        && ((baseline == 0.0 && candidate > 0.0)
-            || (baseline > 0.0 && candidate > baseline * (1.0 + relative_threshold)))
-    {
-        result.regressions.push(format!(
-            "{key}: {metric} increased from {baseline:.4} to {candidate:.4}"
-        ));
-    }
-}
-
-/// Compares every Backend-boundary logical IO and commit outcome counter.
-fn compare_backend_io(
-    result: &mut ComparisonReport,
-    scenario: &str,
-    baseline: &BackendIo,
-    candidate: &BackendIo,
-    threshold: f64,
-) {
-    for (name, baseline, candidate) in [
-        (
-            "read transactions",
-            baseline.read_transactions,
-            candidate.read_transactions,
-        ),
-        (
-            "write transactions",
-            baseline.write_transactions,
-            candidate.write_transactions,
-        ),
-        (
-            "point-read keys",
-            baseline.point_read_keys,
-            candidate.point_read_keys,
-        ),
-        ("scans", baseline.scans, candidate.scans),
-        ("items read", baseline.items_read, candidate.items_read),
-        ("bytes read", baseline.bytes_read, candidate.bytes_read),
-        (
-            "mutation operations",
-            baseline.mutation_operations,
-            candidate.mutation_operations,
-        ),
-        (
-            "mutation bytes",
-            baseline.mutation_bytes,
-            candidate.mutation_bytes,
-        ),
-        (
-            "range clears",
-            baseline.range_clears,
-            candidate.range_clears,
-        ),
-        ("commits", baseline.commits, candidate.commits),
-        (
-            "retryable commits",
-            baseline.retryable_commits,
-            candidate.retryable_commits,
-        ),
-        (
-            "unknown commits",
-            baseline.unknown_commits,
-            candidate.unknown_commits,
-        ),
-        (
-            "failed commits",
-            baseline.failed_commits,
-            candidate.failed_commits,
-        ),
-    ] {
-        relative_regression(
-            result,
-            scenario,
-            &format!("Backend {name}"),
-            baseline as f64,
-            candidate as f64,
-            threshold,
-        );
-    }
-}
-
-/// Compares an optional host observation and reports availability changes.
-fn compare_optional_resource(
-    result: &mut ComparisonReport,
-    key: &str,
-    metric: &str,
-    baseline: Option<f64>,
-    candidate: Option<f64>,
-    threshold: f64,
-) {
-    match (baseline, candidate) {
-        (Some(baseline), Some(candidate)) => {
-            relative_regression(result, key, metric, baseline, candidate, threshold);
-        }
-        (None, None) => result
-            .notes
-            .push(format!("{key}: {metric} unavailable in both reports")),
-        _ => result
-            .regressions
-            .push(format!("{key}: {metric} availability changed")),
-    }
-}
-
-/// Records a material increase in a metric where lower is better.
-fn relative_regression(
-    result: &mut ComparisonReport,
-    key: &str,
-    metric: &str,
-    baseline: f64,
-    candidate: f64,
-    threshold: f64,
-) {
-    if (baseline == 0.0 && candidate > 0.0)
-        || (baseline > 0.0 && candidate > baseline * (1.0 + threshold))
-    {
-        result.regressions.push(format!(
-            "{key}: {metric} increased from {baseline:.4} to {candidate:.4}"
-        ));
-    }
-}
-
-/// Records a material decrease in a metric where higher is better.
-fn relative_decrease(
-    result: &mut ComparisonReport,
-    key: &str,
-    metric: &str,
-    baseline: f64,
-    candidate: f64,
-    threshold: f64,
-) {
-    if baseline > 0.0 && candidate < baseline * (1.0 - threshold) {
-        result.regressions.push(format!(
-            "{key}: {metric} decreased from {baseline:.4} to {candidate:.4}"
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1164,7 +814,7 @@ mod tests {
         WriteAmplification,
     };
 
-    use super::{ComparisonPolicy, ComparisonReport, compare, compare_quality_sweep};
+    use super::{Comparison, ComparisonPolicy, ComparisonReport, compare};
 
     fn budget_configuration(runtime_default: u32, effective_limit: u32) -> BudgetConfiguration {
         BudgetConfiguration {
@@ -1387,13 +1037,12 @@ mod tests {
                     ..Default::default()
                 };
                 let mut result = ComparisonReport::default();
-                compare_quality_sweep(
-                    &mut result,
-                    "fixture",
-                    &baseline,
-                    &candidate,
-                    ComparisonPolicy::default(),
-                );
+                Comparison {
+                    result: &mut result,
+                    key: "fixture",
+                    policy: ComparisonPolicy::default(),
+                }
+                .quality_sweep(&baseline, &candidate);
                 assert_eq!(
                     result.regressions.is_empty(),
                     baseline_built == candidate_built

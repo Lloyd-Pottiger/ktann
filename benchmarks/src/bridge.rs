@@ -65,56 +65,65 @@ fn format_vector_precision(precision: VectorPrecision) -> &'static str {
     }
 }
 
-/// Runs a single bridge until shutdown or SIGINT, then closes the Runtime.
-///
-/// # Errors
-/// Returns setup, protocol listener, shutdown, and report persistence failures.
-pub fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let mut options = Options {
-        experiment: None,
-        socket: PathBuf::new(),
-        database: PathBuf::new(),
-        report: PathBuf::new(),
-        backend: "rocksdb".into(),
-        preserve_index: false,
-        partition_cache_bytes: None,
-        vector_precision: VectorPrecision::F32,
+/// Parses the bridge's strict `--key value` options.
+fn parse_options(arguments: &[std::ffi::OsString]) -> Result<Options, String> {
+    let values = crate::cli::option_map(
+        arguments,
+        &[
+            "routing-experiment",
+            "socket",
+            "database",
+            "report",
+            "backend",
+            "preserve-index",
+            "partition-cache-bytes",
+            "vector-precision",
+        ],
+    )?;
+    let path = |key: &str| values.get(key).map(PathBuf::from).unwrap_or_default();
+    let options = Options {
+        experiment: values
+            .get("routing-experiment")
+            .map(|json| crate::routing::Experiment::parse(json))
+            .transpose()?,
+        socket: path("socket"),
+        database: path("database"),
+        report: path("report"),
+        backend: values
+            .get("backend")
+            .cloned()
+            .unwrap_or_else(|| "rocksdb".into()),
+        preserve_index: values
+            .get("preserve-index")
+            .map_or(Ok(false), |value| value.parse::<bool>())
+            .map_err(|e| e.to_string())?,
+        partition_cache_bytes: values
+            .get("partition-cache-bytes")
+            .map(|value| value.parse::<u64>())
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        vector_precision: values
+            .get("vector-precision")
+            .map_or(Ok(VectorPrecision::F32), |value| {
+                parse_vector_precision(value)
+            })?,
     };
-    while let Some(arg) = args.next() {
-        let value = args.next().ok_or(
-            "expected --socket PATH --database PATH --report PATH --backend rocksdb|foundationdb",
-        )?;
-        match arg.as_str() {
-            "--routing-experiment" => {
-                let experiment: crate::routing::Experiment =
-                    serde_json::from_str(&value).map_err(|e| e.to_string())?;
-                experiment.validate()?;
-                options.experiment = Some(experiment);
-            }
-            "--socket" => options.socket = value.into(),
-            "--database" => options.database = value.into(),
-            "--report" => options.report = value.into(),
-            "--backend" => options.backend = value,
-            "--preserve-index" => {
-                options.preserve_index = value.parse::<bool>().map_err(|e| e.to_string())?
-            }
-            "--partition-cache-bytes" => {
-                options.partition_cache_bytes =
-                    Some(value.parse::<u64>().map_err(|e| e.to_string())?)
-            }
-            "--vector-precision" => {
-                options.vector_precision = parse_vector_precision(&value)?;
-            }
-            _ => return Err(format!("unknown argument {arg}")),
-        }
-    }
     if options.socket.as_os_str().is_empty()
         || options.report.as_os_str().is_empty()
         || options.database.as_os_str().is_empty()
     {
         return Err("--socket, --database, and --report are required (database is the FDB namespace for foundationdb)".into());
     }
+    Ok(options)
+}
+
+/// Runs a single bridge until shutdown or SIGINT, then closes the Runtime.
+///
+/// # Errors
+/// Returns setup, protocol listener, shutdown, and report persistence failures.
+pub fn run() -> Result<(), String> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let options = parse_options(&arguments)?;
     // Bulk Build and publication produce settled topology before serving.
     let runtime_config = RuntimeConfig::read_only();
     let runtime_config = match options.partition_cache_bytes {
@@ -149,7 +158,7 @@ pub fn run() -> Result<(), String> {
             );
             serve(
                 backend,
-                crate::cli::ROCKSDB_RUNTIME_IDENTITY.into(),
+                crate::cli::suite::ROCKSDB_RUNTIME_IDENTITY.into(),
                 &options,
                 runtime_config,
             )
@@ -158,8 +167,8 @@ pub fn run() -> Result<(), String> {
         #[cfg(feature = "foundationdb")]
         "foundationdb" => {
             // Network guard outlives every database handle and Tokio task.
-            let _network = crate::cli::boot_foundationdb();
-            let identity = crate::cli::foundationdb_runtime_identity()?;
+            let _network = crate::cli::suite::boot_foundationdb();
+            let identity = crate::cli::suite::foundationdb_runtime_identity()?;
             executor.block_on(async {
                 use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
                 let namespace = options.database.to_str().ok_or("namespace must be UTF-8")?;
@@ -919,7 +928,27 @@ impl<B: Backend> Service<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::Operation;
+    use super::{Operation, parse_options};
+
+    #[test]
+    fn options_reject_duplicate_flags() {
+        let arguments = [
+            "--socket",
+            "a.sock",
+            "--database",
+            "db",
+            "--report",
+            "r.json",
+            "--socket",
+            "b.sock",
+        ]
+        .map(std::ffi::OsString::from);
+        assert_eq!(
+            parse_options(&arguments).err(),
+            Some("duplicate option --socket".to_owned())
+        );
+        assert!(parse_options(&arguments[..6]).is_ok());
+    }
 
     #[test]
     fn binary_insert_preserves_bits_and_rejects_incomplete_or_excess_bodies() {
