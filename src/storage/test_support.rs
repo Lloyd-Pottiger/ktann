@@ -1,10 +1,13 @@
 //! Test doubles and fixtures shared by core-crate unit tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::ready;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::Bytes;
+use tokio::sync::Semaphore;
 
 use crate::api::{
     DataType, Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, TreeId, Value,
@@ -12,7 +15,7 @@ use crate::api::{
 
 use super::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
-    ScanPage, ScanPageBuilder, WriteTxn,
+    ScanPage, ScanPageBuilder, TransactionSize, WriteTxn,
 };
 use super::keys::{self, KeyRange, TreeKey};
 use super::values::{IndexLifecycle, IndexManifest};
@@ -101,6 +104,9 @@ pub(crate) struct MockReadTxn {
     record_keys: bool,
     scans_fail: bool,
     batch_gets_fail: bool,
+    /// Keeps a [`MockBackend`]'s active-transaction count while this
+    /// snapshot is live; `None` for standalone mocks.
+    lease: Option<TxnLease>,
 }
 
 impl MockReadTxn {
@@ -121,6 +127,7 @@ impl MockReadTxn {
             record_keys: false,
             scans_fail: false,
             batch_gets_fail: false,
+            lease: None,
         }
     }
 
@@ -347,24 +354,8 @@ impl WriteTxn for RecordingWriteTxn {
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
         for mutation in mutations {
-            match mutation {
-                Mutation::Put { key, value } => {
-                    self.written.push(key.clone());
-                    self.insert(key, value);
-                }
-                Mutation::Delete { key } => {
-                    self.read.data.remove(key.as_ref());
-                    self.written.push(key);
-                }
-                Mutation::Add { key, operand } => {
-                    let sum = super::backend::add_le(
-                        self.read.data.get(key.as_ref()).map(Vec::as_slice),
-                        &operand,
-                    );
-                    self.written.push(key.clone());
-                    self.insert(key, sum);
-                }
-            }
+            self.written.push(mutation_key(&mutation).clone());
+            apply_mutation(&mut self.read.data, mutation);
         }
         Ok(())
     }
@@ -375,9 +366,7 @@ impl WriteTxn for RecordingWriteTxn {
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
         self.cleared.push(range.clone());
-        self.read
-            .data
-            .retain(|key, _| key.as_slice() < range.start() || key.as_slice() >= range.end());
+        apply_clear(&mut self.read.data, range);
         Ok(())
     }
 
@@ -386,6 +375,328 @@ impl WriteTxn for RecordingWriteTxn {
     }
 
     async fn rollback(self) {}
+}
+
+/// Returns the key a mutation writes.
+fn mutation_key(mutation: &Mutation) -> &Bytes {
+    match mutation {
+        Mutation::Put { key, .. } | Mutation::Delete { key } | Mutation::Add { key, .. } => key,
+    }
+}
+
+/// Applies one mutation to a key-value map with backend `add_le` semantics.
+fn apply_mutation(data: &mut BTreeMap<Vec<u8>, Vec<u8>>, mutation: Mutation) {
+    match mutation {
+        Mutation::Put { key, value } => {
+            data.insert(key.to_vec(), value.to_vec());
+        }
+        Mutation::Delete { key } => {
+            data.remove(key.as_ref());
+        }
+        Mutation::Add { key, operand } => {
+            let sum = super::backend::add_le(data.get(key.as_ref()).map(Vec::as_slice), &operand);
+            data.insert(key.to_vec(), sum.to_vec());
+        }
+    }
+}
+
+/// Removes every key in the half-open `range` from a key-value map.
+fn apply_clear(data: &mut BTreeMap<Vec<u8>, Vec<u8>>, range: &KeyRange) {
+    data.retain(|key, _| key.as_slice() < range.start() || key.as_slice() >= range.end());
+}
+
+/// Commit fault injected by [`MockBackend::push_commit_fault`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommitFault {
+    /// The commit fails with `RetryableAbort` and applies nothing.
+    Abort,
+    /// The commit applies its writes, then reports `CommitOutcomeUnknown`.
+    UnknownApplied,
+}
+
+/// Committed state and queued faults of a [`MockBackend`].
+#[derive(Default)]
+struct MockState {
+    data: BTreeMap<Vec<u8>, Vec<u8>>,
+    commit_faults: VecDeque<CommitFault>,
+    get_for_update_faults: VecDeque<ErrorKind>,
+}
+
+/// State shared by every clone of one [`MockBackend`].
+struct MockShared {
+    state: Mutex<MockState>,
+    /// Transactions begin only after acquiring (and immediately releasing) a
+    /// permit, so a test can hold transaction starts while the gate is closed.
+    gate: Semaphore,
+    /// Commit attempts, including injected failures.
+    commits: AtomicUsize,
+    /// Read and write transactions begun and not yet dropped.
+    active_txns: AtomicUsize,
+}
+
+/// Counts one live transaction of a [`MockBackend`] until dropped.
+struct TxnLease(Arc<MockShared>);
+
+impl Drop for TxnLease {
+    fn drop(&mut self) {
+        self.0.active_txns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Configurable in-memory transactional backend for core-crate unit tests.
+///
+/// Read transactions are [`MockReadTxn`] snapshots of the committed map. Write
+/// transactions read their own writes, charge the admission budget (including
+/// the per-key physical overhead) like a real adapter, and replay their staged
+/// writes onto the latest committed map at commit. There is no conflict
+/// detection: tests that need serializable conflicts use the Memory adapter's
+/// integration suites. Faults are queued and consumed in order.
+#[derive(Clone)]
+pub(crate) struct MockBackend {
+    shared: Arc<MockShared>,
+    budget: AdmissionBudget,
+}
+
+impl MockBackend {
+    /// Creates an empty backend with an open gate and a generous budget.
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new(MockShared {
+                state: Mutex::default(),
+                gate: Semaphore::new(Semaphore::MAX_PERMITS / 2),
+                commits: AtomicUsize::new(0),
+                active_txns: AtomicUsize::new(0),
+            }),
+            budget: AdmissionBudget {
+                max_mutations: 4_096,
+                max_mutation_bytes: 4 * 1024 * 1024,
+                mutation_key_overhead_bytes: 0,
+            },
+        }
+    }
+
+    /// Replaces the admission budget; clones made earlier keep the old one.
+    pub(crate) fn with_budget(mut self, budget: AdmissionBudget) -> Self {
+        self.budget = budget;
+        self
+    }
+
+    /// Seeds committed rows.
+    pub(crate) fn with_items<K, V>(self, items: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        self.state().data.extend(
+            items
+                .into_iter()
+                .map(|(key, value)| (key.as_ref().to_vec(), value.as_ref().to_vec())),
+        );
+        self
+    }
+
+    /// Closes the gate: transaction starts wait until [`Self::open_gate`].
+    pub(crate) fn with_closed_gate(self) -> Self {
+        self.shared.gate.forget_permits(Semaphore::MAX_PERMITS);
+        self
+    }
+
+    /// Opens the gate, releasing every waiting and future transaction start.
+    pub(crate) fn open_gate(&self) {
+        if self.shared.gate.available_permits() == 0 {
+            self.shared.gate.add_permits(Semaphore::MAX_PERMITS / 2);
+        }
+    }
+
+    /// Queues a fault for the next commit attempt.
+    pub(crate) fn push_commit_fault(&self, fault: CommitFault) {
+        self.state().commit_faults.push_back(fault);
+    }
+
+    /// Queues an error for the next `get_for_update`.
+    pub(crate) fn push_get_for_update_fault(&self, kind: ErrorKind) {
+        self.state().get_for_update_faults.push_back(kind);
+    }
+
+    /// Returns the number of commit attempts, including injected failures.
+    pub(crate) fn commits(&self) -> usize {
+        self.shared.commits.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of live read and write transactions.
+    pub(crate) fn active_txns(&self) -> usize {
+        self.shared.active_txns.load(Ordering::SeqCst)
+    }
+
+    /// Returns one committed row's value.
+    pub(crate) fn value(&self, key: &[u8]) -> Option<Bytes> {
+        self.state().data.get(key).cloned().map(Bytes::from)
+    }
+
+    fn state(&self) -> MutexGuard<'_, MockState> {
+        self.shared.state.lock().expect("mock backend state lock")
+    }
+
+    /// Waits for the gate and returns a leased snapshot of committed rows.
+    async fn begin_snapshot(&self) -> MockReadTxn {
+        drop(self.shared.gate.acquire().await);
+        let mut snapshot = MockReadTxn::new(self.state().data.clone());
+        self.shared.active_txns.fetch_add(1, Ordering::SeqCst);
+        snapshot.lease = Some(TxnLease(Arc::clone(&self.shared)));
+        snapshot
+    }
+}
+
+/// One staged write, replayed in order onto the committed map at commit.
+enum StagedWrite {
+    Mutation(Mutation),
+    Clear(KeyRange),
+}
+
+/// Write transaction of a [`MockBackend`].
+pub(crate) struct MockWriteTxn {
+    backend: MockBackend,
+    /// The snapshot with this transaction's writes applied.
+    view: MockReadTxn,
+    staged: Vec<StagedWrite>,
+    size: TransactionSize,
+}
+
+impl ReadOps for MockWriteTxn {
+    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        self.view.get(key).await
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.view.batch_get(keys).await
+    }
+
+    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        self.view.scan(range, limits).await
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanPage>> {
+        self.view.batch_scan(ranges, limits).await
+    }
+}
+
+impl WriteTxn for MockWriteTxn {
+    type BulkRun = super::backend::NoBulkRun;
+
+    fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+        Ok(())
+    }
+
+    fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
+        Ok(())
+    }
+
+    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        if let Some(kind) = self.backend.state().get_for_update_faults.pop_front() {
+            return Err(Error::new(kind));
+        }
+        self.view.get(key).await
+    }
+
+    async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+        let overhead = self.backend.budget.mutation_key_overhead_bytes;
+        let bytes = mutations
+            .iter()
+            .map(|mutation| {
+                let value = match mutation {
+                    Mutation::Put { value, .. } => value.len(),
+                    Mutation::Delete { .. } => 0,
+                    Mutation::Add { operand, .. } => operand.len(),
+                };
+                mutation_key(mutation).len() + overhead + value
+            })
+            .sum();
+        self.size = self
+            .size
+            .with_charge(mutations.len(), bytes, self.backend.budget)?;
+        for mutation in mutations {
+            apply_mutation(&mut self.view.data, mutation.clone());
+            self.staged.push(StagedWrite::Mutation(mutation));
+        }
+        Ok(())
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+        match *run {}
+    }
+
+    async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+        let overhead = self.backend.budget.mutation_key_overhead_bytes;
+        let bytes = range.start().len() + range.end().len() + 2 * overhead;
+        self.size = self.size.with_charge(1, bytes, self.backend.budget)?;
+        apply_clear(&mut self.view.data, range);
+        self.staged.push(StagedWrite::Clear(range.clone()));
+        Ok(())
+    }
+
+    async fn commit_with(self, start: CommitStart) -> Result<()> {
+        start.begin()?;
+        let mut state = self.backend.state();
+        let fault = state.commit_faults.pop_front();
+        self.backend.shared.commits.fetch_add(1, Ordering::SeqCst);
+        if fault == Some(CommitFault::Abort) {
+            return Err(Error::new(ErrorKind::RetryableAbort));
+        }
+        for write in self.staged {
+            match write {
+                StagedWrite::Mutation(mutation) => apply_mutation(&mut state.data, mutation),
+                StagedWrite::Clear(range) => apply_clear(&mut state.data, &range),
+            }
+        }
+        match fault {
+            Some(CommitFault::UnknownApplied) => Err(Error::new(ErrorKind::CommitOutcomeUnknown)),
+            _ => Ok(()),
+        }
+    }
+
+    async fn rollback(self) {}
+}
+
+impl Backend for MockBackend {
+    type ReadTxn<'backend> = MockReadTxn;
+
+    type WriteTxn<'backend> = MockWriteTxn;
+
+    type BulkRun = super::backend::NoBulkRun;
+
+    type BulkRunWriter<'backend> = super::backend::NoBulkRun;
+
+    fn hard_limits(&self) -> HardLimits {
+        HardLimits {
+            max_key_bytes: 16 * 1024,
+            max_value_bytes: 1024 * 1024,
+        }
+    }
+
+    fn admission_budget(&self) -> AdmissionBudget {
+        self.budget
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        Ok(None)
+    }
+
+    async fn begin_read(&self) -> Result<MockReadTxn> {
+        Ok(self.begin_snapshot().await)
+    }
+
+    async fn begin_write(&self) -> Result<MockWriteTxn> {
+        Ok(MockWriteTxn {
+            backend: self.clone(),
+            view: self.begin_snapshot().await,
+            staged: Vec::new(),
+            size: TransactionSize::default(),
+        })
+    }
 }
 
 /// A backend whose every transaction operation fails, shared by runtime

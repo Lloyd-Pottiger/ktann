@@ -1415,7 +1415,7 @@ mod tests {
 
     use super::*;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
-    use crate::storage::test_support::FailingTxn;
+    use crate::storage::test_support::{FailingBackend, FailingTxn};
 
     struct TestBackend {
         drops: Arc<AtomicUsize>,
@@ -1495,18 +1495,11 @@ mod tests {
         type BulkRunWriter<'backend> = crate::storage::backend::NoBulkRun;
 
         fn hard_limits(&self) -> HardLimits {
-            HardLimits {
-                max_key_bytes: usize::MAX,
-                max_value_bytes: usize::MAX,
-            }
+            FailingBackend.hard_limits()
         }
 
         fn admission_budget(&self) -> AdmissionBudget {
-            AdmissionBudget {
-                max_mutations: usize::MAX,
-                max_mutation_bytes: usize::MAX,
-                mutation_key_overhead_bytes: 0,
-            }
+            FailingBackend.admission_budget()
         }
 
         fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
@@ -2662,7 +2655,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_only_runtime_skips_maintenance_allocations_and_serves_inline_reads() {
-        let backend = super::writes::test_backend::MiniBackend::new();
+        let backend = crate::storage::test_support::MockBackend::new();
         let writer = Runtime::new(backend.clone(), RuntimeConfig::default()).expect("writer");
         let index = writer
             .create_index(

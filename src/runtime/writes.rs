@@ -375,365 +375,21 @@ pub(crate) fn boxed_step<'a, O>(
 }
 
 #[cfg(test)]
-pub(super) mod test_backend {
-    use std::collections::{BTreeMap, VecDeque};
-    use std::ops::Bound;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use bytes::Bytes;
-
-    use crate::api::{Error, ErrorKind, Result};
-    use crate::storage::backend::{
-        AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
-        ScanPage, ScanPageBuilder, WriteTxn,
-    };
-    use crate::storage::keys::{self, KeyRange};
-
-    /// Fault injected on commit for runtime unit tests.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) enum Fault {
-        Abort,
-        UnknownApplied,
-    }
-
-    struct State {
-        data: BTreeMap<Vec<u8>, Vec<u8>>,
-        commit_faults: VecDeque<Fault>,
-        get_for_update_faults: VecDeque<ErrorKind>,
-    }
-
-    /// Minimal in-crate transactional backend for `src/runtime/` unit tests.
-    #[derive(Clone)]
-    pub(crate) struct MiniBackend {
-        state: Arc<Mutex<State>>,
-        commits: Arc<AtomicUsize>,
-        active_txns: Arc<AtomicUsize>,
-    }
-
-    impl MiniBackend {
-        pub(crate) fn new() -> Self {
-            Self {
-                state: Arc::new(Mutex::new(State {
-                    data: BTreeMap::new(),
-                    commit_faults: VecDeque::new(),
-                    get_for_update_faults: VecDeque::new(),
-                })),
-                commits: Arc::new(AtomicUsize::new(0)),
-                active_txns: Arc::new(AtomicUsize::new(0)),
-            }
-        }
-
-        pub(crate) fn push_commit_fault(&self, fault: Fault) {
-            self.state.lock().unwrap().commit_faults.push_back(fault);
-        }
-
-        pub(crate) fn push_get_for_update_fault(&self, kind: ErrorKind) {
-            self.state
-                .lock()
-                .unwrap()
-                .get_for_update_faults
-                .push_back(kind);
-        }
-
-        pub(crate) fn commits(&self) -> usize {
-            self.commits.load(Ordering::SeqCst)
-        }
-
-        pub(crate) fn active_txns(&self) -> usize {
-            self.active_txns.load(Ordering::SeqCst)
-        }
-    }
-
-    pub(crate) struct MiniReadTxn {
-        snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
-        active_txns: Arc<AtomicUsize>,
-    }
-
-    impl Drop for MiniReadTxn {
-        fn drop(&mut self) {
-            self.active_txns.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    fn scan_map(
-        map: &BTreeMap<Vec<u8>, Vec<u8>>,
-        range: &KeyRange,
-        limits: ScanLimits,
-    ) -> Result<ScanPage> {
-        let mut page = ScanPageBuilder::new(limits)?;
-        if range.start() < range.end() {
-            for (k, v) in
-                map.range::<[u8], _>((Bound::Included(range.start()), Bound::Excluded(range.end())))
-            {
-                if !page.try_push(k.as_slice(), v.as_slice())? {
-                    return page.continued(keys::MAX_TREE_KEY_BYTES + 64);
-                }
-            }
-        }
-        Ok(page.terminal())
-    }
-
-    impl ReadOps for MiniReadTxn {
-        async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-            Ok(self.snapshot.get(key.as_ref()).cloned().map(Bytes::from))
-        }
-
-        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-            Ok(keys
-                .iter()
-                .map(|k| self.snapshot.get(k.as_ref()).cloned().map(Bytes::from))
-                .collect())
-        }
-
-        async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-            scan_map(&self.snapshot, range, limits)
-        }
-
-        async fn batch_scan(
-            &mut self,
-            ranges: &[KeyRange],
-            limits: ScanLimits,
-        ) -> Result<Vec<ScanPage>> {
-            limits.validate()?;
-            ranges
-                .iter()
-                .map(|r| scan_map(&self.snapshot, r, limits))
-                .collect()
-        }
-    }
-
-    impl ReadTxn for MiniReadTxn {}
-
-    enum StagedOp {
-        Put { key: Bytes, value: Bytes },
-        Delete { key: Bytes },
-        Add { key: Bytes, operand: Bytes },
-        ClearRange { range: KeyRange },
-    }
-
-    impl From<Mutation> for StagedOp {
-        fn from(mutation: Mutation) -> Self {
-            match mutation {
-                Mutation::Put { key, value } => Self::Put { key, value },
-                Mutation::Delete { key } => Self::Delete { key },
-                Mutation::Add { key, operand } => Self::Add { key, operand },
-            }
-        }
-    }
-
-    pub(crate) struct MiniWriteTxn {
-        state: Arc<Mutex<State>>,
-        snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
-        staged: Vec<StagedOp>,
-        commits: Arc<AtomicUsize>,
-        active_txns: Arc<AtomicUsize>,
-    }
-
-    impl Drop for MiniWriteTxn {
-        fn drop(&mut self) {
-            self.active_txns.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    impl MiniWriteTxn {
-        fn view(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
-            let mut map = self.snapshot.clone();
-            apply_mutations(&mut map, &self.staged);
-            map
-        }
-    }
-
-    fn apply_mutations(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, staged: &[StagedOp]) {
-        for m in staged {
-            match m {
-                StagedOp::Put { key, value } => {
-                    map.insert(key.to_vec(), value.to_vec());
-                }
-                StagedOp::Delete { key } => {
-                    map.remove(key.as_ref());
-                }
-                StagedOp::Add { key, operand } => {
-                    let sum = crate::storage::backend::add_le(
-                        map.get(key.as_ref()).map(Vec::as_slice),
-                        operand,
-                    );
-                    map.insert(key.to_vec(), sum.to_vec());
-                }
-                StagedOp::ClearRange { range } => {
-                    let keys: Vec<Vec<u8>> = map
-                        .range::<[u8], _>((
-                            Bound::Included(range.start()),
-                            Bound::Excluded(range.end()),
-                        ))
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in keys {
-                        map.remove(&k);
-                    }
-                }
-            }
-        }
-    }
-
-    impl ReadOps for MiniWriteTxn {
-        async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-            Ok(self.view().get(key.as_ref()).cloned().map(Bytes::from))
-        }
-
-        async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-            let view = self.view();
-            Ok(keys
-                .iter()
-                .map(|k| view.get(k.as_ref()).cloned().map(Bytes::from))
-                .collect())
-        }
-
-        async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-            scan_map(&self.view(), range, limits)
-        }
-
-        async fn batch_scan(
-            &mut self,
-            ranges: &[KeyRange],
-            limits: ScanLimits,
-        ) -> Result<Vec<ScanPage>> {
-            limits.validate()?;
-            let view = self.view();
-            ranges.iter().map(|r| scan_map(&view, r, limits)).collect()
-        }
-    }
-
-    impl WriteTxn for MiniWriteTxn {
-        type BulkRun = crate::storage::backend::NoBulkRun;
-
-        fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
-            Ok(())
-        }
-
-        fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
-            Ok(())
-        }
-
-        async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-            if let Some(kind) = self.state.lock().unwrap().get_for_update_faults.pop_front() {
-                return Err(Error::new(kind));
-            }
-            self.get(key).await
-        }
-
-        async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-            self.batch_get(keys).await
-        }
-
-        async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-            self.staged
-                .extend(mutations.into_iter().map(StagedOp::from));
-            Ok(())
-        }
-
-        async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-            match *run {}
-        }
-
-        async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-            self.staged.push(StagedOp::ClearRange {
-                range: range.clone(),
-            });
-            Ok(())
-        }
-
-        async fn commit_with(self, start: CommitStart) -> Result<()> {
-            start.begin()?;
-            let mut state = self.state.lock().unwrap();
-            let fault = state.commit_faults.pop_front();
-            self.commits.fetch_add(1, Ordering::SeqCst);
-            match fault {
-                None => {
-                    apply_mutations(&mut state.data, &self.staged);
-                    Ok(())
-                }
-                Some(Fault::Abort) => Err(Error::new(ErrorKind::RetryableAbort)),
-                Some(Fault::UnknownApplied) => {
-                    apply_mutations(&mut state.data, &self.staged);
-                    Err(Error::new(ErrorKind::CommitOutcomeUnknown))
-                }
-            }
-        }
-
-        async fn rollback(self) {}
-    }
-
-    impl Backend for MiniBackend {
-        type ReadTxn<'backend> = MiniReadTxn;
-        type WriteTxn<'backend> = MiniWriteTxn;
-        type BulkRun = crate::storage::backend::NoBulkRun;
-        type BulkRunWriter<'backend> = crate::storage::backend::NoBulkRun;
-
-        fn hard_limits(&self) -> HardLimits {
-            HardLimits {
-                max_key_bytes: 16 * 1024,
-                max_value_bytes: 1024 * 1024,
-            }
-        }
-
-        fn admission_budget(&self) -> AdmissionBudget {
-            AdmissionBudget {
-                max_mutations: 4_096,
-                max_mutation_bytes: 4 * 1024 * 1024,
-                mutation_key_overhead_bytes: 0,
-            }
-        }
-
-        fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
-            Ok(None)
-        }
-
-        async fn shutdown(&self) {}
-
-        fn begin_read(
-            &self,
-        ) -> impl std::future::Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {
-            let snapshot = self.state.lock().unwrap().data.clone();
-            self.active_txns.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(Ok(MiniReadTxn {
-                snapshot,
-                active_txns: Arc::clone(&self.active_txns),
-            }))
-        }
-
-        fn begin_write(
-            &self,
-        ) -> impl std::future::Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
-            let snapshot = self.state.lock().unwrap().data.clone();
-            self.active_txns.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(Ok(MiniWriteTxn {
-                state: Arc::clone(&self.state),
-                snapshot,
-                staged: Vec::new(),
-                commits: Arc::clone(&self.commits),
-                active_txns: Arc::clone(&self.active_txns),
-            }))
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::test_backend::{Fault, MiniBackend};
     use super::*;
     use crate::api::{IndexConfig, Metric, OperationOptions, RuntimeConfig};
     use crate::runtime::Runtime;
     use crate::storage::keys::{self, TreeKey};
+    use crate::storage::test_support::{CommitFault, MockBackend};
     use crate::storage::tree_manifest;
     use crate::storage::values::IndexLifecycle;
 
-    async fn setup_index() -> (MiniBackend, Runtime<MiniBackend>, IndexManifest) {
-        let backend = MiniBackend::new();
+    async fn setup_index() -> (MockBackend, Runtime<MockBackend>, IndexManifest) {
+        let backend = MockBackend::new();
         let runtime = Runtime::new(
             backend.clone(),
             RuntimeConfig::default()
@@ -983,7 +639,7 @@ mod tests {
         assert_eq!(backend.active_txns(), 0);
 
         // RetryableAbort on commit retries within the same shared budget and succeeds.
-        backend.push_commit_fault(Fault::Abort);
+        backend.push_commit_fault(CommitFault::Abort);
         let commit_attempts = Arc::new(AtomicUsize::new(0));
         let commit_attempts_c = Arc::clone(&commit_attempts);
         let tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
@@ -1009,7 +665,7 @@ mod tests {
         assert_eq!(commit_attempts.load(Ordering::SeqCst), 2);
 
         // Unknown commit outcome is never retried.
-        backend.push_commit_fault(Fault::UnknownApplied);
+        backend.push_commit_fault(CommitFault::UnknownApplied);
         let err = run_write_step(
             &backend,
             WriteControl::Background(None),
@@ -1037,7 +693,7 @@ mod tests {
         let tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
 
         // Attempt 1 commit abort must keep CommitBoundary::Armed until attempt 2 commits.
-        backend.push_commit_fault(Fault::Abort);
+        backend.push_commit_fault(CommitFault::Abort);
         let saw_armed_on_retry = Arc::new(AtomicUsize::new(0));
         let saw_armed_c = Arc::clone(&saw_armed_on_retry);
         let manifest_c = manifest.clone();

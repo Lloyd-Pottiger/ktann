@@ -1524,221 +1524,15 @@ mod tests {
     #[tokio::test]
     async fn start_split_txn_re_reserves_root_after_concurrent_collapse_root() {
         use std::collections::BTreeMap;
-        use std::future::ready;
-        use std::ops::Bound;
-        use std::sync::Mutex;
 
         use crate::api::{Metric, RuntimeConfig};
         use crate::runtime::RetryPolicy;
         use crate::search::rabitq::ValidatedRaBitQ;
-        use crate::storage::backend::{
-            AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, NoBulkRun, ReadOps,
-            ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
-        };
-        use crate::storage::keys::KeyRange;
-        use crate::storage::test_support::{empty_tree_key, id, pk, test_manifest};
+        use crate::storage::backend::Backend;
+        use crate::storage::test_support::{MockBackend, empty_tree_key, id, pk, test_manifest};
         use crate::storage::values::{
             KeyAllocator, LeafEntry, RecordLocation, TreeManifest, VectorRecord,
         };
-
-        #[derive(Clone, Default)]
-        struct MemStore(Arc<Mutex<BTreeMap<Bytes, Bytes>>>);
-
-        struct MemRead(BTreeMap<Bytes, Bytes>);
-
-        struct MemWrite {
-            store: Arc<Mutex<BTreeMap<Bytes, Bytes>>>,
-            view: BTreeMap<Bytes, Bytes>,
-        }
-
-        fn scan_map(
-            map: &BTreeMap<Bytes, Bytes>,
-            range: &KeyRange,
-            limits: ScanLimits,
-        ) -> Result<ScanPage> {
-            limits.validate()?;
-            let mut page = ScanPageBuilder::new(limits)?;
-            if range.is_empty() {
-                return Ok(page.terminal());
-            }
-            for (k, v) in
-                map.range::<[u8], _>((Bound::Included(range.start()), Bound::Excluded(range.end())))
-            {
-                if !page.try_push(k.clone(), v.clone())? {
-                    return page.continued(16 * 1024);
-                }
-            }
-            Ok(page.terminal())
-        }
-
-        impl ReadOps for MemRead {
-            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                Ok(self.0.get(&key).cloned())
-            }
-
-            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                Ok(keys.iter().map(|k| self.0.get(k).cloned()).collect())
-            }
-
-            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-                scan_map(&self.0, range, limits)
-            }
-
-            async fn batch_scan(
-                &mut self,
-                ranges: &[KeyRange],
-                limits: ScanLimits,
-            ) -> Result<Vec<ScanPage>> {
-                limits.validate()?;
-                ranges
-                    .iter()
-                    .map(|r| scan_map(&self.0, r, limits))
-                    .collect()
-            }
-        }
-
-        impl ReadTxn for MemRead {}
-
-        impl ReadOps for MemWrite {
-            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                Ok(self.view.get(&key).cloned())
-            }
-
-            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                Ok(keys.iter().map(|k| self.view.get(k).cloned()).collect())
-            }
-
-            async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-                scan_map(&self.view, range, limits)
-            }
-
-            async fn batch_scan(
-                &mut self,
-                ranges: &[KeyRange],
-                limits: ScanLimits,
-            ) -> Result<Vec<ScanPage>> {
-                limits.validate()?;
-                ranges
-                    .iter()
-                    .map(|r| scan_map(&self.view, r, limits))
-                    .collect()
-            }
-        }
-
-        impl WriteTxn for MemWrite {
-            type BulkRun = NoBulkRun;
-
-            fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
-                Ok(())
-            }
-
-            fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
-                Ok(())
-            }
-
-            async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-                for m in mutations {
-                    match m {
-                        Mutation::Put { key, value } => {
-                            self.view.insert(key, value);
-                        }
-                        Mutation::Delete { key } => {
-                            self.view.remove(&key);
-                        }
-                        Mutation::Add { key, operand } => {
-                            let prev = self.view.get(&key).map(Bytes::as_ref);
-                            let mut out = vec![0_u8; operand.len()];
-                            let mut carry = 0_u16;
-                            for i in 0..operand.len() {
-                                let a =
-                                    u16::from(prev.and_then(|p| p.get(i).copied()).unwrap_or(0));
-                                let sum = a + u16::from(operand[i]) + carry;
-                                out[i] = sum as u8;
-                                carry = sum >> 8;
-                            }
-                            self.view.insert(key, Bytes::from(out));
-                        }
-                    }
-                }
-                Ok(())
-            }
-
-            async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-                match *run {}
-            }
-
-            async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-                if range.is_empty() {
-                    return Ok(());
-                }
-                let doomed: Vec<Bytes> = self
-                    .view
-                    .range::<[u8], _>((
-                        Bound::Included(range.start()),
-                        Bound::Excluded(range.end()),
-                    ))
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in doomed {
-                    self.view.remove(&k);
-                }
-                Ok(())
-            }
-
-            async fn commit_with(self, start: CommitStart) -> Result<()> {
-                start.begin()?;
-                *self.store.lock().unwrap() = self.view;
-                Ok(())
-            }
-
-            async fn rollback(self) {}
-        }
-
-        impl Backend for MemStore {
-            type ReadTxn<'backend> = MemRead;
-            type WriteTxn<'backend> = MemWrite;
-            type BulkRun = NoBulkRun;
-            type BulkRunWriter<'backend> = NoBulkRun;
-
-            fn hard_limits(&self) -> HardLimits {
-                HardLimits {
-                    max_key_bytes: 16 * 1024,
-                    max_value_bytes: 1024 * 1024,
-                }
-            }
-
-            fn admission_budget(&self) -> AdmissionBudget {
-                AdmissionBudget {
-                    max_mutations: 4_096,
-                    max_mutation_bytes: 4 * 1024 * 1024,
-                    mutation_key_overhead_bytes: 0,
-                }
-            }
-
-            fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
-                Ok(None)
-            }
-
-            async fn shutdown(&self) {}
-
-            fn begin_read(
-                &self,
-            ) -> impl std::future::Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_
-            {
-                ready(Ok(MemRead(self.0.lock().unwrap().clone())))
-            }
-
-            fn begin_write(
-                &self,
-            ) -> impl std::future::Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_
-            {
-                let view = self.0.lock().unwrap().clone();
-                ready(Ok(MemWrite {
-                    store: Arc::clone(&self.0),
-                    view,
-                }))
-            }
-        }
 
         // Test both expose-only (`atomic_plan = None`) and 1-txn atomic leaf
         // split (`atomic_plan = Some`) when `source_header` was observed as a
@@ -1818,7 +1612,7 @@ mod tests {
                 );
             }
 
-            let backend = MemStore(Arc::new(Mutex::new(map)));
+            let backend = MockBackend::new().with_items(map);
             let raw_read = backend.begin_read().await.unwrap();
             let read_txn = ReadLogicalTxn::for_index(raw_read, &manifest);
             let trained =
