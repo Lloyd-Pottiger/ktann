@@ -36,7 +36,7 @@ use super::cache::{
     leg_scan_limits, max_round_legs,
 };
 #[cfg(test)]
-use super::candidates::LeafCandidate;
+use super::candidates::SelectedCandidates;
 use super::candidates::{GlobalCandidatePool, LeafRef};
 use super::numeric::MetricKernel;
 use super::plan::TreePredicates;
@@ -279,10 +279,10 @@ pub(crate) struct TraversalOutcome {
 }
 
 impl TraversalOutcome {
-    /// Returns the merged candidate pool before global selection.
+    /// Returns the merged candidate pool, in pool order, before global selection.
     #[cfg(test)]
-    pub(crate) fn candidates(&self) -> Vec<LeafCandidate> {
-        self.candidates.candidates()
+    pub(crate) fn candidates(&self) -> SelectedCandidates {
+        self.candidates.retained()
     }
 
     /// Consumes the outcome and returns the merged candidates.

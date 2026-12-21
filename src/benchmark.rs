@@ -62,8 +62,8 @@ impl SearchObserver for DiagnosticObserver {
 
     fn on_rerank_candidates(&mut self, candidates: &SelectedCandidates) {
         self.neighbors_reranked = candidates
-            .iter()
-            .filter(|candidate| self.truth.contains(candidate.record_id()))
+            .record_ids()
+            .filter(|&record_id| self.truth.contains(record_id))
             .count();
     }
 }

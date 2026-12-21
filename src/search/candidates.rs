@@ -19,8 +19,6 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
-#[cfg(test)]
-use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::api::{Error, ErrorKind, MAX_K, MAX_VISITED_PARTITIONS, PartitionKey, Result};
@@ -57,85 +55,6 @@ pub(crate) struct LeafRef {
     pub(crate) tree: u32,
     pub(crate) partition: PartitionKey,
     pub(crate) epoch: u64,
-}
-
-/// One standalone certified candidate used by unit tests.
-#[cfg(test)]
-pub(crate) struct LeafCandidate {
-    record_id: Bytes,
-    rough: f64,
-    leaf_ref: LeafRef,
-}
-
-#[cfg(test)]
-impl LeafCandidate {
-    /// Returns the candidate's Record ID.
-    pub(crate) fn record_id(&self) -> &Bytes {
-        &self.record_id
-    }
-
-    /// Returns the optimistic (lower) bound of the candidate's distance.
-    pub(crate) const fn optimistic(&self) -> f64 {
-        self.rough
-    }
-
-    /// Returns the `(tree, partition, cache_epoch)` provenance of the leaf
-    /// the candidate was scanned from.
-    pub(crate) const fn leaf_ref(&self) -> LeafRef {
-        self.leaf_ref
-    }
-
-    /// Constructs a standalone candidate for rerank tests.
-    pub(crate) fn from_test(record_id: Bytes, rough: f64, leaf_ref: LeafRef) -> Self {
-        debug_assert!(!rough.is_nan());
-        Self {
-            record_id,
-            rough,
-            leaf_ref,
-        }
-    }
-}
-
-#[cfg(test)]
-impl fmt::Debug for LeafCandidate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("LeafCandidate([REDACTED])")
-    }
-}
-
-/// Borrowed view of one finalized certified candidate inside
-/// [`SelectedCandidates`].
-#[cfg(any(test, feature = "benchmark"))]
-#[derive(Clone, Copy)]
-pub(crate) struct SelectedCandidateRef<'a> {
-    record_id: &'a [u8],
-    #[cfg(test)]
-    rough: f64,
-    #[cfg(test)]
-    leaf_ref: LeafRef,
-}
-
-#[cfg(any(test, feature = "benchmark"))]
-impl<'a> SelectedCandidateRef<'a> {
-    /// Returns the candidate's Record ID bytes.
-    #[inline]
-    pub(crate) const fn record_id(self) -> &'a [u8] {
-        self.record_id
-    }
-
-    /// Returns the optimistic (lower) bound of the candidate's distance.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn optimistic(self) -> f64 {
-        self.rough
-    }
-
-    /// Returns the leaf provenance of the leaf the candidate was scanned from.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn leaf_ref(self) -> LeafRef {
-        self.leaf_ref
-    }
 }
 
 /// Finalized certified candidates ordered by ascending `(optimistic bound,
@@ -198,47 +117,36 @@ impl SelectedCandidates {
         self.entries[range].partition_point(|entry| pred(entry.rough))
     }
 
-    /// Iterates over every candidate in ascending `(optimistic, Record ID)` order.
+    /// Iterates over every candidate's Record ID bytes in candidate order.
     #[cfg(any(test, feature = "benchmark"))]
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = SelectedCandidateRef<'_>> + '_ {
-        self.entries.iter().map(|entry| SelectedCandidateRef {
-            record_id: &self.arena[entry.id()],
-            #[cfg(test)]
-            rough: entry.rough,
-            #[cfg(test)]
-            leaf_ref: self.leaves[usize::from(entry.leaf_idx)],
-        })
+    pub(crate) fn record_ids(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
+        self.entries.iter().map(|entry| &self.arena[entry.id()])
     }
 
-    /// Builds a finalized candidate list from standalone test candidates.
+    /// Builds a finalized candidate list, in the given order, from
+    /// `(Record ID, optimistic bound, leaf)` test tuples.
     #[cfg(test)]
-    pub(crate) fn from_test(candidates: Vec<LeafCandidate>) -> Self {
-        let mut arena = Vec::new();
-        let mut leaves = Vec::new();
-        let mut entries = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let leaf_idx = if leaves.last() == Some(&candidate.leaf_ref) {
-                (leaves.len() - 1) as u16
-            } else {
-                let idx = u16::try_from(leaves.len()).expect("test leaves fit in u16");
-                leaves.push(candidate.leaf_ref);
-                idx
-            };
-            let id_start = u32::try_from(arena.len()).expect("test arena fits in u32");
-            let id_len = u16::try_from(candidate.record_id.len()).expect("test id fits in u16");
-            arena.extend_from_slice(&candidate.record_id);
-            entries.push(Pending {
-                rough: candidate.rough,
+    pub(crate) fn from_test<I: AsRef<[u8]>>(
+        candidates: impl IntoIterator<Item = (I, f64, LeafRef)>,
+    ) -> Self {
+        let mut selected = Self {
+            arena: Vec::new(),
+            leaves: Vec::new(),
+            entries: Vec::new(),
+        };
+        for (record_id, rough, leaf_ref) in candidates {
+            let record_id = record_id.as_ref();
+            let id_start = u32::try_from(selected.arena.len()).expect("test arena fits in u32");
+            selected.entries.push(Pending {
+                rough,
                 id_start,
-                id_len,
-                leaf_idx,
+                id_len: u16::try_from(record_id.len()).expect("test id fits in u16"),
+                leaf_idx: u16::try_from(selected.leaves.len()).expect("test leaves fit in u16"),
             });
+            selected.arena.extend_from_slice(record_id);
+            selected.leaves.push(leaf_ref);
         }
-        Self {
-            arena,
-            leaves,
-            entries,
-        }
+        selected
     }
 }
 
@@ -410,17 +318,15 @@ impl GlobalCandidatePool {
         self.candidates.len()
     }
 
-    /// Exposes the retained candidates for unit tests, without guaranteeing order.
+    /// Copies the retained candidates, in pool order and before the final
+    /// threshold re-filter of [`Self::select`], for unit-test inspection.
     #[cfg(test)]
-    pub(crate) fn candidates(&self) -> Vec<LeafCandidate> {
-        self.candidates
-            .iter()
-            .map(|pending| LeafCandidate {
-                record_id: Bytes::copy_from_slice(&self.ids[pending.id()]),
-                rough: pending.rough,
-                leaf_ref: self.leaves[usize::from(pending.leaf_idx)],
-            })
-            .collect()
+    pub(crate) fn retained(&self) -> SelectedCandidates {
+        SelectedCandidates {
+            arena: self.ids.clone(),
+            leaves: self.leaves.clone(),
+            entries: self.candidates.clone(),
+        }
     }
 
     /// The current certification threshold `T` (`+inf` until `rank` finite
@@ -548,13 +454,6 @@ impl GlobalCandidatePool {
             self.compact();
         }
         Ok(())
-    }
-
-    /// Test helper admitting one entry into the pool.
-    #[cfg(test)]
-    fn admit(&mut self, id: &[u8], bounds: DistanceBounds, leaf_ref: LeafRef) {
-        self.admit_entry(id, bounds, leaf_ref)
-            .expect("test leaves fit in u16");
     }
 
     /// Retained length that triggers compaction: `cap` plus a quarter of
@@ -741,6 +640,8 @@ fn check_unique_ids_in_table(
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
+
     use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
     use super::*;
     use crate::api::{DataType, FieldSchema, Metric, Value};
@@ -790,7 +691,8 @@ mod tests {
                     // Distinct distances so the certified set is exactly the top rank.
                     let distance = f64::from(u32::from(n) * 20 + i as u32) * 0.5;
                     expected.push((distance, Bytes::copy_from_slice(entries.record_id(i))));
-                    pool.admit(entries.record_id(i), exact(distance), test_leaf());
+                    pool.admit_entry(entries.record_id(i), exact(distance), test_leaf())
+                        .unwrap();
                 }
                 drop(entries);
                 assert!(weak.upgrade().is_none(), "candidates never pin leaf bodies");
@@ -800,10 +702,7 @@ mod tests {
             expected.sort_by(|a, b| a.1.cmp(&b.1));
             let (actual, truncated) = pool.select().unwrap();
             assert!(!truncated);
-            let actual: Vec<_> = actual
-                .iter()
-                .map(|c| Bytes::copy_from_slice(c.record_id()))
-                .collect();
+            let actual: Vec<_> = actual.record_ids().map(Bytes::copy_from_slice).collect();
             let expected: Vec<_> = expected.into_iter().map(|e| e.1).collect();
             assert_eq!(actual, expected);
         }
@@ -815,27 +714,32 @@ mod tests {
         let mut pool = GlobalCandidatePool::new(2, 768).unwrap();
         // Two certain neighbors fix the threshold at 2.0; an entry whose
         // optimistic bound reaches it survives, one beyond it does not.
-        pool.admit(entries.record_id(0), exact(1.0), test_leaf());
-        pool.admit(entries.record_id(1), exact(2.0), test_leaf());
+        pool.admit_entry(entries.record_id(0), exact(1.0), test_leaf())
+            .unwrap();
+        pool.admit_entry(entries.record_id(1), exact(2.0), test_leaf())
+            .unwrap();
         let maybe = DistanceBounds {
             optimistic: 1.5,
             pessimistic: 9.0,
         };
-        pool.admit(entries.record_id(2), maybe, test_leaf());
+        pool.admit_entry(entries.record_id(2), maybe, test_leaf())
+            .unwrap();
         let never = DistanceBounds {
             optimistic: 2.5,
             pessimistic: 3.0,
         };
-        pool.admit(entries.record_id(3), never, test_leaf());
+        pool.admit_entry(entries.record_id(3), never, test_leaf())
+            .unwrap();
         let unscreenable = DistanceBounds {
             optimistic: f64::NEG_INFINITY,
             pessimistic: f64::INFINITY,
         };
-        pool.admit(entries.record_id(4), unscreenable, test_leaf());
+        pool.admit_entry(entries.record_id(4), unscreenable, test_leaf())
+            .unwrap();
         let (selected, truncated) = pool.select().unwrap();
         assert!(!truncated);
         // `select` orders by optimistic bound: -inf, 1.0, 1.5, 2.0.
-        let ids: Vec<_> = selected.iter().map(|c| c.record_id()).collect();
+        let ids: Vec<_> = selected.record_ids().collect();
         assert_eq!(ids, [4, 0, 2, 1].map(|i| entries.record_id(i)).to_vec());
     }
 
@@ -850,13 +754,14 @@ mod tests {
         };
         for id in 0..(3 * cap) as u32 {
             let optimistic = f64::from(3 * cap as u32 - id);
-            pool.admit(&id.to_be_bytes(), unbounded(optimistic), test_leaf());
+            pool.admit_entry(&id.to_be_bytes(), unbounded(optimistic), test_leaf())
+                .unwrap();
             assert!(pool.len() < cap + cap.div_ceil(4));
         }
         let (selected, truncated) = pool.select().unwrap();
         assert!(truncated);
         assert_eq!(selected.len(), cap);
-        assert!(selected.iter().all(|c| c.optimistic() <= cap as f64));
+        assert!((0..cap).all(|i| selected.optimistic(i) <= cap as f64));
     }
 
     #[test]
@@ -879,7 +784,8 @@ mod tests {
         for n in 0..total {
             // Interleave far and near bounds so every compaction trims some.
             let optimistic = f64::from((n * 7919) % total);
-            pool.admit(&id_of(n), unbounded(optimistic), test_leaf());
+            pool.admit_entry(&id_of(n), unbounded(optimistic), test_leaf())
+                .unwrap();
         }
         let (selected, truncated) = pool.select().unwrap();
         assert!(truncated);
@@ -888,9 +794,8 @@ mod tests {
             .collect();
         expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         expected.truncate(cap);
-        let actual: Vec<(f64, Vec<u8>)> = selected
-            .iter()
-            .map(|c| (c.optimistic(), c.record_id().to_vec()))
+        let actual: Vec<(f64, Vec<u8>)> = (0..selected.len())
+            .map(|i| (selected.optimistic(i), selected.record_id(i).to_vec()))
             .collect();
         assert_eq!(actual, expected);
     }
@@ -899,8 +804,10 @@ mod tests {
     fn duplicate_surviving_candidates_are_corruption() {
         let entries = leaf(0);
         let mut pool = GlobalCandidatePool::new(4, 768).unwrap();
-        pool.admit(entries.record_id(0), exact(1.0), test_leaf());
-        pool.admit(entries.record_id(0), exact(2.0), test_leaf());
+        pool.admit_entry(entries.record_id(0), exact(1.0), test_leaf())
+            .unwrap();
+        pool.admit_entry(entries.record_id(0), exact(2.0), test_leaf())
+            .unwrap();
         assert_eq!(
             pool.select().err().map(|e| e.kind()),
             Some(ErrorKind::Corruption)
@@ -926,7 +833,9 @@ mod tests {
                 };
                 let mut unique = GlobalCandidatePool::new(rank, 768).unwrap();
                 for n in 0..count {
-                    unique.admit(&make_id(n), unbounded(n as f64), test_leaf());
+                    unique
+                        .admit_entry(&make_id(n), unbounded(n as f64), test_leaf())
+                        .unwrap();
                 }
                 let (selected, truncated) = unique.select().unwrap();
                 assert!(!truncated);
@@ -934,9 +843,11 @@ mod tests {
 
                 let mut dup = GlobalCandidatePool::new(rank, 768).unwrap();
                 for n in 0..count {
-                    dup.admit(&make_id(n), unbounded(n as f64), test_leaf());
+                    dup.admit_entry(&make_id(n), unbounded(n as f64), test_leaf())
+                        .unwrap();
                 }
-                dup.admit(&make_id(count / 2), unbounded(0.5), test_leaf());
+                dup.admit_entry(&make_id(count / 2), unbounded(0.5), test_leaf())
+                    .unwrap();
                 assert_eq!(
                     dup.select().err().map(|e| e.kind()),
                     Some(ErrorKind::Corruption)
@@ -962,14 +873,15 @@ mod tests {
         let total = (5 * cap) as u32;
         for n in 0..total {
             let optimistic = f64::from((n * 7919) % total);
-            pool.admit(&n.to_be_bytes(), unbounded(optimistic), leaf_of(n));
+            pool.admit_entry(&n.to_be_bytes(), unbounded(optimistic), leaf_of(n))
+                .unwrap();
         }
         let (selected, truncated) = pool.select().unwrap();
         assert!(truncated);
         assert_eq!(selected.len(), cap);
-        for candidate in selected.iter() {
-            let n = u32::from_be_bytes(candidate.record_id().try_into().unwrap());
-            assert_eq!(candidate.leaf_ref(), leaf_of(n));
+        for i in 0..cap {
+            let n = u32::from_be_bytes(selected.record_id(i).try_into().unwrap());
+            assert_eq!(selected.leaf_ref(i), leaf_of(n));
         }
     }
 
@@ -982,7 +894,8 @@ mod tests {
 
         let mut pool = GlobalCandidatePool::new(16, 768).unwrap();
         for id in 0_u32..5 {
-            pool.admit(&id.to_be_bytes(), exact(f64::from(id)), test_leaf());
+            pool.admit_entry(&id.to_be_bytes(), exact(f64::from(id)), test_leaf())
+                .unwrap();
         }
         let (selected, truncated) = pool.select().unwrap();
         assert_eq!(selected.len(), 5);
@@ -1087,8 +1000,8 @@ mod tests {
             };
             nearest.sort_by(|&a, &b| distance(&vectors[a]).total_cmp(&distance(&vectors[b])));
             let ids: Vec<u32> = selected
-                .iter()
-                .map(|c| u32::from_be_bytes(c.record_id().try_into().unwrap()))
+                .record_ids()
+                .map(|id| u32::from_be_bytes(id.try_into().unwrap()))
                 .collect();
             for &row in &nearest[..10] {
                 assert!(ids.contains(&(row as u32)), "nearest row {row} certified");
@@ -1172,14 +1085,20 @@ mod tests {
                     let mut bounds = BlockBounds::default();
                     for &row in &rows {
                         query.block_bounds(probe, leaf.codes().block(row / BLOCK), &mut bounds);
-                        reference.admit(leaf.record_id(row), bounds.lane(row % BLOCK), test_leaf());
+                        reference
+                            .admit_entry(leaf.record_id(row), bounds.lane(row % BLOCK), test_leaf())
+                            .unwrap();
                     }
                 }
                 let summary = |pool: GlobalCandidatePool| {
                     let (selected, truncated) = pool.select().unwrap();
-                    let selected: Vec<_> = selected
-                        .iter()
-                        .map(|c| (c.record_id().to_vec(), c.optimistic().to_bits()))
+                    let selected: Vec<_> = (0..selected.len())
+                        .map(|i| {
+                            (
+                                selected.record_id(i).to_vec(),
+                                selected.optimistic(i).to_bits(),
+                            )
+                        })
                         .collect();
                     (selected, truncated)
                 };
@@ -1205,14 +1124,15 @@ mod tests {
         for i in 0..64_u32 {
             id_buf[..4].copy_from_slice(&i.to_be_bytes());
             let d = 100.0 - f64::from(i);
-            pool.admit(
+            pool.admit_entry(
                 &id_buf,
                 DistanceBounds {
                     optimistic: d,
                     pessimistic: d,
                 },
                 test_leaf(),
-            );
+            )
+            .unwrap();
         }
         let peak_cap = pool.ids.capacity();
         assert!(peak_cap >= 1024);

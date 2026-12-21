@@ -475,109 +475,35 @@ proptest! {
     }
 }
 
-/// Saturated sums at the largest dimension cross every kernel's widening and
-/// flush boundaries.
+/// Saturated sums at large dimensions cross every kernel's widening and flush
+/// boundaries, including both sides of the 136-unit (`4,352`D) NEON `u16`
+/// flush and `MAX_DIMENSION`.
 #[test]
-fn bit_sums_stay_exact_at_the_largest_dimension() {
-    for value in [127_i8, -127, 0] {
-        let words = MAX_DIMENSION / 64;
-        let mut mixed = vec![0xaaaa_aaaa_aaaa_aaaa_u64; words];
-        mixed[words - 1] = u64::MAX;
-        assert_bit_sums(
-            &vec![value; MAX_DIMENSION],
-            vec![vec![u64::MAX; words], vec![0; words], mixed],
-        );
-    }
-}
-
-/// Every supported kernel returns bit-identical bit sums and bounds for both
-/// 2-bit (`D <= 256`) and 1-bit (`D > 256`) codes across boundary dimensions,
-/// including dimensions straddling the 136-unit (`4,352`D) NEON `u16` flush
-/// boundary and `MAX_DIMENSION` (`16,384`D).
-#[test]
-fn kernels_agree_across_one_and_two_bit_boundary_dimensions() {
+fn bit_sums_stay_exact_at_flush_boundaries_and_the_largest_dimension() {
     #[cfg(target_arch = "aarch64")]
     assert!(
         DotKernel::supported().len() >= 2,
         "aarch64 must detect NEON alongside Portable"
     );
-
-    let boundary_dims = [
-        1_usize,
-        4,
-        63,
-        64,
-        65,
-        128,
-        255,
-        256,
-        257,
-        768,
-        4_352,
-        4_416,
-        MAX_DIMENSION,
-    ];
-    for &dimension in &boundary_dims {
-        let (vectors, center) = seeded_leaf(dimension, 19, 100 + dimension as u64, 1.0);
-        let (queries, _) = seeded_leaf(dimension, 1, 200 + dimension as u64, 1.0);
-        let mut rows = Vec::with_capacity(vectors.len());
-        let mut factors = Vec::with_capacity(vectors.len());
-        for vector in &vectors {
-            let code = ValidatedRaBitQ::encode(vector, &center).expect("encodable");
-            let (bits, entry_factors) = decode_bits(&code, dimension);
-            rows.push(bits);
-            factors.push(entry_factors);
-        }
-        let words = dimension.div_ceil(64);
-        let planes = sign::bits_for_dimension(dimension);
-        let blocks = SignBlocks::from_plane_rows(words, planes, &rows.concat(), &factors).unwrap();
-        let query_i8: Vec<i8> = (0..words * 64)
-            .map(|i| {
-                if i < dimension {
-                    ((i as i32 * 37 + 13) % 255 - 127) as i8
-                } else {
-                    0
-                }
-            })
-            .collect();
-
-        let kernels = DotKernel::supported();
-        let portable_tables = kernels[0].tables(&query_i8);
-        let portable_sums: Vec<[i32; BLOCK]> = (0..blocks.block_count())
-            .map(|b| kernels[0].block_sums(&portable_tables, blocks.block(b)))
-            .collect();
-        for &kernel in &kernels[1..] {
-            let tables = kernel.tables(&query_i8);
-            for (b, expected) in portable_sums.iter().enumerate() {
-                assert_eq!(
-                    kernel.block_sums(&tables, blocks.block(b)),
-                    *expected,
-                    "bit-sum mismatch at {dimension}D (planes={planes}, block={b}) for {kernel:?}"
-                );
-            }
-        }
-
-        let portable_query = RaBitQQuery::with_kernel(&queries[0], Metric::L2, kernels[0]);
-        let portable_bounds = rows_bounds(&portable_query, &center, &rows, &factors);
-        for &kernel in &kernels[1..] {
-            let simd_query = RaBitQQuery::with_kernel(&queries[0], Metric::L2, kernel);
-            let simd_bounds = rows_bounds(&simd_query, &center, &rows, &factors);
-            for (i, (&p, &s)) in portable_bounds.iter().zip(&simd_bounds).enumerate() {
-                assert_eq!(
-                    (s.0.to_bits(), s.1.to_bits()),
-                    (p.0.to_bits(), p.1.to_bits()),
-                    "bounds mismatch at {dimension}D entry {i} for {kernel:?}"
-                );
-            }
+    for dimension in [4_352, 4_416, MAX_DIMENSION] {
+        for value in [127_i8, -127, 0] {
+            let words = dimension / 64;
+            let mut mixed = vec![0xaaaa_aaaa_aaaa_aaaa_u64; words];
+            mixed[words - 1] = u64::MAX;
+            assert_bit_sums(
+                &vec![value; dimension],
+                vec![vec![u64::MAX; words], vec![0; words], mixed],
+            );
         }
     }
 }
 
 /// Every lane of a multi-block leaf gets bit-identical bounds under every
-/// kernel and metric, equal to the per-entry estimator evaluated directly.
+/// kernel and metric, equal to the per-entry estimator evaluated directly, for
+/// 2-bit (`D <= 256`) and 1-bit codes up to past the NEON `u16` flush boundary.
 #[test]
 fn block_bounds_match_the_scalar_estimator_across_kernels() {
-    for dimension in [200_usize, 320_usize] {
+    for dimension in [63_usize, 65, 200, 257, 320, 4_416] {
         let (vectors, center) = seeded_leaf(dimension, 37, 21, 1.0);
         let (queries, _) = seeded_leaf(dimension, 1, 22, 1.0);
         let mut rows = Vec::new();

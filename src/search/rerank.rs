@@ -519,7 +519,7 @@ mod tests {
 
     use super::super::CoopBudget;
     use super::super::cache::PartitionCache;
-    use super::super::candidates::{LeafCandidate, LeafRef, SelectedCandidates};
+    use super::super::candidates::{LeafRef, SelectedCandidates};
     use super::super::numeric::MetricKernel;
     use super::super::test_support::exact_query;
     use super::{ExactRerankOutcome, exact_rerank_validated};
@@ -602,15 +602,19 @@ mod tests {
         crate::storage::test_support::pk(value)
     }
 
-    fn candidate(record: &TestRecord, rough: f64) -> LeafCandidate {
-        LeafCandidate::from_test(
+    /// One `(Record ID, optimistic bound, leaf)` rerank input.
+    type Candidate = (Bytes, f64, LeafRef);
+
+    fn candidate(record: &TestRecord, rough: f64) -> Candidate {
+        let leaf_ref = LeafRef {
+            tree: 0,
+            partition: leaf(1),
+            epoch: 1,
+        };
+        (
             Bytes::copy_from_slice(record.id.as_bytes()),
             rough,
-            LeafRef {
-                tree: 0,
-                partition: leaf(1),
-                epoch: 1,
-            },
+            leaf_ref,
         )
     }
 
@@ -650,7 +654,7 @@ mod tests {
     async fn rerank(
         manifest: &IndexManifest,
         txn: MockReadTxn,
-        candidates: Vec<LeafCandidate>,
+        candidates: Vec<Candidate>,
         k: usize,
     ) -> Result<ExactRerankOutcome> {
         let mut txn = ReadLogicalTxn::for_index(txn, manifest);
@@ -704,7 +708,7 @@ mod tests {
     }
 
     /// Unscreenable candidates (`-inf` bounds) that reranking always evaluates.
-    fn candidates(records: &[TestRecord]) -> Vec<LeafCandidate> {
+    fn candidates(records: &[TestRecord]) -> Vec<Candidate> {
         records
             .iter()
             .map(|record| candidate(record, f64::NEG_INFINITY))
@@ -862,8 +866,7 @@ mod tests {
             SelectedCandidates::from_test(
                 bounded
                     .iter()
-                    .map(|&(exact, record)| candidate(record, exact * 0.999))
-                    .collect(),
+                    .map(|&(exact, record)| candidate(record, exact * 0.999)),
             )
         };
         let k = 5;
@@ -934,7 +937,7 @@ mod tests {
     }
 
     /// Candidates of [`monotone_records`] in bound order.
-    fn monotone_candidates(records: &[TestRecord]) -> Vec<LeafCandidate> {
+    fn monotone_candidates(records: &[TestRecord]) -> Vec<Candidate> {
         records
             .iter()
             .enumerate()
@@ -955,7 +958,7 @@ mod tests {
         let trees = [tree_id(0)];
         let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
         let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), k);
-        let run = async |cache: &PartitionCache, candidates: Vec<LeafCandidate>, k: usize| {
+        let run = async |cache: &PartitionCache, candidates: Vec<Candidate>, k: usize| {
             let mut txn = ReadLogicalTxn::for_index(mock_txn(data.clone()), &manifest);
             let outcome = exact_rerank_validated(
                 &mut txn,
@@ -986,7 +989,7 @@ mod tests {
         // candidate 7, after the 5th ranking (16) is known, so only the misses
         // 7, 9, and 11 are still reachable.
         let cache = PartitionCache::new(1 << 20);
-        let warmed: Vec<LeafCandidate> = records
+        let warmed: Vec<Candidate> = records
             .iter()
             .enumerate()
             .filter(|&(i, _)| i <= 5 || i % 2 == 0)
@@ -1079,7 +1082,7 @@ mod tests {
             );
             // Tight optimistic bounds (`0.99 * exact`) stop inside Chunk 1, which
             // is still read in one batch.
-            let tight: Vec<LeafCandidate> = records
+            let tight: Vec<Candidate> = records
                 .iter()
                 .enumerate()
                 .map(|(i, record)| candidate(record, (i * i) as f64 * 0.99))
@@ -1112,7 +1115,7 @@ mod tests {
 
             // Loose optimistic bounds (`exact * 0.01`) require multiple chunks and
             // must still return bit-identical hits.
-            let loose: Vec<LeafCandidate> = records
+            let loose: Vec<Candidate> = records
                 .iter()
                 .enumerate()
                 .map(|(i, record)| candidate(record, (i * i) as f64 * 0.01))
@@ -1163,22 +1166,14 @@ mod tests {
 
     /// Unscreenable candidates of one leaf, which reranking always evaluates.
     fn ready_candidates(records: &[TestRecord], partition: u64, epoch: u64) -> SelectedCandidates {
-        SelectedCandidates::from_test(
-            records
-                .iter()
-                .map(|record| {
-                    LeafCandidate::from_test(
-                        Bytes::copy_from_slice(record.id.as_bytes()),
-                        f64::NEG_INFINITY,
-                        LeafRef {
-                            tree: 0,
-                            partition: leaf(partition),
-                            epoch,
-                        },
-                    )
-                })
-                .collect(),
-        )
+        SelectedCandidates::from_test(records.iter().map(|record| {
+            let leaf_ref = LeafRef {
+                tree: 0,
+                partition: leaf(partition),
+                epoch,
+            };
+            (record.id.as_bytes(), f64::NEG_INFINITY, leaf_ref)
+        }))
     }
 
     #[tokio::test]
@@ -1434,7 +1429,7 @@ mod tests {
         // Give chunk1 + 7 candidates optimistic bounds `<= 81.0` and the rest
         // `> 81.0` so Wave 2 must fetch only the 7 surviving candidates rather
         // than a full `2 * k = 20` chunk.
-        let candidates: Vec<LeafCandidate> = records
+        let candidates: Vec<Candidate> = records
             .iter()
             .enumerate()
             .map(|(i, record)| {
@@ -1551,8 +1546,7 @@ mod tests {
                 SelectedCandidates::from_test(
                     pairs
                         .iter()
-                        .map(|&(idx, bound)| candidate(&records[idx], bound))
-                        .collect(),
+                        .map(|&(idx, bound)| candidate(&records[idx], bound)),
                 )
             };
 
@@ -1606,7 +1600,7 @@ mod tests {
 
                 // 3. Partial-warm pass: warm only even-indexed candidates so hits & misses interleave.
                 let partial_cache = PartitionCache::new(1 << 20);
-                let even_cands: Vec<LeafCandidate> = pairs
+                let even_cands: Vec<Candidate> = pairs
                     .iter()
                     .enumerate()
                     .filter(|(pos, _)| pos % 2 == 0)
