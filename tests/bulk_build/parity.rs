@@ -10,7 +10,7 @@ use ktann::api::{
     GetOptions, IndexConfig, Metric, Mutation, PayloadProjection, Predicate, Record, RuntimeConfig,
     SearchRequest, Value, VerifyOptions,
 };
-use ktann::maintenance::{merge, split};
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, HardLimits, ReadOps, ScanLimits, WriteTxn};
@@ -637,15 +637,19 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
         TreeManifest::decode(&manifest, &raw).unwrap().tree_id()
     };
     let retry = RetryPolicy::for_fixup(rt.config());
-    let split::Advance::Completed { left, right, .. } = split::advance_in_runtime(
-        &rt,
+    let StepStatus::TopologyCompleted {
+        split: Some((left, right, _)),
+    } = fixup::advance_partition(
+        StepDriver::Runtime(&rt),
         &manifest,
         tree_id,
         ktann::api::PartitionKey::new(1).unwrap(),
+        Some(FixupKind::Split),
         &retry,
     )
     .await
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected 1-txn atomic root split");
     };
     let search_req = SearchRequest::new(vec![0.05, 0.0], 3)
@@ -664,10 +668,17 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
     assert!(online.delete(make_max_id(b'a', 1)).await.unwrap());
     let mut merged = false;
     for candidate in [left, right] {
-        if merge::advance(&backend, &manifest, tree_id, candidate, &retry)
-            .await
-            .unwrap()
-            == merge::Advance::Completed
+        if fixup::advance_partition(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tree_id,
+            candidate,
+            Some(FixupKind::Merge),
+            &retry,
+        )
+        .await
+        .unwrap()
+            == (StepStatus::TopologyCompleted { split: None })
         {
             merged = true;
             break;

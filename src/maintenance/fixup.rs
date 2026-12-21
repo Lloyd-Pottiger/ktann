@@ -13,7 +13,7 @@
 //! in `crate::runtime::fixup`.
 
 use crate::api::{PartitionKey, Result, TreeId};
-use crate::observe::labels::FixupKind;
+pub use crate::observe::labels::FixupKind;
 use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
 use crate::storage::backend::Backend;
@@ -44,25 +44,32 @@ pub(crate) enum Preflight<'m, T> {
 /// Bounded progress reported by one Fixup state-machine step.
 ///
 /// The Runtime worker acts on the variant alone; the payloads describe the
-/// committed step for the test-support step drivers (`split::advance`,
-/// `merge::advance`), which report them.
+/// committed step for the test-support step drivers ([`advance_partition`],
+/// `split::expose_targets`, `split::drain_batch`), which report them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(
     not(feature = "test-support"),
     allow(dead_code, reason = "payloads are read only by test-support drivers")
 )]
-pub(crate) enum StepStatus {
+pub enum StepStatus {
     /// No work was needed or the partition became ineligible.
     Idle,
     /// Both split targets are exposed (`Ready -> DrainingSplit`).
     Exposed {
+        /// The left split target.
         left: PartitionKey,
+        /// The right split target.
         right: PartitionKey,
     },
     /// One structural drain batch committed `moved` entries (zero when the
     /// source was already empty) and left `remaining` in the source; a
     /// finalization that did not follow keeps this status.
-    Drained { moved: usize, remaining: u32 },
+    Drained {
+        /// The number of entries this batch moved.
+        moved: usize,
+        /// The source's exact entry count after the batch.
+        remaining: u32,
+    },
     /// A split, atomic merge, or single-child root collapse completed and
     /// updated tree topology.
     TopologyCompleted {
@@ -107,10 +114,11 @@ pub(crate) type StepResult = Result<StepOutcome>;
 
 /// Shared runtime resources threaded into maintenance state-machine steps.
 ///
-/// Standalone whitebox drivers supply [`StepContext::standalone`] with no
+/// Standalone test-support drivers supply [`StepContext::standalone`] with no
 /// Runtime, so no key pool, cache, or shutdown cancellation; the Runtime Fixup
-/// worker binds its [`crate::runtime::RuntimeInner`]
-/// (`RuntimeInner::step_context`), which provides all three.
+/// worker and Runtime-bound [`StepDriver`]s bind its
+/// [`crate::runtime::RuntimeInner`] (`RuntimeInner::step_context`), which
+/// provides all three.
 pub(crate) struct StepContext<'a, B: Backend> {
     pub(crate) retry: &'a RetryPolicy,
     pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
@@ -213,33 +221,74 @@ pub(crate) async fn execute<'a, B: Backend>(
     }
 }
 
-/// Runs one unified Fixup step (split or merge) for integration and
-/// crash-recovery tests without spawning background workers.
+/// Where a test-support step driver runs: standalone on a backend, or inside
+/// a Runtime, whose own backend, pooled `KeyPool`, Partition Cache, and
+/// shutdown cancellation it then uses (so keys never come from another
+/// store's pool).
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy)]
+pub enum StepDriver<'a, B: Backend> {
+    /// Runs on `backend` without a Runtime.
+    Standalone(&'a B),
+    /// Runs on the Runtime's backend and shared resources.
+    Runtime(&'a crate::runtime::Runtime<B>),
+}
+
+#[cfg(feature = "test-support")]
+impl<B: Backend> StepDriver<'_, B> {
+    /// Runs `step` on this driver's backend and step context, holding a
+    /// Runtime admission for its duration when bound to a Runtime.
+    pub(crate) async fn run<T>(
+        self,
+        retry: &RetryPolicy,
+        step: impl AsyncFnOnce(&B, StepContext<'_, B>) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Standalone(backend) => step(backend, StepContext::standalone(retry)).await,
+            Self::Runtime(runtime) => {
+                let inner = runtime.inner();
+                let (_admission, backend) = inner
+                    .admit(
+                        crate::observe::labels::Operation::OpenIndex,
+                        &crate::api::OperationOptions::default(),
+                    )
+                    .await?;
+                step(backend.as_ref(), inner.step_context(retry)).await
+            }
+        }
+    }
+}
+
+/// Runs one Fixup step for `partition` through the Runtime worker's preflight
+/// and dispatch, without spawning background workers: the single step driver
+/// for integration, crash-recovery, and data-driven tests.
+///
+/// `only` restricts the step to one state machine: a partition currently
+/// actionable for the other one reports [`StepStatus::Idle`] without work.
 #[cfg(feature = "test-support")]
 pub async fn advance_partition<B: Backend>(
-    backend: &B,
+    driver: StepDriver<'_, B>,
     manifest: &IndexManifest,
     tree_id: TreeId,
     partition: PartitionKey,
+    only: Option<FixupKind>,
     retry: &RetryPolicy,
-) -> Result<()> {
-    let Preflight::Ready { authority, action } =
-        preflight(backend, manifest, tree_id, partition).await?
-    else {
-        return Ok(());
-    };
-    let ctx = StepContext::standalone(retry);
-    let mut split_cache = None;
-    execute(
-        backend,
-        manifest,
-        tree_id,
-        partition,
-        action,
-        authority,
-        ctx,
-        &mut split_cache,
-    )
-    .await
-    .map(drop)
+) -> Result<StepStatus> {
+    driver
+        .run(retry, async |backend, ctx| {
+            let Preflight::Ready { authority, action } =
+                preflight(backend, manifest, tree_id, partition).await?
+            else {
+                return Ok(StepStatus::Idle);
+            };
+            if only.is_some_and(|kind| kind != action) {
+                return Ok(StepStatus::Idle);
+            }
+            execute(
+                backend, manifest, tree_id, partition, action, authority, ctx, &mut None,
+            )
+            .await
+            .map(|outcome| outcome.status)
+        })
+        .await
 }

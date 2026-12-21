@@ -8,8 +8,8 @@ use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric,
     PartitionKey, Record, RuntimeConfig, TreeId, Value,
 };
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::maintenance::routing::route_leaf;
-use ktann::maintenance::{merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::digest::MultisetDigest;
@@ -420,32 +420,92 @@ pub async fn seed_records(
     records
 }
 
-/// Drives `split::advance` until the partition is no longer making progress,
-/// returning the observed outcome sequence.
+/// The status of a completed atomic merge or single-child root collapse.
+pub const MERGED: StepStatus = StepStatus::TopologyCompleted { split: None };
+
+/// One standalone [`fixup::advance_partition`] step restricted to the split
+/// state machine.
+pub async fn split_step<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    partition: PartitionKey,
+) -> ktann::api::Result<StepStatus> {
+    fixup::advance_partition(
+        StepDriver::Standalone(backend),
+        manifest,
+        tree_id,
+        partition,
+        Some(FixupKind::Split),
+        &retry(),
+    )
+    .await
+}
+
+/// One standalone [`fixup::advance_partition`] step restricted to the merge
+/// state machine.
+pub async fn merge_step<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    partition: PartitionKey,
+) -> ktann::api::Result<StepStatus> {
+    fixup::advance_partition(
+        StepDriver::Standalone(backend),
+        manifest,
+        tree_id,
+        partition,
+        Some(FixupKind::Merge),
+        &retry(),
+    )
+    .await
+}
+
+/// Steps `kind`'s state machine on `partition` until it stops making
+/// progress (anything but `Exposed`/`Drained`), returning the observed
+/// status sequence.
+async fn drive_to_completion(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+    partition: PartitionKey,
+    kind: FixupKind,
+) -> Vec<StepStatus> {
+    let tree_id = tree_id_of(backend, manifest, key).await;
+    let mut outcomes = Vec::new();
+    for _ in 0..1_000_u32 {
+        let outcome = fixup::advance_partition(
+            StepDriver::Standalone(backend),
+            manifest,
+            tree_id,
+            partition,
+            Some(kind),
+            &retry(),
+        )
+        .await
+        .expect("advance");
+        outcomes.push(outcome);
+        if !matches!(
+            outcome,
+            StepStatus::Exposed { .. } | StepStatus::Drained { .. }
+        ) {
+            return outcomes;
+        }
+    }
+    panic!("{kind:?} did not converge in 1000 steps");
+}
+
+/// Drives the split state machine until it stops making progress.
 pub async fn drive_split_to_completion(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
-) -> Vec<split::Advance> {
-    let tree_id = tree_id_of(backend, manifest, key).await;
-    let mut outcomes = Vec::new();
-    for _ in 0..1_000_u32 {
-        let outcome = split::advance(backend, manifest, tree_id, partition, &retry())
-            .await
-            .expect("advance");
-        match outcome {
-            split::Advance::Idle | split::Advance::Completed { .. } => {
-                outcomes.push(outcome);
-                return outcomes;
-            }
-            _ => outcomes.push(outcome),
-        }
-    }
-    panic!("split did not converge in 1000 steps");
+) -> Vec<StepStatus> {
+    drive_to_completion(backend, manifest, key, partition, FixupKind::Split).await
 }
 
-/// Drives `split::advance` to completion and returns its terminal
+/// Drives the split state machine to completion and returns its terminal
 /// `(left, right, parent)`.
 pub async fn complete_split_via_advance(
     backend: &MemoryBackend,
@@ -455,41 +515,21 @@ pub async fn complete_split_via_advance(
 ) -> (PartitionKey, PartitionKey, Option<PartitionKey>) {
     let outcomes = drive_split_to_completion(backend, manifest, key, partition).await;
     match outcomes.last() {
-        Some(&split::Advance::Completed {
-            left,
-            right,
-            parent,
-        }) => (left, right, parent),
-        other => panic!("expected Completed, got {other:?}"),
+        Some(&StepStatus::TopologyCompleted {
+            split: Some(completed),
+        }) => completed,
+        other => panic!("expected a completed split, got {other:?}"),
     }
 }
 
-/// Drives `merge::advance` until the partition is no longer making progress,
-/// returning the observed outcome sequence.
+/// Runs one merge step; a merge or root collapse never spans steps.
 pub async fn drive_merge_to_completion(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
-) -> Vec<merge::Advance> {
-    let tree_id = tree_id_of(backend, manifest, key).await;
-    let mut outcomes = Vec::new();
-    for _ in 0..1_000_u32 {
-        let outcome = merge::advance(backend, manifest, tree_id, partition, &retry())
-            .await
-            .expect("advance");
-        match outcome {
-            merge::Advance::Idle
-            | merge::Advance::Completed
-            | merge::Advance::Stalled
-            | merge::Advance::Contended => {
-                outcomes.push(outcome);
-                return outcomes;
-            }
-            _ => outcomes.push(outcome),
-        }
-    }
-    panic!("merge did not converge in 1000 steps");
+) -> Vec<StepStatus> {
+    drive_to_completion(backend, manifest, key, partition, FixupKind::Merge).await
 }
 
 /// Opens a manual-maintenance Runtime and creates one index with `cfg`,
@@ -583,15 +623,6 @@ pub async fn all_partitions(
     seen.into_iter().collect()
 }
 
-/// One drivable unit of Structure Maintenance.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Work {
-    /// `split::advance`: an in-flight split or an over-full Ready partition.
-    Split,
-    /// `merge::advance`: an in-flight merge or an under-full Ready non-root.
-    Merge,
-}
-
 /// Orders maintenance candidates deterministically: in-flight splits,
 /// over-full Ready partitions, single-child internal roots, then under-full
 /// Ready non-roots. Histories and concurrent drivers share this policy so
@@ -599,7 +630,7 @@ pub enum Work {
 pub fn collect_candidates(
     listing: &[(TreeKey, PartitionKey, PartitionHeader)],
     config: &IndexConfig,
-) -> Vec<(TreeKey, PartitionKey, Work)> {
+) -> Vec<(TreeKey, PartitionKey, FixupKind)> {
     let mut candidates = Vec::new();
 
     let mut in_flight_splits: Vec<_> = listing
@@ -610,7 +641,7 @@ pub fn collect_candidates(
     candidates.extend(
         in_flight_splits
             .into_iter()
-            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Split)),
+            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, FixupKind::Split)),
     );
 
     let mut over_full: Vec<_> = listing
@@ -630,7 +661,7 @@ pub fn collect_candidates(
     candidates.extend(
         over_full
             .into_iter()
-            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Split)),
+            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, FixupKind::Split)),
     );
 
     let mut collapsible_roots: Vec<_> = listing
@@ -646,7 +677,7 @@ pub fn collect_candidates(
     candidates.extend(
         collapsible_roots
             .into_iter()
-            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Merge)),
+            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, FixupKind::Merge)),
     );
 
     let mut under_full: Vec<_> = listing
@@ -666,7 +697,7 @@ pub fn collect_candidates(
     candidates.extend(
         under_full
             .into_iter()
-            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Merge)),
+            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, FixupKind::Merge)),
     );
 
     candidates

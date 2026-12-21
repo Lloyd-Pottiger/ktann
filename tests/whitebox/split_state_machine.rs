@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use ktann::api::{ErrorKind, IndexConfig, PartitionKey, TreeId, Value};
+use ktann::maintenance::fixup::{StepDriver, StepStatus};
 use ktann::maintenance::routing::route_leaf;
-use ktann::maintenance::split::{self, Advance};
+use ktann::maintenance::split;
 use ktann::maintenance::training::train_split_centroids;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
@@ -31,7 +32,7 @@ use crate::support::topology_probe::{
     edge_of, header_of, hint_of, insert_records, leaf_center_of, leaf_entry_of, location_of,
     make_runtime, open_index, plant_orphan_record, put_entries, reachable_leaves,
     read_raw_drain_candidate, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
-    seed_records, stage_drained_branch, stage_foreground_write, state_of,
+    seed_records, split_step, stage_drained_branch, stage_foreground_write, state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, assert_clean, verify};
 
@@ -43,11 +44,17 @@ async fn expose_split_targets(
     source: PartitionKey,
 ) -> (PartitionKey, PartitionKey) {
     let tree_id = tree_id_of(backend, manifest, key).await;
-    let outcome = split::expose_targets(backend, manifest, tree_id, source, &retry())
-        .await
-        .expect("expose");
+    let outcome = split::expose_targets(
+        StepDriver::Standalone(backend),
+        manifest,
+        tree_id,
+        source,
+        &retry(),
+    )
+    .await
+    .expect("expose");
     match outcome {
-        split::TargetExposure::Exposed { left, right } => (left, right),
+        StepStatus::Exposed { left, right } => (left, right),
         other => panic!("expected Exposed, got {other:?}"),
     }
 }
@@ -67,7 +74,7 @@ async fn drain_to_zero(
             .await
             .expect("drain")
         {
-            split::DrainStep::Drained { moved, remaining } => {
+            StepStatus::Drained { moved, remaining } => {
                 moved_total += moved;
                 if remaining == 0 {
                     return moved_total;
@@ -444,10 +451,16 @@ async fn non_root_internal_split_moves_child_entries() {
     // Atomic 2-state exposure reserves the never-reused pair after the
     // fixture's range, trains from the five Child Entry centroids, and installs
     // both `ReceivingSplit` targets into the parent with exact parent_hint.
-    let exposed = split::expose_targets(&backend, &manifest, tree_id, pk(2), &retry())
-        .await
-        .expect("expose");
-    let split::TargetExposure::Exposed { left, right } = exposed else {
+    let exposed = split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tree_id,
+        pk(2),
+        &retry(),
+    )
+    .await
+    .expect("expose");
+    let StepStatus::Exposed { left, right } = exposed else {
         panic!("split must expose, got {exposed:?}");
     };
     assert_eq!((left, right), (pk(19), pk(20)));
@@ -541,9 +554,8 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
     let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
     assert_eq!(outcomes.len(), 1);
-    let Advance::Completed {
-        parent: Some(expected_root),
-        ..
+    let StepStatus::TopologyCompleted {
+        split: Some((_, _, Some(expected_root))),
     } = outcomes[0]
     else {
         panic!(
@@ -558,22 +570,22 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
     // A settled partition is Idle, and a never-created or removed partition
     // has nothing to maintain.
     assert_eq!(
-        split::advance(&backend, &manifest, tree_id, new_root, &retry())
+        split_step(&backend, &manifest, tree_id, new_root)
             .await
             .expect("settled"),
-        Advance::Idle
+        StepStatus::Idle
     );
     assert_eq!(
-        split::advance(&backend, &manifest, tree_id, pk(1), &retry())
+        split_step(&backend, &manifest, tree_id, pk(1))
             .await
             .expect("retired root is idle"),
-        Advance::Idle
+        StepStatus::Idle
     );
     assert_eq!(
-        split::advance(&backend, &manifest, tree_id, pk(99), &retry())
+        split_step(&backend, &manifest, tree_id, pk(99))
             .await
             .expect("unknown partition is idle"),
-        Advance::Idle
+        StepStatus::Idle
     );
 
     // A ReceivingSplit target is never split-eligible while its source drains:
@@ -592,10 +604,10 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
         .expect("a leaf above the maximum");
     let (left, _) = expose_split_targets(&backend, &manifest, &key, over).await;
     assert_eq!(
-        split::advance(&backend, &manifest, tree_id, left, &retry())
+        split_step(&backend, &manifest, tree_id, left)
             .await
             .expect("target advance"),
-        Advance::Idle
+        StepStatus::Idle
     );
     complete_split_via_advance(&backend, &manifest, &key, over).await;
     assert_searchable(&backend, &manifest, &key, &records).await;
@@ -605,16 +617,22 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
     assert_eq!(header_of(&backend, &manifest, &key, over).await, None);
     assert_eq!(state_of(&backend, &manifest, &key, over).await, None);
     assert_eq!(
-        split::expose_targets(&backend, &manifest, tree_id, over, &retry())
-            .await
-            .expect("expose"),
-        split::TargetExposure::SourceAdvanced
+        split::expose_targets(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tree_id,
+            over,
+            &retry()
+        )
+        .await
+        .expect("expose"),
+        StepStatus::Idle
     );
     assert_eq!(
         split::drain_batch(&backend, &manifest, tree_id, over, &retry())
             .await
             .expect("drain"),
-        split::DrainStep::SourceAdvanced
+        StepStatus::Idle
     );
     assert_eq!(
         split::complete_split(&backend, &manifest, tree_id, over, &retry())
@@ -623,10 +641,10 @@ async fn advance_rediscovers_and_converges_a_cold_split() {
         topology::FinalizeOutcome::AlreadyCompleted
     );
     assert_eq!(
-        split::advance(&backend, &manifest, tree_id, over, &retry())
+        split_step(&backend, &manifest, tree_id, over)
             .await
             .expect("advance"),
-        Advance::Idle
+        StepStatus::Idle
     );
 
     runtime.shutdown().await.expect("shutdown");
@@ -855,8 +873,8 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
             .await
             .expect("redriven drain")
         {
-            split::DrainStep::Drained { remaining: 0, .. } => break,
-            split::DrainStep::Drained { .. } => {
+            StepStatus::Drained { remaining: 0, .. } => break,
+            StepStatus::Drained { .. } => {
                 assert_searchable(&backend, &manifest, &key, &records).await;
             }
             other => panic!("unexpected drain outcome {other:?}"),
@@ -977,12 +995,18 @@ async fn a_concurrent_exposure_aborts_the_losing_attempt() {
             ..
         }) if left == pk(3) && right == pk(4)
     ));
-    let split::TargetExposure::Exposed {
+    let StepStatus::Exposed {
         left: win_left,
         right: win_right,
-    } = split::expose_targets(&backend, &manifest, tree_id, pk(1), &retry())
-        .await
-        .expect("concurrent expose")
+    } = split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tree_id,
+        pk(1),
+        &retry(),
+    )
+    .await
+    .expect("concurrent expose")
     else {
         panic!("concurrent expose must succeed");
     };
@@ -1304,7 +1328,7 @@ async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
     // The read phase validates the persisted Manifest like every other
     // entry point, instead of reporting the missing topology keys as
     // Corruption.
-    let error = split::advance(&backend, &manifest, tid(2), pk(1), &retry())
+    let error = split_step(&backend, &manifest, tid(2), pk(1))
         .await
         .expect_err("a dropped index rejects maintenance");
     assert_eq!(error.kind(), ErrorKind::IndexNotFound);
@@ -1362,7 +1386,7 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
             split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry())
                 .await
                 .expect("drain batch"),
-            split::DrainStep::Drained {
+            StepStatus::Drained {
                 moved: expected_moved,
                 remaining: expected_remaining,
             }
@@ -1543,22 +1567,27 @@ async fn exposure_validates_the_source_before_reporting_targets() {
     .expect("raw put");
     raw.commit().await.expect("commit");
     let policy = retry();
-    let expose = || split::expose_targets(&backend, &manifest, tree_id, pk(1), &policy);
+    let expose = || {
+        split::expose_targets(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tree_id,
+            pk(1),
+            &policy,
+        )
+    };
     assert_eq!(
         expose().await.expect_err("corrupt header").kind(),
         ErrorKind::Corruption
     );
 
-    // A missing source view means the source was retired -> SourceAdvanced.
+    // A missing source view means the source was retired, so exposure reports `Idle`.
     let mut txn = write_txn(&backend, &manifest).await;
     for key in topology::header_keys(manifest.logical_index_id(), tree_id, pk(1)) {
         txn.delete_bytes(key).await.expect("delete view");
     }
     txn.commit().await.expect("commit");
-    assert_eq!(
-        expose().await.expect("missing header"),
-        split::TargetExposure::SourceAdvanced
-    );
+    assert_eq!(expose().await.expect("missing header"), StepStatus::Idle);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1674,10 +1703,10 @@ async fn independent_capacities_govern_online_leaf_and_internal_splits() {
             }
             // At the selected maximum, another explicit split must remain idle.
             assert!(matches!(
-                split::advance(&backend, &manifest, tree_id, partition, &retry())
+                split_step(&backend, &manifest, tree_id, partition)
                     .await
                     .unwrap(),
-                Advance::Idle
+                StepStatus::Idle
             ));
         }
         assert_exact_membership(&backend, &manifest, &key, &records).await;
@@ -2093,7 +2122,7 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
         // 1. Root leaf split commits in 1 single write transaction, retiring
         // pk(1) (using clear_range when supported) and installing a new root.
         backend.reset_operation_counts();
-        let root_step = split::advance(&backend, &manifest, tree_id, pk(1), &retry())
+        let root_step = split_step(&backend, &manifest, tree_id, pk(1))
             .await
             .expect("root atomic split");
         let root_counts = backend.operation_counts();
@@ -2107,10 +2136,8 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             root_counts.clear_range, 1,
             "retired former root uses transactional clear_range"
         );
-        let Advance::Completed {
-            left: root_left,
-            right: root_right,
-            parent: Some(new_root),
+        let StepStatus::TopologyCompleted {
+            split: Some((root_left, root_right, Some(new_root))),
         } = root_step
         else {
             panic!("expected 1-txn root Completed, got {root_step:?}");
@@ -2159,7 +2186,7 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             .expect("parent before");
 
         backend.reset_operation_counts();
-        let leaf_step = split::advance(&backend, &manifest, tree_id, over_leaf, &retry())
+        let leaf_step = split_step(&backend, &manifest, tree_id, over_leaf)
             .await
             .expect("non-root atomic split");
         let leaf_counts = backend.operation_counts();
@@ -2171,10 +2198,8 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             leaf_counts.clear_range, 1,
             "non-root atomic split uses transactional clear_range"
         );
-        let Advance::Completed {
-            left,
-            right,
-            parent: Some(parent_pk),
+        let StepStatus::TopologyCompleted {
+            split: Some((left, right, Some(parent_pk))),
         } = leaf_step
         else {
             panic!("expected 1-txn non-root Completed, got {leaf_step:?}");
@@ -2255,11 +2280,10 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
 
     raw_backend.reset_operation_counts();
     let split_manifest = manifest.clone();
-    let split_task = tokio::spawn(async move {
-        split::advance(&intercept, &split_manifest, tree_id, pk(1), &retry()).await
-    });
+    let split_task =
+        tokio::spawn(async move { split_step(&intercept, &split_manifest, tree_id, pk(1)).await });
 
-    // Wait until `split::advance` finishes its read snapshot + training and is
+    // Wait until the split step finishes its read snapshot + training and is
     // about to open its first write transaction (the standalone key
     // reservation), then mutate pk(1) concurrently.
     entered.notified().await;
@@ -2278,7 +2302,7 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
         "after the key reservation, the exposure fallback must commit in the \
          exact same single write txn"
     );
-    let Advance::Exposed { left, right } = step else {
+    let StepStatus::Exposed { left, right } = step else {
         panic!("expected same-transaction Exposed fallback on cache_epoch bump, got {step:?}");
     };
     let new_root = root_of(&raw_backend, &manifest, &key).await;
@@ -2345,12 +2369,12 @@ async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
         let tree_id = tree_id_of(&backend, &manifest, &key).await;
 
         backend.reset_operation_counts();
-        let first = split::advance(&backend, &manifest, tree_id, pk(1), &retry())
+        let first = split_step(&backend, &manifest, tree_id, pk(1))
             .await
             .expect("tight budget must fall back to expose_split, not LimitExceeded");
         // The key reservation write, then the single exposing split write.
         assert_eq!(backend.operation_counts().begin_write, 2);
-        let Advance::Exposed { left, right } = first else {
+        let StepStatus::Exposed { left, right } = first else {
             panic!("expected Exposed fallback under tight budget {tight_budget:?}, got {first:?}");
         };
         assert_eq!(
@@ -2646,7 +2670,7 @@ async fn a_split_moving_a_record_aborts_its_staged_foreground_write() {
 
             let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
             assert!(
-                matches!(outcomes.last(), Some(Advance::Completed { .. })),
+                matches!(outcomes.last(), Some(StepStatus::TopologyCompleted { .. })),
                 "{outcomes:?}"
             );
             if atomic {
@@ -2705,9 +2729,8 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
         });
     let history_before = raw_backend.history().len();
     let split_manifest = manifest.clone();
-    let split_task = tokio::spawn(async move {
-        split::advance(&paused, &split_manifest, tree_id, pk(1), &retry()).await
-    });
+    let split_task =
+        tokio::spawn(async move { split_step(&paused, &split_manifest, tree_id, pk(1)).await });
 
     entered.notified().await;
     assert!(index.delete(rid(3)).await.expect("delete"));
@@ -2716,7 +2739,7 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
 
     let step = split_task.await.expect("join").expect("advance");
     assert!(
-        matches!(step, Advance::Exposed { .. }),
+        matches!(step, StepStatus::Exposed { .. }),
         "the retried split observes the delete's epoch bump: {step:?}"
     );
     assert!(
@@ -2762,8 +2785,8 @@ async fn completion_fails_closed_when_an_under_count_leaves_a_live_entry() {
     let outcome = async {
         loop {
             match split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry()).await? {
-                split::DrainStep::Drained { remaining: 0, .. } => break,
-                split::DrainStep::Drained { .. } => {}
+                StepStatus::Drained { remaining: 0, .. } => break,
+                StepStatus::Drained { .. } => {}
                 other => panic!("unexpected drain outcome {other:?}"),
             }
         }
@@ -2789,7 +2812,7 @@ async fn completion_fails_closed_when_an_under_count_leaves_a_live_entry() {
 }
 
 /// A leaf whose `parent_hint` names a retired parent in a tree of depth >= 3
-/// splits through `split::advance`: the start step's cached-descent candidates
+/// splits through the split step: the start step's cached-descent candidates
 /// find its parent, so it probes `ChildEntry(p, leaf)` for at most the bounded
 /// candidate set rather than every level-2 partition.
 ///
@@ -2882,14 +2905,17 @@ async fn stale_hint_leaf_split_resolves_its_parent_through_candidates() {
     txn.commit().await.expect("commit stale hint");
 
     backend.record_point_reads();
-    let outcome = split::advance(&backend, &manifest, tree_id, leaf, &retry())
+    let outcome = split_step(&backend, &manifest, tree_id, leaf)
         .await
         .expect("advance");
     let reads = backend.take_point_reads();
     // A quiet leaf of at most seven entries fits one transaction, so the
     // split completes atomically under the resolved parent.
     assert!(
-        matches!(outcome, Advance::Completed { parent: Some(p), .. } if p == parent),
+        matches!(
+            outcome,
+            StepStatus::TopologyCompleted { split: Some((_, _, Some(p))) } if p == parent
+        ),
         "{outcome:?}"
     );
     let probed: Vec<PartitionKey> = level2
@@ -2915,34 +2941,33 @@ async fn stale_hint_leaf_split_resolves_its_parent_through_candidates() {
 /// Drives manual Structure Maintenance in the shared deterministic candidate
 /// order until no actionable split or merge remains.
 async fn settle_by_hand(backend: &MemoryBackend, manifest: &IndexManifest) {
-    use crate::support::topology_probe::{Work, collect_candidates};
-    use ktann::maintenance::merge;
+    use crate::support::topology_probe::collect_candidates;
+    use ktann::maintenance::fixup;
 
     let mut declined = std::collections::BTreeSet::new();
     for _ in 0..10_000_u32 {
         let listing =
             crate::support::audit::list_partitions(backend, manifest.logical_index_id()).await;
-        let Some((tree_key, partition, work)) = collect_candidates(&listing, manifest.config())
+        let Some((tree_key, partition, kind)) = collect_candidates(&listing, manifest.config())
             .into_iter()
             .find(|(tree_key, partition, _)| !declined.contains(&(tree_key.clone(), *partition)))
         else {
             return;
         };
         let tree_id = tree_id_of(backend, manifest, &tree_key).await;
-        let progressed = match work {
-            Work::Split => !matches!(
-                split::advance(backend, manifest, tree_id, partition, &retry())
-                    .await
-                    .expect("split advance"),
-                Advance::Idle
-            ),
-            Work::Merge => !matches!(
-                merge::advance(backend, manifest, tree_id, partition, &retry())
-                    .await
-                    .expect("merge advance"),
-                merge::Advance::Idle | merge::Advance::Stalled
-            ),
-        };
+        let progressed = !matches!(
+            fixup::advance_partition(
+                StepDriver::Standalone(backend),
+                manifest,
+                tree_id,
+                partition,
+                Some(kind),
+                &retry()
+            )
+            .await
+            .expect("advance"),
+            StepStatus::Idle | StepStatus::Stalled
+        );
         if !progressed {
             declined.insert((tree_key, partition));
         }

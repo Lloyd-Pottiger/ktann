@@ -14,7 +14,8 @@ use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, PartitionKey, Record,
     TreeId, Value,
 };
-use ktann::maintenance::{merge, split};
+use ktann::maintenance::fixup::{StepDriver, StepStatus};
+use ktann::maintenance::split;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, WriteTxn};
 use ktann::storage::keys::{self, TreeKey};
@@ -26,11 +27,12 @@ use ktann::storage::values::{
 use crate::support::builders::{create_committed_tree, pk, tid, tree_id_of, tree_key, write_txn};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
-    StagedWrite, TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
-    complete_split_via_advance, config, drive_merge_to_completion, edge_of, header_of, hint_of,
-    insert_records, leaf_entry_of, leaf_member_ids, location_of, open_index, plant_orphan_record,
-    put_entries, reachable_leaves, read_raw_drain_candidate, record, retry, rid, root_of,
-    scan_child_entries, scan_leaf_entries, seed_records, stage_foreground_write, state_of,
+    MERGED, StagedWrite, TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable,
+    backend, complete_split_via_advance, config, drive_merge_to_completion, edge_of, header_of,
+    hint_of, insert_records, leaf_entry_of, leaf_member_ids, location_of, merge_step, open_index,
+    plant_orphan_record, put_entries, reachable_leaves, read_raw_drain_candidate, record, retry,
+    rid, root_of, scan_child_entries, scan_leaf_entries, seed_records, stage_foreground_write,
+    state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, assert_clean, audit, verify};
 
@@ -412,7 +414,7 @@ async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
         let ids = leaf_member_ids(backend, &manifest, &key, child).await;
         delete_ids(&index, &mut records, ids).await;
         let outcomes = drive_merge_to_completion(backend, &manifest, &key, child).await;
-        assert_eq!(outcomes, vec![merge::Advance::Completed]);
+        assert_eq!(outcomes, vec![MERGED]);
         assert_searchable_and_audited(backend, &manifest, &key, &records).await;
     }
     let source_header = header_of(backend, &manifest, &key, source)
@@ -471,11 +473,11 @@ async fn atomic_leaf_merge_moves_all_entries_to_nearest_ready_targets_verbatim()
     }
 
     let ops_before = backend.operation_counts();
-    let outcome = merge::advance(&backend, &manifest, tree_id, source, &retry())
+    let outcome = merge_step(&backend, &manifest, tree_id, source)
         .await
         .expect("atomic merge");
     let ops_after = backend.operation_counts();
-    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(outcome, MERGED);
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
     assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
     assert!(
@@ -557,11 +559,11 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
     let root = root_of(&backend, &manifest, &key).await;
     assert!(hint_of(&backend, &manifest, &key, source).await);
     let ops_before = backend.operation_counts();
-    let outcome = merge::advance(&backend, &manifest, tree_id, source, &retry())
+    let outcome = merge_step(&backend, &manifest, tree_id, source)
         .await
         .expect("atomic internal merge");
     let ops_after = backend.operation_counts();
-    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(outcome, MERGED);
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
 
     // The Child Entry moved to `other`, and `source` was retired atomically
@@ -601,11 +603,11 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
 
     // Collapsing the single-child root promotes `other` to root in one txn.
     let ops_before = backend.operation_counts();
-    let collapsed = merge::advance(&backend, &manifest, tree_id, root, &retry())
+    let collapsed = merge_step(&backend, &manifest, tree_id, root)
         .await
         .expect("collapse root");
     let ops_after = backend.operation_counts();
-    assert_eq!(collapsed, merge::Advance::Completed);
+    assert_eq!(collapsed, MERGED);
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
 
     assert_eq!(root_of(&backend, &manifest, &key).await, other);
@@ -619,10 +621,10 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
     assert_eq!(promoted.level(), 2);
     assert_eq!(promoted.entry_count(), other_before.entry_count() + 1);
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, root, &retry())
+        merge_step(&backend, &manifest, tree_id, root)
             .await
             .expect("re-drive retired root"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -651,7 +653,7 @@ async fn an_internal_merge_refills_a_childless_ready_peer() {
         let ids = leaf_member_ids(&backend, &manifest, &key, child).await;
         delete_ids(&index, &mut records, ids).await;
         let outcomes = drive_merge_to_completion(&backend, &manifest, &key, child).await;
-        assert_eq!(outcomes, vec![merge::Advance::Completed]);
+        assert_eq!(outcomes, vec![MERGED]);
     }
     let emptied = header_of(&backend, &manifest, &key, other)
         .await
@@ -663,7 +665,7 @@ async fn an_internal_merge_refills_a_childless_ready_peer() {
 
     // Atomic internal merge refills the childless peer, retiring `source`.
     let outcomes = drive_merge_to_completion(&backend, &manifest, &key, source).await;
-    assert_eq!(outcomes, vec![merge::Advance::Completed]);
+    assert_eq!(outcomes, vec![MERGED]);
     assert!(
         edge_of(&backend, &manifest, &key, other, remaining_child)
             .await
@@ -677,25 +679,25 @@ async fn an_internal_merge_refills_a_childless_ready_peer() {
     // leaf root, which never merges or collapses further.
     let root_l3 = root_of(&backend, &manifest, &key).await;
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, root_l3, &retry())
+        merge_step(&backend, &manifest, tree_id, root_l3)
             .await
             .expect("collapse l3->l2"),
-        merge::Advance::Completed
+        MERGED
     );
     assert_eq!(root_of(&backend, &manifest, &key).await, other);
     assert!(hint_of(&backend, &manifest, &key, other).await);
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, other, &retry())
+        merge_step(&backend, &manifest, tree_id, other)
             .await
             .expect("collapse l2->l1"),
-        merge::Advance::Completed
+        MERGED
     );
     assert_eq!(root_of(&backend, &manifest, &key).await, remaining_child);
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, remaining_child, &retry())
+        merge_step(&backend, &manifest, tree_id, remaining_child)
             .await
             .expect("level-1 root never merges"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -722,7 +724,7 @@ async fn empty_internal_merge_retires_via_ready_witness() {
         let ids = leaf_member_ids(&backend, &manifest, &key, child).await;
         delete_ids(&index, &mut records, ids).await;
         let outcomes = drive_merge_to_completion(&backend, &manifest, &key, child).await;
-        assert_eq!(outcomes, vec![merge::Advance::Completed]);
+        assert_eq!(outcomes, vec![MERGED]);
     }
     assert_eq!(
         header_of(&backend, &manifest, &key, other)
@@ -734,11 +736,11 @@ async fn empty_internal_merge_retires_via_ready_witness() {
 
     // Retiring the empty internal uses `source` as its Ready witness in 1 txn.
     let ops_before = backend.operation_counts();
-    let outcome = merge::advance(&backend, &manifest, tree_id, other, &retry())
+    let outcome = merge_step(&backend, &manifest, tree_id, other)
         .await
         .expect("empty internal merge");
     let ops_after = backend.operation_counts();
-    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(outcome, MERGED);
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
     assert_eq!(header_of(&backend, &manifest, &key, other).await, None);
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
@@ -768,10 +770,10 @@ async fn atomic_merge_removes_exact_source_prefix_and_updates_parent() {
     assert!(hint_of(&backend, &manifest, &key, right).await);
 
     let keys_before = backend.db_key_count();
-    let outcome = merge::advance(&backend, &manifest, tree_id, right, &retry())
+    let outcome = merge_step(&backend, &manifest, tree_id, right)
         .await
         .expect("atomic merge");
-    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(outcome, MERGED);
     // Removed: Header, LeafCounter, LeafCenter, incoming ChildEntry,
     // MaintenanceHint, and 1 source LeafEntry (-6).
     // Added: 1 target LeafEntry, 1 target MaintenanceHint mark for its
@@ -787,10 +789,10 @@ async fn atomic_merge_removes_exact_source_prefix_and_updates_parent() {
     assert_eq!(state_of(&backend, &manifest, &key, right).await, None);
     assert!(!hint_of(&backend, &manifest, &key, right).await);
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, right, &retry())
+        merge_step(&backend, &manifest, tree_id, right)
             .await
             .expect("re-drive retired source"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -853,20 +855,14 @@ async fn atomic_merge_recovers_from_every_commit_outcome() {
         // Re-driving observes the exact committed outcome without duplicating
         // or losing membership.
         assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-        let redriven = merge::advance(&backend, &manifest, tree_id, left, &retry())
+        let redriven = merge_step(&backend, &manifest, tree_id, left)
             .await
             .expect("redriven advance");
         match fault {
-            CommitFault::UnknownApplied => assert_eq!(
-                redriven,
-                merge::Advance::Idle,
-                "committed atomic merge stands"
-            ),
-            _ => assert_eq!(
-                redriven,
-                merge::Advance::Completed,
-                "unapplied merge completes on redrive"
-            ),
+            CommitFault::UnknownApplied => {
+                assert_eq!(redriven, StepStatus::Idle, "committed atomic merge stands")
+            }
+            _ => assert_eq!(redriven, MERGED, "unapplied merge completes on redrive"),
         }
         assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
         assert_eq!(edge_of(&backend, &manifest, &key, root, left).await, None);
@@ -897,10 +893,10 @@ async fn collapse_root_recovers_from_every_commit_outcome() {
         } = two_leaf_tree(&backend).await;
         trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
         assert_eq!(
-            merge::advance(&backend, &manifest, tree_id, left, &retry())
+            merge_step(&backend, &manifest, tree_id, left)
                 .await
                 .expect("merge left"),
-            merge::Advance::Completed
+            MERGED
         );
 
         backend.push_fault(fault).expect("push fault");
@@ -916,12 +912,12 @@ async fn collapse_root_recovers_from_every_commit_outcome() {
         assert_fault_kind(fault, &error);
 
         assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-        let redriven = merge::advance(&backend, &manifest, tree_id, root, &retry())
+        let redriven = merge_step(&backend, &manifest, tree_id, root)
             .await
             .expect("redriven collapse");
         match fault {
-            CommitFault::UnknownApplied => assert_eq!(redriven, merge::Advance::Idle),
-            _ => assert_eq!(redriven, merge::Advance::Completed),
+            CommitFault::UnknownApplied => assert_eq!(redriven, StepStatus::Idle),
+            _ => assert_eq!(redriven, MERGED),
         }
         assert_eq!(root_of(&backend, &manifest, &key).await, right);
         assert_eq!(header_of(&backend, &manifest, &key, root).await, None);
@@ -1060,10 +1056,10 @@ async fn concurrent_atomic_merges_never_leave_a_level_without_a_ready_partition(
             Some(PartitionTransition::Ready)
         );
         assert_eq!(
-            merge::advance(&backend, &manifest, tree_id, root, &retry())
+            merge_step(&backend, &manifest, tree_id, root)
                 .await
                 .expect("collapse root"),
-            merge::Advance::Completed
+            MERGED
         );
         assert_eq!(root_of(&backend, &manifest, &key).await, right_pk);
         insert_records(&index, &mut records, &[(40, 1.5)]).await;
@@ -1126,13 +1122,13 @@ async fn a_concurrent_delete_aborts_staged_merge_and_retry_completes_remaining()
     let error = attempt.commit().await.expect_err("delete conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
-    // Re-running `merge::advance` plans from the fresh snapshot and moves all
+    // Re-running the merge step plans from the fresh snapshot and moves all
     // 11 remaining entries in one transaction.
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, source, &retry())
+        merge_step(&backend, &manifest, tree_id, source)
             .await
             .expect("retried atomic merge"),
-        merge::Advance::Completed
+        MERGED
     );
     assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
@@ -1223,10 +1219,16 @@ async fn a_concurrent_target_transition_aborts_atomic_merge_and_retry_reselects(
         topology::AtomicMergeOutcome::Completed { .. }
     ));
 
-    let split_start = split::expose_targets(&backend, &manifest, tree_id, split_target, &retry())
-        .await
-        .expect("concurrent expose split");
-    assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
+    let split_start = split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tree_id,
+        split_target,
+        &retry(),
+    )
+    .await
+    .expect("concurrent expose split");
+    assert!(matches!(split_start, StepStatus::Exposed { .. }));
     let error = attempt
         .commit()
         .await
@@ -1236,10 +1238,10 @@ async fn a_concurrent_target_transition_aborts_atomic_merge_and_retry_reselects(
     // The retry reselects deterministically: the splitting target is skipped
     // and the entry moves to `other_target` in one transaction.
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, right, &retry())
+        merge_step(&backend, &manifest, tree_id, right)
             .await
             .expect("reselecting merge"),
-        merge::Advance::Completed
+        MERGED
     );
     assert_eq!(
         location_of(&backend, &manifest, &kept[0].0)
@@ -1295,10 +1297,10 @@ async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
             .await;
 
         assert_eq!(
-            merge::advance(&backend, &manifest, tree_id, right, &retry())
+            merge_step(&backend, &manifest, tree_id, right)
                 .await
                 .expect("merge"),
-            merge::Advance::Completed
+            MERGED
         );
         assert_eq!(
             location_of(&backend, &manifest, &kept[0].0)
@@ -1340,10 +1342,10 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
 
     trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, left, &retry())
+        merge_step(&backend, &manifest, tree_id, left)
             .await
             .expect("merge"),
-        merge::Advance::Completed
+        MERGED
     );
 
     // The target exceeds the maximum, stays Ready, and carries a Split hint.
@@ -1382,33 +1384,39 @@ async fn advance_handles_ineligible_and_stalled_sources_without_blocking_writes(
 
     // At or above the minimum: idle.
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, right, &retry())
+        merge_step(&backend, &manifest, tree_id, right)
             .await
             .expect("above min"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
 
     // A DrainingSplit partition is not merge-eligible.
     insert_records(&index, &mut records, &[(10, 3.5), (11, 4.5), (12, 5.5)]).await;
-    let split_start = split::expose_targets(&backend, &manifest, tree_id, right, &retry())
-        .await
-        .expect("expose split");
-    assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
+    let split_start = split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tree_id,
+        right,
+        &retry(),
+    )
+    .await
+    .expect("expose split");
+    assert!(matches!(split_start, StepStatus::Exposed { .. }));
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, right, &retry())
+        merge_step(&backend, &manifest, tree_id, right)
             .await
             .expect("draining split"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
 
     // An under-minimum Ready leaf whose only sibling is DrainingSplit stalls
     // cleanly without leaving Ready, so foreground writes continue normally.
     trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, left, &retry())
+        merge_step(&backend, &manifest, tree_id, left)
             .await
             .expect("stalled"),
-        merge::Advance::Stalled
+        StepStatus::Stalled
     );
     assert_eq!(
         state_of(&backend, &manifest, &key, left).await,
@@ -1419,28 +1427,28 @@ async fn advance_handles_ineligible_and_stalled_sources_without_blocking_writes(
 
     // Unknown partition and level-1 root never merge.
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, pk(99), &retry())
+        merge_step(&backend, &manifest, tree_id, pk(99))
             .await
             .expect("unknown"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
     let empty_key = tree_key(2);
     let empty_tid = create_committed_tree(&backend, &manifest, &empty_key).await;
     assert_eq!(
-        merge::advance(&backend, &manifest, empty_tid, pk(1), &retry())
+        merge_step(&backend, &manifest, empty_tid, pk(1))
             .await
             .expect("empty level-1 root"),
-        merge::Advance::Idle
+        StepStatus::Idle
     );
 
     // Once the split publishes Ready targets, trimming `left` again merges cleanly.
     complete_split_via_advance(&backend, &manifest, &key, right).await;
     trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, left, &retry())
+        merge_step(&backend, &manifest, tree_id, left)
             .await
             .expect("merge after split"),
-        merge::Advance::Completed
+        MERGED
     );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -1474,7 +1482,7 @@ async fn atomic_merge_fails_closed_on_missing_edge_and_resolves_stale_parent_hin
         .await
         .expect("delete edge");
     txn.commit().await.expect("commit");
-    let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
+    let error = merge_step(&backend, &manifest, tree_id, left)
         .await
         .expect_err("missing incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1555,7 +1563,7 @@ async fn advance_fails_closed_when_count_disagrees_with_entries() {
     .await;
     txn.commit().await.expect("commit fixture");
 
-    let error = merge::advance(&backend, &manifest, tree_id, pk(2), &retry())
+    let error = merge_step(&backend, &manifest, tree_id, pk(2))
         .await
         .expect_err("positive count with empty entry range is corruption");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1588,7 +1596,7 @@ async fn advance_fails_closed_on_malformed_vector_record_and_corrupt_header() {
     .expect("raw put");
     raw.commit().await.expect("commit");
 
-    let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
+    let error = merge_step(&backend, &manifest, tree_id, left)
         .await
         .expect_err("malformed vector record");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1610,7 +1618,7 @@ async fn advance_fails_closed_on_malformed_vector_record_and_corrupt_header() {
     .await
     .expect("raw put");
     raw.commit().await.expect("commit");
-    let error = merge::advance(&backend, &manifest, tree_id, pk(99), &retry())
+    let error = merge_step(&backend, &manifest, tree_id, pk(99))
         .await
         .expect_err("corrupt header");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1624,7 +1632,7 @@ async fn advance_on_a_dropped_index_reports_index_not_found() {
     let (runtime, _index, manifest, _key) = open_index(&backend, config(2, 4)).await;
     runtime.drop_index("index").await.expect("drop");
 
-    let error = merge::advance(&backend, &manifest, tid(2), pk(1), &retry())
+    let error = merge_step(&backend, &manifest, tid(2), pk(1))
         .await
         .expect_err("dropped index rejects maintenance");
     assert_eq!(error.kind(), ErrorKind::IndexNotFound);
@@ -1690,11 +1698,11 @@ async fn string_field_atomic_merge_commits_in_one_txn_with_actual_bytes() {
     }
 
     let ops_before = backend.operation_counts();
-    let outcome = merge::advance(&backend, &manifest, tree_id, left, &retry())
+    let outcome = merge_step(&backend, &manifest, tree_id, left)
         .await
         .expect("single-txn string-field atomic merge");
     let ops_after = backend.operation_counts();
-    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(outcome, MERGED);
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
     assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
     runtime.shutdown().await.expect("shutdown");
@@ -1712,7 +1720,7 @@ async fn a_merge_moving_a_record_aborts_its_staged_foreground_write() {
         let fg = stage_foreground_write(&index, &backend, &manifest, &victim, x, write).await;
 
         let outcomes = drive_merge_to_completion(&backend, &manifest, &key, left).await;
-        assert_eq!(outcomes, vec![merge::Advance::Completed]);
+        assert_eq!(outcomes, vec![MERGED]);
         let error = fg.commit().await.expect_err("the merge moved the record");
         assert_eq!(error.kind(), ErrorKind::RetryableAbort, "{write:?}");
 
@@ -1755,7 +1763,7 @@ async fn atomic_merge_of_a_zero_count_leaf_with_a_live_entry_fails_closed() {
     assert_eq!(header.entry_count(), 0, "one live entry, zero count");
     assert!(header.parent_hint().is_some());
 
-    let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
+    let error = merge_step(&backend, &manifest, tree_id, left)
         .await
         .expect_err("zero count with a live entry");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1810,10 +1818,10 @@ async fn contended_internal_merge_collapses_retry_onto_single_nearest_ready_peer
 
     backend.push_fault(CommitFault::Abort).expect("push abort");
     assert_eq!(
-        merge::advance(&backend, &manifest, tree_id, pk(3), &retry())
+        merge_step(&backend, &manifest, tree_id, pk(3))
             .await
             .expect("contended internal merge retries onto single target"),
-        merge::Advance::Completed
+        MERGED
     );
     assert_eq!(header_of(&backend, &manifest, &key, pk(3)).await, None);
     assert!(
@@ -1861,7 +1869,7 @@ async fn atomic_merge_of_a_zero_count_internal_with_a_live_child_fails_closed() 
     put_entries(&mut txn, [k.edge(pk(2), pk(10), 0.0)]).await;
     txn.commit().await.expect("commit corrupt internal");
 
-    let error = merge::advance(&backend, &manifest, tree_id, pk(2), &retry())
+    let error = merge_step(&backend, &manifest, tree_id, pk(2))
         .await
         .expect_err("zero-count internal with stray child");
     assert_eq!(error.kind(), ErrorKind::Corruption);

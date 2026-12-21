@@ -22,8 +22,8 @@ use ktann::api::{
     PartitionKey, PayloadProjection, Predicate, Record, RuntimeConfig, SearchOptions,
     SearchRequest, UpsertResult, Value, VerifyOptions,
 };
-use ktann::maintenance::merge::{self, Advance as MergeAdvance};
-use ktann::maintenance::split::{self, Advance as SplitAdvance, TargetExposure};
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
+use ktann::maintenance::split;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::HardLimits;
 use ktann::storage::keys;
@@ -44,7 +44,7 @@ mod predicate;
 
 use datadriven::{Directive, Mismatch};
 use support::oracle::{Model, ModelRecord};
-use support::topology_probe::{self, Work};
+use support::topology_probe;
 use support::{CommitFault, Durability, MemoryBackend, Rng, TestConfig};
 
 /// The corpus directory, relative to the crate root.
@@ -896,7 +896,8 @@ impl Harness {
 
     async fn split_step(&mut self, directive: &Directive) -> String {
         directive.validate_args(&["tree", "partition"], &["expose"], &[]);
-        let Some((tree_key, source)) = self.maintenance_source(directive, Work::Split).await else {
+        let Some((tree_key, source)) = self.maintenance_source(directive, FixupKind::Split).await
+        else {
             return "idle: nothing to split\n".to_string();
         };
         if directive.flag("expose") {
@@ -904,8 +905,8 @@ impl Harness {
             let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
             let tree_id = support::builders::tree_id_of(backend, &manifest, &tree_key).await;
             let runtime = self.runtime.as_ref().expect("active runtime");
-            return match split::expose_targets_in_runtime(
-                runtime,
+            return match split::expose_targets(
+                StepDriver::Runtime(runtime),
                 &manifest,
                 tree_id,
                 source,
@@ -913,7 +914,7 @@ impl Harness {
             )
             .await
             {
-                Ok(TargetExposure::Exposed { left, right }) => {
+                Ok(StepStatus::Exposed { left, right }) => {
                     format!(
                         "pk={}: exposed left={} right={}\n",
                         source.get(),
@@ -921,20 +922,21 @@ impl Harness {
                         right.get()
                     )
                 }
-                Ok(TargetExposure::SourceAdvanced) => format!("pk={}: idle\n", source.get()),
+                Ok(StepStatus::Idle) => format!("pk={}: idle\n", source.get()),
                 Ok(other) => panic!("unexpected target exposure {other:?}"),
                 Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
             };
         }
-        match self.advance_split_once(&tree_key, source).await {
-            Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_split(&outcome)),
+        match self.advance_once(&tree_key, source, FixupKind::Split).await {
+            Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_step(outcome)),
             Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
         }
     }
 
     async fn split_full(&mut self, directive: &Directive) -> String {
         directive.validate_args(&["tree", "partition"], &[], &[]);
-        let Some((tree_key, source)) = self.maintenance_source(directive, Work::Split).await else {
+        let Some((tree_key, source)) = self.maintenance_source(directive, FixupKind::Split).await
+        else {
             return "idle: nothing to split\n".to_string();
         };
         match self.run_split(&tree_key, source).await {
@@ -945,11 +947,12 @@ impl Harness {
 
     async fn merge_step(&mut self, directive: &Directive) -> String {
         directive.validate_args(&["tree", "partition"], &[], &[]);
-        let Some((tree_key, source)) = self.maintenance_source(directive, Work::Merge).await else {
+        let Some((tree_key, source)) = self.maintenance_source(directive, FixupKind::Merge).await
+        else {
             return "idle: nothing to merge\n".to_string();
         };
-        match self.advance_merge_once(&tree_key, source).await {
-            Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_merge(&outcome)),
+        match self.advance_once(&tree_key, source, FixupKind::Merge).await {
+            Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_step(outcome)),
             Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
         }
     }
@@ -957,7 +960,7 @@ impl Harness {
     async fn maintenance_source(
         &self,
         directive: &Directive,
-        work: Work,
+        work: FixupKind,
     ) -> Option<(TreeKey, PartitionKey)> {
         let tree_key = self.tree_key_arg(directive);
         if let Some(raw) = directive.arg("partition") {
@@ -985,16 +988,21 @@ impl Harness {
             .is_some_and(|header| header.state() == PartitionState::Ready);
         let mut targets = None;
         for _ in 0..4_096 {
-            match self.advance_split_once(tree_key, source).await? {
-                SplitAdvance::Idle => {
+            match self
+                .advance_once(tree_key, source, FixupKind::Split)
+                .await?
+            {
+                StepStatus::Idle => {
                     assert!(targets.is_none(), "split idled mid-machine");
                     return Ok(format!("pk={}: idle\n", source.get()));
                 }
-                SplitAdvance::Exposed { left, right } => {
+                StepStatus::Exposed { left, right } => {
                     targets = Some((left, right));
                 }
-                SplitAdvance::Drained { .. } => {}
-                SplitAdvance::Completed { left, right, .. } => {
+                StepStatus::Drained { .. } => {}
+                StepStatus::TopologyCompleted {
+                    split: Some((left, right, _)),
+                } => {
                     return Ok(match targets {
                         Some((left, right)) => format!(
                             "pk={}: split into left={} right={}\n",
@@ -1020,38 +1028,28 @@ impl Harness {
         );
     }
 
-    async fn advance_split_once(
+    /// Runs one step of `kind`'s state machine on `source`. Splits run in
+    /// the active Runtime so their keys come from its `KeyPool`, as for its
+    /// workers; merges allocate no keys and run standalone.
+    async fn advance_once(
         &mut self,
         tree_key: &TreeKey,
         source: PartitionKey,
-    ) -> ktann::api::Result<SplitAdvance> {
+        kind: FixupKind,
+    ) -> ktann::api::Result<StepStatus> {
         let backend = self.backend();
         let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
         let tree_id = support::builders::tree_id_of(backend, &manifest, tree_key).await;
-        let runtime = self.runtime.as_ref().expect("active runtime");
-        split::advance_in_runtime(
-            runtime,
+        let driver = match kind {
+            FixupKind::Split => StepDriver::Runtime(self.runtime()),
+            FixupKind::Merge => StepDriver::Standalone(backend),
+        };
+        fixup::advance_partition(
+            driver,
             &manifest,
             tree_id,
             source,
-            &topology_probe::retry(),
-        )
-        .await
-    }
-
-    async fn advance_merge_once(
-        &mut self,
-        tree_key: &TreeKey,
-        source: PartitionKey,
-    ) -> ktann::api::Result<MergeAdvance> {
-        let backend = self.backend();
-        let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
-        let tree_id = support::builders::tree_id_of(backend, &manifest, tree_key).await;
-        merge::advance(
-            backend,
-            &manifest,
-            tree_id,
-            source,
+            Some(kind),
             &topology_probe::retry(),
         )
         .await
@@ -1601,27 +1599,18 @@ fn format_distance(distance: f64) -> String {
     format!("{rounded:.4}")
 }
 
-fn describe_split(outcome: &SplitAdvance) -> String {
+fn describe_step(outcome: StepStatus) -> String {
     match outcome {
-        SplitAdvance::Idle => "idle".to_string(),
-        SplitAdvance::Exposed { left, right } => {
+        StepStatus::Idle => "idle".to_string(),
+        StepStatus::Exposed { left, right } => {
             format!("exposed left={} right={}", left.get(), right.get())
         }
-        SplitAdvance::Drained { moved, remaining } => {
+        StepStatus::Drained { moved, remaining } => {
             format!("drained moved={moved} remaining={remaining}")
         }
-        SplitAdvance::Completed { .. } => "completed".to_string(),
-        other => panic!("unexpected split outcome {other:?}"),
-    }
-}
-
-fn describe_merge(outcome: &MergeAdvance) -> String {
-    match outcome {
-        MergeAdvance::Idle => "idle".to_string(),
-        MergeAdvance::Stalled => "stalled".to_string(),
-        MergeAdvance::Contended => "contended".to_string(),
-        MergeAdvance::Completed => "completed".to_string(),
-        other => panic!("unexpected merge outcome {other:?}"),
+        StepStatus::TopologyCompleted { .. } => "completed".to_string(),
+        StepStatus::Stalled => "stalled".to_string(),
+        StepStatus::Contended => "contended".to_string(),
     }
 }
 
