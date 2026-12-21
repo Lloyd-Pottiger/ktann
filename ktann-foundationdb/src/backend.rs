@@ -759,34 +759,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn physical_prefix_is_length_delimited_and_order_preserving() {
-        let a = fdb_prefix(&BackendNamespace::new("a").expect("namespace"));
-        let aa = fdb_prefix(&BackendNamespace::new("aa").expect("namespace"));
-
-        assert_ne!(a.as_bytes(), aa.as_bytes());
-        assert_eq!(a.as_bytes(), b"\0ktann\x01a");
-        assert!(a.encode_key(b"left").expect("key") < a.encode_key(b"right").expect("key"));
-        assert!(
-            !aa.encode_key(b"key")
-                .expect("key")
-                .starts_with(a.as_bytes())
-        );
-    }
-
-    #[test]
-    fn logical_key_limit_accounts_for_the_physical_prefix() {
-        let prefix = fdb_prefix(&BackendNamespace::new("scope").expect("namespace"));
-        let maximum = vec![0; prefix.max_logical_key_bytes()];
+    fn physical_prefix_bytes_and_key_ceiling_are_adapter_specific() {
+        let prefix = fdb_prefix(&BackendNamespace::new("a").expect("namespace"));
+        assert_eq!(prefix.as_bytes(), b"\0ktann\x01a");
         assert_eq!(
-            prefix.encode_key(&maximum).expect("maximum").len(),
+            prefix.max_logical_key_bytes() + prefix.len(),
             FDB_MAX_KEY_BYTES
-        );
-        assert_eq!(
-            prefix
-                .encode_key(&[maximum, vec![0]].concat())
-                .expect_err("oversized")
-                .kind(),
-            ErrorKind::LimitExceeded,
         );
     }
 

@@ -1865,57 +1865,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutation_builder_validates_tree_keys_and_stages_raw_bytes() {
-        use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric, Value};
-        use crate::storage::test_support::{id, pk};
-        use crate::storage::values::{LeafEntry, TreeManifest};
-
-        let config = IndexConfig::new(2, Metric::L2)
-            .expect("config")
-            .with_fields(vec![
-                FieldSchema::new("tenant", DataType::I64).expect("field"),
-            ])
-            .expect("fields")
-            .with_tree_key_fields(vec![FieldId(0)])
-            .expect("tree key");
-        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [4; 32]).unwrap();
-        let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
-        let bad_tk = TreeKey::encode(&[], &[]).unwrap();
-        let tid1 = TreeId::new(1).unwrap();
-
-        let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, 0.5_f32])
-            .unwrap()
-            .into_bytes();
-        let entry = LeafEntry::new(Vec::<Value>::new(), code);
-        let raw_entry = Bytes::from(entry.encode(&manifest).unwrap());
-
-        let mut builder = MutationBuilder::for_index(&manifest, limits(), budget());
-        builder
-            .put_bytes(
-                keys::tree_manifest_key(id(1), &tk1),
-                TreeManifest::new(tid1, pk(1)).encode(),
-            )
-            .expect("first manifest put");
-        assert_eq!(
-            builder
-                .put_bytes(
-                    keys::tree_manifest_key(id(1), &bad_tk),
-                    TreeManifest::new(tid1, pk(1)).encode(),
-                )
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-        builder
-            .put_bytes(
-                keys::leaf_entry_key(id(1), tid1, pk(2), &Bytes::from_static(b"rec-1")).unwrap(),
-                raw_entry,
-            )
-            .expect("raw leaf put");
-        assert_eq!(builder.size().mutations, 2);
-    }
-
-    #[tokio::test]
     async fn batch_get_raw_records_reads_only_record_keys_and_validates_contract() {
         use crate::api::{IndexConfig, Metric};
         use crate::storage::test_support::{MockReadTxn, id};

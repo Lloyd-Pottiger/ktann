@@ -1697,4 +1697,51 @@ mod tests {
             ErrorKind::InvalidArgument,
         );
     }
+
+    #[test]
+    fn physical_prefix_is_length_delimited_order_preserving_and_bounds_logical_keys() {
+        let prefix = |name: &'static str| {
+            PhysicalPrefix::new(
+                b"\0hdr",
+                &BackendNamespace::new(name).expect("namespace"),
+                16,
+            )
+        };
+        let (a, aa) = (prefix("a"), prefix("aa"));
+        assert_eq!(a.as_bytes(), b"\0hdr\x01a");
+        // A namespace that extends another never shares its physical prefix.
+        assert!(
+            !aa.encode_key(b"key")
+                .expect("key")
+                .starts_with(a.as_bytes())
+        );
+        assert!(a.encode_key(b"left").expect("key") < a.encode_key(b"right").expect("key"));
+
+        let maximum = vec![0; a.max_logical_key_bytes()];
+        assert_eq!(a.encode_key(&maximum).expect("maximum").len(), 16);
+        assert_eq!(
+            a.encode_key(&[maximum, vec![0]].concat())
+                .expect_err("oversized")
+                .kind(),
+            ErrorKind::LimitExceeded,
+        );
+    }
+
+    #[test]
+    fn adapter_commit_keys_match_outcome_slots_names_labels_and_hashes() {
+        static LABELS: [[Label; 2]; 4] = adapter_commit_labels("test");
+        static KEYS: [Key; 4] = adapter_commit_keys(&LABELS);
+        for outcome in AdapterCommitOutcome::ALL {
+            let expected = Key::from_parts(
+                BACKEND_COMMIT_METRIC,
+                vec![
+                    Label::new("backend", "test"),
+                    Label::new("outcome", outcome.as_str()),
+                ],
+            );
+            let actual = &KEYS[outcome.index()];
+            assert_eq!(actual, &expected);
+            assert_eq!(actual.get_hash(), expected.get_hash());
+        }
+    }
 }

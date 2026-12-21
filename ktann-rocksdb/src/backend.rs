@@ -2375,19 +2375,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn physical_prefix_is_backend_specific_length_delimited_and_order_preserving() {
-        let a = rocksdb_prefix(&BackendNamespace::new("a").expect("namespace"));
-        let aa = rocksdb_prefix(&BackendNamespace::new("aa").expect("namespace"));
-
-        assert_ne!(a.as_bytes(), aa.as_bytes());
-        assert!(!aa.as_bytes().starts_with(a.as_bytes()));
-        assert!(a.encode_key(b"a").expect("key") < a.encode_key(b"b").expect("key"));
-        assert_eq!(a.as_bytes(), b"\0ktann-rocksdb\x01a");
-    }
-
-    #[test]
-    fn hard_key_limit_accounts_for_the_complete_physical_prefix() {
-        let prefix = rocksdb_prefix(&BackendNamespace::new("scope").expect("namespace"));
+    fn physical_prefix_bytes_and_key_ceiling_are_adapter_specific() {
+        let prefix = rocksdb_prefix(&BackendNamespace::new("a").expect("namespace"));
+        assert_eq!(prefix.as_bytes(), b"\0ktann-rocksdb\x01a");
         assert_eq!(
             prefix.max_logical_key_bytes() + prefix.len(),
             ROCKSDB_MAX_PHYSICAL_KEY_BYTES,

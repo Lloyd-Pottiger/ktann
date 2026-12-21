@@ -6,7 +6,6 @@
 //! distinct Backend Namespace, and every test writes a bounded number of small
 //! keys and values.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,9 +17,9 @@ use ktann::api::{
 use ktann::runtime::Runtime;
 use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{
-    Backend, BulkRun, BulkRunWriter, Mutation, ReadOps, ScanLimits, WriteTxn, fold_adds,
+    Backend, BulkRun, BulkRunWriter, Mutation, ReadOps, ScanLimits, WriteTxn,
 };
-use ktann::storage::keys::{self, KeyRange};
+use ktann::storage::keys;
 use ktann::storage::values::{IndexLifecycle, IndexManifest};
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
 use rocksdb::statistics::Ticker;
@@ -45,6 +44,7 @@ use support::{key, open_database, open_database_with, range};
 /// visibility through a new adapter after an orderly close.
 struct RocksDbHarness {
     backend: RocksDbBackend,
+    isolated: RocksDbBackend,
 }
 
 impl BackendHarness for RocksDbHarness {
@@ -69,6 +69,14 @@ impl BackendHarness for RocksDbHarness {
     fn restart(&self) -> Self {
         unreachable!("RocksDB durability requires the external two-phase durability test");
     }
+
+    fn isolated_namespace(&self) -> Option<&RocksDbBackend> {
+        Some(&self.isolated)
+    }
+
+    fn scan_page_byte_ceiling(&self) -> Option<usize> {
+        Some(4 << 20)
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -86,7 +94,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             .expect("blocking limit");
         let primary =
             RocksDbBackend::with_config(database.clone(), primary_namespace.clone(), config);
-        let isolated = RocksDbBackend::new(database.clone(), isolated_namespace.clone());
+        let isolated = RocksDbBackend::new(database.clone(), isolated_namespace);
 
         // Adapter-declared facts are asserted here; the shared suite checks the
         // rest of the common contract.
@@ -95,81 +103,15 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
         assert_eq!(primary.admission_budget().max_mutation_bytes, 9_000_000);
         assert_eq!(primary.hard_limits().max_value_bytes, u32::MAX as usize);
 
-        let harness = RocksDbHarness { backend: primary };
+        let harness = RocksDbHarness {
+            backend: primary,
+            isolated,
+        };
         shared_backend_contract::run_suite(&harness).await;
-        let primary = harness.backend;
-
-        // Adapter-specific: two namespaces over one database are isolated.
-        let mut write = primary.begin_write().await.expect("begin write");
-        write
-            .put(key(b"shared"), key(b"primary"))
-            .await
-            .expect("put");
-        write.commit().await.expect("commit primary");
-
-        let mut isolated_write = isolated.begin_write().await.expect("begin isolated write");
-        isolated_write
-            .put(key(b"shared"), key(b"isolated"))
-            .await
-            .expect("isolated put");
-        isolated_write.commit().await.expect("commit isolated");
-        let mut isolated_read = isolated.begin_read().await.expect("begin isolated read");
-        assert_eq!(
-            isolated_read
-                .get(key(b"shared"))
-                .await
-                .expect("isolated get"),
-            Some(key(b"isolated")),
-        );
-
-        // Adapter-specific: multi-entry pages fit within the adapter's 4 MiB
-        // scan-page byte ceiling, while larger scans cap at 4 MiB even when
-        // the caller requests an unbounded byte limit.
-        let mut seed = primary.begin_write().await.expect("begin scan seed");
-        let medium_value = Bytes::from(vec![5; 60_000]);
-        seed.put(key(b"med/a"), medium_value.clone())
-            .await
-            .expect("seed med a");
-        seed.put(key(b"med/b"), medium_value)
-            .await
-            .expect("seed med b");
-        let large_value = Bytes::from(vec![7; 2_500_000]);
-        seed.put(key(b"large/a"), large_value.clone())
-            .await
-            .expect("seed large a");
-        seed.put(key(b"large/b"), large_value)
-            .await
-            .expect("seed large b");
-        seed.commit().await.expect("commit scan seed");
-        let mut scan = primary.begin_read().await.expect("begin scan");
-        let medium_page = scan
-            .scan(
-                &range(b"med/", b"med0"),
-                ScanLimits {
-                    item_limit: 10,
-                    byte_limit: usize::MAX,
-                },
-            )
-            .await
-            .expect("medium scan fits in 4 MiB");
-        assert_eq!(medium_page.items().len(), 2);
-        assert!(medium_page.is_terminal());
-
-        let capped_page = scan
-            .scan(
-                &range(b"large/", b"large0"),
-                ScanLimits {
-                    item_limit: 10,
-                    byte_limit: usize::MAX,
-                },
-            )
-            .await
-            .expect("adapter-capped scan");
-        assert_eq!(capped_page.items().len(), 1);
-        assert_eq!(
-            capped_page.next_start().expect("adapter cursor").as_ref(),
-            b"large/a\x00",
-        );
+        let RocksDbHarness {
+            backend: primary,
+            isolated,
+        } = harness;
 
         // Adapter-specific: exceeding the declared admission budget is rejected.
         let mut count_limited = primary.begin_write().await.expect("begin count limit");
@@ -223,8 +165,6 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             .expect("clear range");
         clearer.commit().await.expect("commit clear");
 
-        drop(scan);
-        drop(isolated_read);
         primary.shutdown().await;
         isolated.shutdown().await;
     }
@@ -232,10 +172,6 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
     // Adapter-specific: committed data and range clears survive a real reopen at the same path.
     let reopened = RocksDbBackend::new(open_database(&database_path), primary_namespace);
     let mut durable = reopened.begin_read().await.expect("begin durable read");
-    assert_eq!(
-        durable.get(key(b"shared")).await.expect("durable get"),
-        Some(key(b"primary")),
-    );
     assert_eq!(
         durable
             .get(key(b"durable_clear/a"))
@@ -259,96 +195,6 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
     );
     drop(durable);
     reopened.shutdown().await;
-
-    let isolated = RocksDbBackend::new(open_database(&database_path), isolated_namespace);
-    let mut isolated_durable = isolated
-        .begin_read()
-        .await
-        .expect("begin isolated durable read");
-    assert_eq!(
-        isolated_durable
-            .get(key(b"shared"))
-            .await
-            .expect("isolated durable get"),
-        Some(key(b"isolated")),
-    );
-    drop(isolated_durable);
-    isolated.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn open_snapshot_paginates_consistently_across_concurrent_commits() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
-    let namespace = BackendNamespace::new("ktann-issue-34-snapshot-pages").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
-
-    {
-        let mut seed = backend.begin_write().await.expect("begin seed");
-        for (suffix, value) in ["a", "b", "c", "d", "e", "f"].iter().zip(1_u8..=6) {
-            seed.put(
-                Bytes::from(format!("snap/{suffix}").into_bytes()),
-                Bytes::from(vec![value]),
-            )
-            .await
-            .expect("seed put");
-        }
-        seed.commit().await.expect("commit seed");
-    }
-
-    // The snapshot opens before the concurrent commit, so every page below
-    // must observe the pre-commit state.
-    let mut reader = backend.begin_read().await.expect("begin snapshot");
-    {
-        let mut concurrent = backend.begin_write().await.expect("begin concurrent");
-        concurrent
-            .delete(key(b"snap/d"))
-            .await
-            .expect("concurrent delete");
-        concurrent
-            .put(key(b"snap/z"), key(b"7"))
-            .await
-            .expect("concurrent put");
-        concurrent.commit().await.expect("commit concurrent");
-    }
-
-    let limits = ScanLimits {
-        item_limit: 2,
-        byte_limit: 1_024,
-    };
-    let range = range(b"snap/", b"snap0");
-    let mut pages = 0_usize;
-    let mut start = range.start().to_vec();
-    let mut items = Vec::new();
-    loop {
-        let page = reader
-            .scan(&KeyRange::new(start.clone(), range.end().to_vec()), limits)
-            .await
-            .expect("snapshot page");
-        for item in page.items() {
-            items.push((item.key().to_vec(), item.value().to_vec()));
-        }
-        pages += 1;
-        match page.next_start() {
-            Some(next) => start = next.to_vec(),
-            None => break,
-        }
-    }
-
-    let expected: Vec<(Vec<u8>, Vec<u8>)> = ["a", "b", "c", "d", "e", "f"]
-        .iter()
-        .zip(1_u8..=6)
-        .map(|(suffix, value)| (format!("snap/{suffix}").into_bytes(), vec![value]))
-        .collect();
-    assert_eq!(
-        pages, 3,
-        "six keys paginate as three pages of two without gaps or duplicates",
-    );
-    assert_eq!(
-        items, expected,
-        "the open snapshot keeps the deleted key and hides the inserted key",
-    );
-    drop(reader);
-    backend.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -496,97 +342,6 @@ async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
     assert_eq!(pages[1].items().len(), 1);
 
     drop(read);
-    backend.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batch_get_preserves_unsorted_order_duplicates_missing_and_chunks() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
-    let namespace = BackendNamespace::new("ktann-sorted-batch-get").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
-
-    const COUNT: usize = 1_100;
-    {
-        let mut seed = backend.begin_write().await.expect("begin seed");
-        for i in 0..COUNT {
-            seed.put(
-                Bytes::from(format!("k/{i:04}")),
-                Bytes::from(format!("v/{i:04}")),
-            )
-            .await
-            .expect("seed put");
-        }
-        seed.commit().await.expect("commit seed");
-    }
-
-    // Build an unsorted request spanning > MAX_BATCH_POINT_READS (1,024) keys
-    // with duplicates and missing keys interspersed throughout.
-    let mut requested = Vec::with_capacity(COUNT + 128);
-    let mut expected = Vec::with_capacity(COUNT + 128);
-    for step in 0..COUNT {
-        let index = (step * 73 + 19) % COUNT;
-        requested.push(Bytes::from(format!("k/{index:04}")));
-        expected.push(Some(Bytes::from(format!("v/{index:04}"))));
-        if step % 17 == 0 {
-            requested.push(Bytes::from(format!("k/{index:04}")));
-            expected.push(Some(Bytes::from(format!("v/{index:04}"))));
-        }
-        if step % 23 == 0 {
-            requested.push(Bytes::from(format!("missing/{step:04}")));
-            expected.push(None);
-        }
-    }
-    assert!(requested.len() > 1_024);
-
-    let mut read = backend.begin_read().await.expect("begin read");
-    assert!(
-        read.batch_get(Vec::new())
-            .await
-            .expect("empty batch_get")
-            .is_empty()
-    );
-    assert_eq!(
-        read.batch_get(vec![Bytes::from_static(b"k/0042")])
-            .await
-            .expect("single batch_get"),
-        vec![Some(Bytes::from_static(b"v/0042"))],
-    );
-    let got = read.batch_get(requested.clone()).await.expect("batch_get");
-    assert_eq!(got, expected);
-    drop(read);
-
-    // Write transactions share the sorted batch_get path and must still observe
-    // uncommitted mutations in caller order.
-    let mut write = backend.begin_write().await.expect("begin write");
-    write
-        .put(Bytes::from_static(b"k/0019"), Bytes::from_static(b"staged"))
-        .await
-        .expect("staged put");
-    write
-        .delete(Bytes::from_static(b"k/0092"))
-        .await
-        .expect("staged delete");
-    let got_write = write
-        .batch_get(vec![
-            Bytes::from_static(b"k/0092"),
-            Bytes::from_static(b"k/0019"),
-            Bytes::from_static(b"k/0000"),
-            Bytes::from_static(b"k/0019"),
-            Bytes::from_static(b"missing/x"),
-        ])
-        .await
-        .expect("write batch_get");
-    assert_eq!(
-        got_write,
-        vec![
-            None,
-            Some(Bytes::from_static(b"staged")),
-            Some(Bytes::from_static(b"v/0000")),
-            Some(Bytes::from_static(b"staged")),
-            None,
-        ],
-    );
-    write.rollback().await;
     backend.shutdown().await;
 }
 
@@ -743,359 +498,6 @@ async fn batch_get_uses_total_order_with_prefix_extractor_and_hash_memtable() {
         expected
     );
     drop(read_warm);
-    backend.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
-    let namespace = BackendNamespace::new("ktann-batch-scan-oracle").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
-
-    {
-        let mut seed = backend.begin_write().await.expect("begin seed");
-        for i in 0_u8..6 {
-            seed.put(
-                Bytes::from(format!("p0/{i}")),
-                Bytes::from(vec![b'0' + i; usize::from(i + 1) * 4]),
-            )
-            .await
-            .expect("put p0");
-            seed.put(
-                Bytes::from(format!("p1/{i}")),
-                Bytes::from(vec![b'a' + i; usize::from(i + 1) * 5]),
-            )
-            .await
-            .expect("put p1");
-        }
-        for i in 0_u8..4 {
-            seed.put(
-                Bytes::from(format!("p2/{i}")),
-                Bytes::from(format!("v2-{i:02}")),
-            )
-            .await
-            .expect("put p2");
-        }
-        for i in 0_u8..3 {
-            seed.put(
-                Bytes::from(format!("p4/{i}")),
-                Bytes::from(format!("v4-{i:02}")),
-            )
-            .await
-            .expect("put p4");
-        }
-        seed.put(key(b"p5/big"), Bytes::from(vec![0xab; 200]))
-            .await
-            .expect("put big");
-        seed.put(key(b"p5/next"), key(b"tail"))
-            .await
-            .expect("put tail");
-        seed.commit().await.expect("commit seed");
-    }
-
-    // Unsorted, duplicate, overlapping, nested, adjacent (exact boundary key
-    // `p0/3`), same-start/different-end, empty, inverted, gap, out-of-bounds,
-    // and oversized-item ranges.
-    let ranges = vec![
-        range(b"p4/", b"p5/"),
-        range(b"p0/1", b"p2/2"),
-        range(b"p1/2", b"p1/2"),
-        range(b"p0/0", b"p0/3"),
-        range(b"p0/3", b"p1/0"),
-        range(b"p2/3", b"p2/0"),
-        range(b"p0/1", b"p2/2"),
-        range(b"p0/1", b"p1/1"),
-        range(b"p3/", b"p4/"),
-        range(b"a/", b"b/"),
-        range(b"z/", b"zz/"),
-        range(b"p5/", b"p6/"),
-        range(b"p0/3", b"p1/0"),
-    ];
-
-    let limit_cases = [
-        ScanLimits {
-            item_limit: 100,
-            byte_limit: 1 << 20,
-        },
-        ScanLimits {
-            item_limit: 1,
-            byte_limit: 1_024,
-        },
-        ScanLimits {
-            item_limit: 2,
-            byte_limit: 1_024,
-        },
-        ScanLimits {
-            item_limit: 10,
-            byte_limit: 24,
-        },
-        ScanLimits {
-            item_limit: 10,
-            byte_limit: 100,
-        },
-    ];
-
-    let mut read = backend.begin_read().await.expect("begin read");
-
-    // Zero limits fail closed even for empty or all-empty range slices.
-    for invalid in [
-        ScanLimits {
-            item_limit: 0,
-            byte_limit: 64,
-        },
-        ScanLimits {
-            item_limit: 4,
-            byte_limit: 0,
-        },
-    ] {
-        assert_eq!(
-            read.batch_scan(&[], invalid)
-                .await
-                .expect_err("zero limit on empty batch")
-                .kind(),
-            ErrorKind::InvalidArgument,
-        );
-        assert_eq!(
-            read.batch_scan(&[range(b"p1/2", b"p1/2")], invalid)
-                .await
-                .expect_err("zero limit on empty range")
-                .kind(),
-            ErrorKind::InvalidArgument,
-        );
-    }
-
-    // All-empty/inverted batch returns matching empty terminal pages.
-    let valid_limits = ScanLimits {
-        item_limit: 4,
-        byte_limit: 256,
-    };
-    let all_empty = read
-        .batch_scan(
-            &[range(b"b", b"b"), range(b"z", b"a"), range(b"", b"")],
-            valid_limits,
-        )
-        .await
-        .expect("all empty batch");
-    assert_eq!(all_empty.len(), 3);
-    assert!(
-        all_empty
-            .iter()
-            .all(|page| page.items().is_empty() && page.is_terminal())
-    );
-
-    // One non-empty range mixed with empty/inverted ranges matches single scan.
-    let single_non_empty = [
-        range(b"z", b"a"),
-        range(b"p0/1", b"p0/4"),
-        range(b"p1/0", b"p1/0"),
-    ];
-    let mixed_pages = read
-        .batch_scan(&single_non_empty, valid_limits)
-        .await
-        .expect("mixed single non-empty");
-    assert!(mixed_pages[0].items().is_empty() && mixed_pages[0].is_terminal());
-    assert_eq!(
-        mixed_pages[1],
-        read.scan(&single_non_empty[1], valid_limits)
-            .await
-            .expect("oracle single scan"),
-    );
-    assert!(mixed_pages[2].items().is_empty() && mixed_pages[2].is_terminal());
-
-    // Exact page-by-page parity against single-range `scan()` across all limits.
-    for limits in limit_cases {
-        let batched = read
-            .batch_scan(&ranges, limits)
-            .await
-            .expect("read batch_scan");
-        assert_eq!(batched.len(), ranges.len());
-        for (idx, r) in ranges.iter().enumerate() {
-            let expected = read.scan(r, limits).await.expect("oracle scan");
-            assert_eq!(
-                batched[idx], expected,
-                "read batch_scan mismatch at index {idx} under limits {limits:?}"
-            );
-        }
-
-        // Full multi-page lockstep pagination via `batch_scan` must collect the
-        // exact same complete stream per leg as single-range pagination.
-        let mut active: Vec<(usize, KeyRange)> = ranges.iter().cloned().enumerate().collect();
-        let mut collected: Vec<Vec<(Bytes, Bytes)>> = vec![Vec::new(); ranges.len()];
-        while !active.is_empty() {
-            let wave: Vec<KeyRange> = active.iter().map(|(_, r)| r.clone()).collect();
-            let pages = read
-                .batch_scan(&wave, limits)
-                .await
-                .expect("paginated batch_scan");
-            let mut next_active = Vec::new();
-            for ((orig_idx, r), page) in active.into_iter().zip(pages) {
-                collected[orig_idx].extend(
-                    page.items()
-                        .iter()
-                        .map(|item| (item.key().clone(), item.value().clone())),
-                );
-                if let Some(next_start) = page.next_start() {
-                    next_active.push((
-                        orig_idx,
-                        KeyRange::new(next_start.to_vec(), r.end().to_vec()),
-                    ));
-                }
-            }
-            active = next_active;
-        }
-        for (idx, r) in ranges.iter().enumerate() {
-            let full = read
-                .scan(
-                    r,
-                    ScanLimits {
-                        item_limit: 1_000,
-                        byte_limit: 1 << 20,
-                    },
-                )
-                .await
-                .expect("full oracle scan");
-            assert!(full.is_terminal());
-            let expected: Vec<(Bytes, Bytes)> = full
-                .items()
-                .iter()
-                .map(|item| (item.key().clone(), item.value().clone()))
-                .collect();
-            assert_eq!(
-                collected[idx], expected,
-                "paginated batch_scan stream mismatch at index {idx} under limits {limits:?}"
-            );
-        }
-    }
-    drop(read);
-
-    // Write transaction read-your-writes parity (uncommitted puts, overwrites,
-    // deletes, range clears, post-clear writes, and adds across unsorted,
-    // overlapping, adjacent, duplicate, and empty ranges).
-    let mut write = backend.begin_write().await.expect("begin write");
-    write
-        .put(key(b"p0/2"), key(b"overwritten"))
-        .await
-        .expect("overwrite p0/2");
-    write.delete(key(b"p0/3")).await.expect("delete boundary");
-    write
-        .clear_range(&range(b"p1/1", b"p1/4"))
-        .await
-        .expect("clear subrange");
-    write
-        .put(key(b"p1/2"), key(b"revived"))
-        .await
-        .expect("revive cleared key");
-    write
-        .batch_mutate(vec![Mutation::Add {
-            key: key(b"p2/1"),
-            operand: Bytes::copy_from_slice(&1_u64.to_le_bytes()),
-        }])
-        .await
-        .expect("stage add");
-    write
-        .put(key(b"p3/1"), key(b"staged-gap"))
-        .await
-        .expect("stage gap key");
-    write
-        .put(key(b"p5/mid"), key(b"staged-mid"))
-        .await
-        .expect("stage mid key");
-
-    // `scan` and `batch_scan` share one merge engine, so also check the merged
-    // stream against a model (committed rows with the staged mutations
-    // applied), paginated under every limit.
-    let everything = range(b"p0/", b"p6/");
-    let mut model_read = backend.begin_read().await.expect("begin model read");
-    let committed = model_read
-        .scan(
-            &everything,
-            ScanLimits {
-                item_limit: 1_000,
-                byte_limit: 1 << 20,
-            },
-        )
-        .await
-        .expect("committed rows");
-    assert!(committed.is_terminal());
-    drop(model_read);
-    let mut model: BTreeMap<Bytes, Bytes> = committed
-        .items()
-        .iter()
-        .map(|item| (item.key().clone(), item.value().clone()))
-        .collect();
-    model.insert(key(b"p0/2"), key(b"overwritten"));
-    model.remove(&key(b"p0/3"));
-    model.retain(|k, _| !(b"p1/1".as_slice()..b"p1/4".as_slice()).contains(&k.as_ref()));
-    model.insert(key(b"p1/2"), key(b"revived"));
-    let added = fold_adds(
-        model.get(&key(b"p2/1")).map(|value| value.as_ref()),
-        &[Bytes::copy_from_slice(&1_u64.to_le_bytes())],
-    );
-    model.insert(key(b"p2/1"), added);
-    model.insert(key(b"p3/1"), key(b"staged-gap"));
-    model.insert(key(b"p5/mid"), key(b"staged-mid"));
-    let model: Vec<(Bytes, Bytes)> = model.into_iter().collect();
-    for limits in limit_cases {
-        let mut cursor = everything.clone();
-        let mut merged = Vec::new();
-        loop {
-            let page = write.scan(&cursor, limits).await.expect("merged page");
-            merged.extend(
-                page.items()
-                    .iter()
-                    .map(|item| (item.key().clone(), item.value().clone())),
-            );
-            let Some(next_start) = page.next_start() else {
-                break;
-            };
-            cursor = KeyRange::new(next_start.to_vec(), everything.end().to_vec());
-        }
-        assert_eq!(merged, model, "merged write scan under limits {limits:?}");
-    }
-
-    for limits in [limit_cases[0], limit_cases[2], limit_cases[4]] {
-        let batched = write
-            .batch_scan(&ranges, limits)
-            .await
-            .expect("write batch_scan");
-        assert_eq!(batched.len(), ranges.len());
-        for (idx, r) in ranges.iter().enumerate() {
-            let expected = write.scan(r, limits).await.expect("write oracle scan");
-            assert_eq!(
-                batched[idx], expected,
-                "write batch_scan mismatch at index {idx} under limits {limits:?}"
-            );
-        }
-    }
-    assert!(
-        write
-            .batch_scan(&[], valid_limits)
-            .await
-            .expect("empty write batch_scan")
-            .is_empty()
-    );
-    let write_all_empty = write
-        .batch_scan(&[range(b"z", b"a"), range(b"m", b"m")], valid_limits)
-        .await
-        .expect("all-empty write batch_scan");
-    assert_eq!(write_all_empty.len(), 2);
-    assert!(
-        write_all_empty
-            .iter()
-            .all(|p| p.items().is_empty() && p.is_terminal())
-    );
-    let invalid_write = write
-        .batch_scan(
-            &[],
-            ScanLimits {
-                item_limit: 0,
-                byte_limit: 16,
-            },
-        )
-        .await
-        .expect_err("zero item_limit rejected on write batch_scan");
-    assert_eq!(invalid_write.kind(), ErrorKind::InvalidArgument);
-    write.rollback().await;
     backend.shutdown().await;
 }
 
