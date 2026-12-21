@@ -108,9 +108,12 @@ the native `ADD` atomic operation, maps `TxnPriority::Background` to
 snapshot) and may coalesce up to three adjacent equal-length keys (notably
 `Record`/`Location`/`Payload`) into one bounded range request; `WriteTxn`
 retains read-your-writes for `WriteMode::Standard` and disables it for
-`WriteMode::BlindBulk`. Snapshot expiry (`1007 transaction_too_old`, 5s native
-window) surfaces directly as `Backend` rather than `RetryableAbort`; native
-affected-data accounting maps oversized transactions to `TransactionTooLarge`.
+`WriteMode::BlindBulk`. Snapshot expiry during an operation read
+(`1007 transaction_too_old`, 5s native window) surfaces directly as `Backend`
+rather than `RetryableAbort`, since a replay would expire again; at commit,
+`1007` is a definite not-committed `RetryableAbort`, because it also follows
+cluster recoveries. Native affected-data accounting maps oversized
+transactions to `TransactionTooLarge`.
 Callers must not set causal-read-risky or GRV-cache options on the `Database`
 they pass in, because those options let a new transaction miss acknowledged
 commits. The physical key format and setup live in the

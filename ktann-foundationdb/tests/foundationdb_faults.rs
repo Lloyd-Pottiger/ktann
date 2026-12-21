@@ -1,9 +1,9 @@
 //! FoundationDB-specific commit-outcome fault checks against a real cluster.
 
 use bytes::Bytes;
-use foundationdb::Database;
 use foundationdb::api::{FdbApiBuilder, NetworkAutoStop};
 use foundationdb::options::NetworkOption;
+use foundationdb::{Database, FdbError};
 use ktann::api::ErrorKind;
 use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
 use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
@@ -94,7 +94,15 @@ async fn foundationdb_maps_an_applied_unknown_commit_outcome() {
                 }
                 set_client_buggify(true);
             }
-            Err(error) => panic!("unexpected commit error category: {:?}", error.kind()),
+            Err(error) => {
+                let native_code = std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<FdbError>())
+                    .map(|source| source.code());
+                panic!(
+                    "unexpected commit error category: {:?} (native FDB code: {native_code:?})",
+                    error.kind()
+                );
+            }
         }
     }
 

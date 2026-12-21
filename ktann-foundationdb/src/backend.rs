@@ -16,8 +16,12 @@
 //! into one covering write-conflict range `[first, keyAfter(last))`, applies
 //! adds with the native `ADD` atomic operation, maps
 //! [`TxnPriority::Background`] to `PriorityBatch`, and surfaces native error
-//! `1007` (`transaction_too_old`) as `ErrorKind::Backend` and `2101`
-//! (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
+//! `2101` (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
+//! Native `1007` (`transaction_too_old`) during an operation read surfaces as
+//! `ErrorKind::Backend`, because replaying the same long read would expire
+//! again; at commit it is a definite not-committed `ErrorKind::RetryableAbort`,
+//! as FoundationDB raises it for any stale read version, including one that
+//! spans a cluster recovery.
 
 use std::fmt;
 
@@ -725,10 +729,15 @@ fn map_operation_error(error: FdbError) -> Error {
     Error::with_source(kind, error)
 }
 
+/// Maps a commit failure onto the shared three-outcome commit contract.
+///
+/// Unlike [`map_operation_error`], commit-time `1007` stays `RetryableAbort`:
+/// FoundationDB guarantees it was not committed, and it also follows cluster
+/// recoveries, so callers must replay rather than fail the mutation.
 fn map_commit_error(error: FdbError) -> Error {
     let kind = if error.is_maybe_committed() {
         ErrorKind::CommitOutcomeUnknown
-    } else if error.code() != FDB_TRANSACTION_TOO_OLD && error.is_retryable_not_committed() {
+    } else if error.is_retryable_not_committed() {
         ErrorKind::RetryableAbort
     } else {
         map_non_commit_error_kind(error.code())
@@ -808,7 +817,7 @@ mod tests {
         );
         assert_eq!(
             map_commit_error(FdbError::from_code(FDB_TRANSACTION_TOO_OLD)).kind(),
-            ErrorKind::Backend,
+            ErrorKind::RetryableAbort,
         );
     }
 
