@@ -19,7 +19,7 @@
 //! `support::Rng` seed before any async work; the driver is a single
 //! sequential task; the Runtime runs with zero maintenance workers so
 //! topology moves only when the script synchronously drives one bounded
-//! `split::advance`/`merge::advance`; armed faults are pushed immediately
+//! `fixup::advance_partition` step; armed faults are pushed immediately
 //! before the single operation they target and are consumed by that
 //! operation's first commit (leftovers from an operation that fails before
 //! commit are cleared at the end of the step); retry jitter is timing-only
@@ -46,8 +46,7 @@ use ktann::api::{
     LogicalIndexId, Metric, Mutation, MutationOutcome, OperationOptions, PartitionKey, Predicate,
     Record, RuntimeConfig, SearchRequest, StoredRecord, UpsertResult, Value,
 };
-use ktann::maintenance::merge::{self, Advance as MergeAdvance};
-use ktann::maintenance::split::{self, Advance as SplitAdvance};
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::keys::TreeKey;
 use ktann::storage::values::PartitionState;
@@ -57,7 +56,7 @@ use tokio_util::sync::CancellationToken;
 mod support;
 
 use support::oracle::{self, Model, ModelRecord};
-use support::topology_probe::{Work, collect_candidates};
+use support::topology_probe::collect_candidates;
 use support::{CommitFault, Durability, MemoryBackend, Rng, TestConfig, audit};
 
 /// The vector dimension.
@@ -195,7 +194,7 @@ enum Step {
         k: usize,
         tag_filter: Option<i64>,
     },
-    /// One bounded `split::advance`/`merge::advance` on the first candidate,
+    /// One bounded `fixup::advance_partition` step on the first candidate,
     /// possibly armed with a commit fault.
     Maintenance { fault: Option<CommitFault> },
     /// Process loss: the handles drop without shutdown, losing the
@@ -1045,7 +1044,7 @@ impl Driver {
     async fn step_maintenance(&mut self, n: usize, fault: Option<CommitFault>) {
         let manifest = support::read_manifest(&self.backend, self.current_id).await;
         let listing = audit::list_partitions(&self.backend, self.current_id).await;
-        let Some((tree_key, partition, work)) = collect_candidates(&listing, manifest.config())
+        let Some((tree_key, partition, kind)) = collect_candidates(&listing, manifest.config())
             .into_iter()
             .next()
         else {
@@ -1058,39 +1057,34 @@ impl Driver {
         if let Some(fault) = fault {
             self.backend.push_fault(fault).expect("push fault");
         }
-        match work {
-            Work::Split => {
-                match split::advance(&self.backend, &manifest, tree_id, partition, &self.retry)
-                    .await
-                {
-                    Ok(advance) => {
-                        if matches!(advance, SplitAdvance::Completed { .. }) {
-                            self.stats.splits += 1;
-                        }
-                        self.trace.push(format!(
-                            "step {n}: maintenance split pk={} -> {advance:?}",
-                            partition.get()
-                        ));
+        let label = match kind {
+            FixupKind::Split => "split",
+            FixupKind::Merge => "merge",
+        };
+        match fixup::advance_partition(
+            StepDriver::Standalone(&self.backend),
+            &manifest,
+            tree_id,
+            partition,
+            Some(kind),
+            &self.retry,
+        )
+        .await
+        {
+            Ok(status) => {
+                if let StepStatus::TopologyCompleted { split } = status {
+                    if split.is_some() {
+                        self.stats.splits += 1;
+                    } else {
+                        self.stats.merges += 1;
                     }
-                    Err(error) => self.maintenance_error(n, "split", partition, error),
                 }
+                self.trace.push(format!(
+                    "step {n}: maintenance {label} pk={} -> {status:?}",
+                    partition.get()
+                ));
             }
-            Work::Merge => {
-                match merge::advance(&self.backend, &manifest, tree_id, partition, &self.retry)
-                    .await
-                {
-                    Ok(advance) => {
-                        if advance == MergeAdvance::Completed {
-                            self.stats.merges += 1;
-                        }
-                        self.trace.push(format!(
-                            "step {n}: maintenance merge pk={} -> {advance:?}",
-                            partition.get()
-                        ));
-                    }
-                    Err(error) => self.maintenance_error(n, "merge", partition, error),
-                }
-            }
+            Err(error) => self.maintenance_error(n, label, partition, error),
         }
         if fault.is_some() {
             self.backend

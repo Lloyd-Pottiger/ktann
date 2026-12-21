@@ -46,7 +46,7 @@ macro_rules! assert_dense_all {
 macro_rules! define_label_enum {
     (
         $(#[$enum_meta:meta])*
-        pub(crate) enum $name:ident {
+        $vis:vis enum $name:ident {
             $(
                 $(#[$var_meta:meta])*
                 $variant:ident => $label:literal,
@@ -56,7 +56,7 @@ macro_rules! define_label_enum {
         $(#[$enum_meta])*
         #[repr(u8)]
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(crate) enum $name {
+        $vis enum $name {
             $(
                 $(#[$var_meta])*
                 $variant,
@@ -366,7 +366,7 @@ define_label_enum! {
 
 define_label_enum! {
     /// One Fixup state machine (key `kind`).
-    pub(crate) enum FixupKind {
+    pub enum FixupKind {
         /// The split state machine.
         Split => "split",
         /// The merge state machine.

@@ -18,8 +18,8 @@ use ktann::api::{
     RuntimeConfig, SearchRequest, TreeId, Value, VectorPrecision, VerifyIssueKind, VerifyMode,
     VerifyOptions, VerifyReport, VerifyShardRange, VerifyShardSummary, merge_verify_shards,
 };
-use ktann::maintenance::merge;
-use ktann::maintenance::split::{self, Advance};
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
+use ktann::maintenance::split;
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::digest::MultisetDigest;
@@ -184,10 +184,20 @@ async fn advance_split_to_completion(
 ) {
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
     for _ in 0..max_steps {
-        let outcome = split::advance(backend, manifest, tree_id, partition, &retry)
-            .await
-            .expect("advance split");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+        let outcome = fixup::advance_partition(
+            StepDriver::Standalone(backend),
+            manifest,
+            tree_id,
+            partition,
+            Some(FixupKind::Split),
+            &retry,
+        )
+        .await
+        .expect("advance split");
+        if matches!(
+            outcome,
+            StepStatus::Idle | StepStatus::TopologyCompleted { .. }
+        ) {
             break;
         }
     }
@@ -1001,9 +1011,15 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
-    split::expose_targets(&backend, &manifest, tid, pk(1), &retry)
-        .await
-        .expect("expose");
+    split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tid,
+        pk(1),
+        &retry,
+    )
+    .await
+    .expect("expose");
     split::drain_batch(&backend, &manifest, tid, pk(1), &retry)
         .await
         .expect("drain");
@@ -1124,7 +1140,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
 
         // Delete records from one post-split leaf until it falls below
         // min_leaf (2) while its sibling stays Ready, then drive
-        // merge::advance to completion.
+        // a merge step to completion.
         let leaves: Vec<PartitionKey> = audit::list_partitions(&backend, index.logical_index_id())
             .await
             .into_iter()
@@ -1160,10 +1176,17 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
 
         let mut merged = false;
         for _ in 0..16 {
-            let outcome = merge::advance(&backend, &manifest, tid, left_leaf, &retry)
-                .await
-                .expect("advance merge");
-            if outcome == merge::Advance::Completed {
+            let outcome = fixup::advance_partition(
+                StepDriver::Standalone(&backend),
+                &manifest,
+                tid,
+                left_leaf,
+                Some(FixupKind::Merge),
+                &retry,
+            )
+            .await
+            .expect("advance merge");
+            if matches!(outcome, StepStatus::TopologyCompleted { split: None }) {
                 merged = true;
                 break;
             }
@@ -2300,9 +2323,15 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         let manifest = crate::support::read_manifest(&backend, id).await;
         let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
         let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-        split::expose_targets(&backend, &manifest, tid, pk(1), &retry)
-            .await
-            .expect("expose targets");
+        split::expose_targets(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tid,
+            pk(1),
+            &retry,
+        )
+        .await
+        .expect("expose targets");
 
         let listed = audit::list_partitions(&backend, id).await;
         let (source_pk, source_hdr) = listed
@@ -2503,9 +2532,15 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
     // Split tree 0 to convergence (multi-level) and leave tree 1 mid-drain
     // (DrainingSplit + ReceivingSplit) so split pairs span separate partition shards.
     advance_split_to_completion(&backend, &manifest, tid0, pk(1), 32).await;
-    split::expose_targets(&backend, &manifest, tid1, pk(1), &retry)
-        .await
-        .expect("expose tid1");
+    split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tid1,
+        pk(1),
+        &retry,
+    )
+    .await
+    .expect("expose tid1");
     split::drain_batch(&backend, &manifest, tid1, pk(1), &retry)
         .await
         .expect("drain tid1");

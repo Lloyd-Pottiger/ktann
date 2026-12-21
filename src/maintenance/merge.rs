@@ -22,8 +22,6 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::observe::labels::Operation;
-#[cfg(feature = "test-support")]
-use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
 use crate::search::numeric::{add_to_centroid_sum, finish_centroid_mean_raw};
 use crate::search::rabitq::CentroidFormat;
@@ -50,52 +48,6 @@ const INTERNAL_MERGE_SCAN_LIMITS: ScanLimits = ScanLimits {
 
 /// The status of a step that completed an atomic merge or root collapse.
 const MERGED: StepStatus = StepStatus::TopologyCompleted { split: None };
-
-/// What one [`advance`] pass did.
-#[cfg(feature = "test-support")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum Advance {
-    /// Nothing to do: the partition is not merge- or collapse-eligible.
-    Idle,
-    /// No legal same-level `Ready` target exists; nothing was committed.
-    Stalled,
-    /// Concurrent epoch or target contention deferred the atomic merge.
-    Contended,
-    /// The atomic merge or single-child root collapse committed.
-    Completed,
-}
-
-/// Performs one bounded merge or single-child root collapse step for
-/// `partition` through the same driver as the Fixup dispatcher.
-#[cfg(feature = "test-support")]
-pub async fn advance<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    partition: PartitionKey,
-    retry: &RetryPolicy,
-) -> Result<Advance> {
-    let Some(authority) = reads::open_authority_read(backend, manifest, tree_id, partition).await?
-    else {
-        return Ok(Advance::Idle);
-    };
-    let step = advance_observed(
-        backend,
-        manifest,
-        tree_id,
-        partition,
-        StepContext::standalone(retry),
-        authority,
-    )
-    .await?;
-    Ok(match step.status {
-        StepStatus::Idle | StepStatus::Exposed { .. } | StepStatus::Drained { .. } => Advance::Idle,
-        StepStatus::Stalled => Advance::Stalled,
-        StepStatus::Contended => Advance::Contended,
-        StepStatus::TopologyCompleted { .. } => Advance::Completed,
-    })
-}
 
 /// Runs one atomic merge or single-child root collapse step from a validated
 /// authority snapshot.

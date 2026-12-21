@@ -26,7 +26,8 @@ use ktann::api::{
     DataType, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric, Mutation,
     PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
 };
-use ktann::maintenance::{fixup, merge, split};
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
+use ktann::maintenance::split;
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits};
@@ -739,9 +740,16 @@ async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
         crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(bucket)).await;
     let root = PartitionKey::new(1).expect("root");
     for _ in 0..16 {
-        fixup::advance_partition(&backend, &manifest, tid, root, &retry)
-            .await
-            .expect("split root");
+        fixup::advance_partition(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tid,
+            root,
+            None,
+            &retry,
+        )
+        .await
+        .expect("split root");
         let leaves = bucket_leaves(&backend, index_id, bucket).await;
         if leaves.len() == 2 && leaves.iter().all(|(_, s, _)| *s == PartitionState::Ready) {
             break;
@@ -772,7 +780,7 @@ async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
             .await
             .expect("insert");
     }
-    split::expose_targets(&backend, &manifest, tid, b, &retry)
+    split::expose_targets(StepDriver::Standalone(&backend), &manifest, tid, b, &retry)
         .await
         .expect("expose split");
     let states: Vec<_> = bucket_leaves(&backend, index_id, bucket)
@@ -896,9 +904,16 @@ async fn hot_underfull_leaf_backs_off_without_spinning_and_converges_after_churn
     let retry = RetryPolicy::for_fixup(&seed_cfg);
     let manifest = crate::support::read_manifest(&backend, index_id).await;
     for _ in 0..16 {
-        fixup::advance_partition(&backend, &manifest, stalled.tid, b, &retry)
-            .await
-            .expect("finish split");
+        fixup::advance_partition(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            stalled.tid,
+            b,
+            None,
+            &retry,
+        )
+        .await
+        .expect("finish split");
         if !bucket_leaves(&backend, index_id, 1)
             .await
             .iter()
@@ -1008,9 +1023,16 @@ async fn stalled_ready_merges_beside_draining_split_go_quiet() {
                 return leaves;
             }
             for pk in unsettled {
-                fixup::advance_partition(&backend, &manifest, tid, pk, &retry)
-                    .await
-                    .expect("split");
+                fixup::advance_partition(
+                    StepDriver::Standalone(&backend),
+                    &manifest,
+                    tid,
+                    pk,
+                    None,
+                    &retry,
+                )
+                .await
+                .expect("split");
             }
         }
         panic!("splits never settled");
@@ -1060,11 +1082,17 @@ async fn stalled_ready_merges_beside_draining_split_go_quiet() {
                 .await
                 .expect("insert");
         }
-        let exposed = split::expose_targets(&backend, &manifest, tid, peer, &retry)
-            .await
-            .expect("expose split");
+        let exposed = split::expose_targets(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tid,
+            peer,
+            &retry,
+        )
+        .await
+        .expect("expose split");
         assert!(
-            matches!(exposed, split::TargetExposure::Exposed { .. }),
+            matches!(exposed, StepStatus::Exposed { .. }),
             "expected peer {peer:?} to expose split, got {exposed:?}"
         );
     }
@@ -1497,9 +1525,15 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
 
     // Bucket 2: DrainingSplit source + two ReceivingSplit targets.
     let tid_2 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(2)).await;
-    split::expose_targets(&backend, &manifest, tid_2, root, &retry)
-        .await
-        .expect("expose split bucket 2");
+    split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tid_2,
+        root,
+        &retry,
+    )
+    .await
+    .expect("expose split bucket 2");
 
     // Buckets 3 & 4: complete split, then delete one record from the 2-entry
     // leaf to create an undersized Ready non-root leaf (`count=1 < min=2`).
@@ -1508,9 +1542,16 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         let tk = tree_key_for(bucket);
         let tid = crate::support::builders::tree_id_of(&backend, &manifest, &tk).await;
         for _ in 0..16_u64 {
-            fixup::advance_partition(&backend, &manifest, tid, root, &retry)
-                .await
-                .expect("complete split");
+            fixup::advance_partition(
+                StepDriver::Standalone(&backend),
+                &manifest,
+                tid,
+                root,
+                None,
+                &retry,
+            )
+            .await
+            .expect("complete split");
             let partitions = audit::list_partitions(&backend, index_id).await;
             if partitions
                 .iter()
@@ -1538,11 +1579,12 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     // Bucket 4: complete the leaf merge so its level-2 root is left with a
     // single child awaiting collapse after crash recovery.
     let tid_4 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(4)).await;
-    merge::advance(
-        &backend,
+    fixup::advance_partition(
+        StepDriver::Standalone(&backend),
         &manifest,
         tid_4,
         underfilled_leaf_4.expect("bucket 4 leaf"),
+        Some(FixupKind::Merge),
         &retry,
     )
     .await
@@ -1672,7 +1714,7 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     let retry = RetryPolicy::for_fixup(&seed_config);
     let tid_7 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(7)).await;
     split::expose_targets(
-        &backend,
+        StepDriver::Standalone(&backend),
         &manifest,
         tid_7,
         PartitionKey::new(1).expect("root"),
@@ -1987,13 +2029,16 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
     let tid = crate::support::builders::tree_id_of(&backend, &manifest, &tk).await;
     let retry = RetryPolicy::for_fixup(&runtime_config(0, 4, 8));
     // Expose the split so `pk(1)` is durably `DrainingSplit(count = 12)` with a hint.
-    let exposed = ktann::maintenance::split::expose_targets(&backend, &manifest, tid, root, &retry)
-        .await
-        .expect("expose");
-    assert!(matches!(
-        exposed,
-        ktann::maintenance::split::TargetExposure::Exposed { .. }
-    ));
+    let exposed = ktann::maintenance::split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tid,
+        root,
+        &retry,
+    )
+    .await
+    .expect("expose");
+    assert!(matches!(exposed, StepStatus::Exposed { .. }));
     seed.shutdown().await.expect("shutdown seed");
 
     // Reopen with a 200ms probe interval (jittered [200ms, 250ms]): the
@@ -2032,7 +2077,7 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
         .expect("remote drain batch");
     assert_eq!(
         drained,
-        ktann::maintenance::split::DrainStep::Drained {
+        StepStatus::Drained {
             moved: 8,
             remaining: 4,
         }
@@ -2306,11 +2351,15 @@ async fn stale_hint_cleanup_isolates_contended_hot_leaf_without_starving_cold_ne
     let tid_split =
         crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(100)).await;
     let root = PartitionKey::new(1).expect("root");
-    let split::TargetExposure::Exposed { left, .. } =
-        split::expose_targets(&backend, &manifest, tid_split, root, &retry)
-            .await
-            .expect("expose")
-    else {
+    let StepStatus::Exposed { left, .. } = split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tid_split,
+        root,
+        &retry,
+    )
+    .await
+    .expect("expose") else {
         panic!("expected exposed split");
     };
     // Plant a stale hint on the `ReceivingSplit` target `left`.

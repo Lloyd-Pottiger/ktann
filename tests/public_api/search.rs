@@ -15,6 +15,7 @@ use ktann::api::{
     OperationOptions, PayloadProjection, Predicate, Record, SearchOptions, SearchOutcome,
     SearchRequest, Value,
 };
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::digest::MultisetDigest;
@@ -653,9 +654,15 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     let key = tree_key(1);
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
 
-    ktann::maintenance::split::expose_targets(&backend, &manifest, tree_id, pk(1), &retry)
-        .await
-        .expect("expose");
+    ktann::maintenance::split::expose_targets(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tree_id,
+        pk(1),
+        &retry,
+    )
+    .await
+    .expect("expose");
 
     // Warm the cache on the freshly exposed empty targets, then drain one batch
     // and insert a foreground record, each advancing the target's Leaf Counter.
@@ -718,7 +725,7 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
         ktann::maintenance::split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry)
             .await
             .expect("drain remaining"),
-        ktann::maintenance::split::DrainStep::Drained { remaining, .. } if remaining > 0
+        StepStatus::Drained { remaining, .. } if remaining > 0
     ) {}
     ktann::maintenance::split::complete_split(&backend, &manifest, tree_id, pk(1), &retry)
         .await
@@ -1834,14 +1841,20 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     let key = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tree key");
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
     let retry = ktann::runtime::RetryPolicy::for_fixup(&ktann::api::RuntimeConfig::default());
-    let split = ktann::maintenance::split::advance(&backend, &manifest, tree_id, pk(1), &retry)
-        .await
-        .expect("root split");
+    let split = fixup::advance_partition(
+        StepDriver::Standalone(&backend),
+        &manifest,
+        tree_id,
+        pk(1),
+        Some(FixupKind::Split),
+        &retry,
+    )
+    .await
+    .expect("root split");
     assert!(matches!(
         split,
-        ktann::maintenance::split::Advance::Completed {
-            parent: Some(new_root),
-            ..
+        StepStatus::TopologyCompleted {
+            split: Some((_, _, Some(new_root))),
         } if new_root != pk(1)
     ));
 

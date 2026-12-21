@@ -308,7 +308,7 @@ async fn exercise_child_delta_updates<B: Backend>(
     fault: &dyn Fn(&'static str, usize),
 ) {
     use ktann::api::{IndexConfig, PartitionKey, SearchOptions, SearchRequest, VerifyOptions};
-    use ktann::maintenance::fixup;
+    use ktann::maintenance::fixup::{self, StepDriver};
     use ktann::runtime::RetryPolicy;
     use ktann::storage::ReadLogicalTxn;
     use ktann::storage::keys::{self, TreeKey};
@@ -378,9 +378,17 @@ async fn exercise_child_delta_updates<B: Backend>(
         async move {
             for round in 0..16_usize {
                 fault(phase, attempt.saturating_add(round));
-                let res = fixup::advance_partition(backend, &manifest, tree_id, pk, &retry).await;
+                let res = fixup::advance_partition(
+                    StepDriver::Standalone(backend),
+                    &manifest,
+                    tree_id,
+                    pk,
+                    None,
+                    &retry,
+                )
+                .await;
                 match res {
-                    Ok(()) => return,
+                    Ok(_) => return,
                     Err(err)
                         if matches!(
                             err.kind(),

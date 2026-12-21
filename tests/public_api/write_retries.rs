@@ -7,6 +7,7 @@ use ktann::api::{
     ErrorKind, GetOptions, IndexConfig, Metric, OperationOptions, PartitionKey, Record,
     RuntimeConfig,
 };
+use ktann::maintenance::fixup::{self, FixupKind, StepDriver};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitFault, TestConfig, WriteFaultPoint};
@@ -204,11 +205,12 @@ async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
                     .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
                     .unwrap(),
             );
-            let result = ktann::maintenance::split::advance(
-                &backend,
+            let result = fixup::advance_partition(
+                StepDriver::Standalone(&backend),
                 &manifest,
                 ktann::api::TreeId::new(1).unwrap(),
                 PartitionKey::new(1).unwrap(),
+                Some(FixupKind::Split),
                 &retry,
             )
             .await;

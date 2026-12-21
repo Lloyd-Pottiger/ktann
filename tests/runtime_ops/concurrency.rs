@@ -29,13 +29,12 @@ use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, LogicalIndexId, Metric,
     PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
 };
-use ktann::maintenance::merge::{self, Advance as MergeAdvance};
-use ktann::maintenance::split::{self, Advance as SplitAdvance};
+use ktann::maintenance::fixup::{self, StepDriver, StepStatus};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::keys::TreeKey;
 
 use crate::support::oracle::{Model, ModelRecord};
-use crate::support::topology_probe::{Work, collect_candidates};
+use crate::support::topology_probe::collect_candidates;
 use crate::support::{MemoryBackend, Rng, TestConfig, audit};
 
 /// The base seed every per-task script derives from.
@@ -335,7 +334,7 @@ async fn drive_maintenance(
             .iter()
             .find(|(tree_key, partition, _)| !declined.contains(&(tree_key.clone(), *partition)))
             .cloned();
-        let Some((tree_key, partition, work)) = candidate else {
+        let Some((tree_key, partition, kind)) = candidate else {
             if mutations_done.load(Ordering::SeqCst) {
                 break;
             }
@@ -345,31 +344,28 @@ async fn drive_maintenance(
         };
         let tree_id = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key).await;
         stats.advances += 1;
-        let progress = match work {
-            Work::Split => {
-                match split::advance(&backend, &manifest, tree_id, partition, &retry).await {
-                    Ok(SplitAdvance::Completed { .. }) => {
-                        stats.splits += 1;
-                        true
-                    }
-                    Ok(SplitAdvance::Idle) => false,
-                    Ok(_) => true,
-                    Err(error) if error.kind() == ErrorKind::ContentionExhausted => false,
-                    Err(error) => panic!("split advance failed: {error:?}"),
+        let progress = match fixup::advance_partition(
+            StepDriver::Standalone(&backend),
+            &manifest,
+            tree_id,
+            partition,
+            Some(kind),
+            &retry,
+        )
+        .await
+        {
+            Ok(StepStatus::TopologyCompleted { split }) => {
+                if split.is_some() {
+                    stats.splits += 1;
+                } else {
+                    stats.merges += 1;
                 }
+                true
             }
-            Work::Merge => {
-                match merge::advance(&backend, &manifest, tree_id, partition, &retry).await {
-                    Ok(MergeAdvance::Completed) => {
-                        stats.merges += 1;
-                        true
-                    }
-                    Ok(MergeAdvance::Idle | MergeAdvance::Stalled) => false,
-                    Ok(_) => true,
-                    Err(error) if error.kind() == ErrorKind::ContentionExhausted => false,
-                    Err(error) => panic!("merge advance failed: {error:?}"),
-                }
-            }
+            Ok(StepStatus::Idle | StepStatus::Stalled) => false,
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::ContentionExhausted => false,
+            Err(error) => panic!("{kind:?} advance failed: {error:?}"),
         };
         if progress {
             declined.clear();
