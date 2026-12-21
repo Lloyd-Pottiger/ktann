@@ -1672,23 +1672,14 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
 #[cfg(test)]
 mod tests {
     use crate::api::IndexName;
+    use crate::storage::test_support::{budget, limits};
     use crate::storage::values::{IndexLifecycle, StoredHeader};
 
     use super::*;
 
     #[test]
     fn mutation_builder_emits_canonical_key_order() {
-        let mut builder = MutationBuilder::bootstrap(
-            HardLimits {
-                max_key_bytes: 1_024,
-                max_value_bytes: 1_024,
-            },
-            AdmissionBudget {
-                max_mutations: 2,
-                max_mutation_bytes: 2_048,
-                mutation_key_overhead_bytes: 0,
-            },
-        );
+        let mut builder = MutationBuilder::bootstrap(limits(), budget());
         let key_z = keys::name_directory_key(&IndexName::new("z").expect("valid name"));
         let key_a = keys::name_directory_key(&IndexName::new("a").expect("valid name"));
         builder.delete_bytes(key_z.clone()).expect("queue z");
@@ -1800,17 +1791,8 @@ mod tests {
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
         let tree_id = TreeId::INITIAL;
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 1_024,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 16,
-            max_mutation_bytes: 4_096,
-            mutation_key_overhead_bytes: 0,
-        };
         let mut txn =
-            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
+            WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits(), budget());
 
         let before = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
         let inside_a = Bytes::from(keys::header_key(id(1), tree_id, pk(2)));
@@ -1839,15 +1821,7 @@ mod tests {
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
         let tree_id = TreeId::INITIAL;
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 4_096,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 8,
-            max_mutation_bytes: 4_096,
-            mutation_key_overhead_bytes: 4,
-        };
+        let (limits, budget) = (limits(), budget());
         let mut txn =
             WriteLogicalTxn::for_index(RecordingWriteTxn::default(), &manifest, limits, budget);
 
@@ -1908,15 +1882,6 @@ mod tests {
         let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
         let bad_tk = TreeKey::encode(&[], &[]).unwrap();
         let tid1 = TreeId::new(1).unwrap();
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 4_096,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 8,
-            max_mutation_bytes: 4_096,
-            mutation_key_overhead_bytes: 0,
-        };
 
         let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, 0.5_f32])
             .unwrap()
@@ -1924,7 +1889,7 @@ mod tests {
         let entry = LeafEntry::new(Vec::<Value>::new(), code);
         let raw_entry = Bytes::from(entry.encode(&manifest).unwrap());
 
-        let mut builder = MutationBuilder::for_index(&manifest, limits, budget);
+        let mut builder = MutationBuilder::for_index(&manifest, limits(), budget());
         builder
             .put_bytes(
                 keys::tree_manifest_key(id(1), &tk1),
@@ -2003,8 +1968,7 @@ mod tests {
     async fn ingest_bulk_run_validates_bounds_and_clears_read_cache() {
         use crate::api::{IndexConfig, Metric};
         use crate::storage::backend::{
-            AdmissionBudget, BulkRun, CommitStart, HardLimits, Mutation, ReadOps, ScanLimits,
-            ScanPage, WriteTxn,
+            BulkRun, CommitStart, Mutation, ReadOps, ScanLimits, ScanPage, WriteTxn,
         };
         use crate::storage::test_support::id;
 
@@ -2098,22 +2062,12 @@ mod tests {
             IndexManifest::new(IndexLifecycle::Building, id(1), config, [3; 32]).unwrap();
         let manifest_key = Bytes::from(keys::manifest_key(id(1)));
         let manifest_val = Bytes::from(manifest.encode().unwrap());
-        let limits = HardLimits {
-            max_key_bytes: 10_000,
-            max_value_bytes: 100_000,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 100,
-            max_mutation_bytes: 1_000_000,
-            mutation_key_overhead_bytes: 0,
-        };
-
         let raw = StrictBulkTxn {
             ingested: false,
             manifest_key: manifest_key.clone(),
             manifest_val,
         };
-        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits(), budget());
         let loaded = txn.get_raw_for_update(manifest_key.clone()).await.unwrap();
         assert!(loaded.is_some());
 

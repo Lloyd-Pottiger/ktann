@@ -422,8 +422,7 @@ pub(crate) async fn warm_keys<T: WriteTxn>(txn: &mut WriteLogicalTxn<'_, T>, key
 #[cfg(test)]
 mod tests {
     use crate::api::{IndexConfig, Metric, TreeId};
-    use crate::storage::backend::{AdmissionBudget, HardLimits};
-    use crate::storage::test_support::{FailingTxn, id, pk};
+    use crate::storage::test_support::{FailingTxn, budget, id, limits, pk};
     use crate::storage::values::{
         IndexLifecycle, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionTransition,
     };
@@ -440,15 +439,8 @@ mod tests {
         let txn = WriteLogicalTxn::for_index(
             FailingTxn::<crate::storage::backend::NoBulkRun>::new(),
             &manifest,
-            HardLimits {
-                max_key_bytes: 1_024,
-                max_value_bytes: 4_096,
-            },
-            AdmissionBudget {
-                max_mutations: 64,
-                max_mutation_bytes: 16_384,
-                mutation_key_overhead_bytes: 0,
-            },
+            limits(),
+            budget(),
         );
         let tid = TreeId::INITIAL;
         let mut leaves = LeafAccumulator::new();

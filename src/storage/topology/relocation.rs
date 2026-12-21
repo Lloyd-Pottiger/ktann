@@ -791,14 +791,9 @@ mod tests {
 
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, TreeId, Value};
     use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
-    use crate::storage::WriteLogicalTxn;
-    use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::keys;
-    use crate::storage::test_support::{RecordingWriteTxn, id, pk};
-    use crate::storage::values::{
-        IndexLifecycle, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, PartitionHeader,
-        PartitionTransition, RecordLocation,
-    };
+    use crate::storage::test_support::{RecordingWriteTxn, TopologyFixture, id, pk, test_manifest};
+    use crate::storage::values::{LeafCounter, LeafEntry, PartitionHeader, PartitionTransition};
 
     use super::{
         LockedSplitTargets, RawLeafDrainEntry, read_raw_leaf_drain_candidates,
@@ -808,15 +803,6 @@ mod tests {
     #[tokio::test]
     async fn raw_leaf_relocation_reencodes_entries_with_commutative_counts() {
         let tree_id = TreeId::INITIAL;
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 4_096,
-        };
-        let bud = AdmissionBudget {
-            max_mutations: 128,
-            max_mutation_bytes: 65_536,
-            mutation_key_overhead_bytes: 0,
-        };
 
         for with_fields in [false, true] {
             let mut cfg = IndexConfig::new(2, Metric::L2)
@@ -828,7 +814,7 @@ mod tests {
                     .with_fields(vec![FieldSchema::new("score", DataType::I64).unwrap()])
                     .unwrap();
             }
-            let manifest = IndexManifest::new(IndexLifecycle::Active, id(7), cfg, [3; 32]).unwrap();
+            let manifest = test_manifest(7, cfg, [3; 32]);
 
             let make_raw_leaf = |field_val: i64| -> Bytes {
                 let fields = if with_fields {
@@ -848,15 +834,9 @@ mod tests {
             let counter = |txn: &RecordingWriteTxn, partition| {
                 LeafCounter::decode(txn.value(&counter_key(partition)).unwrap()).unwrap()
             };
-            let put_counter = |raw: &mut RecordingWriteTxn, partition, count, epoch| {
-                raw.insert(
-                    counter_key(partition),
-                    Bytes::from(LeafCounter::new(count, epoch).encode()),
-                );
-            };
+            let center = LeafCenter::quantize(&[0.5, 0.5]).unwrap();
 
             // ---- Split raw relocation ----
-            let mut raw = RecordingWriteTxn::default();
             let r1 = Bytes::from_static(b"r1");
             let r2 = Bytes::from_static(b"r2");
             let gone = Bytes::from_static(b"gone");
@@ -882,32 +862,17 @@ mod tests {
                 PartitionTransition::ReceivingSplit { source: pk(1) },
             )
             .unwrap();
-            put_counter(&mut raw, pk(1), 2, 1);
+            // Counters without Headers: relocation must never read a Header.
+            let mut topo = TopologyFixture::new(&manifest, tree_id);
+            topo.insert(counter_key(pk(1)), LeafCounter::new(2, 1).encode())
+                .record(pk(1), &r1, &raw_e1)
+                .record(pk(1), &r2, &raw_e2);
             for target in [pk(2), pk(3)] {
-                put_counter(&mut raw, target, 0, 0);
+                // Split targets carry their own LeafCenters for re-encoding.
+                topo.insert(counter_key(target), LeafCounter::new(0, 0).encode())
+                    .center(target, &center);
             }
-            for (rid, raw_bytes) in [(&r1, &raw_e1), (&r2, &raw_e2)] {
-                raw.insert(
-                    Bytes::from(keys::leaf_entry_key(id(7), tree_id, pk(1), rid).unwrap()),
-                    raw_bytes.clone(),
-                );
-                raw.insert(
-                    Bytes::from(keys::location_key(id(7), rid).unwrap()),
-                    Bytes::from(RecordLocation::new(tree_id, pk(1)).encode()),
-                );
-            }
-            // Split targets carry their own LeafCenters for re-encoding.
-            for target in [pk(2), pk(3)] {
-                raw.insert(
-                    Bytes::from(keys::leaf_center_key(id(7), tree_id, target)),
-                    Bytes::from(
-                        LeafCenterValue::new(LeafCenter::quantize(&[0.5, 0.5]).unwrap())
-                            .encode(&manifest)
-                            .unwrap(),
-                    ),
-                );
-            }
-            let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, bud);
+            let mut txn = topo.write_txn();
             let ids = [r1.clone(), gone.clone(), r2.clone()];
             let targets = [pk(2), pk(2), pk(3)];
             let slots = read_raw_leaf_drain_candidates(&mut txn, tree_id, pk(1), &ids)
@@ -991,7 +956,7 @@ mod tests {
             assert_eq!(counter(&after, pk(1)), LeafCounter::new(0, 3));
             assert_eq!(
                 &moved[moved.len() - code_len..],
-                ValidatedRaBitQ::encode(&[1.0, 0.5], &LeafCenter::quantize(&[0.5, 0.5]).unwrap())
+                ValidatedRaBitQ::encode(&[1.0, 0.5], &center)
                     .unwrap()
                     .as_bytes()
                     .as_ref()
@@ -1005,12 +970,12 @@ mod tests {
             );
 
             // Corrupt raw LeafEntry fails closed during candidate validation.
-            let mut bad_raw = RecordingWriteTxn::default();
-            bad_raw.insert(
-                Bytes::from(keys::leaf_entry_key(id(7), tree_id, pk(1), &r1).unwrap()),
-                Bytes::from_static(b"corrupt"),
+            let mut bad = TopologyFixture::new(&manifest, tree_id);
+            bad.insert(
+                keys::leaf_entry_key(id(7), tree_id, pk(1), &r1).unwrap(),
+                &b"corrupt"[..],
             );
-            let mut bad_txn = WriteLogicalTxn::for_index(bad_raw, &manifest, limits, bud);
+            let mut bad_txn = bad.write_txn();
             assert_eq!(
                 read_raw_leaf_drain_candidates(&mut bad_txn, tree_id, pk(1), &[r1])
                     .await
@@ -1021,17 +986,9 @@ mod tests {
 
             // Duplicate `record_id`s in `stage_merge_leaf_moves` fail closed
             // with `Corruption` so `LeafCounter` cannot double-count a coalesced write.
-            let mut merge_raw = RecordingWriteTxn::default();
-            merge_raw.insert(
-                Bytes::from(keys::leaf_center_key(id(7), tree_id, pk(2))),
-                Bytes::from(
-                    LeafCenterValue::quantize(&[0.5, 0.5])
-                        .unwrap()
-                        .encode(&manifest)
-                        .unwrap(),
-                ),
-            );
-            let mut merge_txn = WriteLogicalTxn::for_index(merge_raw, &manifest, limits, bud);
+            let mut merge = TopologyFixture::new(&manifest, tree_id);
+            merge.center(pk(2), &center);
+            let mut merge_txn = merge.write_txn();
             let mut mutations = merge_txn.mutations();
             let mut ready_targets = std::collections::BTreeMap::new();
             ready_targets.insert(

@@ -349,18 +349,25 @@ mod tests {
         let writer = history.register();
         history.record(vec![Bytes::from_static(b"k5")], vec![range(b"r2", b"r6")]);
 
-        // Point write inside protected range conflicts; exclusive end does not.
-        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"k0", b"k9")]));
-        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"k5", b"k6")]));
-        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"k0", b"k5")]));
-        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"k6", b"k9")]));
-
-        // Overlapping range write conflicts; touching endpoints do not.
-        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"r0", b"r3")]));
-        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"r5", b"r9")]));
-        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"r3", b"r4")]));
-        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"r0", b"r2")]));
-        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"r6", b"r9")]));
+        for (start, end, conflicts) in [
+            // Point write inside protected range conflicts; exclusive end does not.
+            (&b"k0"[..], &b"k9"[..], true),
+            (b"k5", b"k6", true),
+            (b"k0", b"k5", false),
+            (b"k6", b"k9", false),
+            // Overlapping range write conflicts; touching endpoints do not.
+            (b"r0", b"r3", true),
+            (b"r5", b"r9", true),
+            (b"r3", b"r4", true),
+            (b"r0", b"r2", false),
+            (b"r6", b"r9", false),
+        ] {
+            assert_eq!(
+                history.has_conflict(writer, &BTreeSet::new(), &[range(start, end)]),
+                conflicts,
+                "{start:?}..{end:?}"
+            );
+        }
 
         let later = history.register();
         assert!(!history.has_conflict(later, &BTreeSet::new(), &[range(b"k0", b"z")]));
@@ -371,33 +378,26 @@ mod tests {
 
     #[test]
     fn evicting_needed_evidence_raises_the_floor() {
-        let mut history = ConflictHistory::with_max_commits(2);
-        let old = history.register();
-        for key in [b"a", b"b", b"c"] {
-            history.record(vec![Bytes::copy_from_slice(key)], Vec::new());
+        // The commit-count bound, and 101 commits x 1,000 keys exceeding the
+        // 100,000-reference bound while staying far below the byte bound and
+        // the commit-count bound.
+        for (mut history, commits, keys_per_commit) in [
+            (ConflictHistory::with_max_commits(2), 3, 1),
+            (ConflictHistory::default(), 101, 1_000),
+        ] {
+            let old = history.register();
+            for commit in 0..commits {
+                let written = (0..keys_per_commit)
+                    .map(|key| Bytes::from(format!("{commit}-{key}")))
+                    .collect();
+                history.record(written, Vec::new());
+            }
+            assert!(history.has_conflict(old, &keys(&[b"unrelated"]), &[]));
+            assert!(history.has_conflict(old, &BTreeSet::new(), &[range(b"x", b"z")]));
+            let fresh = history.register();
+            assert!(!history.has_conflict(fresh, &keys(&[b"0-0"]), &[]));
+            assert!(!history.has_conflict(fresh, &BTreeSet::new(), &[range(b"0", b"z")]));
         }
-        assert!(history.has_conflict(old, &keys(&[b"unrelated"]), &[]));
-        assert!(history.has_conflict(old, &BTreeSet::new(), &[range(b"x", b"z")]));
-        let fresh = history.register();
-        assert!(!history.has_conflict(fresh, &keys(&[b"a"]), &[]));
-        assert!(!history.has_conflict(fresh, &BTreeSet::new(), &[range(b"a", b"z")]));
-    }
-
-    #[test]
-    fn written_key_bound_raises_the_floor_for_an_old_writer() {
-        let mut history = ConflictHistory::default();
-        let old = history.register();
-        // 101 commits x 1,000 keys exceed the 100,000-reference bound while
-        // staying far below the byte bound and the commit-count bound.
-        for commit in 0..101 {
-            let written = (0..1_000)
-                .map(|key| Bytes::from(format!("{commit}-{key}")))
-                .collect();
-            history.record(written, Vec::new());
-        }
-        assert!(history.has_conflict(old, &keys(&[b"unrelated"]), &[]));
-        let fresh = history.register();
-        assert!(!history.has_conflict(fresh, &keys(&[b"unrelated"]), &[]));
     }
 
     #[test]

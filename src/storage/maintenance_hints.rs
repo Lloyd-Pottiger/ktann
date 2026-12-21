@@ -375,25 +375,29 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_excludes_stable_non_actionable_partitions() {
+    fn eligibility_excludes_stable_states_and_keeps_source_states() {
         let config = config();
         let root = PartitionKey::INITIAL_ROOT;
         let child = PartitionKey::new(2).expect("child");
-
-        assert!(!is_actionable(
-            &config,
-            header(root, 0, PartitionTransition::Ready)
-        ));
-        assert!(!is_actionable(
-            &config,
-            header(root, 8, PartitionTransition::Ready)
-        ));
-        let target = header(
-            child,
-            9,
-            PartitionTransition::ReceivingSplit { source: root },
-        );
-        assert!(!is_actionable(&config, target));
+        let draining = PartitionTransition::DrainingSplit {
+            left: PartitionKey::new(3).unwrap(),
+            right: PartitionKey::new(4).unwrap(),
+        };
+        let receiving = PartitionTransition::ReceivingSplit { source: root };
+        for (partition, count, transition, actionable) in [
+            // An empty or full Ready root and an oversized split target are stable.
+            (root, 0, PartitionTransition::Ready, false),
+            (root, 8, PartitionTransition::Ready, false),
+            (child, 9, receiving, false),
+            // A draining split source stays actionable until it finishes.
+            (child, 4, draining, true),
+        ] {
+            assert_eq!(
+                is_actionable(&config, header(partition, count, transition)),
+                actionable,
+                "{transition:?} with {count} entries"
+            );
+        }
     }
 
     #[test]
@@ -442,17 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_keeps_source_states() {
-        let config = config();
-        let child = PartitionKey::new(2).expect("child");
-        let draining = PartitionTransition::DrainingSplit {
-            left: PartitionKey::new(3).unwrap(),
-            right: PartitionKey::new(4).unwrap(),
-        };
-        assert!(is_actionable(&config, header(child, 4, draining)));
-    }
-
-    #[test]
     fn only_an_actionable_boundary_crossing_counts() {
         let config = config();
         let root = PartitionKey::INITIAL_ROOT;
@@ -476,32 +469,10 @@ mod tests {
 
         use bytes::Bytes;
 
-        use crate::storage::backend::{AdmissionBudget, HardLimits};
-        use crate::storage::test_support::{
-            MockReadTxn, RecordingWriteTxn, id, pk, test_manifest, tid,
-        };
+        use crate::storage::test_support::{TopologyFixture, id, pk, test_manifest, tid};
 
         let manifest = test_manifest(1, config(), [0; 32]);
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 4_096,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 64,
-            max_mutation_bytes: 1 << 20,
-            mutation_key_overhead_bytes: 0,
-        };
         let tree = tid(1);
-
-        let seed =
-            |raw: &mut RecordingWriteTxn, partition: PartitionKey, hdr: Option<PartitionHeader>| {
-                raw.insert(keys::maintenance_hint_key(id(1), tree, partition), []);
-                if let Some(hdr) = hdr {
-                    for (k, v) in topology::header_entries(id(1), tree, partition, hdr) {
-                        raw.insert(k, v);
-                    }
-                }
-            };
 
         let ready_leaf =
             PartitionHeader::new(1, 4, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
@@ -517,12 +488,16 @@ mod tests {
         let oversized_leaf =
             PartitionHeader::new(1, 9, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
 
-        let mut raw = RecordingWriteTxn::new(MockReadTxn::default());
-        seed(&mut raw, pk(2), Some(ready_leaf));
-        seed(&mut raw, pk(3), Some(receiving_leaf));
-        seed(&mut raw, pk(4), Some(internal_ok));
-        seed(&mut raw, pk(5), None); // absent/retired
-        seed(&mut raw, pk(6), Some(oversized_leaf)); // actionable -> skip & do not protect
+        let mut topo = TopologyFixture::new(&manifest, tree);
+        topo.hint(pk(2))
+            .header(pk(2), ready_leaf)
+            .hint(pk(3))
+            .header(pk(3), receiving_leaf)
+            .hint(pk(4))
+            .header(pk(4), internal_ok)
+            .hint(pk(5)) // absent/retired
+            .hint(pk(6))
+            .header(pk(6), oversized_leaf); // actionable -> skip & do not protect
 
         let candidates = [
             (tree, pk(2)),
@@ -531,7 +506,7 @@ mod tests {
             (tree, pk(5)),
             (tree, pk(6)),
         ];
-        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        let mut txn = topo.write_txn();
         let res = delete_stale_batch(&mut txn, &candidates, None)
             .await
             .expect("delete stale");
@@ -563,16 +538,19 @@ mod tests {
         }
 
         // Retry with epoch change on pk(2): pk(2) is dropped, unchanged pk(3) proceeds.
-        let mut raw2 = RecordingWriteTxn::new(MockReadTxn::default());
         let hot_leaf =
             PartitionHeader::new(1, 5, 2, Some(pk(1)), PartitionTransition::Ready).unwrap();
-        seed(&mut raw2, pk(2), Some(hot_leaf));
-        seed(&mut raw2, pk(3), Some(ready_leaf));
+        let mut topo2 = TopologyFixture::new(&manifest, tree);
+        topo2
+            .hint(pk(2))
+            .header(pk(2), hot_leaf)
+            .hint(pk(3))
+            .header(pk(3), ready_leaf);
         let prev = vec![
             (tree, pk(2), Some(ready_leaf)),
             (tree, pk(3), Some(ready_leaf)),
         ];
-        let mut txn2 = WriteLogicalTxn::for_index(raw2, &manifest, limits, budget);
+        let mut txn2 = topo2.write_txn();
         let res2 = delete_stale_batch(&mut txn2, &[(tree, pk(2)), (tree, pk(3))], Some(&prev))
             .await
             .expect("epoch-diff retry");
@@ -583,15 +561,15 @@ mod tests {
         assert!(!after2.contains(&keys::maintenance_hint_key(id(1), tree, pk(3))));
 
         // Retry with NO view change on 4 candidates: bisects into 2 + 2.
-        let mut raw3 = RecordingWriteTxn::new(MockReadTxn::default());
+        let mut topo3 = TopologyFixture::new(&manifest, tree);
         let mut four = Vec::new();
         let mut prev4 = Vec::new();
         for p in [pk(2), pk(3), pk(4), pk(5)] {
-            seed(&mut raw3, p, Some(ready_leaf));
+            topo3.hint(p).header(p, ready_leaf);
             four.push((tree, p));
             prev4.push((tree, p, Some(ready_leaf)));
         }
-        let mut txn3 = WriteLogicalTxn::for_index(raw3, &manifest, limits, budget);
+        let mut txn3 = topo3.write_txn();
         let res3 = delete_stale_batch(&mut txn3, &four, Some(&prev4))
             .await
             .expect("bisect retry");

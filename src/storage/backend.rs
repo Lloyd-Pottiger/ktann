@@ -1540,48 +1540,54 @@ mod tests {
     }
 
     #[test]
-    fn scan_successor_appends_zero_below_the_ceiling() {
-        assert_eq!(scan_successor(b"", 16), b"\x00");
-        assert_eq!(scan_successor(b"a", 16), b"a\x00");
-        assert_eq!(scan_successor(b"a\xff", 16), b"a\xff\x00");
-    }
-
-    #[test]
-    fn scan_successor_at_the_ceiling_uses_the_prefix_end_successor() {
-        // A key at the ceiling has no room for an extension, so the successor
-        // must increment the last non-0xFF byte and truncate instead.
-        assert_eq!(scan_successor(b"ab", 2), b"ac");
-        assert_eq!(scan_successor(b"a\xff", 2), b"b");
-        assert_eq!(scan_successor(b"\x01\xff\xff", 3), b"\x02");
-    }
-
-    fn single_item_page(key: &[u8]) -> ScanPageBuilder {
-        let mut page = ScanPageBuilder::new(ScanLimits {
-            item_limit: 1,
-            byte_limit: 8,
-        })
-        .unwrap();
-        assert!(page.try_push(key, &b"1"[..]).unwrap());
-        page
-    }
-
-    #[test]
-    fn continued_page_respects_the_key_length_ceiling() {
-        for (key, limit, next) in [
-            (b"a".as_slice(), 1024, b"a\x00".as_slice()),
-            (b"ab".as_slice(), 2, b"ac".as_slice()),
+    fn scan_successor_extends_below_the_ceiling_and_increments_at_it() {
+        for (key, ceiling, next) in [
+            // Below the ceiling the successor appends a zero byte.
+            (&b""[..], 16, &b"\x00"[..]),
+            (b"a", 16, b"a\x00"),
+            (b"a\xff", 16, b"a\xff\x00"),
+            // A key at the ceiling has no room for an extension, so the
+            // successor must increment the last non-0xFF byte and truncate.
+            (b"ab", 2, b"ac"),
+            (b"a\xff", 2, b"b"),
+            (b"\x01\xff\xff", 3, b"\x02"),
         ] {
-            let page = single_item_page(key).continued(limit).unwrap();
-            assert!(!page.is_terminal());
-            assert_eq!(page.next_start().unwrap().as_ref(), next);
+            assert_eq!(scan_successor(key, ceiling), next, "{key:?} at {ceiling}");
         }
     }
 
     #[test]
-    fn terminal_page_has_no_continuation() {
-        let page = single_item_page(b"a").terminal();
+    fn page_continuation_respects_the_key_ceiling_and_requires_an_item() {
+        let page_of = |key: &[u8]| {
+            let mut page = ScanPageBuilder::new(ScanLimits {
+                item_limit: 1,
+                byte_limit: 8,
+            })
+            .unwrap();
+            if !key.is_empty() {
+                assert!(page.try_push(key, &b"1"[..]).unwrap());
+            }
+            page
+        };
+        for (key, limit, next) in [
+            (b"a".as_slice(), 1024, b"a\x00".as_slice()),
+            (b"ab".as_slice(), 2, b"ac".as_slice()),
+        ] {
+            let page = page_of(key).continued(limit).unwrap();
+            assert!(!page.is_terminal());
+            assert_eq!(page.next_start().unwrap().as_ref(), next);
+        }
+
+        // A terminal page has no continuation.
+        let page = page_of(b"a").terminal();
         assert!(page.is_terminal());
         assert!(page.next_start().is_none());
+
+        // An empty page cannot continue.
+        assert_eq!(
+            page_of(b"").continued(1024).unwrap_err().kind(),
+            ErrorKind::Backend
+        );
     }
 
     #[test]
@@ -1620,16 +1626,6 @@ mod tests {
                 (Bytes::from_static(b"k2"), Bytes::from_static(b"v2")),
             ]
         );
-    }
-
-    #[test]
-    fn empty_non_terminal_page_is_rejected() {
-        let page = ScanPageBuilder::new(ScanLimits {
-            item_limit: 1,
-            byte_limit: 8,
-        })
-        .unwrap();
-        assert_eq!(page.continued(1024).unwrap_err().kind(), ErrorKind::Backend);
     }
 
     #[test]

@@ -1,126 +1,80 @@
 //! Paged discovery, incoming-edge resolution, and conflict-read coverage.
 use super::*;
 use crate::api::{IndexConfig, LogicalIndexId, Metric, TreeId};
-use crate::storage::ReadLogicalTxn;
-use crate::storage::backend::{AdmissionBudget, HardLimits};
 use crate::storage::keys::{self, TreeKey};
-use crate::storage::test_support::{MockReadTxn, RecordingWriteTxn, pk};
-use crate::storage::topology::header_entries;
-use crate::storage::values::{IndexLifecycle, StoredHeader, TreeManifest, TreeReverse};
+use crate::storage::test_support::{RecordingWriteTxn, TopologyFixture, pk};
+use crate::storage::values::{IndexLifecycle, StoredHeader};
 use bytes::Bytes;
 
-/// Opens a recording write transaction over `read` with key recording on.
-fn proof_write(
-    manifest: &IndexManifest,
-    read: MockReadTxn,
-) -> WriteLogicalTxn<'_, RecordingWriteTxn> {
+/// Opens a recording write transaction over `topo` with key recording on.
+fn proof_write<'m>(
+    manifest: &'m IndexManifest,
+    topo: &TopologyFixture<'_>,
+) -> WriteLogicalTxn<'m, RecordingWriteTxn> {
     WriteLogicalTxn::for_index(
-        RecordingWriteTxn::new(read.with_key_recording()),
+        RecordingWriteTxn::new(topo.read().with_key_recording()),
         manifest,
-        HardLimits {
-            max_key_bytes: 10_000,
-            max_value_bytes: 1 << 20,
-        },
-        AdmissionBudget {
-            max_mutations: 1_000,
-            max_mutation_bytes: 1 << 20,
-            mutation_key_overhead_bytes: 0,
-        },
+        crate::storage::test_support::limits(),
+        crate::storage::test_support::budget(),
     )
 }
 
-fn fixture() -> (IndexManifest, TreeKey, TreeId, Vec<(Bytes, Bytes)>) {
-    let manifest = IndexManifest::new(
+fn manifest() -> IndexManifest {
+    IndexManifest::new(
         IndexLifecycle::Active,
         LogicalIndexId::new(1).unwrap(),
         IndexConfig::new(2, Metric::L2).unwrap(),
         [0; 32],
     )
-    .unwrap();
-    let tree = TreeKey::encode(&[], &[]).unwrap();
-    let tree_id = TreeId::INITIAL;
-    let index = manifest.logical_index_id();
-    let mut rows = vec![
-        (
-            Bytes::from(keys::manifest_key(index)),
-            Bytes::from(manifest.encode().unwrap()),
-        ),
-        (
-            Bytes::from(keys::tree_manifest_key(index, &tree)),
-            Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
-        ),
-        (
-            Bytes::from(keys::tree_reverse_key(index, tree_id)),
-            Bytes::from(TreeReverse::new(tree.clone()).encode(&manifest).unwrap()),
-        ),
-    ];
+    .unwrap()
+}
+
+/// Seeds level-3 root pk(1) over level-2 pk(2) and pk(3), whose Child
+/// Entries name pk(4) and pk(5) respectively.
+fn fixture(manifest: &IndexManifest) -> TopologyFixture<'_> {
+    let mut topo = TopologyFixture::new(manifest, TreeId::INITIAL);
+    topo.index_manifest()
+        .tree(&TreeKey::encode(&[], &[]).unwrap(), pk(1));
     for (key, level, count, parent_hint) in [
         (1, 3, 2, None),
         (2, 2, 1, Some(pk(1))),
         (3, 2, 1, Some(pk(1))),
     ] {
-        rows.push((
-            Bytes::from(keys::header_key(index, tree_id, pk(key))),
-            Bytes::from(
-                StoredHeader::from(
-                    PartitionHeader::new(level, count, 7, parent_hint, PartitionTransition::Ready)
-                        .unwrap(),
-                )
-                .encode()
-                .unwrap(),
-            ),
-        ));
+        topo.header(
+            pk(key),
+            PartitionHeader::new(level, count, 7, parent_hint, PartitionTransition::Ready).unwrap(),
+        );
     }
     for (parent, child) in [(1, 2), (1, 3), (2, 4), (3, 5)] {
-        rows.push((
-            Bytes::from(keys::child_entry_key(index, tree_id, pk(parent), pk(child))),
-            Bytes::from(ChildEntry::new(vec![1.0, 0.0]).encode(&manifest).unwrap()),
-        ));
+        topo.child(pk(parent), pk(child), &ChildEntry::new(vec![1.0, 0.0]));
     }
-    (manifest, tree, tree_id, rows)
+    topo
 }
 
-fn raw(rows: &[(Bytes, Bytes)]) -> MockReadTxn {
-    MockReadTxn::new(rows.iter().map(|(k, v)| (k.to_vec(), v.to_vec())))
+/// A Ready leaf Header with `count` entries under advisory `parent_hint`.
+fn leaf(count: u32, parent_hint: PartitionKey) -> PartitionHeader {
+    PartitionHeader::new(1, count, 1, Some(parent_hint), PartitionTransition::Ready).unwrap()
 }
 
 #[tokio::test]
 async fn ready_witness_check_short_circuits_on_own_parent_and_falls_back_when_needed() {
-    let (manifest, _, tree_id, mut rows) = fixture();
+    let manifest = manifest();
     let index = manifest.logical_index_id();
+    let tree_id = TreeId::INITIAL;
     // Add leaf children under pk(2): pk(4) (source, Ready) and pk(6) (Ready sibling),
     // and under pk(3): pk(5) (Ready) and pk(7) (Ready).
-    rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(2), pk(6))),
-        Bytes::from(ChildEntry::new(vec![0.0, 1.0]).encode(&manifest).unwrap()),
-    ));
-    rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(3), pk(7))),
-        Bytes::from(ChildEntry::new(vec![0.5, 0.5]).encode(&manifest).unwrap()),
-    ));
-    for (leaf, parent_hint, transition) in [
-        (4, pk(2), PartitionTransition::Ready),
-        (5, pk(3), PartitionTransition::Ready),
-        (6, pk(2), PartitionTransition::Ready),
-        (7, pk(3), PartitionTransition::Ready),
-    ] {
-        rows.extend(header_entries(
-            index,
-            tree_id,
-            pk(leaf),
-            PartitionHeader::new(1, 1, 1, Some(parent_hint), transition).unwrap(),
-        ));
+    let mut topo = fixture(&manifest);
+    topo.child(pk(2), pk(6), &ChildEntry::new(vec![0.0, 1.0]))
+        .child(pk(3), pk(7), &ChildEntry::new(vec![0.5, 0.5]));
+    for (partition, parent_hint) in [(4, pk(2)), (5, pk(3)), (6, pk(2)), (7, pk(3))] {
+        topo.header(pk(partition), leaf(1, parent_hint));
     }
-
-    let make_write = |changed: &[(Bytes, Bytes)]| proof_write(&manifest, raw(changed));
-
-    let leaf4_header =
-        PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
+    let leaf4_header = leaf(1, pk(2));
 
     // Fast path: pk(4)'s advisory parent_hint (pk(2)) hits in O(1) and has Ready
     // sibling pk(6) -> returns and protects it without scanning root or sibling
     // parent pk(3).
-    let mut write = make_write(&rows);
+    let mut write = proof_write(&manifest, &topo);
     assert_eq!(
         lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header, &[])
             .await
@@ -149,30 +103,21 @@ async fn ready_witness_check_short_circuits_on_own_parent_and_falls_back_when_ne
 
     // Fallback path: mark pk(6) DrainingSplit so pk(2) has 0 Ready siblings -> falls
     // back to pk(3) and finds Ready peer pk(5).
-    let mut fallback_rows = rows.clone();
-    let pk6_key = Bytes::from(keys::header_key(index, tree_id, pk(6)));
-    let (_, value) = fallback_rows
-        .iter_mut()
-        .find(|(key, _)| *key == pk6_key)
-        .unwrap();
-    *value = Bytes::from(
-        StoredHeader::from(
-            PartitionHeader::new(
-                1,
-                1,
-                1,
-                Some(pk(2)),
-                PartitionTransition::DrainingSplit {
-                    left: pk(20),
-                    right: pk(21),
-                },
-            )
-            .unwrap(),
+    topo.header(
+        pk(6),
+        PartitionHeader::new(
+            1,
+            1,
+            1,
+            Some(pk(2)),
+            PartitionTransition::DrainingSplit {
+                left: pk(20),
+                right: pk(21),
+            },
         )
-        .encode()
         .unwrap(),
     );
-    let mut write = make_write(&fallback_rows);
+    let mut write = proof_write(&manifest, &topo);
     assert_eq!(
         lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header, &[])
             .await
@@ -184,29 +129,20 @@ async fn ready_witness_check_short_circuits_on_own_parent_and_falls_back_when_ne
     assert_eq!(read_mock.scan_count_with_prefix(&sibling_parent_prefix), 1);
 
     // Exhausted path: mark all peers (pk(5), pk(6), pk(7)) non-Ready -> None.
-    let mut no_ready_rows = fallback_rows;
-    for (peer, parent_hint) in [(pk(5), pk(3)), (pk(7), pk(3))] {
-        let peer_key = Bytes::from(keys::header_key(index, tree_id, peer));
-        let (_, value) = no_ready_rows
-            .iter_mut()
-            .find(|(key, _)| *key == peer_key)
-            .unwrap();
-        *value = Bytes::from(
-            StoredHeader::from(
-                PartitionHeader::new(
-                    1,
-                    1,
-                    1,
-                    Some(parent_hint),
-                    PartitionTransition::ReceivingSplit { source: pk(6) },
-                )
-                .unwrap(),
+    for peer in [pk(5), pk(7)] {
+        topo.header(
+            peer,
+            PartitionHeader::new(
+                1,
+                1,
+                1,
+                Some(pk(3)),
+                PartitionTransition::ReceivingSplit { source: pk(6) },
             )
-            .encode()
             .unwrap(),
         );
     }
-    let mut write = make_write(&no_ready_rows);
+    let mut write = proof_write(&manifest, &topo);
     assert_eq!(
         lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header, &[])
             .await
@@ -218,15 +154,14 @@ async fn ready_witness_check_short_circuits_on_own_parent_and_falls_back_when_ne
 
 #[tokio::test]
 async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_hint() {
-    let (manifest, _, tree_id, rows) = fixture();
-    let make_write = || proof_write(&manifest, raw(&rows));
+    let manifest = manifest();
+    let tree_id = TreeId::INITIAL;
+    let topo = fixture(&manifest);
 
     // Fresh hint: pk(4) points directly to pk(2) -> O(1) batch_get_for_update and no scans.
-    let fresh_header =
-        PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
-    let mut write = make_write();
+    let mut write = proof_write(&manifest, &topo);
     let (parent, parent_hdr, _) =
-        resolve_and_lock_parent(&mut write, tree_id, pk(4), fresh_header, &[])
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), leaf(1, pk(2)), &[])
             .await
             .unwrap();
     assert_eq!(parent, pk(2));
@@ -236,11 +171,9 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
     assert_eq!(raw_write.read.scans, 0);
 
     // Stale hint pointing to retired/absent parent pk(99) -> falls back to root walk and finds pk(2).
-    let retired_hint =
-        PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
-    let mut write = make_write();
+    let mut write = proof_write(&manifest, &topo);
     let (parent, parent_hdr, _) =
-        resolve_and_lock_parent(&mut write, tree_id, pk(4), retired_hint, &[])
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), leaf(1, pk(99)), &[])
             .await
             .unwrap();
     assert_eq!(parent, pk(2));
@@ -248,11 +181,9 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
     assert!(write.into_raw().read.scans > 0);
 
     // Stale hint pointing to promoted root pk(1) (level 3 != 2, ChildEntry moved out) -> falls back cleanly.
-    let promoted_root_hint =
-        PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
-    let mut write = make_write();
+    let mut write = proof_write(&manifest, &topo);
     let (parent, parent_hdr, _) =
-        resolve_and_lock_parent(&mut write, tree_id, pk(4), promoted_root_hint, &[])
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), leaf(1, pk(1)), &[])
             .await
             .unwrap();
     assert_eq!(parent, pk(2));
@@ -261,12 +192,14 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
 
 #[tokio::test]
 async fn stale_hint_resolves_through_candidates_in_one_batch_without_a_level_walk() {
-    let (manifest, _, tree_id, rows) = fixture();
-    let stale = PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
+    let manifest = manifest();
+    let tree_id = TreeId::INITIAL;
+    let topo = fixture(&manifest);
+    let stale = leaf(1, pk(99));
 
     // The stale hint and both candidates are probed together; the second
     // candidate holds the edge, so no scan runs.
-    let mut write = proof_write(&manifest, raw(&rows));
+    let mut write = proof_write(&manifest, &topo);
     let (parent, parent_header, _) =
         resolve_and_lock_parent(&mut write, tree_id, pk(4), stale, &[pk(3), pk(2), pk(99)])
             .await
@@ -279,7 +212,7 @@ async fn stale_hint_resolves_through_candidates_in_one_batch_without_a_level_wal
     assert_eq!(raw_write.protected.len(), 2);
 
     // Candidates that all miss fall back to the exact level walk.
-    let mut write = proof_write(&manifest, raw(&rows));
+    let mut write = proof_write(&manifest, &topo);
     let (parent, _, _) = resolve_and_lock_parent(&mut write, tree_id, pk(4), stale, &[pk(3)])
         .await
         .unwrap();
@@ -287,7 +220,7 @@ async fn stale_hint_resolves_through_candidates_in_one_batch_without_a_level_wal
     assert!(write.into_raw().read.scans > 0);
 
     // No live edge anywhere is Corruption.
-    let mut write = proof_write(&manifest, raw(&rows));
+    let mut write = proof_write(&manifest, &topo);
     let error = resolve_and_lock_parent(&mut write, tree_id, pk(77), stale, &[pk(3)])
         .await
         .unwrap_err();
@@ -296,66 +229,32 @@ async fn stale_hint_resolves_through_candidates_in_one_batch_without_a_level_wal
 
 #[tokio::test]
 async fn level_walk_fallback_probes_parents_in_large_batches_and_stops_at_the_first_edge() {
-    let (manifest, tree, tree_id, _) = fixture();
-    let index = manifest.logical_index_id();
+    let manifest = manifest();
+    let tree_id = TreeId::INITIAL;
     const PARENTS: u64 = 1_100;
     let parent = |i: u64| pk(1_000 + i);
-    let rows_with_edge_under = |owner: u64| {
-        let mut rows = vec![
-            (
-                Bytes::from(keys::tree_manifest_key(index, &tree)),
-                Bytes::from(TreeManifest::new(tree_id, pk(1)).encode()),
-            ),
-            (
-                Bytes::from(keys::header_key(index, tree_id, pk(1))),
-                Bytes::from(
-                    StoredHeader::from(
-                        PartitionHeader::new(
-                            3,
-                            PARENTS as u32,
-                            1,
-                            None,
-                            PartitionTransition::Ready,
-                        )
-                        .unwrap(),
-                    )
-                    .encode()
+    let topo_with_edge_under = |owner: u64| {
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
+        topo.tree(&TreeKey::encode(&[], &[]).unwrap(), pk(1))
+            .header(
+                pk(1),
+                PartitionHeader::new(3, PARENTS as u32, 1, None, PartitionTransition::Ready)
                     .unwrap(),
-                ),
-            ),
-            (
-                Bytes::from(keys::child_entry_key(index, tree_id, parent(owner), pk(5))),
-                Bytes::from(ChildEntry::new(vec![0.0, 0.0]).encode(&manifest).unwrap()),
-            ),
-        ];
+            )
+            .child(parent(owner), pk(5), &ChildEntry::new(vec![0.0, 0.0]));
         for i in 0..PARENTS {
-            rows.push((
-                Bytes::from(keys::child_entry_key(index, tree_id, pk(1), parent(i))),
-                Bytes::from(
-                    ChildEntry::new(vec![i as f32, 0.0])
-                        .encode(&manifest)
-                        .unwrap(),
-                ),
-            ));
-            rows.push((
-                Bytes::from(keys::header_key(index, tree_id, parent(i))),
-                Bytes::from(
-                    StoredHeader::from(
-                        PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready)
-                            .unwrap(),
-                    )
-                    .encode()
-                    .unwrap(),
-                ),
-            ));
+            topo.child(pk(1), parent(i), &ChildEntry::new(vec![i as f32, 0.0]))
+                .header(
+                    parent(i),
+                    PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+                );
         }
-        rows
+        topo
     };
-    let stale = PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
+    let stale = leaf(1, pk(99));
     let full_probe = 2 * super::PARENT_PROBE_BATCH;
     for (owner, probe_batches) in [(5, 1), (PARENTS - 1, 3)] {
-        let rows = rows_with_edge_under(owner);
-        let mut write = proof_write(&manifest, raw(&rows));
+        let mut write = proof_write(&manifest, &topo_with_edge_under(owner));
         let (found, _, _) = resolve_and_lock_parent(&mut write, tree_id, pk(5), stale, &[])
             .await
             .unwrap();
@@ -377,8 +276,9 @@ async fn level_walk_fallback_probes_parents_in_large_batches_and_stops_at_the_fi
 async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
     use std::collections::BTreeMap;
 
-    let (manifest, _, tree_id, _) = fixture();
-    let mut items = Vec::new();
+    let manifest = manifest();
+    let tree_id = TreeId::INITIAL;
+    let mut topo = TopologyFixture::new(&manifest, tree_id);
     let mut expected = BTreeMap::new();
     // Empty, short, exact-page and multiple-page bodies span two waves.
     let sizes = [0, 1, 128, 129, 257, 2, 0, 130, 3, 258];
@@ -389,16 +289,11 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
             let child = pk(next_child);
             next_child += 1;
             let centroid = vec![child.get() as f32; manifest.config().dimension()];
-            items.push((
-                keys::child_entry_key(manifest.logical_index_id(), tree_id, body, child),
-                ChildEntry::new(centroid)
-                    .encode(&manifest)
-                    .expect("encode child"),
-            ));
+            topo.child(body, child, &ChildEntry::new(centroid));
             expected.insert(child, 0_usize);
         }
     }
-    let mut read = ReadLogicalTxn::for_index(MockReadTxn::new(items), &manifest);
+    let mut read = topo.read_txn();
     let mut found = Vec::new();
     super::scan_child_keys_raw(&mut read, &manifest, tree_id, 2, &bodies, &mut found)
         .await
@@ -418,31 +313,17 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
 
 #[tokio::test]
 async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
-    let (manifest, _, tree_id, mut rows) = fixture();
+    let manifest = manifest();
     let index = manifest.logical_index_id();
-    let pk2_hdr = Bytes::from(keys::header_key(index, tree_id, pk(2)));
-    rows.retain(|(k, _)| *k != pk2_hdr);
-    rows.push((
-        pk2_hdr,
-        Bytes::from(
-            StoredHeader::from(
-                PartitionHeader::new(2, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            )
-            .encode()
-            .unwrap(),
-        ),
-    ));
-    rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(2), pk(6))),
-        Bytes::from(ChildEntry::new(vec![1.0, 2.0]).encode(&manifest).unwrap()),
-    ));
-    for (leaf, parent, count) in [(pk(4), pk(2), 1), (pk(6), pk(2), 10), (pk(5), pk(3), 3)] {
-        rows.extend(header_entries(
-            index,
-            tree_id,
-            leaf,
-            PartitionHeader::new(1, count, 1, Some(parent), PartitionTransition::Ready).unwrap(),
-        ));
+    let tree_id = TreeId::INITIAL;
+    let mut topo = fixture(&manifest);
+    topo.header(
+        pk(2),
+        PartitionHeader::new(2, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+    )
+    .child(pk(2), pk(6), &ChildEntry::new(vec![1.0, 2.0]));
+    for (partition, parent, count) in [(pk(4), pk(2), 1), (pk(6), pk(2), 10), (pk(5), pk(3), 3)] {
+        topo.header(partition, leaf(count, parent));
     }
 
     let parent3_prefix = keys::child_entry_range(index, tree_id, pk(3))
@@ -450,7 +331,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         .to_vec();
 
     // Short-circuits on pk(6) under pk(2) without scanning pk(3).
-    let mut read = ReadLogicalTxn::for_index(raw(&rows), &manifest);
+    let mut read = topo.read_txn();
     let peer =
         super::find_first_ready_peer(&mut read, &manifest, tree_id, 1, pk(4), TargetUse::Merge)
             .await
@@ -466,9 +347,9 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
 
 #[tokio::test]
 async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_bytes() {
-    let (manifest, _, tree_id, base_rows) = fixture();
+    let manifest = manifest();
     let index = manifest.logical_index_id();
-    let root_header_key = Bytes::from(keys::header_key(index, tree_id, pk(1)));
+    let tree_id = TreeId::INITIAL;
 
     // Illegal root states (`ReceivingSplit`, `DrainingSplit`) fail closed as Corruption.
     for transition in [
@@ -478,17 +359,12 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             right: pk(11),
         },
     ] {
-        let mut rows = base_rows.clone();
-        rows.retain(|(k, _)| *k != root_header_key);
-        rows.push((
-            root_header_key.clone(),
-            Bytes::from(
-                StoredHeader::from(PartitionHeader::new(3, 2, 7, None, transition).unwrap())
-                    .encode()
-                    .unwrap(),
-            ),
-        ));
-        let mut read = ReadLogicalTxn::for_index(raw(&rows), &manifest);
+        let mut topo = fixture(&manifest);
+        topo.header(
+            pk(1),
+            PartitionHeader::new(3, 2, 7, None, transition).unwrap(),
+        );
+        let mut read = topo.read_txn();
         assert_eq!(
             level_bodies(&mut read, &manifest, tree_id, 2)
                 .await
@@ -498,8 +374,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
         );
     }
 
-    // 4. Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
-    let encoded_child_key = Bytes::from(keys::child_entry_key(index, tree_id, pk(1), pk(2)));
+    // Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
     let valid_child_val = ChildEntry::new(vec![1.0, 0.0]).encode(&manifest).unwrap();
     let mut truncated = valid_child_val.clone();
     truncated.pop();
@@ -507,13 +382,12 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
     trailing.push(0);
 
     for bad_value in [truncated, trailing] {
-        let mut raw_rows = base_rows.clone();
-        for (k, v) in &mut raw_rows {
-            if *k == encoded_child_key {
-                *v = Bytes::from(bad_value.clone());
-            }
-        }
-        let mut read = ReadLogicalTxn::for_index(raw(&raw_rows), &manifest);
+        let mut topo = fixture(&manifest);
+        topo.insert(
+            keys::child_entry_key(index, tree_id, pk(1), pk(2)),
+            bad_value,
+        );
+        let mut read = topo.read_txn();
         assert_eq!(
             level_bodies(&mut read, &manifest, tree_id, 2)
                 .await
@@ -526,43 +400,34 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
 
 #[tokio::test]
 async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across_split_parents() {
-    let (manifest, _, tree_id, mut rows) = fixture();
-    let index = manifest.logical_index_id();
+    let manifest = manifest();
+    let tree_id = TreeId::INITIAL;
     let left_c = PartitionCentroid::new(&[2.0, 3.0]).unwrap();
     let right_c = PartitionCentroid::new(&[8.0, 9.0]).unwrap();
+    let left_edge = ChildEntry::from_centroid(left_c.clone());
+    let right_edge = ChildEntry::from_centroid(right_c.clone());
+    let source = |parent_hint| {
+        PartitionHeader::new(
+            1,
+            1,
+            1,
+            Some(parent_hint),
+            PartitionTransition::DrainingSplit {
+                left: pk(10),
+                right: pk(11),
+            },
+        )
+        .unwrap()
+    };
 
     // Case 1: Fresh `parent_hint = pk(2)` holds both target ChildEntries -> O(1) point reads, 0 scans.
-    let mut fresh_rows = rows.clone();
-    fresh_rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(2), pk(10))),
-        Bytes::from(
-            ChildEntry::from_centroid(left_c.clone())
-                .encode(&manifest)
-                .unwrap(),
-        ),
-    ));
-    fresh_rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(2), pk(11))),
-        Bytes::from(
-            ChildEntry::from_centroid(right_c.clone())
-                .encode(&manifest)
-                .unwrap(),
-        ),
-    ));
-    let source_fresh = PartitionHeader::new(
-        1,
-        1,
-        1,
-        Some(pk(2)),
-        PartitionTransition::DrainingSplit {
-            left: pk(10),
-            right: pk(11),
-        },
-    )
-    .unwrap();
-    let mut read = ReadLogicalTxn::for_index(raw(&fresh_rows), &manifest);
+    let mut fresh = fixture(&manifest);
+    fresh
+        .child(pk(2), pk(10), &left_edge)
+        .child(pk(2), pk(11), &right_edge);
+    let mut read = fresh.read_txn();
     let centroids =
-        read_split_target_centroids(&mut read, &manifest, tree_id, source_fresh, pk(10), pk(11))
+        read_split_target_centroids(&mut read, &manifest, tree_id, source(pk(2)), pk(10), pk(11))
             .await
             .expect("fresh parent_hint resolves both centroids");
     assert_eq!(centroids, [left_c.clone(), right_c.clone()]);
@@ -575,38 +440,21 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     // Case 2: Stale `parent_hint = pk(99)` while concurrent parent split/merge
     // placed `left` under `pk(2)` and `right` under `pk(3)` -> root-down fallback
     // locates both centroids across distinct parents.
-    rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(2), pk(10))),
-        Bytes::from(
-            ChildEntry::from_centroid(left_c.clone())
-                .encode(&manifest)
-                .unwrap(),
-        ),
-    ));
-    rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(3), pk(11))),
-        Bytes::from(
-            ChildEntry::from_centroid(right_c.clone())
-                .encode(&manifest)
-                .unwrap(),
-        ),
-    ));
-    let source_stale = PartitionHeader::new(
-        1,
-        1,
-        1,
-        Some(pk(99)),
-        PartitionTransition::DrainingSplit {
-            left: pk(10),
-            right: pk(11),
-        },
+    let mut stale = fixture(&manifest);
+    stale
+        .child(pk(2), pk(10), &left_edge)
+        .child(pk(3), pk(11), &right_edge);
+    let mut read = stale.read_txn();
+    let centroids = read_split_target_centroids(
+        &mut read,
+        &manifest,
+        tree_id,
+        source(pk(99)),
+        pk(10),
+        pk(11),
     )
-    .unwrap();
-    let mut read = ReadLogicalTxn::for_index(raw(&rows), &manifest);
-    let centroids =
-        read_split_target_centroids(&mut read, &manifest, tree_id, source_stale, pk(10), pk(11))
-            .await
-            .expect("stale parent_hint falls back across parents");
+    .await
+    .expect("stale parent_hint falls back across parents");
     assert_eq!(centroids, [left_c, right_c]);
     assert!(
         read.into_raw().scans > 0,
@@ -636,33 +484,17 @@ async fn split_exposure_refreshes_a_stale_source_hint() {
     use crate::storage::topology::{ExposeOutcome, ReservedSplitKeys, SplitStart, split_or_expose};
     use crate::storage::values::{LeafCenterValue, PartitionCentroid};
 
-    let (manifest, _, tree_id, mut rows) = fixture();
-    let index = manifest.logical_index_id();
+    let manifest = manifest();
+    let tree_id = TreeId::INITIAL;
     // pk(4) lives under pk(2) but its hint names a retired parent.
-    rows.push((
-        Bytes::from(keys::child_entry_key(index, tree_id, pk(2), pk(6))),
-        Bytes::from(ChildEntry::new(vec![0.0, 1.0]).encode(&manifest).unwrap()),
-    ));
-    rows.extend(header_entries(
-        index,
-        tree_id,
-        pk(6),
-        PartitionHeader::new(1, 100, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
-    ));
-    let with_source = |count| {
-        let mut rows = rows.clone();
-        rows.extend(header_entries(
-            index,
-            tree_id,
-            pk(4),
-            PartitionHeader::new(1, count, 1, Some(pk(99)), PartitionTransition::Ready).unwrap(),
-        ));
-        rows
-    };
+    let over_max = manifest.config().max_leaf_partition_entries() + 1;
+    let mut topo = fixture(&manifest);
+    topo.child(pk(2), pk(6), &ChildEntry::new(vec![0.0, 1.0]))
+        .header(pk(6), leaf(100, pk(2)))
+        .header(pk(4), leaf(over_max, pk(99)));
 
     // Split exposure of an over-maximum leaf.
-    let over_max = manifest.config().max_leaf_partition_entries() + 1;
-    let mut write = proof_write(&manifest, raw(&with_source(over_max)));
+    let mut write = proof_write(&manifest, &topo);
     let left = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
     let right = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
     let left_lc = LeafCenterValue::quantize(&[0.0, 0.0]).unwrap();

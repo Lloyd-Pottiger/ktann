@@ -1799,12 +1799,12 @@ mod tests {
     use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, TreeId};
     use crate::search::cache::{InternalBody, PartitionCache};
     use crate::search::rabitq::CentroidQuery;
+    use crate::search::rabitq::LeafCenter;
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, TreeKey};
-    use crate::storage::test_support::{MockReadTxn, pk};
+    use crate::storage::test_support::{MockReadTxn, TopologyFixture, pk};
     use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
-        PartitionTransition, TreeManifest, TreeReverse,
+        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
     };
 
     use super::{
@@ -1900,67 +1900,25 @@ mod tests {
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let tree_id = TreeId::INITIAL;
         // 1 internal root with 64 leaves at centroids 0.0..63.0; pk(10) is merge source.
-        let mut data = BTreeMap::new();
-        data.insert(
-            keys::tree_manifest_key(index, &tree),
-            TreeManifest::new(tree_id, pk(1)).encode(),
-        );
-        data.insert(
-            keys::tree_reverse_key(index, tree_id),
-            TreeReverse::new(tree.clone()).encode(&manifest).unwrap(),
-        );
-        let mut children = Vec::new();
         let source = pk(10);
-        let root_header = PartitionHeader::new(2, 64, 4, None, PartitionTransition::Ready).unwrap();
-        for (key, value) in
-            crate::storage::topology::header_entries(index, tree_id, pk(1), root_header)
-        {
-            data.insert(key.to_vec(), value.to_vec());
+        let children: Vec<_> = (0..64_u64)
+            .map(|i| (pk(10 + i), ChildEntry::new(vec![i as f32])))
+            .collect();
+        let leaf_header =
+            |transition| PartitionHeader::new(1, 2, 1, Some(pk(1)), transition).unwrap();
+        let receiving = PartitionTransition::ReceivingSplit { source: pk(999) };
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
+        topo.tree(&tree, pk(1))
+            .internal(pk(1), 2, 4, None, &children);
+        for &(leaf, _) in &children {
+            topo.header(leaf, leaf_header(PartitionTransition::Ready));
         }
-        for i in 0..64_u64 {
-            let leaf = pk(10 + i);
-            let entry = ChildEntry::new(vec![i as f32]);
-            children.push((leaf, entry.clone()));
-            data.insert(
-                keys::child_entry_key(index, tree_id, pk(1), leaf),
-                entry.encode(&manifest).unwrap(),
-            );
-            let transition = PartitionTransition::Ready;
-            for (key, value) in crate::storage::topology::header_entries(
-                index,
-                tree_id,
-                leaf,
-                PartitionHeader::new(1, 2, 1, Some(pk(1)), transition).unwrap(),
-            ) {
-                data.insert(key.to_vec(), value.to_vec());
-            }
-        }
-
         let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
-        for (key, value) in crate::storage::topology::header_entries(
-            index,
-            tree_id,
-            pk(1),
-            PartitionHeader::new_internal(
-                2,
-                children.len() as u32,
-                4,
-                None,
-                PartitionTransition::Ready,
-                root_body.child_digest(),
-            )
-            .unwrap(),
-        ) {
-            data.insert(key.to_vec(), value.to_vec());
-        }
         let cache = PartitionCache::new(1 << 20);
         cache.install_internal(index, tree_id, pk(1), 4, 2, Arc::new(root_body));
 
         // Case 1: Normal top-K selection reads only root Header + <= 16 leaf Headers (not 64!).
-        let mut reader = ReadLogicalTxn::for_index(
-            MockReadTxn::new(data.clone()).with_key_recording(),
-            &manifest,
-        );
+        let mut reader = ReadLogicalTxn::for_index(topo.read().with_key_recording(), &manifest);
         let query = vec![0.2_f32];
         let targets = super::select_merge_targets(
             &mut reader,
@@ -1987,26 +1945,11 @@ mod tests {
 
         // Case 2: All top-16 nearest peers (pk(11)..=pk(26)) are non-Ready;
         // falls back to `find_first_ready_peer` and finds pk(27).
-        let mut fallback_data = data.clone();
+        let mut fallback = topo.clone();
         for i in 1..=super::MERGE_TARGET_TOP_K as u64 {
-            let leaf = pk(10 + i);
-            for (key, value) in crate::storage::topology::header_entries(
-                index,
-                tree_id,
-                leaf,
-                PartitionHeader::new(
-                    1,
-                    2,
-                    1,
-                    Some(pk(1)),
-                    PartitionTransition::ReceivingSplit { source: pk(999) },
-                )
-                .unwrap(),
-            ) {
-                fallback_data.insert(key.to_vec(), value.to_vec());
-            }
+            fallback.header(pk(10 + i), leaf_header(receiving));
         }
-        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(fallback_data), &manifest);
+        let mut reader = fallback.read_txn();
         let targets = super::select_merge_targets(
             &mut reader,
             &manifest,
@@ -2029,26 +1972,10 @@ mod tests {
         );
 
         // Case 3: Zero Ready peers exist -> returns Ok(None) (exact NoReadyTarget).
-        let mut none_data = data;
         for i in 1..64_u64 {
-            let leaf = pk(10 + i);
-            for (key, value) in crate::storage::topology::header_entries(
-                index,
-                tree_id,
-                leaf,
-                PartitionHeader::new(
-                    1,
-                    2,
-                    1,
-                    Some(pk(1)),
-                    PartitionTransition::ReceivingSplit { source: pk(999) },
-                )
-                .unwrap(),
-            ) {
-                none_data.insert(key.to_vec(), value.to_vec());
-            }
+            topo.header(pk(10 + i), leaf_header(receiving));
         }
-        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(none_data), &manifest);
+        let mut reader = topo.read_txn();
         assert!(
             super::select_merge_targets(
                 &mut reader,
@@ -2074,12 +2001,6 @@ mod tests {
     /// parent leads them, no body is scanned, and a live hint yields none.
     #[tokio::test]
     async fn stale_leaf_hint_yields_nearest_parent_candidates_from_cached_descent() {
-        use crate::search::rabitq::LeafCenter;
-        use crate::storage::WriteLogicalTxn;
-        use crate::storage::backend::{AdmissionBudget, HardLimits};
-        use crate::storage::test_support::RecordingWriteTxn;
-        use crate::storage::values::LeafCenterValue;
-
         let index = LogicalIndexId::new(13).unwrap();
         let config = IndexConfig::new(1, Metric::L2).unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [5; 32]).unwrap();
@@ -2088,85 +2009,29 @@ mod tests {
         let leaf = pk(500);
         let true_parent = pk(30);
 
-        let mut data: Vec<(Vec<u8>, Vec<u8>)> = vec![(
-            keys::tree_manifest_key(index, &tree),
-            TreeManifest::new(tree_id, pk(1)).encode(),
-        )];
         // Level-3 root pk(1) over 64 level-2 partitions pk(10..74) at 0.0..63.0.
-        let mut children = Vec::new();
-        for i in 0..64_u64 {
-            let parent = pk(10 + i);
-            let entry = ChildEntry::new(vec![i as f32]);
-            children.push((parent, entry.clone()));
-            data.push((
-                keys::child_entry_key(index, tree_id, pk(1), parent),
-                entry.encode(&manifest).unwrap(),
-            ));
-            for (k, v) in crate::storage::topology::header_entries(
-                index,
-                tree_id,
-                parent,
-                PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ) {
-                data.push((k.to_vec(), v.to_vec()));
-            }
-        }
-        let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
-        for (k, v) in crate::storage::topology::header_entries(
-            index,
-            tree_id,
-            pk(1),
-            PartitionHeader::new_internal(
-                3,
-                children.len() as u32,
-                4,
-                None,
-                PartitionTransition::Ready,
-                root_body.child_digest(),
-            )
-            .unwrap(),
-        ) {
-            data.push((k.to_vec(), v.to_vec()));
-        }
-        data.push((
-            keys::child_entry_key(index, tree_id, true_parent, leaf),
-            ChildEntry::new(vec![20.2]).encode(&manifest).unwrap(),
-        ));
-        data.push((
-            keys::leaf_center_key(index, tree_id, leaf),
-            LeafCenterValue::new(LeafCenter::quantize(&[20.2]).unwrap())
-                .encode(&manifest)
-                .unwrap(),
-        ));
+        let children: Vec<_> = (0..64_u64)
+            .map(|i| (pk(10 + i), ChildEntry::new(vec![i as f32])))
+            .collect();
         let leaf_header =
             |hint| PartitionHeader::new(1, 3, 2, Some(hint), PartitionTransition::Ready);
-        for (k, v) in crate::storage::topology::header_entries(
-            index,
-            tree_id,
-            leaf,
-            leaf_header(pk(999)).unwrap(),
-        ) {
-            data.push((k.to_vec(), v.to_vec()));
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
+        topo.tree(&tree, pk(1))
+            .internal(pk(1), 3, 4, None, &children);
+        for &(parent, _) in &children {
+            topo.header(
+                parent,
+                PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+            );
         }
+        topo.child(true_parent, leaf, &ChildEntry::new(vec![20.2]))
+            .center(leaf, &LeafCenter::quantize(&[20.2]).unwrap())
+            .header(leaf, leaf_header(pk(999)).unwrap());
+        let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
         let cache = PartitionCache::new(1 << 20);
         cache.install_internal(index, tree_id, pk(1), 4, 3, Arc::new(root_body));
-        let write = || {
-            WriteLogicalTxn::for_index(
-                RecordingWriteTxn::new(MockReadTxn::new(data.clone())),
-                &manifest,
-                HardLimits {
-                    max_key_bytes: 10_000,
-                    max_value_bytes: 1 << 20,
-                },
-                AdmissionBudget {
-                    max_mutations: 1_000,
-                    max_mutation_bytes: 1 << 20,
-                    mutation_key_overhead_bytes: 0,
-                },
-            )
-        };
 
-        let mut txn = write();
+        let mut txn = topo.write_txn();
         let candidates = super::stale_leaf_parent_candidates(
             &mut txn,
             &manifest,
@@ -2185,7 +2050,7 @@ mod tests {
         assert!(raw_txn.protected.is_empty());
 
         // A live hint needs no candidates.
-        let mut txn = write();
+        let mut txn = topo.write_txn();
         let candidates = super::stale_leaf_parent_candidates(
             &mut txn,
             &manifest,
@@ -2204,77 +2069,39 @@ mod tests {
     async fn steady_state_ensure_tree_skips_tree_manifest_and_descent_keeps_headers_unlocked() {
         use bytes::Bytes;
 
-        use crate::storage::WriteLogicalTxn;
-        use crate::storage::backend::{AdmissionBudget, HardLimits};
-        use crate::storage::test_support::RecordingWriteTxn;
-
         let index = LogicalIndexId::new(13).unwrap();
         let config = IndexConfig::new(1, Metric::L2).unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [9; 32]).unwrap();
         let kernel = manifest.vector_kernel().unwrap();
         let tree = TreeKey::encode(&[], &[]).unwrap();
         let tree_id = TreeId::INITIAL;
-        let root_children = [
-            (pk(2), ChildEntry::new(vec![0.0_f32])),
-            (pk(3), ChildEntry::new(vec![10.0_f32])),
-        ];
-        let root_body =
-            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).unwrap();
-        let mut data = BTreeMap::new();
-        for (key, value) in crate::storage::topology::header_entries(
-            index,
-            tree_id,
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
+        topo.internal(
             pk(1),
-            PartitionHeader::new_internal(
-                2,
-                2,
-                1,
-                None,
-                PartitionTransition::Ready,
-                root_body.child_digest(),
-            )
-            .unwrap(),
-        ) {
-            data.insert(key.to_vec(), value.to_vec());
-        }
-        for (leaf, child) in root_children {
-            data.insert(
-                keys::child_entry_key(index, tree_id, pk(1), leaf),
-                child.encode(&manifest).unwrap(),
-            );
-            for (key, value) in crate::storage::topology::header_entries(
-                index,
-                tree_id,
+            2,
+            1,
+            None,
+            &[
+                (pk(2), ChildEntry::new(vec![0.0_f32])),
+                (pk(3), ChildEntry::new(vec![10.0_f32])),
+            ],
+        );
+        for leaf in [pk(2), pk(3)] {
+            topo.header(
                 leaf,
                 PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ) {
-                data.insert(key.to_vec(), value.to_vec());
-            }
+            );
         }
         let cache = PartitionCache::new(0);
         let query = kernel.preprocess(&[0.1]).unwrap();
         let tree_manifest_key = Bytes::from(keys::tree_manifest_key(index, &tree));
-        let limits = HardLimits {
-            max_key_bytes: 4096,
-            max_value_bytes: 4096,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 64,
-            max_mutation_bytes: 65536,
-            mutation_key_overhead_bytes: 0,
-        };
 
         // Both beam = 2 and beam = 1 keep ALL descent authority reads plain
         // (`Snapshot`) and never read TreeManifest in steady state, preserving
         // ADR 0014 `DrainingSplit` conflict isolation until the membership
         // write protects the chosen target.
         for beam in [2_u32, 1_u32] {
-            let mut txn = WriteLogicalTxn::for_index(
-                RecordingWriteTxn::new(MockReadTxn::new(data.clone())),
-                &manifest,
-                limits,
-                budget,
-            );
+            let mut txn = topo.write_txn();
             let mut mutations = txn.mutations();
             let GroupedDescent::Routed { routes, .. } =
                 super::descend_leaves_for_write_preprocessed(
@@ -2311,83 +2138,49 @@ mod tests {
         // membership write later protects `Header(target)`.
         // Under Invariant 3, `pk(1)` is a level-2 Ready root parenting `pk(2)`
         // (DrainingSplit { left: 3, right: 4 }) and its two ReceivingSplit targets.
-        let mut draining_data = BTreeMap::new();
-        let root_children = [
-            (pk(2), ChildEntry::new(vec![0.0_f32])),
-            (pk(3), ChildEntry::new(vec![5.0_f32])),
-            (pk(4), ChildEntry::new(vec![10.0_f32])),
-        ];
-        let root_body =
-            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).unwrap();
-        let root_hdr = PartitionHeader::new_internal(
-            2,
-            3,
-            1,
-            None,
-            PartitionTransition::Ready,
-            root_body.child_digest(),
-        )
-        .unwrap();
-        for (key, value) in
-            crate::storage::topology::header_entries(index, tree_id, pk(1), root_hdr)
-        {
-            draining_data.insert(key.to_vec(), value.to_vec());
-        }
-        for (child, entry) in &root_children {
-            draining_data.insert(
-                keys::child_entry_key(index, tree_id, pk(1), *child),
-                entry.encode(&manifest).unwrap(),
-            );
-        }
-        for (key, value) in crate::storage::topology::header_entries(
-            index,
-            tree_id,
-            pk(2),
-            PartitionHeader::new(
-                1,
-                4,
+        let mut draining = TopologyFixture::new(&manifest, tree_id);
+        draining
+            .internal(
+                pk(1),
                 2,
-                Some(pk(1)),
-                PartitionTransition::DrainingSplit {
-                    left: pk(3),
-                    right: pk(4),
-                },
+                1,
+                None,
+                &[
+                    (pk(2), ChildEntry::new(vec![0.0_f32])),
+                    (pk(3), ChildEntry::new(vec![5.0_f32])),
+                    (pk(4), ChildEntry::new(vec![10.0_f32])),
+                ],
             )
-            .unwrap(),
-        ) {
-            draining_data.insert(key.to_vec(), value.to_vec());
-        }
-        for (target, centroid) in [(pk(3), 0.0_f32), (pk(4), 10.0_f32)] {
-            for (key, value) in crate::storage::topology::header_entries(
-                index,
-                tree_id,
-                target,
+            .header(
+                pk(2),
                 PartitionHeader::new(
                     1,
-                    0,
-                    1,
+                    4,
+                    2,
                     Some(pk(1)),
-                    PartitionTransition::ReceivingSplit { source: pk(2) },
+                    PartitionTransition::DrainingSplit {
+                        left: pk(3),
+                        right: pk(4),
+                    },
                 )
-                .unwrap(),
-            ) {
-                draining_data.insert(key.to_vec(), value.to_vec());
-            }
-            draining_data.insert(
-                keys::leaf_center_key(index, tree_id, target),
-                LeafCenterValue::new(
-                    crate::search::rabitq::LeafCenter::quantize(&[centroid]).unwrap(),
-                )
-                .encode(&manifest)
                 .unwrap(),
             );
+        for (target, centroid) in [(pk(3), 0.0_f32), (pk(4), 10.0_f32)] {
+            draining
+                .header(
+                    target,
+                    PartitionHeader::new(
+                        1,
+                        0,
+                        1,
+                        Some(pk(1)),
+                        PartitionTransition::ReceivingSplit { source: pk(2) },
+                    )
+                    .unwrap(),
+                )
+                .center(target, &LeafCenter::quantize(&[centroid]).unwrap());
         }
-        let mut txn = WriteLogicalTxn::for_index(
-            RecordingWriteTxn::new(MockReadTxn::new(draining_data)),
-            &manifest,
-            limits,
-            budget,
-        );
+        let mut txn = draining.write_txn();
         let mut mutations = txn.mutations();
         let GroupedDescent::Routed { routes, .. } = super::descend_leaves_for_write_preprocessed(
             &mut txn,
@@ -2434,16 +2227,13 @@ mod tests {
             body.child_digest(),
         )
         .unwrap();
-        let mut data = BTreeMap::new();
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
         for (child, entry) in &children {
-            data.insert(
-                keys::child_entry_key(index, tree_id, pk(1), *child),
-                entry.encode(&manifest).unwrap(),
-            );
+            topo.child(pk(1), *child, entry);
         }
 
         let queries = [CentroidQuery::new(&kernel.preprocess(&[9.5]).unwrap()).unwrap()];
-        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let mut reader = topo.read_txn();
         let mut incoming_owners = std::collections::HashMap::new();
         let mut nearest = vec![super::NearestChildren::new(2)];
         super::score_wave_bodies(
@@ -2482,12 +2272,9 @@ mod tests {
             cyclic_body.child_digest(),
         )
         .unwrap();
-        let mut cyclic_data = BTreeMap::new();
-        cyclic_data.insert(
-            keys::child_entry_key(index, tree_id, pk(1), pk(1)),
-            cyclic[0].1.encode(&manifest).unwrap(),
-        );
-        let mut cyclic_reader = ReadLogicalTxn::for_index(MockReadTxn::new(cyclic_data), &manifest);
+        let mut cyclic_topo = TopologyFixture::new(&manifest, tree_id);
+        cyclic_topo.child(pk(1), pk(1), &cyclic[0].1);
+        let mut cyclic_reader = cyclic_topo.read_txn();
         let mut nearest = vec![super::NearestChildren::new(2)];
         let err = super::score_wave_bodies(
             &mut cyclic_reader,
@@ -2513,69 +2300,46 @@ mod tests {
     /// empty `Ready` internal partitions (pk 2 and pk 3, centroids 0 and 1)
     /// beside a chain of single-child internal partitions (pk 10, pk 11, ...;
     /// centroid 10) that ends at one leaf, returned with that leaf.
-    fn empty_internal_sibling_tree(
-        manifest: &IndexManifest,
+    fn empty_internal_sibling_tree<'m>(
+        manifest: &'m IndexManifest,
         tree: &TreeKey,
         tree_id: TreeId,
         height: u32,
-    ) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionKey) {
-        let index = manifest.logical_index_id();
-        let mut data = BTreeMap::new();
-        data.insert(
-            keys::tree_manifest_key(index, tree),
-            TreeManifest::new(tree_id, pk(1)).encode(),
-        );
-        data.insert(
-            keys::tree_reverse_key(index, tree_id),
-            TreeReverse::new(tree.clone()).encode(manifest).unwrap(),
-        );
-        let mut internal = |partition, level, parent_hint, children: &[(PartitionKey, f32)]| {
-            let children: Vec<_> = children
+    ) -> (TopologyFixture<'m>, PartitionKey) {
+        let children = |children: &[(PartitionKey, f32)]| -> Vec<_> {
+            children
                 .iter()
                 .map(|&(child, centroid)| (child, ChildEntry::new(vec![centroid])))
-                .collect();
-            let body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
-            let header = PartitionHeader::new_internal(
-                level,
-                children.len() as u32,
-                1,
-                parent_hint,
-                PartitionTransition::Ready,
-                body.child_digest(),
-            )
-            .unwrap();
-            for (key, value) in
-                crate::storage::topology::header_entries(index, tree_id, partition, header)
-            {
-                data.insert(key.to_vec(), value.to_vec());
-            }
-            for (child, entry) in children {
-                data.insert(
-                    keys::child_entry_key(index, tree_id, partition, child),
-                    entry.encode(manifest).unwrap(),
-                );
-            }
+                .collect()
         };
-        internal(
+        let mut topo = TopologyFixture::new(manifest, tree_id);
+        topo.tree(tree, pk(1)).internal(
             pk(1),
             height,
+            1,
             None,
-            &[(pk(2), 0.0), (pk(3), 1.0), (pk(10), 10.0)],
+            &children(&[(pk(2), 0.0), (pk(3), 1.0), (pk(10), 10.0)]),
         );
         for empty in [pk(2), pk(3)] {
-            internal(empty, height - 1, Some(pk(1)), &[]);
+            topo.internal(empty, height - 1, 1, Some(pk(1)), &[]);
         }
         let (mut parent, mut child) = (pk(1), pk(10));
         for level in (2..height).rev() {
             let grandchild = pk(child.get() + 1);
-            internal(child, level, Some(parent), &[(grandchild, 10.0)]);
+            topo.internal(
+                child,
+                level,
+                1,
+                Some(parent),
+                &children(&[(grandchild, 10.0)]),
+            );
             (parent, child) = (child, grandchild);
         }
-        let leaf = PartitionHeader::new(1, 0, 1, Some(parent), PartitionTransition::Ready).unwrap();
-        for (key, value) in crate::storage::topology::header_entries(index, tree_id, child, leaf) {
-            data.insert(key.to_vec(), value.to_vec());
-        }
-        (data, child)
+        topo.header(
+            child,
+            PartitionHeader::new(1, 0, 1, Some(parent), PartitionTransition::Ready).unwrap(),
+        );
+        (topo, child)
     }
 
     #[tokio::test]
@@ -2593,8 +2357,8 @@ mod tests {
         // reroute skips the other, nearer empty peer instead of bouncing
         // between the two.
         for (height, write_beam_size) in [(3, 1), (4, 4)] {
-            let (data, leaf) = empty_internal_sibling_tree(&manifest, &tree, tree_id, height);
-            let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+            let (topo, leaf) = empty_internal_sibling_tree(&manifest, &tree, tree_id, height);
+            let mut reader = topo.read_txn();
             let BeamDescent::Routed(routes) = descend_grouped_with_beam(
                 &mut reader,
                 &manifest,
@@ -2614,24 +2378,12 @@ mod tests {
         }
 
         // A root without children contradicts the merge-start witness fence.
-        let mut data = BTreeMap::new();
-        data.insert(
-            keys::tree_manifest_key(index, &tree),
-            TreeManifest::new(tree_id, pk(1)).encode(),
-        );
-        data.insert(
-            keys::tree_reverse_key(index, tree_id),
-            TreeReverse::new(tree.clone()).encode(&manifest).unwrap(),
-        );
-        for (key, value) in crate::storage::topology::header_entries(
-            index,
-            tree_id,
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
+        topo.tree(&tree, pk(1)).header(
             pk(1),
             PartitionHeader::new(2, 0, 1, None, PartitionTransition::Ready).unwrap(),
-        ) {
-            data.insert(key.to_vec(), value.to_vec());
-        }
-        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        );
+        let mut reader = topo.read_txn();
         let error = descend_grouped_with_beam(
             &mut reader,
             &manifest,
@@ -2658,7 +2410,7 @@ mod tests {
 
         // Source pk(2) is DrainingSplit { left: pk(3), right: pk(4) }, while
         // corrupt partition pk(5) claims ReceivingSplit { source: pk(2) }.
-        let mut data = BTreeMap::new();
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
         for (partition, header) in [
             (
                 pk(2),
@@ -2700,11 +2452,7 @@ mod tests {
                 .unwrap(),
             ),
         ] {
-            for (key, value) in
-                crate::storage::topology::header_entries(index, tree_id, partition, header)
-            {
-                data.insert(key.to_vec(), value.to_vec());
-            }
+            topo.header(partition, header);
         }
         let orphan_header = PartitionHeader::new_internal(
             2,
@@ -2715,7 +2463,7 @@ mod tests {
             [0; 16],
         )
         .unwrap();
-        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let mut reader = topo.read_txn();
         let error = super::resolve_internal_split_bodies(
             &mut reader,
             &manifest,

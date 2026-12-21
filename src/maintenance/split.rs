@@ -1405,15 +1405,12 @@ impl SplitBalance {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn partition(value: u64) -> PartitionKey {
-        PartitionKey::new(value).expect("nonzero Partition Key")
-    }
+    use crate::storage::test_support::pk;
 
     #[test]
     fn split_balance_reserves_the_minimum_after_nearest_routing_fills_one_side() {
-        let left = partition(2);
-        let right = partition(3);
+        let left = pk(2);
+        let right = pk(3);
         let mut balance = SplitBalance::new(9, 0, 0, 3);
         let mut counts = (0_u32, 0_u32);
 
@@ -1437,10 +1434,10 @@ mod tests {
 
         let header = |count: u64, epoch: u64| {
             LeafHeader::new(
-                Some(partition(1)),
+                Some(pk(1)),
                 PartitionTransition::DrainingSplit {
-                    left: partition(2),
-                    right: partition(3),
+                    left: pk(2),
+                    right: pk(3),
                 },
             )
             .expect("leaf header")
@@ -1496,8 +1493,8 @@ mod tests {
     #[test]
     fn failed_finalize_after_a_committed_batch_reports_the_batch() {
         let config = IndexConfig::new(2, crate::api::Metric::L2).expect("config");
-        let left = partition(2);
-        let right = partition(3);
+        let left = pk(2);
+        let right = pk(3);
         let contention = || Err(Error::new(ErrorKind::ContentionExhausted));
 
         let step = resolve_split_finalize(&config, left, right, 3, contention()).unwrap();
@@ -1523,16 +1520,14 @@ mod tests {
 
     #[tokio::test]
     async fn start_split_txn_re_reserves_root_after_concurrent_collapse_root() {
-        use std::collections::BTreeMap;
-
         use crate::api::{Metric, RuntimeConfig};
         use crate::runtime::RetryPolicy;
         use crate::search::rabitq::ValidatedRaBitQ;
         use crate::storage::backend::Backend;
-        use crate::storage::test_support::{MockBackend, empty_tree_key, id, pk, test_manifest};
-        use crate::storage::values::{
-            KeyAllocator, LeafEntry, RecordLocation, TreeManifest, VectorRecord,
+        use crate::storage::test_support::{
+            MockBackend, TopologyFixture, empty_tree_key, id, test_manifest,
         };
+        use crate::storage::values::{KeyAllocator, LeafEntry, VectorRecord};
 
         // Test both expose-only (`atomic_plan = None`) and 1-txn atomic leaf
         // split (`atomic_plan = Some`) when `source_header` was observed as a
@@ -1552,52 +1547,23 @@ mod tests {
             let tree_key = empty_tree_key();
             let center = LeafCenter::quantize(&[0.5, 0.5]).unwrap();
 
-            let mut map = BTreeMap::new();
-            map.insert(
-                Bytes::from(keys::manifest_key(index)),
-                Bytes::from(manifest.encode().unwrap()),
-            );
-            map.insert(
-                Bytes::from(keys::tree_manifest_key(index, &tree_key)),
-                Bytes::from(TreeManifest::new(tree_id, source).encode()),
-            );
-            map.insert(
-                Bytes::from(keys::key_allocator_key(index)),
-                Bytes::from(KeyAllocator::new(10).unwrap().encode()),
-            );
             let live_header = PartitionHeader::new(1, 4, 4, None, PartitionTransition::Ready)
                 .expect("live root header");
-            let (stored, counter) = live_header.into_stored();
-            map.insert(
-                Bytes::from(keys::header_key(index, tree_id, source)),
-                Bytes::from(stored.encode().unwrap()),
-            );
-            map.insert(
-                Bytes::from(keys::leaf_counter_key(index, tree_id, source)),
-                Bytes::from(counter.unwrap().encode()),
-            );
-            map.insert(
-                Bytes::from(keys::leaf_center_key(index, tree_id, source)),
-                Bytes::from(
-                    LeafCenterValue::new(center.clone())
-                        .encode(&manifest)
-                        .unwrap(),
-                ),
-            );
+            let mut topo = TopologyFixture::new(&manifest, tree_id);
+            topo.index_manifest()
+                .tree(&tree_key, source)
+                .insert(
+                    keys::key_allocator_key(index),
+                    KeyAllocator::new(10).unwrap().encode(),
+                )
+                .header(source, live_header)
+                .center(source, &center);
             for (i, vec) in [[0.0_f32, 0.0], [0.1, 0.1], [10.0, 10.0], [10.1, 10.1]]
                 .into_iter()
                 .enumerate()
             {
                 let rid = Bytes::from(format!("r{i}"));
                 let rec = VectorRecord::new(vec.to_vec(), Vec::new());
-                map.insert(
-                    Bytes::from(keys::record_key(index, &rid).unwrap()),
-                    Bytes::from(rec.encode(&manifest).unwrap()),
-                );
-                map.insert(
-                    Bytes::from(keys::location_key(index, &rid).unwrap()),
-                    Bytes::from(RecordLocation::new(tree_id, source).encode()),
-                );
                 let routing = manifest.vector_kernel().unwrap().preprocess(&vec).unwrap();
                 let entry = LeafEntry::new(
                     Vec::new(),
@@ -1606,13 +1572,14 @@ mod tests {
                         .as_bytes()
                         .clone(),
                 );
-                map.insert(
-                    Bytes::from(keys::leaf_entry_key(index, tree_id, source, &rid).unwrap()),
-                    Bytes::from(entry.encode(&manifest).unwrap()),
-                );
+                topo.insert(
+                    keys::record_key(index, &rid).unwrap(),
+                    rec.encode(&manifest).unwrap(),
+                )
+                .record(source, &rid, &entry.encode(&manifest).unwrap());
             }
 
-            let backend = MockBackend::new().with_items(map);
+            let backend = MockBackend::new().with_items(topo.rows());
             let raw_read = backend.begin_read().await.unwrap();
             let read_txn = ReadLogicalTxn::for_index(raw_read, &manifest);
             let trained =

@@ -789,7 +789,7 @@ mod tests {
     use crate::api::{IndexConfig, Metric};
     use crate::search::cache::InternalBody;
     use crate::storage::keys;
-    use crate::storage::test_support::{MockReadTxn, id, pk};
+    use crate::storage::test_support::{MockReadTxn, TopologyFixture, id, pk};
     use crate::storage::values::{ChildEntry, IndexLifecycle, PartitionTransition};
 
     const SEED: [u8; 32] = [7; 32];
@@ -1404,28 +1404,24 @@ mod tests {
                 [-0.8, 0.2, 1.0, 0.1],
                 [-1.1, 0.0, 0.8, 0.2],
             ];
-            let mut rows: Vec<_> =
-                crate::storage::topology::header_entries(id(5), tree, pk(1), header)
-                    .into_iter()
-                    .map(|(key, value)| (key.to_vec(), value.to_vec()))
-                    .collect();
+            let mut topo = TopologyFixture::new(&manifest, tree);
+            topo.header(pk(1), header);
             for (idx, vector) in raw_vectors.iter().enumerate() {
                 let rec_id = Bytes::from(format!("id-{idx}"));
                 let code = ValidatedRaBitQ::encode_origin(vector).unwrap().into_bytes();
                 let leaf_entry = LeafEntry::new(Vec::new(), code);
-                rows.push((
+                let record = VectorRecord::new(vector.to_vec(), Vec::new());
+                topo.insert(
                     keys::leaf_entry_key(id(5), tree, pk(1), &rec_id).unwrap(),
                     leaf_entry.encode(&manifest).unwrap(),
-                ));
-                let record = VectorRecord::new(vector.to_vec(), Vec::new());
-                rows.push((
+                )
+                .insert(
                     keys::record_key(id(5), &rec_id).unwrap(),
                     record.encode(&manifest).unwrap(),
-                ));
+                );
             }
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
+            let read = topo.read_txn();
             let planned = train_leaf_split_snapshot(read, tree, pk(1), header, None)
                 .await
                 .expect("leaf split snapshot plan");
@@ -1477,39 +1473,33 @@ mod tests {
         let picked: Vec<u32> = (0..sample)
             .map(|i| (u64::from(i) * u64::from(TOTAL) / u64::from(sample)) as u32)
             .collect();
-        let mut rows: Vec<_> = crate::storage::topology::header_entries(id(6), tree, pk(1), header)
-            .into_iter()
-            .map(|(key, value)| (key.to_vec(), value.to_vec()))
-            .collect();
+        let mut topo = TopologyFixture::new(&manifest, tree);
+        topo.header(pk(1), header);
         for i in 0..TOTAL {
             let code = ValidatedRaBitQ::encode_origin(&vector(i))
                 .unwrap()
                 .into_bytes();
-            rows.push((
+            topo.insert(
                 keys::leaf_entry_key(id(6), tree, pk(1), &rec_id(i)).unwrap(),
                 LeafEntry::new(Vec::new(), code).encode(&manifest).unwrap(),
-            ));
+            );
         }
         for &i in &picked {
-            rows.push((
+            topo.insert(
                 keys::record_key(id(6), &rec_id(i)).unwrap(),
                 VectorRecord::new(vector(i).to_vec(), Vec::new())
                     .encode(&manifest)
                     .unwrap(),
-            ));
+            );
         }
 
-        let run = |rows: Vec<(Vec<u8>, Vec<u8>)>| {
-            let manifest = &manifest;
-            async move {
-                let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), manifest);
-                train_leaf_split_snapshot(read, tree, pk(1), header, None)
-                    .await
-                    .expect("sampled training")
-            }
+        let run = || async {
+            train_leaf_split_snapshot(topo.read_txn(), tree, pk(1), header, None)
+                .await
+                .expect("sampled training")
         };
-        let first = run(rows.clone()).await;
-        let second = run(rows.clone()).await;
+        let first = run().await;
+        let second = run().await;
         assert!(
             first.complete.is_none(),
             "a sampled leaf has no atomic plan"
@@ -1520,8 +1510,7 @@ mod tests {
         // Reference: the same Lloyd protocol over exactly the picked records,
         // preprocessed like the loader.
         let mut flat = Vec::with_capacity(picked.len() * dim);
-        let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows.clone()), &manifest);
-        let mut read = read;
+        let mut read = topo.read_txn();
         let ids: Vec<Bytes> = picked.iter().map(|&i| rec_id(i)).collect();
         drain::for_each_leaf_routing_vector(&mut read, &manifest, ids.iter(), |_, routing| {
             flat.extend_from_slice(routing);
@@ -1538,8 +1527,7 @@ mod tests {
         // The snapshot's exact count must match the scanned membership.
         let wrong = PartitionHeader::new(1, TOTAL + 1, 3, None, PartitionTransition::Ready)
             .expect("header");
-        let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
-        let error = train_leaf_split_snapshot(read, tree, pk(1), wrong, None)
+        let error = train_leaf_split_snapshot(topo.read_txn(), tree, pk(1), wrong, None)
             .await
             .err()
             .expect("count mismatch fails closed");
