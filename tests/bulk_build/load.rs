@@ -5,24 +5,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, Error, ErrorKind, Metric, OperationOptions,
-    Record, Result, RuntimeConfig, VerifyOptions,
+    Record, RuntimeConfig, VerifyOptions,
 };
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{
-    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation as RawMutation, ReadOps,
-    ScanLimits, ScanPage, WriteTxn,
-};
-use ktann::storage::keys::KeyRange;
+use ktann::storage::backend::Backend;
+use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
-use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::bulk_driver::load;
 use crate::common::{assert_verified, config, construction_options, record, runtime};
+use crate::hook_backend::HookBackend;
 
 pub(crate) const TEST_MAX_TXN_MUTATIONS: usize = 7;
 pub(crate) const TEST_MAX_TXN_BYTES: usize = 2048;
@@ -42,13 +38,25 @@ pub(crate) async fn reservation<B: Backend>(
 /// Pauses one chosen commit without sleeps or scheduler assumptions.
 #[derive(Default)]
 pub(crate) struct Gate {
-    pub(crate) remaining: AtomicUsize,
-    pub(crate) commits: AtomicUsize,
-    pub(crate) reached: Notify,
+    remaining: AtomicUsize,
+    reached: Notify,
     pub(crate) release: Notify,
 }
 
 impl Gate {
+    /// Returns a backend over `memory` whose write commits pass through this gate.
+    pub(crate) fn backend(self: &Arc<Self>, memory: MemoryBackend) -> HookBackend {
+        let gate = Arc::clone(self);
+        HookBackend::new(memory).on_commit(move |_| {
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                gate.before_commit().await;
+                Ok(())
+            })
+        })
+    }
+
+    /// Pauses the `commit`-th (1-based) commit attempt after arming.
     pub(crate) fn arm(&self, commit: usize) {
         self.remaining.store(commit, Ordering::SeqCst);
     }
@@ -59,6 +67,16 @@ impl Gate {
             .unwrap();
     }
 
+    async fn before_commit(&self) {
+        if self
+            .remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            == Ok(1)
+        {
+            self.pause().await;
+        }
+    }
+
     async fn pause(&self) {
         // Register the release waiter before signaling `reached` so an immediate
         // `release.notify_waiters()` or `release.notify_one()` cannot lose the wakeup.
@@ -67,117 +85,6 @@ impl Gate {
         release.as_mut().enable();
         self.reached.notify_one();
         release.await;
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct Gated {
-    pub(crate) memory: MemoryBackend,
-    pub(crate) gate: Arc<Gate>,
-}
-
-pub(crate) struct GatedTxn<'a> {
-    inner: MemoryWriteTxn<'a>,
-    gate: Arc<Gate>,
-}
-
-impl Backend for Gated {
-    type ReadTxn<'a> = MemoryReadTxn;
-    type WriteTxn<'a> = GatedTxn<'a>;
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-    fn hard_limits(&self) -> HardLimits {
-        self.memory.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.memory.admission_budget()
-    }
-
-    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
-        self.memory.begin_bulk_run()
-    }
-
-    async fn begin_read(&self) -> Result<MemoryReadTxn> {
-        self.memory.begin_read().await
-    }
-
-    async fn begin_write(&self) -> Result<GatedTxn<'_>> {
-        Ok(GatedTxn {
-            inner: self.memory.begin_write().await?,
-            gate: self.gate.clone(),
-        })
-    }
-}
-
-impl ReadOps for GatedTxn<'_> {
-    async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
-        self.inner.get(k).await
-    }
-
-    async fn batch_get(&mut self, k: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.inner.batch_get(k).await
-    }
-
-    async fn scan(&mut self, r: &KeyRange, l: ScanLimits) -> Result<ScanPage> {
-        self.inner.scan(r, l).await
-    }
-
-    async fn batch_scan(&mut self, r: &[KeyRange], l: ScanLimits) -> Result<Vec<ScanPage>> {
-        self.inner.batch_scan(r, l).await
-    }
-}
-
-impl WriteTxn for GatedTxn<'_> {
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-
-    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
-        self.inner.protect(keys)
-    }
-
-    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
-        self.inner.protect_range(range)
-    }
-
-    async fn get_for_update(&mut self, k: Bytes) -> Result<Option<Bytes>> {
-        self.inner.get_for_update(k).await
-    }
-
-    async fn batch_get_for_update(&mut self, k: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.inner.batch_get_for_update(k).await
-    }
-
-    async fn batch_mutate(&mut self, m: Vec<RawMutation>) -> Result<()> {
-        self.inner.batch_mutate(m).await
-    }
-
-    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-        self.inner.ingest_bulk_run(run).await
-    }
-
-    async fn clear_range(&mut self, r: &KeyRange) -> Result<()> {
-        self.inner.clear_range(r).await
-    }
-
-    async fn commit_with(self, start: CommitStart) -> Result<()> {
-        if self
-            .gate
-            .remaining
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            == Ok(1)
-        {
-            self.gate.pause().await;
-        }
-        let result = self.inner.commit_with(start).await;
-        if result.is_ok() {
-            self.gate.commits.fetch_add(1, Ordering::SeqCst);
-        }
-        result
-    }
-
-    async fn rollback(self) {
-        self.inner.rollback().await;
     }
 }
 
@@ -242,14 +149,7 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::with_test_config(TestConfig::default());
     let gate = Arc::new(Gate::default());
-    let rt = Runtime::new(
-        Gated {
-            memory: memory.clone(),
-            gate: gate.clone(),
-        },
-        RuntimeConfig::read_only(),
-    )
-    .unwrap();
+    let rt = Runtime::new(gate.backend(memory.clone()), RuntimeConfig::read_only()).unwrap();
     let (job, records) = reservation(&rt, 19).await;
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
@@ -335,14 +235,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::with_test_config(TestConfig::default());
         let gate = Arc::new(Gate::default());
-        let rt = Runtime::new(
-            Gated {
-                memory: memory.clone(),
-                gate: gate.clone(),
-            },
-            RuntimeConfig::read_only(),
-        )
-        .unwrap();
+        let rt = Runtime::new(gate.backend(memory.clone()), RuntimeConfig::read_only()).unwrap();
         let (job, records) = reservation(&rt, 40).await;
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();

@@ -10,18 +10,15 @@ use ktann::api::{
     PayloadProjection, Record, Result, RuntimeConfig, SampledSource, SearchRequest,
 };
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{
-    AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
-};
-use ktann::storage::keys::KeyRange;
+use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitFault, TestConfig};
-use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 
 use crate::bulk_driver::load;
 use crate::common::{
     assert_verified, config, construction_options, record, runtime, with_contents,
 };
-use crate::load::{Gate, Gated, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
+use crate::hook_backend::{HookBackend, ReadHookEvent};
+use crate::load::{Gate, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
 
 fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     let root = dir.path().join("work");
@@ -49,88 +46,11 @@ fn spill_directories(root: &std::path::Path) -> usize {
         .count()
 }
 
-fn gated_runtime() -> (MemoryBackend, Arc<Gate>, Runtime<Gated>) {
-    let memory = MemoryBackend::with_test_config(TestConfig::default());
+fn gated_runtime() -> (Arc<Gate>, Runtime<HookBackend>) {
     let gate = Arc::new(Gate::default());
-    let rt = Runtime::new(
-        Gated {
-            memory: memory.clone(),
-            gate: gate.clone(),
-        },
-        RuntimeConfig::read_only(),
-    )
-    .unwrap();
-    (memory, gate, rt)
-}
-
-/// Counts serving-data (`0x01..=0x05`) scans issued through [`ScanCountingBackend`].
-#[derive(Clone, Default)]
-struct ScanCounters {
-    serving_scans: Arc<AtomicUsize>,
-}
-
-#[derive(Clone)]
-struct ScanCountingBackend {
-    inner: MemoryBackend,
-    counters: ScanCounters,
-}
-
-struct ScanCountingReadTxn {
-    inner: MemoryReadTxn,
-    counters: ScanCounters,
-}
-
-impl ReadOps for ScanCountingReadTxn {
-    async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
-        self.inner.get(k).await
-    }
-
-    async fn batch_get(&mut self, k: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.inner.batch_get(k).await
-    }
-
-    async fn scan(&mut self, r: &KeyRange, l: ScanLimits) -> Result<ScanPage> {
-        if r.start().len() >= 10 && r.start()[0] == 0x01 && (1..=5).contains(&r.start()[9]) {
-            self.counters.serving_scans.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.scan(r, l).await
-    }
-
-    async fn batch_scan(&mut self, r: &[KeyRange], l: ScanLimits) -> Result<Vec<ScanPage>> {
-        self.inner.batch_scan(r, l).await
-    }
-}
-
-impl ReadTxn for ScanCountingReadTxn {}
-
-impl Backend for ScanCountingBackend {
-    type ReadTxn<'a> = ScanCountingReadTxn;
-    type WriteTxn<'a> = MemoryWriteTxn<'a>;
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-    fn hard_limits(&self) -> HardLimits {
-        self.inner.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.inner.admission_budget()
-    }
-
-    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
-        self.inner.begin_bulk_run()
-    }
-
-    async fn begin_read(&self) -> Result<ScanCountingReadTxn> {
-        Ok(ScanCountingReadTxn {
-            inner: self.inner.begin_read().await?,
-            counters: self.counters.clone(),
-        })
-    }
-
-    async fn begin_write(&self) -> Result<MemoryWriteTxn<'_>> {
-        self.inner.begin_write().await
-    }
+    let memory = MemoryBackend::with_test_config(TestConfig::default());
+    let rt = Runtime::new(gate.backend(memory), RuntimeConfig::read_only()).unwrap();
+    (gate, rt)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -228,7 +148,7 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, gate, rt) = gated_runtime();
+    let (gate, rt) = gated_runtime();
     let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
@@ -280,7 +200,7 @@ async fn unknown_outcomes_at_publication_are_idempotent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_wins_against_a_prepared_publication_transaction() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, gate, rt) = gated_runtime();
+    let (gate, rt) = gated_runtime();
     let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir);
     let receipts = load(&job, records, construction_options(), &opts)
@@ -343,7 +263,7 @@ async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_publishers_resolve_the_same_active_identity() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, gate, rt) = gated_runtime();
+    let (gate, rt) = gated_runtime();
     let (job, records) = reservation(&rt, 19).await;
     let receipts = load(&job, records, construction_options(), &worker_options(&dir))
         .await
@@ -364,7 +284,7 @@ async fn concurrent_publishers_resolve_the_same_active_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_worker_takeover_fences_stale_writer_lanes() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, gate, rt) = gated_runtime();
+    let (gate, rt) = gated_runtime();
     let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
@@ -390,7 +310,7 @@ async fn single_worker_takeover_fences_stale_writer_lanes() {
 async fn premature_publish_does_not_fail_an_in_progress_load() {
     for commit in [1, 2, 3] {
         let dir = tempfile::tempdir().unwrap();
-        let (_, gate, rt) = gated_runtime();
+        let (gate, rt) = gated_runtime();
         let (job, records) = reservation(&rt, 19).await;
         assert_eq!(
             job.publish(Vec::new()).await.unwrap_err().kind(),
@@ -419,7 +339,7 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn complete_resumes_after_concurrent_publication_and_reclaimed_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, gate, rt) = gated_runtime();
+    let (gate, rt) = gated_runtime();
     let (job, records) = reservation(&rt, 73).await;
     let options = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(1);
@@ -506,15 +426,22 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_does_not_read_back_serving_data() {
     let dir = tempfile::tempdir().unwrap();
-    let counters = ScanCounters::default();
-    let rt = Runtime::new(
-        ScanCountingBackend {
-            inner: MemoryBackend::new(),
-            counters: counters.clone(),
-        },
-        RuntimeConfig::read_only(),
-    )
-    .unwrap();
+    // Counts serving-data (`0x01..=0x05`) scans issued by any read transaction.
+    let serving_scans = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&serving_scans);
+    let backend = HookBackend::new(MemoryBackend::new()).on_read_op(move |event| {
+        let ranges = match event {
+            ReadHookEvent::Scan(range) => std::slice::from_ref(range),
+            ReadHookEvent::BatchScan(ranges) | ReadHookEvent::BatchGetAndScan(_, ranges) => ranges,
+            ReadHookEvent::Get(_) | ReadHookEvent::BatchGet(_) => &[],
+        };
+        let serving = ranges.iter().filter(|r| {
+            r.start().len() >= 10 && r.start()[0] == 0x01 && (1..=5).contains(&r.start()[9])
+        });
+        counter.fetch_add(serving.count(), Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    });
+    let rt = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
     let (job, records) = reservation(&rt, 73).await;
     let index = job
         .complete(
@@ -524,7 +451,7 @@ async fn publication_does_not_read_back_serving_data() {
         )
         .await
         .unwrap();
-    assert_eq!(counters.serving_scans.load(Ordering::SeqCst), 0);
+    assert_eq!(serving_scans.load(Ordering::SeqCst), 0);
     assert_verified(&index, Some(73)).await;
     rt.shutdown().await.unwrap();
 }
@@ -1197,7 +1124,7 @@ async fn cancelled_and_timed_out_spilled_complete_removes_scratch_dir_synchronou
         ("wave0-deadline", false, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (_, gate, rt) = gated_runtime();
+        let (gate, rt) = gated_runtime();
         let (job, records) = reservation(&rt, 80).await;
         // Force spilled mode so a `ktann-bulk-*` ScratchDir is created upfront.
         let opts = worker_options(&dir)

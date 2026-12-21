@@ -22,7 +22,7 @@ use crate::bulk_driver::{Engine, Faults, Prepared};
 use crate::common::{
     assert_verified, config, construction_options, record, runtime, with_contents,
 };
-use crate::load::{Gate, Gated};
+use crate::load::Gate;
 
 /// One reservation shared by several worker Runtimes over one backend.
 struct Cluster {
@@ -1489,14 +1489,7 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
 
     let memory = MemoryBackend::with_test_config(TestConfig::default());
     let gate = Arc::new(Gate::default());
-    let rt = Runtime::new(
-        Gated {
-            memory: memory.clone(),
-            gate: gate.clone(),
-        },
-        RuntimeConfig::read_only(),
-    )
-    .unwrap();
+    let rt = Runtime::new(gate.backend(memory.clone()), RuntimeConfig::read_only()).unwrap();
     let job = rt.start_bulk_build("chunked-clear", cfg).await.unwrap();
     let idx = job.logical_index_id();
     let engine = Engine {
@@ -1658,14 +1651,7 @@ async fn light_shard_retry_clear_chunks_across_tight_txn_budget_and_fences_mid_c
 async fn publish_protect_range_aborts_on_concurrent_unit_retry() {
     let gate = Arc::new(Gate::default());
     let memory = MemoryBackend::new();
-    let rt = Runtime::new(
-        Gated {
-            memory,
-            gate: gate.clone(),
-        },
-        RuntimeConfig::read_only(),
-    )
-    .unwrap();
+    let rt = Runtime::new(gate.backend(memory), RuntimeConfig::read_only()).unwrap();
     let count = 73_u64;
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(record).collect());
     let job = rt
