@@ -1953,6 +1953,7 @@ mod tests {
         let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 10, data).await;
         // One round trip: the Active Manifest get pipelined with all three ranges.
         assert_eq!(raw.batch_get_and_scan_sizes, vec![(1, 3)]);
+        assert_eq!((raw.batch_scan_sizes.as_slice(), raw.scans), (&[3][..], 3));
         assert_eq!(enumeration.scanned_tree_keys(), 3);
         assert!(matches!(
             enumeration.predicates(),

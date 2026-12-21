@@ -503,7 +503,7 @@ fn bit_sums_stay_exact_at_flush_boundaries_and_the_largest_dimension() {
 /// 2-bit (`D <= 256`) and 1-bit codes up to past the NEON `u16` flush boundary.
 #[test]
 fn block_bounds_match_the_scalar_estimator_across_kernels() {
-    for dimension in [200_usize, 320, 4_416] {
+    for dimension in [63_usize, 65, 200, 257, 320, 4_416] {
         let (vectors, center) = seeded_leaf(dimension, 37, 21, 1.0);
         let (queries, _) = seeded_leaf(dimension, 1, 22, 1.0);
         let mut rows = Vec::new();

@@ -181,8 +181,8 @@ mod tests {
     #[test]
     fn fanout_aware_beam_width_keeps_level_shape_monotonic_and_bounded() {
         // Checks the documented level structure without freezing the tunable
-        // level-2 balance: level 1 is `leaf_beam` (floored at 1), level 2 is at
-        // most half of it, deeper levels halve from level 2, and widths are
+        // level-2 balance: level 1 is `leaf_beam` (floored at 1), level 2 lies
+        // between its spec bounds, deeper levels halve from level 2, and widths are
         // non-decreasing in `leaf_beam` and non-increasing in `max_internal`.
         let widths = [1_u32, 4, 16, 64, 192, 384, 1_024, 4_096];
         let fanouts = [2_u32, 64, 256, 512, 1_024, 4_096, 8_192, 16_384];
@@ -193,7 +193,17 @@ mod tests {
                     let width = beam_width(lb, level, m);
                     match level {
                         1 => assert_eq!(width, lb),
-                        2 => assert!((1..=(lb / 2).max(1)).contains(&width)),
+                        2 => {
+                            // Spec bounds: capped at half, never below the
+                            // sublinear boundary term, and exactly half once
+                            // narrow partitions (<= 64) make capacity dominate.
+                            let half = (lb / 2).max(1);
+                            let boundary = (u64::from(lb) * 3 / 2).isqrt() as u32;
+                            assert!((half.min(boundary)..=half).contains(&width), "{lb} {m}");
+                            if m <= 64 {
+                                assert_eq!(width, half, "{lb} {m}");
+                            }
+                        }
                         _ => assert_eq!(width, (beam_width(lb, 2, m) >> (level - 2)).max(1)),
                     }
                 }

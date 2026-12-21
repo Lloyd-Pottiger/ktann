@@ -95,8 +95,8 @@ fn sorted(mut ids: Vec<&[u8]>) -> Vec<&[u8]> {
 fn candidate_ids(outcome: &TraversalOutcome) -> Vec<Vec<u8>> {
     let mut ids: Vec<Vec<u8>> = outcome
         .candidates()
-        .iter()
-        .map(|candidate| candidate.record_id().to_vec())
+        .record_ids()
+        .map(<[u8]>::to_vec)
         .collect();
     ids.sort_unstable();
     ids

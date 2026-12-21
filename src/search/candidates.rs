@@ -57,23 +57,6 @@ pub(crate) struct LeafRef {
     pub(crate) epoch: u64,
 }
 
-/// Borrowed view of one finalized certified candidate inside
-/// [`SelectedCandidates`].
-#[cfg(any(test, feature = "benchmark"))]
-#[derive(Clone, Copy)]
-pub(crate) struct SelectedCandidateRef<'a> {
-    record_id: &'a [u8],
-}
-
-#[cfg(any(test, feature = "benchmark"))]
-impl<'a> SelectedCandidateRef<'a> {
-    /// Returns the candidate's Record ID bytes.
-    #[inline]
-    pub(crate) const fn record_id(self) -> &'a [u8] {
-        self.record_id
-    }
-}
-
 /// Finalized certified candidates ordered by ascending `(optimistic bound,
 /// Record ID)`.
 ///
@@ -134,12 +117,10 @@ impl SelectedCandidates {
         self.entries[range].partition_point(|entry| pred(entry.rough))
     }
 
-    /// Iterates over every candidate in ascending `(optimistic, Record ID)` order.
+    /// Iterates over every candidate's Record ID bytes in candidate order.
     #[cfg(any(test, feature = "benchmark"))]
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = SelectedCandidateRef<'_>> + '_ {
-        self.entries.iter().map(|entry| SelectedCandidateRef {
-            record_id: &self.arena[entry.id()],
-        })
+    pub(crate) fn record_ids(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
+        self.entries.iter().map(|entry| &self.arena[entry.id()])
     }
 
     /// Builds a finalized candidate list, in the given order, from
@@ -721,10 +702,7 @@ mod tests {
             expected.sort_by(|a, b| a.1.cmp(&b.1));
             let (actual, truncated) = pool.select().unwrap();
             assert!(!truncated);
-            let actual: Vec<_> = actual
-                .iter()
-                .map(|c| Bytes::copy_from_slice(c.record_id()))
-                .collect();
+            let actual: Vec<_> = actual.record_ids().map(Bytes::copy_from_slice).collect();
             let expected: Vec<_> = expected.into_iter().map(|e| e.1).collect();
             assert_eq!(actual, expected);
         }
@@ -761,7 +739,7 @@ mod tests {
         let (selected, truncated) = pool.select().unwrap();
         assert!(!truncated);
         // `select` orders by optimistic bound: -inf, 1.0, 1.5, 2.0.
-        let ids: Vec<_> = selected.iter().map(|c| c.record_id()).collect();
+        let ids: Vec<_> = selected.record_ids().collect();
         assert_eq!(ids, [4, 0, 2, 1].map(|i| entries.record_id(i)).to_vec());
     }
 
@@ -1022,8 +1000,8 @@ mod tests {
             };
             nearest.sort_by(|&a, &b| distance(&vectors[a]).total_cmp(&distance(&vectors[b])));
             let ids: Vec<u32> = selected
-                .iter()
-                .map(|c| u32::from_be_bytes(c.record_id().try_into().unwrap()))
+                .record_ids()
+                .map(|id| u32::from_be_bytes(id.try_into().unwrap()))
                 .collect();
             for &row in &nearest[..10] {
                 assert!(ids.contains(&(row as u32)), "nearest row {row} certified");
