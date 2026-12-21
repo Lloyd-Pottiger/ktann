@@ -1501,152 +1501,14 @@ mod tests {
     #[tokio::test]
     async fn begin_unit_attempt_spills_clear_ops_on_tight_physical_budget() {
         use std::collections::BTreeMap;
-        use std::sync::Mutex;
 
         use crate::api::{BulkBuildOptions, DataType, FieldId, FieldSchema, Value};
         use crate::bulk::ShardPlan;
         use crate::bulk::plan::{HeavyTreePlan, LightPool, PackedI8Centers};
         use crate::bulk::stage::{BuildPlan, ShardMapData};
-        use crate::storage::backend::{
-            CommitStart, Mutation, NoBulkRun, ReadOps, ScanLimits, ScanPage, TransactionSize,
-        };
-        use crate::storage::keys::{self, KeyRange};
+        use crate::storage::keys;
+        use crate::storage::test_support::MockBackend;
         use crate::storage::values::{BuildState, IndexLifecycle};
-
-        struct PhysicalBudgetState {
-            data: BTreeMap<Bytes, Bytes>,
-            committed_txns: usize,
-        }
-
-        struct PhysicalBudgetBackend {
-            state: Mutex<PhysicalBudgetState>,
-            budget: AdmissionBudget,
-        }
-
-        struct PhysicalBudgetWrite<'a> {
-            backend: &'a PhysicalBudgetBackend,
-            snapshot: BTreeMap<Bytes, Bytes>,
-            size: TransactionSize,
-        }
-
-        impl ReadOps for PhysicalBudgetWrite<'_> {
-            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                Ok(self.snapshot.get(&key).cloned())
-            }
-
-            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                Ok(keys.iter().map(|k| self.snapshot.get(k).cloned()).collect())
-            }
-
-            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
-                unreachable!()
-            }
-
-            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
-                unreachable!()
-            }
-        }
-
-        impl WriteTxn for PhysicalBudgetWrite<'_> {
-            type BulkRun = NoBulkRun;
-
-            fn protect(&mut self, _: &[Bytes]) -> Result<()> {
-                Ok(())
-            }
-
-            fn protect_range(&mut self, _: &KeyRange) -> Result<()> {
-                Ok(())
-            }
-
-            async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-                let overhead = self.backend.budget.mutation_key_overhead_bytes;
-                let mut size = self
-                    .size
-                    .with_charge(mutations.len(), 0, self.backend.budget)?;
-                for m in &mutations {
-                    let phys = match m {
-                        Mutation::Put { key, value }
-                        | Mutation::Add {
-                            key,
-                            operand: value,
-                        } => key.len() + overhead + value.len(),
-                        Mutation::Delete { key } => key.len() + overhead,
-                    };
-                    size = size.with_charge(0, phys, self.backend.budget)?;
-                }
-                self.size = size;
-                for m in mutations {
-                    match m {
-                        Mutation::Put { key, value } => {
-                            self.snapshot.insert(key, value);
-                        }
-                        Mutation::Delete { key } => {
-                            self.snapshot.remove(&key);
-                        }
-                        Mutation::Add { .. } => unreachable!(),
-                    }
-                }
-                Ok(())
-            }
-
-            async fn ingest_bulk_run(&mut self, run: &NoBulkRun) -> Result<()> {
-                match *run {}
-            }
-
-            async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-                let overhead = self.backend.budget.mutation_key_overhead_bytes;
-                let phys = range.start().len() + range.end().len() + 2 * overhead;
-                self.size = self.size.with_charge(1, phys, self.backend.budget)?;
-                self.snapshot
-                    .retain(|k, _| k.as_ref() < range.start() || k.as_ref() >= range.end());
-                Ok(())
-            }
-
-            async fn commit_with(self, start: CommitStart) -> Result<()> {
-                start.begin()?;
-                let mut state = self.backend.state.lock().unwrap();
-                state.data = self.snapshot;
-                state.committed_txns += 1;
-                Ok(())
-            }
-
-            async fn rollback(self) {}
-        }
-
-        impl Backend for PhysicalBudgetBackend {
-            type ReadTxn<'backend> = crate::storage::test_support::FailingTxn;
-            type WriteTxn<'backend> = PhysicalBudgetWrite<'backend>;
-            type BulkRun = NoBulkRun;
-            type BulkRunWriter<'backend> = NoBulkRun;
-
-            fn hard_limits(&self) -> HardLimits {
-                HardLimits {
-                    max_key_bytes: 4_096,
-                    max_value_bytes: 64 * 1024,
-                }
-            }
-
-            fn admission_budget(&self) -> AdmissionBudget {
-                self.budget
-            }
-
-            fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
-                Ok(None)
-            }
-
-            async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
-                Ok(crate::storage::test_support::FailingTxn::new())
-            }
-
-            async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
-                let snapshot = self.state.lock().unwrap().data.clone();
-                Ok(PhysicalBudgetWrite {
-                    backend: self,
-                    snapshot,
-                    size: TransactionSize::default(),
-                })
-            }
-        }
 
         let config = IndexConfig::new(2, Metric::L2)
             .unwrap()
@@ -1739,13 +1601,7 @@ mod tests {
         let heavy_keep = Bytes::from(keys::tree_manifest_key(id, &enc_tk("c")));
         seed.insert(heavy_keep.clone(), Bytes::from_static(b"heavy"));
 
-        let backend = Arc::new(PhysicalBudgetBackend {
-            state: Mutex::new(PhysicalBudgetState {
-                data: seed,
-                committed_txns: 0,
-            }),
-            budget,
-        });
+        let backend = Arc::new(MockBackend::new().with_budget(budget).with_items(seed));
         let env = StageEnv {
             backend: Arc::clone(&backend),
             control: OperationOptions::default(),
@@ -1767,18 +1623,17 @@ mod tests {
             .expect("physical-overhead retry clears must spill cleanly instead of LimitExceeded");
         assert_eq!(attempt.get(), 2);
 
-        let guard = backend.state.lock().unwrap();
         assert!(
-            guard.committed_txns >= 4,
+            backend.commits() >= 4,
             "expected multi-txn spill under tight physical budget, got {} txns",
-            guard.committed_txns
+            backend.commits()
         );
         for k in &orphan_keys {
-            assert!(!guard.data.contains_key(k), "orphan light key not cleared");
+            assert!(backend.value(k).is_none(), "orphan light key not cleared");
         }
         assert_eq!(
-            guard.data.get(&heavy_keep),
-            Some(&Bytes::from_static(b"heavy")),
+            backend.value(&heavy_keep),
+            Some(Bytes::from_static(b"heavy")),
             "interior heavy key must be preserved"
         );
     }

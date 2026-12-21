@@ -324,16 +324,16 @@ mod tests {
     use crate::observe::labels::Operation;
     use crate::runtime::Runtime;
     use crate::runtime::lifecycle::RetryPolicy;
-    use crate::runtime::writes::test_backend::{Fault, MiniBackend};
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::Backend;
     use crate::storage::keys;
+    use crate::storage::test_support::{CommitFault, MockBackend};
     use crate::storage::values::{IndexManifest, KeyAllocator};
 
     use super::{KeyPool, RESERVATION_CHUNK};
 
-    async fn setup_index() -> (MiniBackend, IndexManifest, Runtime<MiniBackend>) {
-        let backend = MiniBackend::new();
+    async fn setup_index() -> (MockBackend, IndexManifest, Runtime<MockBackend>) {
+        let backend = MockBackend::new();
         let runtime = Runtime::new(
             backend.clone(),
             RuntimeConfig::default()
@@ -350,7 +350,7 @@ mod tests {
         (backend, manifest, runtime)
     }
 
-    async fn persisted_high_water(backend: &MiniBackend, manifest: &IndexManifest) -> u64 {
+    async fn persisted_high_water(backend: &MockBackend, manifest: &IndexManifest) -> u64 {
         let mut txn = crate::storage::ReadLogicalTxn::for_index(
             backend.begin_read().await.unwrap(),
             manifest,
@@ -365,7 +365,7 @@ mod tests {
         KeyAllocator::decode(raw).unwrap().high_water()
     }
 
-    async fn set_high_water(backend: &MiniBackend, manifest: &IndexManifest, high_water: u64) {
+    async fn set_high_water(backend: &MockBackend, manifest: &IndexManifest, high_water: u64) {
         let mut txn = WriteLogicalTxn::for_index(
             backend.begin_write().await.unwrap(),
             manifest,
@@ -434,7 +434,7 @@ mod tests {
         let pool = KeyPool::new();
         let retry = RetryPolicy::for_fixup(runtime.config());
 
-        backend.push_commit_fault(Fault::UnknownApplied);
+        backend.push_commit_fault(CommitFault::UnknownApplied);
         let err = pool
             .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await

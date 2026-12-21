@@ -503,9 +503,7 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::test_support::{
-        FailingBackend, FailingTxn, MockReadTxn, pk, test_manifest, tid,
-    };
+    use crate::storage::test_support::{FailingBackend, MockBackend, pk, test_manifest, tid};
 
     fn manifest(index_id: u64) -> Arc<IndexManifest> {
         Arc::new(test_manifest(
@@ -772,68 +770,17 @@ mod tests {
         runtime.shutdown().await.expect("shutdown");
     }
 
-    /// A backend whose snapshots hold only `manifest(1)`'s Active Manifest (so
-    /// every Fixup turn settles on a missing partition) and whose writes fail,
-    /// with transactions opened only once its gate opens so a test can hold a
-    /// Fixup turn in flight.
-    #[derive(Clone)]
-    struct GatedBackend {
-        gate: Arc<tokio::sync::Semaphore>,
-        manifest: Arc<IndexManifest>,
-    }
-
-    impl GatedBackend {
-        fn closed() -> Self {
-            Self {
-                gate: Arc::new(tokio::sync::Semaphore::new(0)),
-                manifest: manifest(1),
-            }
-        }
-
-        fn open(&self) {
-            self.gate
-                .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
-        }
-
-        async fn pass(&self) {
-            drop(self.gate.acquire().await);
-        }
-    }
-
-    impl Backend for GatedBackend {
-        type ReadTxn<'backend> = MockReadTxn;
-        type WriteTxn<'backend> = FailingTxn;
-        type BulkRun = crate::storage::backend::NoBulkRun;
-        type BulkRunWriter<'backend> = crate::storage::backend::NoBulkRun;
-
-        fn hard_limits(&self) -> crate::storage::backend::HardLimits {
-            FailingBackend.hard_limits()
-        }
-
-        fn admission_budget(&self) -> crate::storage::backend::AdmissionBudget {
-            FailingBackend.admission_budget()
-        }
-
-        fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
-            Ok(None)
-        }
-
-        async fn begin_read(&self) -> crate::api::Result<MockReadTxn> {
-            self.pass().await;
-            Ok(MockReadTxn::new([(
-                self.manifest.manifest_key().to_vec(),
-                self.manifest.expected_active_manifest_bytes().to_vec(),
-            )]))
-        }
-
-        async fn begin_write(&self) -> crate::api::Result<FailingTxn> {
-            self.pass().await;
-            Ok(FailingTxn::new())
-        }
-    }
-
-    fn gated_runtime() -> (Runtime<GatedBackend>, GatedBackend) {
-        let backend = GatedBackend::closed();
+    /// A backend holding only `manifest(1)`'s Active Manifest (so every Fixup
+    /// turn settles on a missing partition) whose transactions start only once
+    /// its gate opens, so a test can hold a Fixup turn in flight.
+    fn gated_runtime() -> (Runtime<MockBackend>, MockBackend) {
+        let manifest = manifest(1);
+        let backend = MockBackend::new()
+            .with_items([(
+                manifest.manifest_key().to_vec(),
+                manifest.expected_active_manifest_bytes().to_vec(),
+            )])
+            .with_closed_gate();
         let config = RuntimeConfig::default()
             .with_maintenance(1, 4)
             .and_then(|c| c.with_background_hint_sweep(None))
@@ -857,7 +804,7 @@ mod tests {
         // into it but must not be lost.
         runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(1))]);
         assert!(lock(&maint.queue).rerun.contains(&target));
-        backend.open();
+        backend.open_gate();
         eventually(|| {
             let q = lock(&maint.queue);
             q.backlog() == 0 && q.stats.settled == 2
@@ -893,7 +840,7 @@ mod tests {
 
         let (shutdown, ()) = tokio::join!(runtime.shutdown(), async {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            backend.open();
+            backend.open_gate();
         });
         shutdown.expect("shutdown");
         let q = lock(&maint.queue);
