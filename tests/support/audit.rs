@@ -415,20 +415,27 @@ pub async fn run<B: Backend>(
 
 /// Lists every reachable partition with its Header, in walk order; corpus
 /// directives use this to select split candidates deterministically.
+///
+/// Panics when the committed topology cannot be walked: every caller treats
+/// that as a test failure.
 pub async fn list_partitions<B: Backend>(
     backend: &B,
     index: LogicalIndexId,
-) -> Result<Vec<(TreeKey, PartitionKey, PartitionHeader)>, String> {
+) -> Vec<(TreeKey, PartitionKey, PartitionHeader)> {
     let manifest = super::read_manifest(backend, index).await;
-    let mut txn = open_walk_txn(backend, &manifest).await?;
-    let mut partitions = Vec::new();
-    for (tree_key, tree_id, root) in enumerate_trees(&mut txn, &manifest).await? {
-        let walk = walk_tree(&mut txn, &manifest, tree_id, root).await?;
-        for ((_, partition), visit) in walk.visits {
-            partitions.push((tree_key.clone(), partition, visit.header));
+    let walk = async {
+        let mut txn = open_walk_txn(backend, &manifest).await?;
+        let mut partitions = Vec::new();
+        for (tree_key, tree_id, root) in enumerate_trees(&mut txn, &manifest).await? {
+            let walk = walk_tree(&mut txn, &manifest, tree_id, root).await?;
+            for ((_, partition), visit) in walk.visits {
+                partitions.push((tree_key.clone(), partition, visit.header));
+            }
         }
-    }
-    Ok(partitions)
+        Ok::<_, String>(partitions)
+    };
+    walk.await
+        .unwrap_or_else(|failure| panic!("list partitions: {failure}"))
 }
 
 /// Renders the reachable topology of every tree, deterministically.
@@ -556,9 +563,7 @@ pub async fn settle<B: Backend>(index: &Index<B>, backend: &B, expected: u32) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stable = 0_u32;
     loop {
-        let partitions = list_partitions(backend, index.logical_index_id())
-            .await
-            .expect("list partitions");
+        let partitions = list_partitions(backend, index.logical_index_id()).await;
         let quiet = partitions
             .iter()
             .all(|(_, _, header)| header.state() == PartitionState::Ready)

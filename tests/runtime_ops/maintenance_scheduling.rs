@@ -36,6 +36,7 @@ use ktann::storage::values::PartitionState;
 use crate::support::builders::raw_put;
 use crate::support::hook_backend::{HookBackend, ReadHookEvent};
 use crate::support::oracle::{Model, ModelRecord};
+use crate::support::topology_probe::{backend, rid};
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
 
 /// One-dimensional L2 vectors sharded by one i64 Tree Key field, with tiny
@@ -60,14 +61,6 @@ fn runtime_config(workers: usize, capacity: usize, fixup_attempts: u32) -> Runti
         .with_maintenance(workers, capacity)
         .and_then(|config| config.with_attempts(fixup_attempts, 8))
         .expect("valid runtime config")
-}
-
-fn backend() -> MemoryBackend {
-    MemoryBackend::with_test_config(TestConfig::default())
-}
-
-fn rid(value: u8) -> Bytes {
-    Bytes::copy_from_slice(&[b'r', value])
 }
 
 fn rid_u16(value: u16) -> Bytes {
@@ -139,9 +132,7 @@ async fn wait_for_converged_topology(
 ) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let partitions = audit::list_partitions(backend, index.logical_index_id())
-            .await
-            .expect("list partitions");
+        let partitions = audit::list_partitions(backend, index.logical_index_id()).await;
         let hints = maintenance_hint_count(backend, index.logical_index_id()).await;
         let ready = partitions.iter().all(|(_, _pk, header)| {
             header.state() == PartitionState::Ready
@@ -206,9 +197,7 @@ async fn topology(
     backend: &MemoryBackend,
     index: &Index<MemoryBackend>,
 ) -> (Vec<PartitionState>, u32) {
-    let partitions = audit::list_partitions(backend, index.logical_index_id())
-        .await
-        .expect("list partitions");
+    let partitions = audit::list_partitions(backend, index.logical_index_id()).await;
     let states = partitions
         .iter()
         .map(|(_, _, header)| header.state())
@@ -241,9 +230,7 @@ async fn wait_for_ready_partitions(
 ) {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        let partitions = audit::list_partitions(backend, index.logical_index_id())
-            .await
-            .expect("list partitions");
+        let partitions = audit::list_partitions(backend, index.logical_index_id()).await;
         if partitions.iter().all(|(_, _, header)| {
             header.state() == PartitionState::Ready && header.entry_count() <= max_entries
         }) {
@@ -398,9 +385,7 @@ async fn duplicate_heavy_split_converges_without_immediate_merge() {
 
     settle(&index, &backend, &model).await;
     assert_converged(&backend, &index, &model).await;
-    let partitions = audit::list_partitions(&backend, index.logical_index_id())
-        .await
-        .expect("list partitions");
+    let partitions = audit::list_partitions(&backend, index.logical_index_id()).await;
     let mut leaf_counts = partitions
         .iter()
         .filter(|(_, _, header)| header.level() == 1)
@@ -488,7 +473,6 @@ async fn deletes_drive_merges_to_completion() {
     assert_converged(&backend, &index, &model).await;
     let partitions_before = audit::list_partitions(&backend, index.logical_index_id())
         .await
-        .expect("list partitions")
         .len();
     assert!(
         partitions_before > 2,
@@ -524,7 +508,6 @@ async fn deletes_drive_merges_to_completion() {
     assert_records(&index, &model).await;
     let partitions_after = audit::list_partitions(&backend, index.logical_index_id())
         .await
-        .expect("list partitions")
         .len();
     assert!(
         partitions_after < partitions_before,
@@ -715,7 +698,6 @@ async fn bucket_leaves(
 ) -> Vec<(PartitionKey, PartitionState, u32)> {
     audit::list_partitions(backend, index_id)
         .await
-        .expect("list partitions")
         .into_iter()
         .filter(|(tree, _, header)| *tree == tree_key_for(bucket) && header.level() == 1)
         .map(|(_, pk, header)| (pk, header.state(), header.entry_count()))
@@ -1529,9 +1511,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
             fixup::advance_partition(&backend, &manifest, tid, root, &retry)
                 .await
                 .expect("complete split");
-            let partitions = audit::list_partitions(&backend, index_id)
-                .await
-                .expect("list partitions");
+            let partitions = audit::list_partitions(&backend, index_id).await;
             if partitions
                 .iter()
                 .filter(|(tree, _, _)| *tree == tk)
@@ -1540,9 +1520,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
                 break;
             }
         }
-        let partitions = audit::list_partitions(&backend, index_id)
-            .await
-            .expect("list partitions");
+        let partitions = audit::list_partitions(&backend, index_id).await;
         let (_, leaf_pk, _) = partitions
             .into_iter()
             .find(|(tree, pk, header)| {
@@ -1571,9 +1549,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     .expect("merge bucket 4 leaf");
 
     // Confirm all expected states exist before dropping the seeding Runtime.
-    let before = audit::list_partitions(&backend, index_id)
-        .await
-        .expect("list partitions");
+    let before = audit::list_partitions(&backend, index_id).await;
     let has_state = |state: PartitionState| before.iter().any(|(_, _, h)| h.state() == state);
     assert!(has_state(PartitionState::Ready));
     assert!(has_state(PartitionState::DrainingSplit));
@@ -1864,9 +1840,7 @@ async fn stale_maintenance_hints_are_cleaned_without_touching_actionable_state()
     .await;
 
     // Bucket 1 remained a single healthy Ready root; bucket 2 split cleanly.
-    let partitions = audit::list_partitions(&backend, index_id)
-        .await
-        .expect("list partitions");
+    let partitions = audit::list_partitions(&backend, index_id).await;
     let bucket_1: Vec<_> = partitions
         .iter()
         .filter(|(tk, _, _)| *tk == tree_key_for(1))
@@ -2038,7 +2012,6 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     let root_header = audit::list_partitions(&backend, index_id)
         .await
-        .expect("list")
         .into_iter()
         .find(|(_, pk, _)| *pk == root)
         .expect("root")
@@ -2068,7 +2041,6 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     let root_header = audit::list_partitions(&backend, index_id)
         .await
-        .expect("list")
         .into_iter()
         .find(|(_, pk, _)| *pk == root)
         .expect("root")

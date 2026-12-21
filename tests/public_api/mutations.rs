@@ -24,13 +24,10 @@ use crate::support::builders::{
     create_committed_tree, header_entries, pk, put_seed, tree_id_of, tree_key,
 };
 use crate::support::topology_probe::{
-    header_of, leaf_member_ids, location_of, populate_internal_digests, sync_internal_digests,
+    backend, header_of, leaf_member_ids, location_of, populate_internal_digests, rid,
+    sync_internal_digests,
 };
 use crate::support::{CommitFault, CommitOutcome, MemoryBackend, TestConfig, read_manifest};
-
-fn backend(config: TestConfig) -> MemoryBackend {
-    MemoryBackend::with_test_config(config)
-}
 
 fn config() -> IndexConfig {
     IndexConfig::new(2, Metric::L2)
@@ -45,10 +42,6 @@ fn config() -> IndexConfig {
 
 fn make_runtime(backend: MemoryBackend) -> Runtime<MemoryBackend> {
     Runtime::new(backend, RuntimeConfig::default()).expect("runtime is valid")
-}
-
-fn rid(value: u8) -> Bytes {
-    Bytes::copy_from_slice(&[b'r', value])
 }
 
 fn record(id: &[u8], x: f32, bucket: i64) -> Record {
@@ -91,7 +84,7 @@ async fn assert_record_absent(index: &Index<MemoryBackend>, id: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn upsert_moves_across_tree_keys_preserving_membership() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = make_index(&runtime).await;
 
@@ -144,7 +137,7 @@ async fn upsert_moves_across_tree_keys_preserving_membership() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_batch_reports_earliest_item_error_in_input_order() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
         .expect("runtime is valid");
     let index = make_index(&runtime).await;
@@ -201,7 +194,7 @@ async fn mixed_batch_reports_earliest_item_error_in_input_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_batch_succeeds_without_storage_work() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = make_index(&runtime).await;
     let keys_before = backend.db_key_count();
@@ -213,7 +206,7 @@ async fn empty_batch_succeeds_without_storage_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_records_fail_validation_before_storage_work() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = make_index(&runtime).await;
     let keys_before = backend.db_key_count();
@@ -247,7 +240,7 @@ async fn invalid_records_fail_validation_before_storage_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contention_exhaustion_is_reported_and_nothing_commits() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = Runtime::new(
         backend.clone(),
         RuntimeConfig::default()
@@ -277,7 +270,7 @@ async fn contention_exhaustion_is_reported_and_nothing_commits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_and_deadline_fail_before_storage_work() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = make_index(&runtime).await;
     let keys_before = backend.db_key_count();
@@ -303,7 +296,7 @@ async fn cancellation_and_deadline_fail_before_storage_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_runtime_rejects_mutations() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = make_index(&runtime).await;
     runtime.shutdown().await.expect("shutdown");
@@ -317,7 +310,7 @@ async fn a_closed_runtime_rejects_mutations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_building_or_dropped_index_fails_closed() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let building = make_index(&runtime).await;
 
@@ -360,7 +353,7 @@ async fn a_building_or_dropped_index_fails_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backend_admission_limits_are_enforced() {
-    let backend = backend(TestConfig {
+    let backend = MemoryBackend::with_test_config(TestConfig {
         admission_budget: AdmissionBudget {
             max_mutations: 4,
             max_mutation_bytes: 1 << 20,
@@ -381,7 +374,7 @@ async fn backend_admission_limits_are_enforced() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_mutations_converge_with_exact_membership() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = make_index(&runtime).await;
 
@@ -649,7 +642,7 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_inserts_share_routing_and_apply_writes_once() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     // Exact backend operation counts are incompatible with background fixup
     // workers: the 43 inserts over-fill both seeded leaves, and a worker that
     // wakes inside the counted window adds its own reads. This test measures
@@ -765,7 +758,7 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_routing_reads_authority_once_per_tree_level() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
         .expect("runtime is valid");
     let index = runtime
@@ -831,7 +824,7 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
 async fn batched_routing_scans_wide_bodies_in_lockstep() {
     // Cap backend scan pages at 256 items so 520-child bodies span three
     // lockstep continuation rounds under `BODY_SCAN_LIMITS`.
-    let backend = backend(TestConfig {
+    let backend = MemoryBackend::with_test_config(TestConfig {
         max_scan_page_items: 256,
         ..TestConfig::default()
     });
@@ -887,7 +880,7 @@ async fn batched_routing_scans_wide_bodies_in_lockstep() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_upserts_read_locations_in_one_call() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = runtime
         .create_index("batched-upsert", config_1d())
@@ -933,7 +926,7 @@ async fn batched_upserts_read_locations_in_one_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_deletes_read_membership_in_bounded_calls() {
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     // Exact backend operation counts are incompatible with background fixup
     // workers; this test drives no maintenance, so it runs workerless.
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
@@ -989,7 +982,7 @@ async fn batched_deletes_read_membership_in_bounded_calls() {
 async fn upserts_and_deletes_read_only_record_locations() {
     use ktann::storage::keys;
 
-    let backend = backend(TestConfig::default());
+    let backend = backend();
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
         .expect("runtime is valid");
     let index = runtime
@@ -1078,7 +1071,7 @@ async fn batch_membership_corruption_keeps_input_position_and_rolls_back() {
     use ktann::storage::keys;
 
     for op in 0..3 {
-        let backend = backend(TestConfig::default());
+        let backend = backend();
         let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
             .expect("runtime");
         let index = runtime
@@ -1147,7 +1140,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
     ] {
         // Cap backend scan pages at 256 items so 520-child bodies span three
         // lockstep continuation rounds under `BODY_SCAN_LIMITS`.
-        let backend = backend(TestConfig {
+        let backend = MemoryBackend::with_test_config(TestConfig {
             max_scan_page_items: 256,
             ..TestConfig::default()
         });
@@ -1284,7 +1277,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_routing_cache_reuses_only_matching_committed_bodies() {
     for capacity in [0, 1, 1 << 20] {
-        let backend = backend(TestConfig::default());
+        let backend = backend();
         let runtime = Runtime::new(
             backend.clone(),
             crate::support::manual_maintenance_config()
@@ -1385,7 +1378,7 @@ async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_k
     use ktann::storage::keys;
     use ktann::storage::values::{IndexLifecycle, IndexManifest};
 
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let runtime =
         Runtime::new(shared.clone(), crate::support::manual_maintenance_config()).expect("runtime");
     let cfg = config_1d();
@@ -1493,7 +1486,7 @@ async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_k
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_leaf_center_cache_eliminates_post_descent_rtt_and_respects_commit_and_disablement() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let runtime =
         Runtime::new(shared.clone(), crate::support::manual_maintenance_config()).expect("runtime");
     let index = runtime

@@ -13,7 +13,7 @@ use ktann::storage::{MutationBuilder, RecordGroupRead, WriteLogicalTxn};
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{create_committed_tree, id, pk, read_txn, tree_key, write_txn};
-use crate::support::topology_probe::header_of;
+use crate::support::topology_probe::{header_of, rid};
 
 /// A one-dimensional L2 index with one Tree Key field (`k`) and one non-Tree-Key
 /// field (`a`) so Leaf Entry filter-field storage and exact membership are exercised.
@@ -28,10 +28,6 @@ fn manifest() -> IndexManifest {
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("valid tree key fields");
     IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("valid manifest")
-}
-
-fn rid(value: u8) -> Bytes {
-    Bytes::copy_from_slice(&[b'r', value])
 }
 
 fn record(field: i64) -> VectorRecord {

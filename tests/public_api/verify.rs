@@ -32,7 +32,8 @@ use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
 use crate::support::builders::{header_entries, pk, raw_put, tree_id_of, tree_key};
-use crate::support::{MemoryBackend, TestConfig, audit};
+use crate::support::topology_probe::{backend, make_runtime};
+use crate::support::{MemoryBackend, TestConfig, assert_clean, audit, verify};
 
 /// A one-dimensional L2 index: `bucket` is the Tree Key field and `score` a
 /// nullable non-key field for projection coverage.
@@ -86,9 +87,8 @@ fn record_wide(id: u32, dimension: usize, bucket: i64) -> Record {
 async fn setup(
     config: IndexConfig,
 ) -> (MemoryBackend, Runtime<MemoryBackend>, Index<MemoryBackend>) {
-    let backend = MemoryBackend::with_test_config(TestConfig::default());
-    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
-        .expect("runtime");
+    let backend = backend();
+    let runtime = make_runtime(backend.clone());
     let index = runtime
         .create_index("verify", config)
         .await
@@ -266,19 +266,6 @@ fn kinds(report: &VerifyReport) -> Vec<VerifyIssueKind> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_index_verifies_complete() {
-    let (_backend, runtime, index) = setup(config()).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(report.complete);
-    assert!(report.issues.is_empty());
-    assert_eq!(report.objects.vector_records, 0);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn healthy_index_verifies_complete_and_writes_nothing() {
     let (backend, runtime, index) = setup(config()).await;
     insert_all(
@@ -291,12 +278,8 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     // Six records across three trees, each a single Ready root leaf.
 
     backend.reset_operation_counts();
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(report.complete, "issues: {:?}", report.issues);
-    assert!(report.issues.is_empty());
+    let report = verify(&index).await;
+    assert_clean(&report);
     assert_eq!(report.objects.vector_records, 6);
     assert_eq!(report.objects.record_locations, 6);
     assert_eq!(report.objects.entries, 6);
@@ -322,133 +305,10 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     assert!(counts.get > 0 && counts.scan > 0);
 
     // The report is deterministic across runs of the same snapshot state.
-    let again = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(again.complete && again.issues.is_empty());
+    let again = verify(&index).await;
+    assert_clean(&again);
     assert_eq!(again.objects, report.objects);
     assert_eq!(again.topology, report.topology);
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inflight_split_states_verify_clean() {
-    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
-    insert_all(
-        &index,
-        (0..4_u32).map(|id| record(id, id as f32, 1)).collect(),
-    )
-    .await;
-    let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
-    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
-
-    // Verify the over-full Ready leaf, then explicitly expose targets so every
-    // committed intermediate split state — ReceivingSplit, DrainingSplit — and
-    // the converged post-split tree are verified clean.
-    let mut observed_actionable = false;
-    let mut observed_transition = false;
-    let initial = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("initial verify");
-    assert!(initial.complete && initial.issues.is_empty());
-    observed_actionable |= initial.topology.actionable_partitions > 0;
-    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
-    split::expose_targets(&backend, &manifest, tid, pk(1), &retry)
-        .await
-        .expect("expose targets");
-    for step in 0..16_u32 {
-        let report = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify");
-        assert!(
-            report.complete && report.issues.is_empty(),
-            "step {step} issues: {:?}",
-            report.issues
-        );
-        observed_actionable |= report.topology.actionable_partitions > 0;
-        observed_transition |= report.topology.partition_states.receiving_split > 0
-            || report.topology.partition_states.draining_split > 0;
-        let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
-            .await
-            .expect("advance");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
-    // The split must actually have happened: the tree grew beyond its root.
-    let partitions = audit::list_partitions(&backend, index.logical_index_id())
-        .await
-        .expect("list partitions");
-    assert!(partitions.len() > 1, "the root split never began");
-    assert!(observed_actionable);
-    assert!(observed_transition);
-    assert!(
-        partitions
-            .iter()
-            .all(|(_, _, header)| header.state() == PartitionState::Ready)
-    );
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(report.complete && report.issues.is_empty());
-    assert_eq!(report.topology.actionable_partitions, 0);
-    assert_eq!(report.topology.partition_states.receiving_split, 0);
-    assert_eq!(report.topology.partition_states.draining_split, 0);
-
-    // Phase two: over-fill one leaf below the internal root and drive its
-    // non-root split. Unlike a root split's targets, these carry ordinary
-    // incoming Child Entries from their parent.
-    insert_all(&index, (10..14_u32).map(|id| record(id, 5.0, 1)).collect()).await;
-    let over_full = audit::list_partitions(&backend, index.logical_index_id())
-        .await
-        .expect("list partitions")
-        .into_iter()
-        .find(|(_, _, header)| header.level() == 1 && header.entry_count() > 2)
-        .map(|(_, partition, _)| partition)
-        .expect("an over-full leaf exists");
-    for step in 0..16_u32 {
-        let report = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify");
-        assert!(
-            report.complete && report.issues.is_empty(),
-            "non-root step {step} issues: {:?}",
-            report.issues
-        );
-        let outcome = split::advance(&backend, &manifest, tid, over_full, &retry)
-            .await
-            .expect("advance");
-        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
-            break;
-        }
-    }
-    let partitions = audit::list_partitions(&backend, index.logical_index_id())
-        .await
-        .expect("list partitions");
-    assert!(
-        partitions
-            .iter()
-            .all(|(_, _, header)| header.state() == PartitionState::Ready)
-    );
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(report.complete && report.issues.is_empty());
-    assert_eq!(report.topology.trees, 1);
-    assert_eq!(report.topology.partitions, partitions.len() as u64);
-    assert_eq!(report.topology.max_level, Some(2));
-    assert_eq!(
-        report.topology.partitions,
-        report.topology.partitions_by_level.values().sum()
-    );
-    assert!(report.topology.partitions_by_level.contains_key(&1));
-    assert!(report.topology.partitions_by_level.contains_key(&2));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -463,10 +323,7 @@ async fn malformed_leaf_entry_is_reported_and_the_audit_continues() {
         Bytes::from_static(b"not-a-canonical-leaf-entry"),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     // Findings do not truncate: the audit covered everything else.
     assert!(report.complete);
     // The malformed entry reports InvalidEncoding; the exact Header count
@@ -493,10 +350,7 @@ async fn malformed_key_is_reported_without_context() {
     let mut key = keys::manifest_key(index.logical_index_id());
     key.push(0x00); // a Manifest key with trailing bytes never decodes
     raw_put(&backend, key, Bytes::from_static(b"garbage")).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
     // An undecodable key carries no Tree Key, partition, or Record ID
@@ -517,10 +371,7 @@ async fn dangling_location_and_orphan_entry_are_membership() {
         keys::record_key(index.logical_index_id(), &rid(0)).expect("record key"),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(
         kinds(&report),
@@ -550,10 +401,7 @@ async fn record_without_location_is_membership() {
         keys::location_key(index.logical_index_id(), &rid(0)).expect("location key"),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(
         kinds(&report),
         vec![VerifyIssueKind::Membership, VerifyIssueKind::Membership]
@@ -581,10 +429,7 @@ async fn orphan_payload_is_membership() {
         Bytes::from(payload),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
     assert_eq!(report.issues[0].record_id, Some(rid(99)));
     runtime.shutdown().await.expect("shutdown");
@@ -602,10 +447,7 @@ async fn divergent_location_is_membership_on_both_sides() {
         RecordLocation::new(tid, pk(99)).encode(),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
     // Scoped partition verification pinpoints the divergent Record Location.
@@ -632,10 +474,7 @@ async fn wrong_header_count_is_count_mismatch() {
     ) {
         put_index_bytes(&backend, &manifest, entry_key, value).await;
     }
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
     assert_eq!(report.issues[0].partition_key, Some(pk(1)));
     runtime.shutdown().await.expect("shutdown");
@@ -658,10 +497,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         .expect("put unknown subkind key");
         raw.commit().await.expect("commit");
     }
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
     raw_delete(&backend, unknown_subkind_key).await;
 
@@ -679,10 +515,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
     .await
     .expect("put bad root header");
     raw.commit().await.expect("commit");
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(
         report
             .issues
@@ -718,10 +551,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
     .await
     .expect("put unassigned-tag root header");
     raw.commit().await.expect("commit");
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(
         report.issues.iter().any(|issue| {
             issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == Some(pk(1))
@@ -750,9 +580,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
     // the same level-1 leaf (`leaf_a`), keeping counts exact so only dual parent
     // ownership fires. Offline `Index::verify` must report Membership for the
     // doubly owned child (ADR 0019).
-    let listed = audit::list_partitions(&backend, id)
-        .await
-        .expect("list partitions");
+    let listed = audit::list_partitions(&backend, id).await;
     let root_pk = listed
         .iter()
         .find(|(_, _, h)| h.level() == 2)
@@ -853,10 +681,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
         .await;
     }
 
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
     assert_eq!(report.issues[0].partition_key, None);
@@ -887,10 +712,7 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
             .expect("encode leaf entry"),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(
         kinds(&report),
@@ -921,10 +743,7 @@ async fn allocator_below_index_is_count_mismatch() {
         Bytes::from(encoded),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
     // The allocator is namespace state: no tree or partition context.
     assert_eq!(report.issues[0].partition_key, None);
@@ -1083,8 +902,7 @@ async fn concurrent_foreground_mutations_never_produce_phantom_issues() {
         .await
         .expect("audit task did not panic")
         .expect("verify");
-    assert!(report.complete, "issues: {:?}", report.issues);
-    assert!(report.issues.is_empty());
+    assert_clean(&report);
     for task in tasks {
         task.await.expect("insert task did not panic");
     }
@@ -1105,9 +923,8 @@ async fn dropped_index_verify_fails_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corruption_in_one_index_does_not_leak_into_another() {
-    let backend = MemoryBackend::with_test_config(TestConfig::default());
-    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
-        .expect("runtime");
+    let backend = backend();
+    let runtime = make_runtime(backend.clone());
     let first = runtime
         .create_index("first", config())
         .await
@@ -1123,15 +940,8 @@ async fn corruption_in_one_index_does_not_leak_into_another() {
     key.push(0x00);
     raw_put(&backend, key, Bytes::from_static(b"garbage")).await;
 
-    let clean = first
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify first");
-    assert!(clean.complete && clean.issues.is_empty());
-    let dirty = second
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify second");
+    assert_clean(&verify(&first).await);
+    let dirty = verify(&second).await;
     assert_eq!(kinds(&dirty), vec![VerifyIssueKind::InvalidEncoding]);
     assert_eq!(dirty.issues[0].logical_index_id, second.logical_index_id());
     runtime.shutdown().await.expect("shutdown");
@@ -1150,10 +960,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         LeafCounter::decode(&read_index_bytes(&backend, &manifest, counter_key.clone()).await)
             .expect("decode leaf counter");
     raw_delete(&backend, counter_key.clone()).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Reachability]);
     put_index_bytes(
         &backend,
@@ -1162,10 +969,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         LeafCounter::new(orig_counter.entry_count() + 1, orig_counter.cache_epoch()).encode(),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
     // A counter without a partition, merged in from the separate counter
     // family, is unowned.
@@ -1177,10 +981,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         LeafCounter::new(0, 1).encode(),
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete && kinds(&report).contains(&VerifyIssueKind::Reachability));
     assert!(
         report
@@ -1208,22 +1009,14 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         .expect("drain");
 
     // Healthy mid-drain ReceivingSplit verifies clean and reports entry totals.
-    let clean = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(
-        clean.complete && clean.issues.is_empty(),
-        "{:?}",
-        clean.issues
-    );
+    let clean = verify(&index).await;
+    assert_clean(&clean);
     assert_eq!(clean.topology.entries_by_level.get(&1), Some(&4));
 
     // Deleting a leaf target's immutable LeafCenter surfaces Reachability
     // (and RecordProjectionMismatch for entries whose RaBitQ center vanished).
     let target = audit::list_partitions(&backend, index.logical_index_id())
         .await
-        .expect("list partitions")
         .into_iter()
         .find(|(_, _, h)| h.state() == PartitionState::ReceivingSplit)
         .map(|(_, p, _)| p)
@@ -1233,10 +1026,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         keys::leaf_center_key(index.logical_index_id(), tid, target),
     )
     .await;
-    let missing_center = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let missing_center = verify(&index).await;
     assert!(
         missing_center.issues.iter().any(|issue| {
             issue.kind == VerifyIssueKind::Reachability && issue.partition_key == Some(target)
@@ -1337,7 +1127,6 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
         // merge::advance to completion.
         let leaves: Vec<PartitionKey> = audit::list_partitions(&backend, index.logical_index_id())
             .await
-            .expect("list partitions")
             .into_iter()
             .filter(|(_, _, h)| h.level() == 1)
             .map(|(_, p, _)| p)
@@ -1417,10 +1206,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
         }
         drop(raw);
 
-        let clean = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify clean");
+        let clean = verify(&index).await;
         assert!(
             clean.complete && clean.issues.is_empty(),
             "{name}: {clean:?}"
@@ -1436,10 +1222,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
             Bytes::from_static(b"\xff\x00\x00"),
         )
         .await;
-        let report = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify unassigned subkind");
+        let report = verify(&index).await;
         assert!(
             !report.issues.is_empty(),
             "{name}: unassigned partition subkind 0x05 key must fail closed in verify"
@@ -1518,11 +1301,7 @@ async fn nullable_and_non_nullable_leaf_fields_search_and_verify_clean() {
     assert_eq!(hit_null.hits.len(), 1);
     assert_eq!(hit_null.hits[0].id(), &rid(2));
 
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify mixed");
-    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    assert_clean(&verify(&index).await);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1542,10 +1321,7 @@ async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
         vec![Value::I64(99), Value::I64(0)],
     )
     .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(
         kinds(&report),
@@ -1580,30 +1356,20 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
     let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
 
     // Valid persisted hint on an actionable partition verifies complete with 0 issues.
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify with active hint");
-    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    let report = verify(&index).await;
+    assert_clean(&report);
     assert_eq!(report.topology.actionable_partitions, 1);
 
     // An advisory stale hint (well-formed key + empty value for a non-existent
     // partition) is tolerated cleanly by offline verify.
     let stale_key = keys::maintenance_hint_key(index_id, tid, pk(99));
     raw_put(&backend, stale_key.clone(), Bytes::new()).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify with advisory stale hint");
-    assert!(report.complete && report.issues.is_empty(), "{report:?}");
+    assert_clean(&verify(&index).await);
 
     // Non-empty value on a MaintenanceHint key fails closed as InvalidEncoding
     // with redacted (tree_key_hash, partition) context.
     raw_put(&backend, stale_key.clone(), Bytes::from_static(b"\x00")).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify corrupt hint value");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
     assert_eq!(report.issues[0].partition_key, Some(pk(99)));
@@ -1613,10 +1379,7 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
     let mut trailing_key = keys::maintenance_hint_key(index_id, tid, pk(42));
     trailing_key.push(0x00);
     raw_put(&backend, trailing_key.clone(), Bytes::new()).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify corrupt hint key");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
     raw_delete(&backend, trailing_key).await;
@@ -1666,7 +1429,7 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
         .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
         .await
         .expect("verify clean partition");
-    assert!(clean.complete && clean.issues.is_empty(), "{clean:?}");
+    assert_clean(&clean);
     assert_eq!(clean.objects.vector_records, 2);
     assert_eq!(clean.objects.record_locations, 2);
     assert_eq!(clean.objects.entries, 2);
@@ -1708,7 +1471,7 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
         .verify_partition(&[Value::I64(1)], pk(99), VerifyOptions::default())
         .await
         .expect("verify absent partition");
-    assert!(absent.complete && absent.issues.is_empty());
+    assert_clean(&absent);
     assert_eq!(absent.topology.partitions, 0);
 
     // Invalid Tree Key inputs fail closed as InvalidArgument.
@@ -1751,7 +1514,6 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
     // Corrupt tree 2's LeafCounter and inject an orphan Payload in RecordGroup.
     let tree2_leaf = audit::list_partitions(&backend, index.logical_index_id())
         .await
-        .expect("list partitions")
         .into_iter()
         .find(|(tk, _, _)| *tk == tree_key(2))
         .map(|(_, pk, _)| pk)
@@ -1779,10 +1541,18 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
         .verify_tree(&[Value::I64(1)], VerifyOptions::default())
         .await
         .expect("verify tree 1");
-    assert!(tree1.complete && tree1.issues.is_empty(), "{tree1:?}");
+    assert_clean(&tree1);
     assert_eq!(tree1.topology.trees, 1);
     assert_eq!(tree1.topology.max_level, Some(2));
     assert_eq!(tree1.objects.vector_records, 0);
+    // The converged online split accounts every partition by level and leaves
+    // no in-flight or actionable state behind.
+    let by_level = &tree1.topology.partitions_by_level;
+    assert!(by_level.contains_key(&1) && by_level.contains_key(&2));
+    assert_eq!(by_level.values().sum::<u64>(), tree1.topology.partitions);
+    assert_eq!(tree1.topology.partition_states.receiving_split, 0);
+    assert_eq!(tree1.topology.partition_states.draining_split, 0);
+    assert_eq!(tree1.topology.actionable_partitions, 0);
 
     // Tree 2 surfaces its own CountMismatch.
     let tree2 = index
@@ -1798,7 +1568,7 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
         .verify_tree(&[Value::I64(999)], VerifyOptions::default())
         .await
         .expect("verify absent tree");
-    assert!(absent.complete && absent.issues.is_empty());
+    assert_clean(&absent);
     assert_eq!(absent.topology.trees, 0);
 
     // Invalid Tree Key input fails closed as InvalidArgument.
@@ -1829,7 +1599,7 @@ async fn quiescent_mode_renews_snapshots_across_pages() {
         .verify(VerifyOptions::default().with_mode(VerifyMode::SingleSnapshot))
         .await
         .expect("single-snapshot verify");
-    assert!(single.complete && single.issues.is_empty());
+    assert_clean(&single);
     let single_gets = backend.operation_counts().get;
     assert_eq!(
         single_gets, 2,
@@ -1841,7 +1611,7 @@ async fn quiescent_mode_renews_snapshots_across_pages() {
         .verify(VerifyOptions::default().with_mode(VerifyMode::Quiescent))
         .await
         .expect("quiescent verify");
-    assert!(quiescent.complete && quiescent.issues.is_empty());
+    assert_clean(&quiescent);
     assert_eq!(quiescent.objects, single.objects);
     assert_eq!(quiescent.topology, single.topology);
     let quiescent_gets = backend.operation_counts().get;
@@ -1858,7 +1628,7 @@ async fn quiescent_mode_renews_snapshots_across_pages() {
         )
         .await
         .expect("quiescent verify_tree");
-    assert!(tree_q.complete && tree_q.issues.is_empty());
+    assert_clean(&tree_q);
     assert_eq!(tree_q.objects.entries, u64::from(total));
 
     runtime.shutdown().await.expect("shutdown");
@@ -1881,7 +1651,6 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
     // membership (not CountMismatch) fires.
     let leaves: Vec<PartitionKey> = audit::list_partitions(&backend, index.logical_index_id())
         .await
-        .expect("list partitions")
         .into_iter()
         .filter(|(_, _, hdr)| hdr.level() == 1)
         .map(|(_, p, _)| p)
@@ -1927,10 +1696,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
     )
     .await;
 
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify duplicate leaf entry");
+    let report = verify(&index).await;
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
 
@@ -1953,10 +1719,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         Bytes::from_static(b"leftover"),
     )
     .await;
-    let build_state_report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify build state");
+    let build_state_report = verify(&index).await;
     assert!(build_state_report.complete);
     assert_eq!(
         kinds(&build_state_report),
@@ -1971,10 +1734,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         Bytes::from_static(b"\x10\x00\x00\x00\x00\x00\x00\x00\x01"),
     )
     .await;
-    let unit_attempt_report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify unit attempt");
+    let unit_attempt_report = verify(&index).await;
     assert!(unit_attempt_report.complete);
     assert_eq!(
         kinds(&unit_attempt_report),
@@ -2022,22 +1782,11 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
     let tid2 = tree_id_of(&backend, &manifest, &tk2).await;
     assert_ne!(tid1, tid2);
 
-    let baseline = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(
-        baseline.complete && baseline.issues.is_empty(),
-        "{:?}",
-        baseline.issues
-    );
+    assert_clean(&verify(&index).await);
 
     // 1. TreeReverse value mismatch (`TreeReverse(tid1)` points to wrong TreeKey).
     put_tree_reverse(&backend, &manifest, tid1, tree_key(999)).await;
-    let rep = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let rep = verify(&index).await;
     assert!(rep.complete && kinds(&rep).contains(&VerifyIssueKind::Membership));
     let scoped = index
         .verify_tree(&[Value::I64(1)], VerifyOptions::default())
@@ -2054,10 +1803,7 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         TreeManifest::new(tid1, pk(1)).encode(),
     )
     .await;
-    let rep = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let rep = verify(&index).await;
     assert!(rep.complete && kinds(&rep).contains(&VerifyIssueKind::Membership));
     put_index_bytes(
         &backend,
@@ -2070,19 +1816,13 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
     // 3. Orphan TreeReverse with no matching TreeManifest.
     let orphan_tid = crate::support::builders::tid(9_999);
     put_tree_reverse(&backend, &manifest, orphan_tid, tree_key(9999)).await;
-    let rep = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let rep = verify(&index).await;
     assert!(rep.complete && kinds(&rep) == vec![VerifyIssueKind::Reachability]);
     raw_delete(&backend, keys::tree_reverse_key(index_id, orphan_tid)).await;
 
     // 4. Orphan TreeManifest (missing TreeReverse).
     raw_delete(&backend, keys::tree_reverse_key(index_id, tid2)).await;
-    let rep = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let rep = verify(&index).await;
     assert!(rep.complete && kinds(&rep).contains(&VerifyIssueKind::Reachability));
     let scoped = index
         .verify_tree(&[Value::I64(2)], VerifyOptions::default())
@@ -2108,10 +1848,7 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         vec![Value::I64(1), Value::I64(2)],
     )
     .await;
-    let rep = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let rep = verify(&index).await;
     assert!(rep.complete && kinds(&rep) == vec![VerifyIssueKind::RecordProjectionMismatch]);
     put_record(
         &backend,
@@ -2141,10 +1878,7 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         vec![Value::I64(2), Value::I64(0)],
     )
     .await;
-    let compound = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let compound = verify(&index).await;
     let ck = kinds(&compound);
     assert!(
         compound.complete
@@ -2220,10 +1954,7 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         KeyAllocator::new(1).expect("allocator").encode(),
     )
     .await;
-    let rep = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let rep = verify(&index).await;
     assert!(rep.complete && kinds(&rep).contains(&VerifyIssueKind::CountMismatch));
 
     runtime.shutdown().await.expect("shutdown");
@@ -2244,10 +1975,7 @@ async fn zero_tree_key_missing_tree_manifest_is_caught_by_scoped_verify() {
     // by verify(), verify_tree(&[]), AND verify_partition(&[], pk(1)).
     raw_delete(&backend, keys::tree_manifest_key(index_id, &empty_tk)).await;
 
-    let full = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("full verify");
+    let full = verify(&index).await;
     assert!(full.complete && kinds(&full).contains(&VerifyIssueKind::Reachability));
 
     let scoped_tree = index
@@ -2325,10 +2053,7 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         expected: VerifyIssueKind,
         label: &str,
     ) {
-        let full = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("full verify");
+        let full = verify(index).await;
         assert!(
             full.complete && kinds(&full).contains(&expected),
             "{label}: full verify expected {expected:?}, got {:?}",
@@ -2361,7 +2086,7 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
     {
         let (backend, runtime, index, manifest, tid) = build_split_tree().await;
         let id = index.logical_index_id();
-        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let listed = audit::list_partitions(&backend, id).await;
         let root_pk = listed
             .iter()
             .find(|(_, _, h)| h.level() == 2)
@@ -2404,7 +2129,6 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         let id = index.logical_index_id();
         let (root_pk, root_hdr) = audit::list_partitions(&backend, id)
             .await
-            .expect("list")
             .into_iter()
             .find(|(_, _, h)| h.level() == 2)
             .map(|(_, p, h)| (p, h))
@@ -2455,7 +2179,6 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         let (backend, runtime, index, manifest, tid) = build_split_tree().await;
         let (root_pk, root_hdr) = audit::list_partitions(&backend, index.logical_index_id())
             .await
-            .expect("list")
             .into_iter()
             .find(|(_, _, h)| h.level() == 2)
             .map(|(_, p, h)| (p, h))
@@ -2486,7 +2209,6 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         let id = index.logical_index_id();
         let max_pk = audit::list_partitions(&backend, id)
             .await
-            .expect("list")
             .iter()
             .map(|(_, p, _)| p.get())
             .max()
@@ -2521,7 +2243,6 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
         let id = index.logical_index_id();
         let (root_pk, root_hdr) = audit::list_partitions(&backend, id)
             .await
-            .expect("list")
             .into_iter()
             .find(|(_, _, h)| h.level() == 2)
             .map(|(_, p, h)| (p, h))
@@ -2583,7 +2304,7 @@ async fn o1_streaming_topology_catches_every_corruption_class() {
             .await
             .expect("expose targets");
 
-        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let listed = audit::list_partitions(&backend, id).await;
         let (source_pk, source_hdr) = listed
             .iter()
             .find(|(_, _, h)| h.state() == PartitionState::DrainingSplit)
@@ -2707,7 +2428,7 @@ async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
             .with_memory_limit_bytes(128 * 1024)
             .expect("mem limit");
         let full = index.verify(tight.clone()).await.expect("full verify");
-        assert!(full.complete && full.issues.is_empty(), "{:?}", full.issues);
+        assert_clean(&full);
         assert!(
             full.topology.partitions >= 1_500,
             "expected multi-thousand-partition tree, got {}",
@@ -2719,7 +2440,7 @@ async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
             .verify_tree(&[], tight)
             .await
             .expect("verify_tree tight");
-        assert!(tree.complete && tree.issues.is_empty(), "{:?}", tree.issues);
+        assert_clean(&tree);
         assert_eq!(tree.topology.partitions, full.topology.partitions);
         runtime.shutdown().await.expect("shutdown");
     }
@@ -2740,7 +2461,7 @@ async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
             .with_memory_limit_bytes(128 * 1024)
             .expect("mem limit");
         let full = index.verify(tight).await.expect("multi-tree verify");
-        assert!(full.complete && full.issues.is_empty(), "{:?}", full.issues);
+        assert_clean(&full);
         assert_eq!(full.topology.trees, u64::from(trees));
         assert_eq!(full.topology.partitions, u64::from(trees));
         runtime.shutdown().await.expect("shutdown");
@@ -2789,11 +2510,8 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
         .await
         .expect("drain tid1");
 
-    let full = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("full verify");
-    assert!(full.complete && full.issues.is_empty(), "{:?}", full.issues);
+    let full = verify(&index).await;
+    assert_clean(&full);
     assert!(full.topology.partition_states.draining_split > 0);
     assert!(full.topology.partition_states.receiving_split > 0);
 
@@ -2836,10 +2554,7 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
         .plan_verify_shards(&record_splits, 4)
         .await
         .expect("plan with low hw");
-    let full_low_hw = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("full low hw");
+    let full_low_hw = verify(&index).await;
     let sharded_low_hw = run_sharded_verify(&index, plan, VerifyOptions::default()).await;
     assert!(full_low_hw.complete && kinds(&full_low_hw).contains(&VerifyIssueKind::CountMismatch));
     assert!(
@@ -2874,16 +2589,13 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
         16,
     )
     .await;
-    let zero_full = zero_index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("zero full");
+    let zero_full = verify(&zero_index).await;
     let zero_plan = zero_index
         .plan_verify_shards(&[rid(5)], 6)
         .await
         .expect("zero plan");
     let zero_sharded = run_sharded_verify(&zero_index, zero_plan, VerifyOptions::default()).await;
-    assert!(zero_sharded.complete && zero_sharded.issues.is_empty());
+    assert_clean(&zero_sharded);
     assert_eq!(zero_sharded.objects, zero_full.objects);
     assert_eq!(zero_sharded.topology, zero_full.topology);
 
@@ -2923,7 +2635,7 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
         "every planned partition shard should receive trees"
     );
     let mt_report = merge_verify_shards(mt_summaries).expect("merge many trees");
-    assert!(mt_report.complete && mt_report.issues.is_empty());
+    assert_clean(&mt_report);
     assert_eq!(mt_report.topology.trees, 12);
 
     runtime.shutdown().await.expect("shutdown");
@@ -3027,10 +2739,7 @@ async fn merge_verify_shards_planner_and_allocator_fallbacks_fail_closed() {
         Bytes::from_static(b"\xff\x00"),
     )
     .await;
-    let corrupt_full = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("full verify on corrupt allocator");
+    let corrupt_full = verify(&index).await;
     assert!(corrupt_full.complete);
     assert_eq!(kinds(&corrupt_full), vec![VerifyIssueKind::InvalidEncoding]);
     let corrupt_plan = index
@@ -3077,10 +2786,7 @@ async fn tree_transition_preserves_closing_hash_and_bare_index_prefix_does_not_d
         LeafCounter::new(99, 1).encode(),
     )
     .await;
-    let full = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("full verify");
+    let full = verify(&index).await;
     assert!(full.complete);
     assert_eq!(kinds(&full), vec![VerifyIssueKind::CountMismatch]);
     assert_eq!(full.issues[0].partition_key, Some(pk(1)));
@@ -3109,10 +2815,7 @@ async fn tree_transition_preserves_closing_hash_and_bare_index_prefix_does_not_d
     assert_eq!(bare_prefix.len(), 9);
     raw_put(&backend, bare_prefix, Bytes::from_static(b"corrupt")).await;
 
-    let full_bare = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("full verify bare prefix");
+    let full_bare = verify(&index).await;
     assert!(full_bare.complete);
     assert_eq!(kinds(&full_bare), vec![VerifyIssueKind::InvalidEncoding]);
     let plan_bare = index
@@ -3185,23 +2888,13 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
         )
         .await
         .expect("bulk build 3-level D=260");
-    let bulk_report = handle
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify bulk");
-    assert!(
-        bulk_report.complete && bulk_report.issues.is_empty(),
-        "bulk issues: {:?}",
-        bulk_report.issues
-    );
+    assert_clean(&verify(&handle).await);
 
     // Check raw ChildEntry & LeafCenter wire lengths by partition level.
     let inspect_wire_formats = |backend: &MemoryBackend, index_id: LogicalIndexId| {
         let backend = backend.clone();
         async move {
-            let parts = audit::list_partitions(&backend, index_id)
-                .await
-                .expect("list partitions");
+            let parts = audit::list_partitions(&backend, index_id).await;
             let mut levels = std::collections::BTreeMap::new();
             for (_, pk, h) in &parts {
                 levels.insert(*pk, h.level());
@@ -3291,9 +2984,7 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
     // Wait for background splits to settle into a 3-level tree.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let parts = audit::list_partitions(&backend, index.logical_index_id())
-            .await
-            .expect("list");
+        let parts = audit::list_partitions(&backend, index.logical_index_id()).await;
         let max_level = parts.iter().map(|(_, _, h)| h.level()).max().unwrap_or(0);
         let all_ready = parts.iter().all(|(_, _, h)| {
             h.state() == PartitionState::Ready
@@ -3312,15 +3003,8 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
     for i in 0..4_u32 {
         index.delete(rid(i)).await.expect("delete");
     }
-    let clean = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify online");
-    assert!(
-        clean.complete && clean.issues.is_empty(),
-        "online issues: {:?}",
-        clean.issues
-    );
+    let clean = verify(&index).await;
+    assert_clean(&clean);
     let (l2_parent, l2_child) = inspect_wire_formats(&backend, index.logical_index_id()).await;
 
     // Warm search succeeds on the clean tree.
@@ -3383,10 +3067,7 @@ async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3(
     )
     .await;
 
-    let corrupt_verify = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify corrupt");
+    let corrupt_verify = verify(&index).await;
     assert!(
         corrupt_verify.issues.iter().any(|issue| {
             issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == Some(l2_parent)
@@ -3554,10 +3235,7 @@ async fn f16_vector_record_end_to_end_online_bulk_search_and_verify() {
     let tk = TreeKey::encode(&[DataType::I64], &[Value::I64(7)]).unwrap();
     let tid = tree_id_of(&backend, &manifest, &tk).await;
     advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
-    let post_split = online
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify after f16 split");
+    let post_split = verify(&online).await;
     assert!(post_split.complete, "{post_split:?}");
     assert!(post_split.issues.is_empty(), "{post_split:?}");
     assert!(
@@ -3629,10 +3307,7 @@ async fn f16_vector_record_end_to_end_online_bulk_search_and_verify() {
             break;
         }
     }
-    let post_merge = online
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify after f16 merge");
+    let post_merge = verify(&online).await;
     assert!(post_merge.complete, "{post_merge:?}");
     assert!(post_merge.issues.is_empty(), "{post_merge:?}");
 
@@ -3641,10 +3316,7 @@ async fn f16_vector_record_end_to_end_online_bulk_search_and_verify() {
     let mut corrupt_rec = raw_rec.to_vec();
     corrupt_rec[1..3].copy_from_slice(&0x8000_u16.to_le_bytes());
     raw_put(&backend, r0_key, Bytes::from(corrupt_rec)).await;
-    let corrupt_report = online
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify corrupt f16");
+    let corrupt_report = verify(&online).await;
     assert!(
         corrupt_report
             .issues
@@ -3714,10 +3386,7 @@ async fn f16_vector_record_end_to_end_online_bulk_search_and_verify() {
         )
         .await
         .expect("complete spilled f16 bulk");
-    let bulk_verify = bulk_index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify f16 bulk");
+    let bulk_verify = verify(&bulk_index).await;
     assert!(bulk_verify.complete, "{bulk_verify:?}");
     assert!(bulk_verify.issues.is_empty(), "{bulk_verify:?}");
     let bulk_hits = bulk_index
@@ -3751,7 +3420,7 @@ async fn verify_detects_missing_leading_child_deltas_in_rolling_window() {
     let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     advance_split_to_completion(&backend, &manifest, tid, pk(1), 16).await;
 
-    let listed = audit::list_partitions(&backend, id).await.expect("list");
+    let listed = audit::list_partitions(&backend, id).await;
     let (root_pk, root_hdr) = listed
         .iter()
         .find(|(_, _, h)| h.is_root())
@@ -3849,10 +3518,7 @@ async fn verify_detects_missing_leading_child_deltas_in_rolling_window() {
     for valid_start in [1_u64, 2] {
         clear_root_deltas(&backend).await;
         put_deltas(&backend, &manifest, valid_start..=5).await;
-        let report = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify");
+        let report = verify(&index).await;
         assert!(
             report.complete && report.issues.is_empty(),
             "ce=5 with {valid_start}..=5 should be valid: {:?}",
@@ -3864,10 +3530,7 @@ async fn verify_detects_missing_leading_child_deltas_in_rolling_window() {
     for invalid_start in [3_u64, 5] {
         clear_root_deltas(&backend).await;
         put_deltas(&backend, &manifest, invalid_start..=5).await;
-        let report = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify");
+        let report = verify(&index).await;
         assert!(report.complete);
         assert_eq!(
             kinds(&report),
@@ -3888,30 +3551,16 @@ async fn verify_detects_missing_leading_child_deltas_in_rolling_window() {
     set_root_epoch(&backend, &manifest, rolled_ce).await;
     clear_root_deltas(&backend).await;
     put_deltas(&backend, &manifest, 2..=rolled_ce).await;
-    let valid_rolled = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify rolled");
-    assert!(
-        valid_rolled.complete && valid_rolled.issues.is_empty(),
-        "ce={rolled_ce} with 2..={rolled_ce} should be valid: {:?}",
-        valid_rolled.issues
-    );
+    assert_clean(&verify(&index).await);
 
     // Missing leading delta 2 -> Membership.
     raw_delete(&backend, keys::child_delta_key(id, tid, root_pk, 2)).await;
-    let missing_leading = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify missing leading");
+    let missing_leading = verify(&index).await;
     assert_eq!(kinds(&missing_leading), vec![VerifyIssueKind::Membership]);
 
     // Restore delta 2 and add unpruned expired delta 1 -> Membership.
     put_deltas(&backend, &manifest, 1..=2).await;
-    let unpruned_expired = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify unpruned expired");
+    let unpruned_expired = verify(&index).await;
     assert_eq!(kinds(&unpruned_expired), vec![VerifyIssueKind::Membership]);
 
     runtime.shutdown().await.expect("shutdown");

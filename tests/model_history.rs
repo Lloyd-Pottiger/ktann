@@ -453,9 +453,7 @@ struct PartitionTracker {
 
 impl PartitionTracker {
     async fn check(&mut self, backend: &MemoryBackend, index: LogicalIndexId, step: usize) {
-        let listing = audit::list_partitions(backend, index)
-            .await
-            .expect("partition listing");
+        let listing = audit::list_partitions(backend, index).await;
         let current: BTreeSet<(TreeKey, PartitionKey)> = listing
             .into_iter()
             .map(|(tree_key, partition, _)| (tree_key, partition))
@@ -619,7 +617,6 @@ impl Driver {
         let expected: BTreeSet<(TreeKey, PartitionKey)> =
             audit::list_partitions(&self.backend, self.current_id)
                 .await
-                .unwrap_or_else(|failure| panic!("step {n}: list partitions: {failure}"))
                 .into_iter()
                 .filter(|(_, _partition, header)| match header.state() {
                     PartitionState::Ready => {
@@ -1047,9 +1044,7 @@ impl Driver {
     /// because transitions are idempotent and later steps rediscover them.
     async fn step_maintenance(&mut self, n: usize, fault: Option<CommitFault>) {
         let manifest = support::read_manifest(&self.backend, self.current_id).await;
-        let listing = audit::list_partitions(&self.backend, self.current_id)
-            .await
-            .expect("partition listing");
+        let listing = audit::list_partitions(&self.backend, self.current_id).await;
         let Some((tree_key, partition, work)) = collect_candidates(&listing, manifest.config())
             .into_iter()
             .next()

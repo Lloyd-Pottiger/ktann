@@ -7,6 +7,11 @@ new-index dimension=2 metric=L2 fields=bucket:i64,note:string?,flag:bool tree-ke
 ----
 created index "index"
 
+# A freshly created index with no trees verifies complete and clean.
+verify
+----
+verify: complete=true issues=0 records=0 trees=0 partitions=0 max_level=0
+
 insert tree=1
 r1: [1,2] payload=hello
 r2: [7,4]

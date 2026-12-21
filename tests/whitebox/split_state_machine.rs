@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use ktann::api::{ErrorKind, Index, IndexConfig, PartitionKey, TreeId, Value, VerifyOptions};
+use ktann::api::{ErrorKind, IndexConfig, PartitionKey, TreeId, Value};
 use ktann::maintenance::routing::route_leaf;
 use ktann::maintenance::split::{self, Advance};
 use ktann::maintenance::training::train_split_centroids;
@@ -33,7 +33,7 @@ use crate::support::topology_probe::{
     read_raw_drain_candidate, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
     seed_records, stage_drained_branch, stage_foreground_write, state_of,
 };
-use crate::support::{CommitFault, MemoryBackend};
+use crate::support::{CommitFault, MemoryBackend, assert_clean, verify};
 
 /// Atomically trains and exposes a split target pair on `source`.
 async fn expose_split_targets(
@@ -147,19 +147,6 @@ async fn insert_one_record<T: WriteTxn>(
     )
     .await?;
     leaves.flush_actionable(txn, deferred).map(|_| ())
-}
-
-/// Asserts full offline verification completes with zero issues.
-async fn assert_verify_clean(index: &Index<MemoryBackend>) {
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "{:?}",
-        report.issues
-    );
 }
 
 /// Builds a committed over-maximum leaf root with six records and returns its
@@ -662,7 +649,7 @@ async fn advance_converges_a_draining_split_emptied_by_concurrent_deletes() {
     // ordinary zero-count completion.
     complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     assert_searchable(&backend, &manifest, &key, &[]).await;
-    assert_verify_clean(&index).await;
+    assert_clean(&verify(&index).await);
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1783,7 +1770,7 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
         2
     );
     assert_searchable(&backend, &manifest, &key, &records).await;
-    assert_verify_clean(&index).await;
+    assert_clean(&verify(&index).await);
 
     complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     assert_searchable(&backend, &manifest, &key, &records).await;
@@ -1843,13 +1830,13 @@ async fn foreground_delete_and_cross_leaf_replace_decrement_receiving_split_coun
     assert_eq!(new.entry_count(), old.entry_count() - 1);
     assert_eq!(new.cache_epoch(), old.cache_epoch() + 1);
 
-    assert_verify_clean(&index).await;
+    assert_clean(&verify(&index).await);
 
     split::complete_split(&backend, &manifest, tree_id, pk(1), &retry())
         .await
         .expect("complete");
     assert_searchable(&backend, &manifest, &key, &records).await;
-    assert_verify_clean(&index).await;
+    assert_clean(&verify(&index).await);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -2144,7 +2131,7 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
                     .is_empty()
             );
         }
-        assert_verify_clean(&index).await;
+        assert_clean(&verify(&index).await);
 
         // 2. Overfill one non-root leaf (`root_left`), then split atomically in 1 write txn.
         for (idx, tag) in [(10_u8, 100_i64), (11, 200), (12, 300)] {
@@ -2226,7 +2213,7 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             assert_eq!(hdr.cache_epoch(), 1);
             assert_eq!(hdr.parent_hint(), Some(new_root));
         }
-        assert_verify_clean(&index).await;
+        assert_clean(&verify(&index).await);
         runtime.shutdown().await.expect("shutdown");
     }
 }
@@ -2319,7 +2306,7 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
     // Drain and complete cleanly, preserving the concurrent insert.
     complete_split_via_advance(&raw_backend, &manifest, &key, pk(1)).await;
     assert_searchable(&raw_backend, &manifest, &key, &records).await;
-    assert_verify_clean(&index).await;
+    assert_clean(&verify(&index).await);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -2373,7 +2360,7 @@ async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
 
         complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
         assert_searchable(&backend, &manifest, &key, &records).await;
-        assert_verify_clean(&index).await;
+        assert_clean(&verify(&index).await);
         runtime.shutdown().await.expect("shutdown");
     }
 }
@@ -2522,7 +2509,7 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
             "drain must reuse all 6 trained routings and fetch only the 1 new insert"
         );
         assert_searchable(&raw, &manifest, &key, &records).await;
-        assert_verify_clean(&fg_idx).await;
+        assert_clean(&verify(&fg_idx).await);
         worker_rt.shutdown().await.expect("shutdown worker");
         fg_rt.shutdown().await.expect("shutdown fg");
     }
@@ -2575,7 +2562,7 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
             "in-place upsert must invalidate SplitDrainCache and re-read all 6 records"
         );
         assert_searchable(&raw, &manifest, &key, &records).await;
-        assert_verify_clean(&fg_idx).await;
+        assert_clean(&verify(&fg_idx).await);
         worker_rt.shutdown().await.expect("shutdown worker");
         fg_rt.shutdown().await.expect("shutdown fg");
     }
@@ -2635,7 +2622,7 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
             "multi-batch drain after budget-exceeded expose must read zero VectorRecords"
         );
         assert_searchable(&raw, &manifest, &key, &records).await;
-        assert_verify_clean(&fg_idx).await;
+        assert_clean(&verify(&fg_idx).await);
         worker_rt.shutdown().await.expect("shutdown worker");
         fg_rt.shutdown().await.expect("shutdown fg");
     }
@@ -2676,7 +2663,7 @@ async fn a_split_moving_a_record_aborts_its_staged_foreground_write() {
             }
             records.retain(|(id, _)| id != &rid(3));
             assert_searchable(&backend, &manifest, &key, &records).await;
-            assert_verify_clean(&index).await;
+            assert_clean(&verify(&index).await);
             runtime.shutdown().await.expect("shutdown");
         }
     }
@@ -2740,7 +2727,7 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
     );
     complete_split_via_advance(&raw_backend, &manifest, &key, pk(1)).await;
     assert_searchable(&raw_backend, &manifest, &key, &records).await;
-    assert_verify_clean(&index).await;
+    assert_clean(&verify(&index).await);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -2933,9 +2920,8 @@ async fn settle_by_hand(backend: &MemoryBackend, manifest: &IndexManifest) {
 
     let mut declined = std::collections::BTreeSet::new();
     for _ in 0..10_000_u32 {
-        let listing = crate::support::audit::list_partitions(backend, manifest.logical_index_id())
-            .await
-            .expect("listing");
+        let listing =
+            crate::support::audit::list_partitions(backend, manifest.logical_index_id()).await;
         let Some((tree_key, partition, work)) = collect_candidates(&listing, manifest.config())
             .into_iter()
             .find(|(tree_key, partition, _)| !declined.contains(&(tree_key.clone(), *partition)))
@@ -3089,10 +3075,7 @@ async fn concurrent_collapse_root_and_non_root_split_re_reserves_root_and_succee
     assert_ne!(new_left, new_right);
     assert_ne!(new_root, Some(left));
     assert_exact_membership(&backend, &manifest, &key, &records).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
     runtime.shutdown().await.expect("shutdown");
 }
