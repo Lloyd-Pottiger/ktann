@@ -329,9 +329,7 @@ async fn drive_maintenance(
             "maintenance did not settle within {MAX_ADVANCES} advances"
         );
         let manifest = crate::support::read_manifest(&backend, index).await;
-        let listing = audit::list_partitions(&backend, index)
-            .await
-            .expect("partition listing");
+        let listing = audit::list_partitions(&backend, index).await;
         let candidates = collect_candidates(&listing, manifest.config());
         let candidate = candidates
             .iter()

@@ -1,7 +1,7 @@
 //! Shared KTANN test fixtures. Transactions use the production memory adapter.
 
 use bytes::Bytes;
-use ktann::api::{LogicalIndexId, RuntimeConfig};
+use ktann::api::{Index, LogicalIndexId, RuntimeConfig, VerifyOptions, VerifyReport};
 use ktann::storage::keys;
 use ktann::storage::values::IndexManifest;
 use ktann::storage::{ReadLogicalTxn, backend::Backend};
@@ -50,4 +50,23 @@ pub async fn read_manifest<B: Backend>(backend: &B, index: LogicalIndexId) -> In
         .expect("read manifest")
         .expect("manifest must exist");
     IndexManifest::decode_for_id(index, &raw).expect("valid manifest")
+}
+
+/// Runs a default full public verification; an operation error fails the test.
+pub async fn verify<B: Backend>(index: &Index<B>) -> VerifyReport {
+    index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify")
+}
+
+/// Asserts that a verification report covered everything and found no issue.
+#[track_caller]
+pub fn assert_clean(report: &VerifyReport) {
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "verification not clean: complete={} issues={:?}",
+        report.complete,
+        report.issues
+    );
 }

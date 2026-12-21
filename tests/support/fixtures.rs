@@ -32,7 +32,7 @@ fn read_bytes(dir: &Path, name: &str) -> Vec<u8> {
 pub fn read_vectors(dir: &Path, name: &str) -> Vec<Arc<[f32]>> {
     let bytes = read_bytes(dir, name);
     if name.ends_with(".fvecs") {
-        parse_fvecs(&bytes, name)
+        parse_vecs(&bytes, name, f32::from_le_bytes)
     } else if name.ends_with(".idx3-ubyte") {
         parse_idx3_ubyte(&bytes, name)
     } else {
@@ -44,48 +44,36 @@ pub fn read_vectors(dir: &Path, name: &str) -> Vec<Arc<[f32]>> {
 /// to check the brute-force oracle against published ground truth.
 #[must_use]
 pub fn read_ivecs(dir: &Path, name: &str) -> Vec<Vec<i32>> {
-    let bytes = read_bytes(dir, name);
-    assert!(bytes.len() >= 4, "bad ivecs fixture `{name}`");
-    let width = i32::from_le_bytes(bytes[..4].try_into().expect("prefix")) as usize;
-    let record = 4 + width * 4;
-    assert!(
-        width > 0 && bytes.len().is_multiple_of(record),
-        "truncated ivecs fixture `{name}`"
-    );
-    (0..bytes.len() / record)
-        .map(|index| {
-            let payload = &bytes[index * record + 4..(index + 1) * record];
-            payload
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| i32::from_le_bytes(*chunk))
-                .collect()
-        })
-        .collect()
+    parse_vecs(&read_bytes(dir, name), name, i32::from_le_bytes)
 }
 
-/// Parses the `.fvecs` layout; panics on truncated or inconsistent bytes.
-fn parse_fvecs(bytes: &[u8], name: &str) -> Vec<Arc<[f32]>> {
-    assert!(bytes.len() >= 4, "bad fvecs fixture `{name}`");
+/// Parses the `.fvecs`/`.ivecs` layout (per vector one little-endian i32
+/// dimension prefix followed by that many 4-byte little-endian components);
+/// panics on truncated or inconsistent bytes.
+fn parse_vecs<T, V: FromIterator<T>>(
+    bytes: &[u8],
+    name: &str,
+    component: fn([u8; 4]) -> T,
+) -> Vec<V> {
+    assert!(bytes.len() >= 4, "bad vecs fixture `{name}`");
     let dimension = i32::from_le_bytes(bytes[..4].try_into().expect("prefix")) as usize;
     let record = 4 + dimension * 4;
     assert!(
         dimension > 0 && bytes.len().is_multiple_of(record),
-        "truncated fvecs fixture `{name}`"
+        "truncated vecs fixture `{name}`"
     );
-    (0..bytes.len() / record)
-        .map(|index| {
-            let payload = &bytes[index * record..(index + 1) * record];
+    bytes
+        .chunks_exact(record)
+        .map(|payload| {
             assert!(
                 i32::from_le_bytes(payload[..4].try_into().expect("prefix")) as usize == dimension,
-                "inconsistent fvecs dimension in fixture `{name}`"
+                "inconsistent vecs dimension in fixture `{name}`"
             );
             payload[4..]
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|chunk| f32::from_le_bytes(*chunk))
+                .map(|chunk| component(*chunk))
                 .collect()
         })
         .collect()

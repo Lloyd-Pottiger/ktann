@@ -13,7 +13,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, GetOptions, Index, IndexConfig, Metric,
     OperationOptions, PayloadProjection, Predicate, Record, SearchOptions, SearchOutcome,
-    SearchRequest, Value, VerifyOptions,
+    SearchRequest, Value,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
@@ -27,11 +27,10 @@ use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
 use crate::support::builders::{header_entries, pk, tid, tree_id_of, tree_key};
-use crate::support::{MemoryBackend, TestConfig};
-
-fn shared_backend(config: TestConfig) -> MemoryBackend {
-    MemoryBackend::with_test_config(config)
-}
+// Search fixtures pin exact intermediate topology states, so the shared
+// Runtime runs without background maintenance workers.
+use crate::support::topology_probe::{backend, make_runtime};
+use crate::support::{MemoryBackend, TestConfig, assert_clean, verify};
 
 /// A one-dimensional L2 index: rotation is the identity at dimension 1, so the
 /// brute-force oracle needs no numeric setup. `bucket` is the Tree Key field;
@@ -48,12 +47,6 @@ fn config() -> IndexConfig {
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("valid tree key fields")
-}
-
-fn make_runtime(backend: MemoryBackend) -> Runtime<MemoryBackend> {
-    // Search fixtures pin exact intermediate topology states; background
-    // maintenance workers would advance them concurrently.
-    Runtime::new(backend, crate::support::manual_maintenance_config()).expect("runtime is valid")
 }
 
 /// One fixture record: Record ID, stored component, Tree Key field, and the
@@ -81,7 +74,7 @@ async fn insert_all(index: &Index<MemoryBackend>, rows: &[Row]) {
 
 /// Builds a default backend/runtime/index triple; insert `rows` afterwards.
 async fn setup() -> (MemoryBackend, Runtime<MemoryBackend>, Index<MemoryBackend>) {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = runtime
         .create_index("index", config())
@@ -92,7 +85,7 @@ async fn setup() -> (MemoryBackend, Runtime<MemoryBackend>, Index<MemoryBackend>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_in_rejects_unknown_fields_before_compilation() {
-    let runtime = make_runtime(shared_backend(TestConfig::default()));
+    let runtime = make_runtime(backend());
     for fields in [
         vec![],
         vec![FieldSchema::new("score", DataType::I64).unwrap()],
@@ -209,7 +202,7 @@ async fn packed_search_preserves_results_and_budgets_across_cache_modes() {
             .collect::<Vec<_>>()
     };
     for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        let backend = shared_backend(TestConfig::default());
+        let backend = backend();
         let setup_runtime = make_runtime(backend.clone());
         let index = setup_runtime
             .create_index(
@@ -437,10 +430,7 @@ async fn inconsistent_persistent_state_fails_closed() {
         .await
         .expect("search reads only VectorRecord per ADR 0019");
     assert_eq!(outcome.hits.len(), 2);
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify runs");
+    let report = verify(&index).await;
     assert!(
         !report.issues.is_empty(),
         "Index::verify must report Record–Location–Leaf divergence"
@@ -656,7 +646,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
 async fn backend_limits_paginate_scans_and_bound_batches() {
     // One item per backend scan page: directory enumeration and body loads
     // paginate through cursors without changing the outcome.
-    let backend = shared_backend(TestConfig {
+    let backend = MemoryBackend::with_test_config(TestConfig {
         max_scan_page_items: 1,
         ..TestConfig::default()
     });
@@ -677,7 +667,7 @@ async fn backend_limits_paginate_scans_and_bound_batches() {
     // keys for the tree-creating first insert) and an 8-candidate Record-only
     // rerank batch (8 keys), but is below a 13-candidate rerank batch (13
     // keys), surfaces LimitExceeded rather than a partial result.
-    let backend = shared_backend(TestConfig {
+    let backend = MemoryBackend::with_test_config(TestConfig {
         max_batch_size: 12,
         ..TestConfig::default()
     });
@@ -709,7 +699,7 @@ async fn backend_limits_paginate_scans_and_bound_batches() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_building_or_dropped_index_fails_closed_for_search() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let building = runtime
         .create_index("building", config())
@@ -776,7 +766,7 @@ async fn invalid_requests_fail_before_admission() {
 async fn active_search_yields_and_cancels_with_ready_only_storage() {
     // The test driver otherwise runs on the block_on thread, outside the worker.
     tokio::spawn(async {
-        let backend = shared_backend(TestConfig::default());
+        let backend = backend();
         let runtime = make_runtime(backend.clone());
         let index = runtime
             .create_index("cooperative", IndexConfig::new(8, Metric::L2).unwrap())
@@ -874,7 +864,7 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compound_string_numeric_tree_key_insert_get_search() {
-    let runtime = make_runtime(shared_backend(TestConfig::default()));
+    let runtime = make_runtime(backend());
     let config = IndexConfig::new(1, Metric::L2)
         .unwrap()
         .with_fields(vec![
@@ -916,7 +906,7 @@ async fn compound_string_numeric_tree_key_insert_get_search() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stale_cache() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = runtime
         .create_index(
@@ -1138,7 +1128,7 @@ async fn pure_tree_key_filters_use_point_reads() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(1, Metric::L2)
         .expect("valid config")
@@ -1275,7 +1265,7 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2).expect("valid config");
     let index = runtime
@@ -1328,7 +1318,7 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
@@ -1510,7 +1500,7 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
 async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() {
     // 1. Zero-Tree-Key index: verify cold vs warm batch_get counts, same-leaf
     //    upsert invalidation, delete invalidation, and zero-capacity bypass.
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2).expect("config");
     let index = runtime
@@ -1858,7 +1848,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_vector_record_fails_closed_and_is_never_cached() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let index = runtime
         .create_index(
@@ -2025,7 +2015,7 @@ async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_an
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_tree_id_across_tree_manifests_fails_closed_in_search() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
@@ -2099,7 +2089,7 @@ async fn duplicate_tree_id_across_tree_manifests_fails_closed_in_search() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_state() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
         .with_fields(vec![
@@ -2262,15 +2252,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
         "steady-state insert after root hint cache refresh must skip stale-root + TreeManifest reads: steady={steady_counts:?} stale={stale_counts:?}"
     );
 
-    let report = idx_a
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "{:?}",
-        report.issues
-    );
+    assert_clean(&verify(&idx_a).await);
 
     rt_c.shutdown().await.expect("shutdown C");
     rt_b.shutdown().await.expect("shutdown B");
@@ -2283,7 +2265,7 @@ async fn multi_tree_coalesced_startup_fails_closed_on_manifest_before_directory_
     use ktann::storage::keys;
     use ktann::storage::values::{IndexLifecycle, IndexManifest};
 
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
@@ -2392,7 +2374,7 @@ async fn multi_tree_coalesced_startup_fails_closed_on_manifest_before_directory_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity() {
-    let backend = shared_backend(TestConfig::default());
+    let backend = backend();
     let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
         .expect("runtime");
     let cfg = IndexConfig::new(2, Metric::L2)

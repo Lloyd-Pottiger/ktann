@@ -12,7 +12,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, PartitionKey, Record,
-    TreeId, Value, VerifyOptions,
+    TreeId, Value,
 };
 use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
@@ -32,7 +32,7 @@ use crate::support::topology_probe::{
     put_entries, reachable_leaves, read_raw_drain_candidate, record, retry, rid, root_of,
     scan_child_entries, scan_leaf_entries, seed_records, stage_foreground_write, state_of,
 };
-use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
+use crate::support::{CommitFault, MemoryBackend, TestConfig, assert_clean, audit, verify};
 
 /// Runs the persistent-state audit against the caller's record model.
 async fn run_audit(backend: &MemoryBackend, manifest: &IndexManifest, records: &[(Bytes, f32)]) {
@@ -1719,11 +1719,7 @@ async fn a_merge_moving_a_record_aborts_its_staged_foreground_write() {
         }
         records.retain(|(id, _)| id != &victim);
         assert_searchable(&backend, &manifest, &key, &records).await;
-        let report = index
-            .verify(VerifyOptions::default())
-            .await
-            .expect("verify");
-        assert!(report.complete && report.issues.is_empty(), "{report:?}");
+        assert_clean(&verify(&index).await);
         runtime.shutdown().await.expect("shutdown");
     }
 }

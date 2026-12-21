@@ -30,7 +30,7 @@ mod support;
 
 use observe::{CounterSeries, audit_lock, capture};
 use support::builders::raw_put;
-use support::{CommitFault, MemoryBackend, TestConfig, audit};
+use support::{CommitFault, MemoryBackend, TestConfig, audit, verify};
 
 /// Canary-shaped sensitive values covering Index Names, Tree Keys (`bucket`),
 /// Record IDs, field values, payloads, and an exact f32 vector component.
@@ -310,10 +310,7 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     let tight = index.search(constrained).await.expect("constrained search");
     assert!(tight.exhausted.visited_partitions);
 
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let report = verify(&index).await;
     assert!(
         report.complete,
         "healthy index verifies complete: {report:?}"
@@ -505,10 +502,7 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     let mut malformed = keys::manifest_key(dirty.logical_index_id());
     malformed.push(0x00);
     raw_put(&backend, malformed, Bytes::from_static(b"garbage")).await;
-    let dirty_report = dirty
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
+    let dirty_report = verify(&dirty).await;
     assert_eq!(dirty_report.issues.len(), 1);
 
     raw_put(

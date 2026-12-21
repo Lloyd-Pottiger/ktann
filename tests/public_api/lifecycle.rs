@@ -182,6 +182,32 @@ async fn create_open_and_drop_basic_contract() {
         .await
         .expect("recreate index");
     assert_eq!(recreated.logical_index_id(), id(2));
+    runtime.drop_index("docs").await.expect("drop recreated");
+
+    // Keyed multi-field and minimal field-less configurations round-trip
+    // through create, open, and drop unchanged.
+    let keyed = IndexConfig::new(4, Metric::Cosine)
+        .expect("valid config")
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("valid field"),
+            FieldSchema::new("tag", DataType::String).expect("valid field"),
+            FieldSchema::new("note", DataType::String).expect("valid field"),
+        ])
+        .expect("valid fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("valid tree keys");
+    let minimal = IndexConfig::new(1, Metric::InnerProduct).expect("minimal config");
+    for (index_name, config) in [("keyed", keyed), ("minimal", minimal)] {
+        let created = runtime
+            .create_index(index_name, config.clone())
+            .await
+            .expect("create");
+        assert_eq!(created.config(), &config);
+        let opened = runtime.open_index(index_name).await.expect("open");
+        assert_eq!(opened.config(), &config);
+        runtime.drop_index(index_name).await.expect("drop");
+        assert_drop_complete(&shared, &name(index_name)).await;
+    }
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -509,51 +535,6 @@ async fn exhausted_unknown_budget_returns_unknown_when_drop_is_incomplete() {
         .await
         .expect("retry completes drop");
     assert_drop_complete(&shared, &name("docs")).await;
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_open_and_drop_accept_tree_keys_and_non_tree_key_fields() {
-    let shared = backend(durable_config());
-    let runtime = make_runtime(shared.clone());
-    let config = IndexConfig::new(4, Metric::Cosine)
-        .expect("valid config")
-        .with_fields(vec![
-            FieldSchema::new("tenant", DataType::I64).expect("valid field"),
-            FieldSchema::new("tag", DataType::String).expect("valid field"),
-            FieldSchema::new("note", DataType::String).expect("valid field"),
-        ])
-        .expect("valid fields")
-        .with_tree_key_fields(vec![FieldId(0)])
-        .expect("valid tree keys");
-
-    let created = runtime
-        .create_index("docs", config.clone())
-        .await
-        .expect("create keyed config");
-    assert_eq!(created.config(), &config);
-    let opened = runtime.open_index("docs").await.expect("open keyed config");
-    assert_eq!(opened.config(), &config);
-    runtime.drop_index("docs").await.expect("drop keyed config");
-    assert_drop_complete(&shared, &name("docs")).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn minimal_config_without_fields_lifecycle_works() {
-    let shared = backend(durable_config());
-    let runtime = make_runtime(shared.clone());
-    let minimal = IndexConfig::new(1, Metric::InnerProduct).expect("minimal config");
-
-    let created = runtime
-        .create_index("minimal", minimal.clone())
-        .await
-        .expect("create minimal");
-    assert_eq!(created.config(), &minimal);
-    runtime.drop_index("minimal").await.expect("drop minimal");
-    assert_drop_complete(&shared, &name("minimal")).await;
-
     runtime.shutdown().await.expect("shutdown");
 }
 

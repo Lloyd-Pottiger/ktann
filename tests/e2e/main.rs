@@ -966,9 +966,7 @@ impl Harness {
             return Some((tree_key, key));
         }
         let listing =
-            support::audit::list_partitions(self.backend(), self.index().logical_index_id())
-                .await
-                .expect("partition listing");
+            support::audit::list_partitions(self.backend(), self.index().logical_index_id()).await;
         topology_probe::collect_candidates(&listing, self.index().config())
             .into_iter()
             .find(|(key, _, kind)| key == &tree_key && *kind == work)

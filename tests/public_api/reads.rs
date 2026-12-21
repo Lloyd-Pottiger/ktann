@@ -21,11 +21,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::builders::{raw_put, seed_named_index};
+use crate::support::topology_probe::backend;
 use crate::support::{MemoryBackend, TestConfig};
-
-fn backend(config: TestConfig) -> MemoryBackend {
-    MemoryBackend::with_test_config(config)
-}
 
 fn batch_config(max_batch_size: usize) -> TestConfig {
     TestConfig {
@@ -169,7 +166,7 @@ async fn fixture(shared: MemoryBackend) -> Fixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_get_preserves_order_duplicates_absence_empty_payload_and_mixed_tree_keys() {
-    let fixture = fixture(backend(TestConfig::default())).await;
+    let fixture = fixture(backend()).await;
 
     let ids = vec![
         Bytes::from_static(b"missing"),
@@ -220,7 +217,7 @@ async fn batch_get_preserves_order_duplicates_absence_empty_payload_and_mixed_tr
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_use_one_consistent_backend_snapshot() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -285,7 +282,7 @@ async fn reads_use_one_consistent_backend_snapshot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn building_manifest_fails_reads_closed() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -316,7 +313,7 @@ async fn building_manifest_fails_reads_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_index_fails_reads_closed() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -347,7 +344,7 @@ async fn dropped_index_fails_reads_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_manifest_format_fails_reads_closed() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -381,7 +378,7 @@ async fn unsupported_manifest_format_fails_reads_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manifest_identity_mismatch_is_corruption() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -422,7 +419,7 @@ async fn manifest_identity_mismatch_is_corruption() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_record_groups_are_corruption() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -524,7 +521,7 @@ async fn partial_record_groups_are_corruption() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_record_value_trailing_bytes_is_corruption() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -560,7 +557,7 @@ async fn malformed_record_value_trailing_bytes_is_corruption() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_ids_fail_validation_with_position() {
-    let fixture = fixture(backend(TestConfig::default())).await;
+    let fixture = fixture(backend()).await;
 
     let error = fixture
         .index
@@ -596,7 +593,7 @@ async fn batch_reads_enforce_backend_batch_and_key_limits() {
     // The backend caps one batch_get at seven keys: Manifest plus two IDs with
     // payloads (`1 + 2 * 3 = 7`) fit exactly, three IDs (`1 + 3 * 3 = 10`)
     // exceed the cap.
-    let shared = backend(batch_config(7));
+    let shared = MemoryBackend::with_test_config(batch_config(7));
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -649,7 +646,7 @@ async fn batch_reads_enforce_backend_batch_and_key_limits() {
     let max_key_bytes = keys::record_key(id(1), &Bytes::from_static(b"abc"))
         .expect("valid record key")
         .len();
-    let shared = backend(key_limit_config(max_key_bytes));
+    let shared = MemoryBackend::with_test_config(key_limit_config(max_key_bytes));
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -678,7 +675,7 @@ async fn batch_reads_enforce_backend_batch_and_key_limits() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_and_deadline_fail_reads_before_work() {
-    let fixture = fixture(backend(TestConfig::default())).await;
+    let fixture = fixture(backend()).await;
 
     let cancellation = CancellationToken::new();
     cancellation.cancel();
@@ -705,7 +702,7 @@ async fn cancellation_and_deadline_fail_reads_before_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_after_shutdown_fail_closed() {
-    let fixture = fixture(backend(TestConfig::default())).await;
+    let fixture = fixture(backend()).await;
     fixture.runtime.shutdown().await.expect("shutdown");
 
     let error = fixture
@@ -1318,7 +1315,7 @@ async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_and_batch_get_coalesce_manifest_into_one_rtt_and_fail_closed_first() {
-    let shared = backend(TestConfig::default());
+    let shared = backend();
     let runtime = make_runtime(shared.clone());
     let index = runtime
         .create_index("coalesced-get", flat_config())

@@ -18,7 +18,7 @@ use crate::support::builders::{
     create_committed_tree, id, manifest, pk, read_txn, tid, tree_id_of, tree_key, try_tree_id_of,
     write_txn,
 };
-use crate::support::topology_probe::populate_internal_digests;
+use crate::support::topology_probe::{populate_internal_digests, rid};
 
 fn config(metric: Metric) -> IndexConfig {
     IndexConfig::new(1, metric)
@@ -40,10 +40,6 @@ fn cosine_manifest() -> IndexManifest {
         [7; 32],
     )
     .expect("valid manifest")
-}
-
-fn rid(value: u8) -> Bytes {
-    Bytes::copy_from_slice(&[b'r', value])
 }
 
 async fn train(

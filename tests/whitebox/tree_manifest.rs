@@ -10,10 +10,10 @@ use ktann::storage::values::{
     StoredHeader, TreeManifest, TreeReverse,
 };
 
-use crate::support::MemoryBackend;
 use crate::support::builders::{
     id, manifest, pk, read_txn, seed_key_allocator, tid, tree_key, write_txn,
 };
+use crate::support::{MemoryBackend, assert_clean, verify};
 
 async fn create_tree_on(
     backend: &MemoryBackend,
@@ -431,7 +431,6 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
 
     use ktann::api::{
         CompareOp, GetOptions, Predicate, Record, RuntimeConfig, SearchRequest, Value,
-        VerifyOptions,
     };
     use ktann::runtime::Runtime;
 
@@ -589,15 +588,8 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
         .await
         .expect("follow-up insert reuses committed tree 40");
 
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(
-        report.complete && report.issues.is_empty(),
-        "{:?}",
-        report.issues
-    );
+    let report = verify(&index).await;
+    assert_clean(&report);
     assert_eq!(report.topology.trees, 4);
     assert_eq!(report.objects.vector_records, 8);
     runtime.shutdown().await.expect("shutdown");
