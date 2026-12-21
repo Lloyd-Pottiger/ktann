@@ -427,43 +427,21 @@ mod tests {
             .collect()
     }
 
+    /// Every kernel returns the scalar oracle's exact integer dot on every
+    /// access path (single, contiguous batch, indexed gather) for both
+    /// centroid formats, and every dot-derived distance is bit-identical to
+    /// the single-code distance. Dimensions straddle each SIMD lane and tile
+    /// width; rows and queries include all-zero and `±127` extremes (largest
+    /// accumulators and bias); counts and index sets cover batch tails,
+    /// duplicates, and unordered gathers.
     #[test]
-    fn every_kernel_returns_the_exact_integer_dot() {
-        let extreme = |sign: i8, dimension: usize| vec![127 * sign; dimension];
-        for dimension in [1, 3, 31, 32, 33, 63, 64, 65, 768, 1_000, MAX_DIMENSION] {
-            let left = LeafCenter::quantize(&vector(1, dimension)).unwrap();
-            let right = LeafCenter::quantize(&vector(2, dimension)).unwrap();
-            let mut pairs = vec![
-                (left.i8_ref().codes.to_vec(), right.i8_ref().codes.to_vec()),
-                // Extreme magnitudes exercise the largest accumulator and bias.
-                (extreme(1, dimension), extreme(1, dimension)),
-                (extreme(-1, dimension), extreme(1, dimension)),
-                (extreme(-1, dimension), extreme(-1, dimension)),
-            ];
-            pairs.push((right.i8_ref().codes.to_vec(), left.i8_ref().codes.to_vec()));
-            for (l, r) in &pairs {
-                let expected: i32 = l
-                    .iter()
-                    .zip(r)
-                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
-                    .sum();
-                let left_sum: i32 = l.iter().map(|&v| i32::from(v)).sum();
-                for kernel in CodeDot::supported() {
-                    assert_eq!(
-                        kernel.dot_with_left_sum(l, left_sum, r),
-                        expected,
-                        "{kernel:?} dot_with_left_sum dimension={dimension}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn every_u4_kernel_returns_exact_integer_dot_and_batch_matches_single() {
+    fn every_kernel_matches_the_scalar_dot_on_every_path_and_format() {
         for dimension in [
             1,
             3,
+            15,
+            16,
+            17,
             31,
             32,
             33,
@@ -481,81 +459,147 @@ mod tests {
             1_536,
             MAX_DIMENSION,
         ] {
-            let query_vec = vector(41 + dimension as u64, dimension);
-            let query = CentroidQuery::new(&query_vec).unwrap();
-            let q_codes: &[i8] = &query.codes;
-            let q_sum = query.code_sum;
-            let counts: &[usize] = if dimension == MAX_DIMENSION {
-                &[0, 1, 4, 5]
+            let (rows, counts): (usize, &[usize]) = if dimension == MAX_DIMENSION {
+                (6, &[0, 1, 4, 5, 6])
             } else {
-                &[0, 1, 2, 3, 4, 5, 7, 8, 65]
+                (65, &[0, 1, 2, 3, 4, 5, 7, 8, 65])
             };
-            let max_count = *counts.last().unwrap();
-            let row_bytes = dimension.div_ceil(2);
-            let mut centroids = Vec::with_capacity(max_count);
-            let mut packed = Vec::with_capacity(max_count * row_bytes);
-            let mut norms = Vec::with_capacity(max_count);
-            for i in 0..max_count {
-                let code = match i {
-                    0 => CentroidCode::quantize_u4(&vec![0.0_f32; dimension]).unwrap(),
-                    1 => CentroidCode::quantize_u4(&vec![1.0_f32; dimension]).unwrap(),
-                    2 => CentroidCode::quantize_u4(&vec![-1.0_f32; dimension]).unwrap(),
-                    _ => CentroidCode::quantize_u4(&vector(200 + i as u64, dimension)).unwrap(),
-                };
-                let cr = code.code_ref();
-                let CodeData::U4(bytes) = cr.data else {
-                    panic!("expected U4 code");
-                };
-                packed.extend_from_slice(bytes);
-                norms.push(cr.code_norm_squared);
-                centroids.push(code);
-            }
-
-            let expected_dots: Vec<i32> = centroids
-                .iter()
-                .map(|c| {
-                    let cr = c.code_ref();
-                    if cr.code_norm_squared == 0 {
-                        return 0;
-                    }
-                    let CodeData::U4(bytes) = cr.data else {
-                        panic!("expected U4 code");
-                    };
-                    (0..dimension)
-                        .map(|d| {
-                            let u = codec::unpack_u4_nibble(bytes, dimension, d);
-                            let g = 2 * i32::from(u) - 15;
-                            i32::from(q_codes[d]) * g
-                        })
-                        .sum()
-                })
+            let last = rows as u32 - 1;
+            let index_sets = [
+                vec![],
+                vec![last],
+                vec![last, 0, 3, 1],
+                vec![4, 2, 4, 0, last],
+                (0..65).map(|i| (i * 7) % rows as u32).collect(),
+            ];
+            let fill = |value: f32| vec![value; dimension];
+            let row_vector = |r: usize| match r {
+                0 => fill(0.0),
+                1 => fill(127.0),
+                2 => fill(-127.0),
+                _ => vector(300 + r as u64, dimension),
+            };
+            let i8_rows: Vec<LeafCenter> = (0..rows)
+                .map(|r| LeafCenter::quantize(&row_vector(r)).unwrap())
                 .collect();
+            let i8_packed: Vec<i8> = i8_rows
+                .iter()
+                .flat_map(|row| row.i8_ref().codes.iter().copied())
+                .collect();
+            let u4_rows: Vec<CentroidCode> = (0..rows)
+                .map(|r| CentroidCode::quantize_u4(&row_vector(r)).unwrap())
+                .collect();
+            let u4_bytes = |code: &CentroidCode| match code.code_ref().data {
+                CodeData::U4(bytes) => bytes.to_vec(),
+                CodeData::I8(_) => panic!("expected U4 code"),
+            };
+            let u4_packed: Vec<u8> = u4_rows.iter().flat_map(u4_bytes).collect();
+            let u4_norms: Vec<u32> = u4_rows
+                .iter()
+                .map(|code| code.code_ref().code_norm_squared)
+                .collect();
+            let row_bytes = dimension.div_ceil(2);
 
-            for &count in counts {
-                let slice = &packed[..count * row_bytes];
-                let norm_slice = &norms[..count];
+            for query_vec in [
+                vector(41 + dimension as u64, dimension),
+                fill(127.0),
+                fill(-127.0),
+            ] {
+                let reference = CentroidQuery::new(&query_vec).unwrap();
+                let (q, q_sum): (&[i8], i32) = (&reference.codes, reference.code_sum);
+                let i8_dots: Vec<i32> = i8_rows
+                    .iter()
+                    .map(|row| {
+                        q.iter()
+                            .zip(row.i8_ref().codes)
+                            .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                            .sum()
+                    })
+                    .collect();
+                let u4_dots: Vec<i32> = u4_rows
+                    .iter()
+                    .map(|code| {
+                        if code.code_ref().code_norm_squared == 0 {
+                            return 0;
+                        }
+                        let bytes = u4_bytes(code);
+                        (0..dimension)
+                            .map(|d| {
+                                let level = codec::unpack_u4_nibble(&bytes, dimension, d);
+                                i32::from(q[d]) * (2 * i32::from(level) - 15)
+                            })
+                            .sum()
+                    })
+                    .collect();
+
                 for kernel in CodeDot::supported() {
-                    let mut out = vec![i32::MIN; count];
-                    kernel.dot_batch_u4(q_codes, q_sum, slice, norm_slice, &mut out);
-                    assert_eq!(
-                        out,
-                        expected_dots[..count],
-                        "{kernel:?} u4 dim={dimension} count={count}"
-                    );
-                    let qk = CentroidQuery::new(&query_vec).unwrap().with_kernel(kernel);
-                    let mut q_out = vec![0_i32; count];
-                    qk.dot_batch_u4(slice, norm_slice, &mut q_out);
-                    assert_eq!(q_out, expected_dots[..count]);
-                    for (idx, &dot) in q_out.iter().enumerate() {
-                        let cr = centroids[idx].code_ref();
+                    let ctx = format!("{kernel:?} dim={dimension}");
+                    let query = CentroidQuery::new(&query_vec).unwrap().with_kernel(kernel);
+                    let mut argmin = CentroidQuery::new_reusable(dimension)
+                        .unwrap()
+                        .with_kernel(kernel);
+                    argmin.reload_for_argmin(&query_vec).unwrap();
+
+                    for (row, &want) in i8_rows.iter().zip(&i8_dots) {
+                        let got = kernel.dot_with_left_sum(q, q_sum, row.i8_ref().codes);
+                        assert_eq!(got, want, "{ctx} i8 single");
+                    }
+                    for &count in counts {
+                        let (i8_slice, u4_slice) = (
+                            &i8_packed[..count * dimension],
+                            &u4_packed[..count * row_bytes],
+                        );
+                        let mut out = vec![i32::MIN; count];
+                        kernel.dot_batch(q, q_sum, i8_slice, &mut out);
+                        assert_eq!(out, i8_dots[..count], "{ctx} i8 batch count={count}");
+                        let mut out = vec![i32::MIN; count];
+                        query.dot_batch_i8(i8_slice, &mut out);
+                        assert_eq!(out, i8_dots[..count], "{ctx} i8 query count={count}");
+                        let mut out = vec![i32::MIN; count];
+                        argmin.dot_batch_i8(i8_slice, &mut out);
+                        assert_eq!(out, i8_dots[..count], "{ctx} i8 argmin count={count}");
+                        let mut out = vec![i32::MIN; count];
+                        kernel.dot_batch_u4(q, q_sum, u4_slice, &u4_norms[..count], &mut out);
+                        assert_eq!(out, u4_dots[..count], "{ctx} u4 batch count={count}");
+                        let mut out = vec![i32::MIN; count];
+                        query.dot_batch_u4(u4_slice, &u4_norms[..count], &mut out);
+                        assert_eq!(out, u4_dots[..count], "{ctx} u4 query count={count}");
+                    }
+                    for idxs in &index_sets {
+                        let mut got = vec![i32::MIN; idxs.len()];
+                        argmin.dot_batch_i8_indexed(&i8_packed, idxs, &mut got);
+                        let want: Vec<i32> = idxs.iter().map(|&i| i8_dots[i as usize]).collect();
+                        assert_eq!(got, want, "{ctx} i8 indexed {idxs:?}");
+                    }
+
+                    let i8_codes = i8_rows.iter().map(LeafCenter::code_ref);
+                    let u4_codes = u4_rows.iter().map(CentroidCode::code_ref);
+                    let dots = i8_dots.iter().chain(&u4_dots);
+                    for (r, (code, &dot)) in i8_codes.chain(u4_codes).zip(dots).enumerate() {
                         for l2 in [false, true] {
                             assert_eq!(
-                                qk.distance_from_dot(l2, cr.scale, cr.code_norm_squared, dot)
+                                query
+                                    .distance_from_dot(l2, code.scale, code.code_norm_squared, dot)
                                     .to_bits(),
-                                qk.distance(l2, cr).to_bits(),
-                                "{kernel:?} u4 dim={dimension} idx={idx} l2={l2}"
+                                query.distance(l2, code).to_bits(),
+                                "{ctx} code={r} l2={l2}"
                             );
                         }
+                    }
+                    for (row, &dot) in i8_rows.iter().zip(&i8_dots) {
+                        let (scale, norm_sq) = (row.i8_ref().scale, row.i8_ref().norm_sq());
+                        assert_eq!(
+                            argmin.argmin_score(false, scale, norm_sq, dot).to_bits(),
+                            reference.distance_from_dot(false, scale, 0, dot).to_bits(),
+                            "{ctx} argmin ip"
+                        );
+                        let expected_l2 = norm_sq
+                            - 2.0 * f64::from(argmin.scale) * f64::from(scale) * f64::from(dot);
+                        assert_eq!(
+                            argmin.argmin_score(true, scale, norm_sq, dot).to_bits(),
+                            expected_l2.to_bits(),
+                            "{ctx} argmin l2"
+                        );
                     }
                 }
             }
@@ -615,97 +659,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_dots_and_distances_match_single_across_every_kernel() {
-        let extreme = |sign: i8, dimension: usize| vec![127 * sign; dimension];
-        for dimension in [
-            1,
-            3,
-            15,
-            16,
-            17,
-            31,
-            32,
-            33,
-            63,
-            64,
-            65,
-            128,
-            768,
-            MAX_DIMENSION,
-        ] {
-            let query_vec = vector(41 + dimension as u64, dimension);
-            let query = CentroidQuery::new(&query_vec).unwrap();
-            let q_codes: &[i8] = &query.codes;
-            let q_sum = query.code_sum;
-            let counts: &[usize] = if dimension == MAX_DIMENSION {
-                &[0, 1, 4, 5]
-            } else {
-                &[0, 1, 2, 3, 4, 5, 7, 8, 65]
-            };
-            let max_count = *counts.last().unwrap();
-            let mut centroids = Vec::with_capacity(max_count);
-            let mut packed = Vec::with_capacity(max_count * dimension);
-            for i in 0..max_count {
-                let code = match i {
-                    0 => LeafCenter::quantize(&vector(100 + i as u64, dimension)).unwrap(),
-                    1 => {
-                        let v: Vec<f32> =
-                            extreme(1, dimension).into_iter().map(f32::from).collect();
-                        LeafCenter::quantize(&v).unwrap()
-                    }
-                    2 => {
-                        let v: Vec<f32> =
-                            extreme(-1, dimension).into_iter().map(f32::from).collect();
-                        LeafCenter::quantize(&v).unwrap()
-                    }
-                    _ => LeafCenter::quantize(&vector(100 + i as u64, dimension)).unwrap(),
-                };
-                packed.extend_from_slice(code.i8_ref().codes);
-                centroids.push(code);
-            }
-
-            let expected_dots: Vec<i32> = centroids
-                .iter()
-                .map(|c| {
-                    q_codes
-                        .iter()
-                        .zip(c.i8_ref().codes)
-                        .map(|(&a, &b)| i32::from(a) * i32::from(b))
-                        .sum()
-                })
-                .collect();
-
-            for &count in counts {
-                let slice = &packed[..count * dimension];
-                for kernel in CodeDot::supported() {
-                    let mut out = vec![i32::MIN; count];
-                    kernel.dot_batch(q_codes, q_sum, slice, &mut out);
-                    assert_eq!(
-                        out,
-                        expected_dots[..count],
-                        "{kernel:?} dim={dimension} count={count}"
-                    );
-                    let qk = CentroidQuery::new(&query_vec).unwrap().with_kernel(kernel);
-                    let mut q_out = vec![0_i32; count];
-                    qk.dot_batch_i8(slice, &mut q_out);
-                    assert_eq!(q_out, expected_dots[..count]);
-                    for (idx, &dot) in q_out.iter().enumerate() {
-                        let cr = centroids[idx].code_ref();
-                        for l2 in [false, true] {
-                            assert_eq!(
-                                qk.distance_from_dot(l2, cr.scale, cr.code_norm_squared, dot)
-                                    .to_bits(),
-                                qk.distance(l2, cr).to_bits(),
-                                "{kernel:?} dim={dimension} idx={idx} l2={l2}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn wire_chunks_decode_to_the_same_code() {
         for dimension in [1, 63, 64, 65, 200, 257, 768] {
             let i8_code = CentroidCode::quantize_i8(&vector(5, dimension)).unwrap();
@@ -735,101 +688,6 @@ mod tests {
                 CentroidCode::decode_format(&bytes, dimension, CentroidFormat::U4).unwrap(),
                 u4_code
             );
-        }
-    }
-
-    #[test]
-    fn indexed_i8_batch_and_query_buf_match_single_across_every_kernel() {
-        for dimension in [
-            1,
-            3,
-            15,
-            16,
-            17,
-            31,
-            32,
-            33,
-            63,
-            64,
-            65,
-            128,
-            768,
-            MAX_DIMENSION,
-        ] {
-            let query_vec = vector(77 + dimension as u64, dimension);
-            let reference = CentroidQuery::new(&query_vec).unwrap();
-            let q_codes: &[i8] = &reference.codes;
-            let row_count = if dimension == MAX_DIMENSION { 6 } else { 19 };
-            let mut packed = Vec::with_capacity(row_count * dimension);
-            let mut scales = Vec::with_capacity(row_count);
-            let mut norm_sqs = Vec::with_capacity(row_count);
-            let mut expected_all = Vec::with_capacity(row_count);
-            for r in 0..row_count {
-                let code = match r {
-                    0 => LeafCenter::quantize(&vec![127.0_f32; dimension]).unwrap(),
-                    1 => LeafCenter::quantize(&vec![-127.0_f32; dimension]).unwrap(),
-                    _ => LeafCenter::quantize(&vector(300 + r as u64, dimension)).unwrap(),
-                };
-                let cr = code.i8_ref();
-                packed.extend_from_slice(cr.codes);
-                scales.push(cr.scale);
-                norm_sqs.push(cr.norm_sq());
-                let dot: i32 = q_codes
-                    .iter()
-                    .zip(cr.codes)
-                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
-                    .sum();
-                expected_all.push(dot);
-            }
-
-            let index_sets: Vec<Vec<u32>> = if dimension == MAX_DIMENSION {
-                vec![vec![], vec![5], vec![5, 0, 3, 1], vec![4, 2, 4, 0, 5]]
-            } else {
-                vec![
-                    vec![],
-                    vec![0],
-                    vec![18, 3],
-                    vec![7, 1, 14],
-                    vec![18, 0, 9, 4],
-                    vec![15, 2, 15, 0, 11],
-                    (0..65_u32).map(|i| (i * 7) % row_count as u32).collect(),
-                ]
-            };
-
-            for kernel in CodeDot::supported() {
-                let mut buf = CentroidQuery::new_reusable(dimension)
-                    .unwrap()
-                    .with_kernel(kernel);
-                buf.reload_for_argmin(&query_vec).unwrap();
-                let mut full_dots = vec![i32::MIN; row_count];
-                buf.dot_batch_i8(&packed, &mut full_dots);
-                assert_eq!(full_dots, expected_all, "{kernel:?} dim={dimension}");
-
-                for idxs in &index_sets {
-                    let mut got = vec![i32::MIN; idxs.len()];
-                    buf.dot_batch_i8_indexed(&packed, idxs, &mut got);
-                    let want: Vec<i32> =
-                        idxs.iter().map(|&idx| expected_all[idx as usize]).collect();
-                    assert_eq!(got, want, "{kernel:?} dim={dimension} idxs={idxs:?}");
-                    for (&idx, &dot) in idxs.iter().zip(&got) {
-                        let r = idx as usize;
-                        assert_eq!(
-                            buf.argmin_score(false, scales[r], norm_sqs[r], dot)
-                                .to_bits(),
-                            reference
-                                .distance_from_dot(false, scales[r], 0, dot)
-                                .to_bits()
-                        );
-                        let expected_l2 = norm_sqs[r]
-                            - 2.0 * f64::from(buf.scale) * f64::from(scales[r]) * f64::from(dot);
-                        assert_eq!(
-                            buf.argmin_score(true, scales[r], norm_sqs[r], dot)
-                                .to_bits(),
-                            expected_l2.to_bits()
-                        );
-                    }
-                }
-            }
         }
     }
 

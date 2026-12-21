@@ -479,7 +479,6 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
                     &mut acc,
                     sparse_floor,
                     page_limits,
-                    false,
                     check,
                 )
                 .await?;
@@ -524,7 +523,6 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
                     &ranges[wave.len()..],
                     &mut acc,
                     page_limits,
-                    false,
                     check,
                 )
                 .await?;
@@ -534,55 +532,7 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
     }
 }
 
-/// Test-only helper driving exact/range enumeration over a pre-opened mock
-/// transaction without opening a full `Backend`.
-#[cfg(test)]
-async fn enumerate_tree_keys<'a, T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    plan: &TreeKeyPlan,
-    filter: &'a CompiledFilter,
-    budget: u32,
-    page_limits: ScanLimits,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<TreeKeyEnumeration<'a>> {
-    if matches!(plan, TreeKeyPlan::Empty) || matches!(filter, CompiledFilter::Unsatisfiable) {
-        return Ok(TreeKeyEnumeration::empty());
-    }
-    let mut acc = EnumeratedTrees::new(
-        manifest,
-        filter,
-        matches!(plan, TreeKeyPlan::ExactKeys(_)),
-        budget,
-    );
-    match plan {
-        TreeKeyPlan::Empty => {}
-        TreeKeyPlan::ExactKeys(keys) => {
-            let sparse_floor = SPARSE_EXACT_MIN_BATCH.min(page_limits.item_limit.max(1));
-            enumerate_exact_keys_rest(
-                txn,
-                manifest,
-                keys,
-                &mut acc,
-                sparse_floor,
-                page_limits,
-                true,
-                check,
-            )
-            .await?;
-        }
-        TreeKeyPlan::Ranges(ranges) => {
-            enumerate_ranges_rest(txn, ranges, &mut acc, page_limits, true, check).await?;
-        }
-    }
-    Ok(acc.finish())
-}
-
 /// Resolves remaining exact Tree Manifest keys in adaptive `batch_get` chunks.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "continues exact TreeManifest chunk enumeration with adaptive sparse_floor and budget"
-)]
 async fn enumerate_exact_keys_rest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -590,7 +540,6 @@ async fn enumerate_exact_keys_rest<T: ReadOps>(
     acc: &mut EnumeratedTrees<'_, '_>,
     mut sparse_floor: usize,
     page_limits: ScanLimits,
-    mut first_batch: bool,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let index = manifest.logical_index_id();
@@ -602,12 +551,7 @@ async fn enumerate_exact_keys_rest<T: ReadOps>(
             acc.exhausted = true;
             break;
         }
-        if first_batch {
-            check()?;
-        } else {
-            super::cooperate(check).await?;
-        }
-        first_batch = false;
+        super::cooperate(check).await?;
 
         let left = keys.len() - cursor;
         let chunk_len = (acc.remaining as usize)
@@ -667,7 +611,6 @@ async fn enumerate_ranges_rest<T: ReadOps>(
     ranges: &[KeyRange],
     acc: &mut EnumeratedTrees<'_, '_>,
     page_limits: ScanLimits,
-    mut first_step: bool,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     for wave in ranges.chunks(DIRECTORY_BATCH_SCAN) {
@@ -675,12 +618,7 @@ async fn enumerate_ranges_rest<T: ReadOps>(
             acc.exhausted = true;
             break;
         }
-        if first_step {
-            check()?;
-        } else {
-            super::cooperate(check).await?;
-        }
-        first_step = false;
+        super::cooperate(check).await?;
 
         let legs: Vec<(&KeyRange, Option<&Bytes>)> =
             wave.iter().map(|range| (range, None)).collect();
@@ -1439,10 +1377,9 @@ mod tests {
         CompareOp, DataType, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_STRING_BYTES,
         Metric, Predicate, Value, typed_order,
     };
-    use crate::storage::ReadLogicalTxn;
     use crate::storage::backend::ScanLimits;
     use crate::storage::keys::{self, KeyRange, TreeKey};
-    use crate::storage::test_support::{MockReadTxn, id, pk};
+    use crate::storage::test_support::{MockBackend, MockReadTxn, id, pk};
     use crate::storage::values::{IndexLifecycle, IndexManifest, TreeManifest};
 
     use super::*;
@@ -1718,52 +1655,30 @@ mod tests {
     }
 
     #[test]
-    fn extreme_integer_bounds_plan_emptily_or_exactly() {
-        let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
-        assert!(
-            plan_for(
-                &manifest,
-                Some(&compare(0, CompareOp::Gt, i64_value(i64::MAX))),
-                MAX_TREE_KEY_SCAN_RANGES,
-            )
-            .expect("plan")
-            .0
-            .is_empty()
-        );
-        assert!(
-            plan_for(
-                &manifest,
-                Some(&compare(0, CompareOp::Lt, i64_value(i64::MIN))),
-                MAX_TREE_KEY_SCAN_RANGES,
-            )
-            .expect("plan")
-            .0
-            .is_empty()
-        );
-        let (plan, filter) = plan_for(
-            &manifest,
-            Some(&compare(0, CompareOp::GreaterOrEqual, i64_value(i64::MAX))),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
+    fn boundary_values_plan_emptily_or_precisely() {
+        // Acceptance at `i64::MIN`/`i64::MAX` is covered by the small-domain
+        // oracle; this pins that out-of-domain bounds cost no directory read
+        // and that `>= i64::MAX` plans exactly one half-open range.
+        let i64_manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
+        for (op, bound) in [(CompareOp::Gt, i64::MAX), (CompareOp::Lt, i64::MIN)] {
+            let predicate = compare(0, op, i64_value(bound));
+            let (plan, _) =
+                plan_for(&i64_manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+            assert!(plan.is_empty(), "{op:?} {bound}");
+        }
+        let max = i64_value(i64::MAX);
+        let predicate = compare(0, CompareOp::GreaterOrEqual, max.clone());
+        let (plan, _) =
+            plan_for(&i64_manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let expected = expected_range(
             id(1),
             &[DataType::I64],
             &[],
-            Bound::Included(&i64_value(i64::MAX)),
+            Bound::Included(&max),
             Bound::Unbounded,
         );
         assert_eq!(plan.ranges(), &[expected]);
-        let tree_key =
-            TreeKey::encode(&[DataType::I64], &[i64_value(i64::MAX)]).expect("canonical key");
-        assert!(plan_accepts(&manifest, &plan, &filter, &tree_key));
-        let tree_key =
-            TreeKey::encode(&[DataType::I64], &[i64_value(i64::MAX - 1)]).expect("canonical key");
-        assert!(!plan_accepts(&manifest, &plan, &filter, &tree_key));
-    }
 
-    #[test]
-    fn f64_boundaries_and_string_upper_bounds_plan_precisely() {
         let f64_manifest = test_manifest(
             vec![FieldSchema::new("a", DataType::F64).expect("field")],
             vec![FieldId(0)],
@@ -1900,28 +1815,43 @@ mod tests {
             .expect("non-zero tree id")
     }
 
+    /// Enumerates `plan` through the production coalesced entry point over a
+    /// mock snapshot holding the Active Manifest and `data`, returning the raw
+    /// snapshot (for call-shape counters) with the enumeration.
+    async fn enumerate_checked<'a>(
+        manifest: &IndexManifest,
+        plan: &TreeKeyPlan,
+        filter: &'a CompiledFilter,
+        budget: u32,
+        item_limit: usize,
+        data: Vec<(Vec<u8>, Vec<u8>)>,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<(MockReadTxn, TreeKeyEnumeration<'a>)> {
+        let manifest_row = (
+            manifest.manifest_key().to_vec(),
+            manifest.encode().expect("canonical manifest"),
+        );
+        let backend = MockBackend::new().with_items(data.into_iter().chain([manifest_row]));
+        let limits = ScanLimits {
+            item_limit,
+            byte_limit: 1 << 20,
+        };
+        let (txn, enumeration) =
+            open_coalesced_enumeration(&backend, manifest, plan, filter, budget, limits, check)
+                .await?;
+        Ok((txn.into_raw(), enumeration))
+    }
+
     async fn enumerate<'a>(
         manifest: &IndexManifest,
         plan: &TreeKeyPlan,
         filter: &'a CompiledFilter,
         budget: u32,
         data: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> TreeKeyEnumeration<'a> {
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), manifest);
-        enumerate_tree_keys(
-            &mut txn,
-            manifest,
-            plan,
-            filter,
-            budget,
-            ScanLimits {
-                item_limit: 1_024,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("enumerate")
+    ) -> (MockReadTxn, TreeKeyEnumeration<'a>) {
+        enumerate_checked(manifest, plan, filter, budget, 1_024, data, &|| Ok(()))
+            .await
+            .expect("enumerate")
     }
 
     fn tree_ids(types: &[DataType], rows: Vec<Vec<Value>>) -> Vec<TreeId> {
@@ -1931,49 +1861,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_key_enumeration_uses_point_get_and_batch_get_without_scanning() {
+    async fn exact_key_enumeration_coalesces_manifest_into_batch_get_without_scanning() {
         let manifest = test_manifest(vec![i64_field("tenant")], vec![FieldId(0)]);
         let types = [DataType::I64];
         let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=5)
             .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
             .collect();
-
-        let (eq_plan, eq_filter) = plan_for(
-            &manifest,
-            Some(&compare(0, CompareOp::Eq, i64_value(3))),
-            MAX_TREE_KEY_SCAN_RANGES,
-        )
-        .expect("plan");
-        let mut txn = ReadLogicalTxn::for_index(
-            MockReadTxn::new(data.clone()).with_failing_scans(),
-            &manifest,
-        );
-        let enumeration = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &eq_plan,
-            &eq_filter,
-            10,
-            ScanLimits {
-                item_limit: 256,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("exact get succeeds without scans");
-        let raw = txn.into_raw();
-        assert_eq!(raw.scans, 0);
-        assert_eq!(raw.gets, 1);
-        assert!(raw.batch_sizes.is_empty());
-        assert_eq!(enumeration.scanned_tree_keys(), 1);
-        assert_eq!(
-            enumeration.trees(),
-            tree_ids(&types, vec![vec![i64_value(3)]])
-        );
-        assert!(!enumeration.predicates().has_leaf_predicate());
-
-        let (in_plan, in_filter) = plan_for(
+        let (plan, filter) = plan_for(
             &manifest,
             Some(&Predicate::In {
                 field: FieldId(0),
@@ -1982,26 +1876,10 @@ mod tests {
             MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        let mut txn =
-            ReadLogicalTxn::for_index(MockReadTxn::new(data).with_failing_scans(), &manifest);
-        let enumeration = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &in_plan,
-            &in_filter,
-            10,
-            ScanLimits {
-                item_limit: 256,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("exact batch_get succeeds without scans");
-        let raw = txn.into_raw();
-        assert_eq!(raw.scans, 0);
-        assert_eq!(raw.gets, 0);
-        assert_eq!(raw.batch_sizes, vec![3]);
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 10, data).await;
+        assert_eq!((raw.scans, raw.gets), (0, 0));
+        // One round trip: the Active Manifest plus the three exact keys.
+        assert_eq!(raw.batch_sizes, vec![4]);
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert!(!enumeration.scanned_tree_key_budget_exhausted());
         assert_eq!(
@@ -2027,22 +1905,7 @@ mod tests {
             MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-        let enumeration = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            &filter,
-            1,
-            ScanLimits {
-                item_limit: 256,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("enumerate");
-        let raw = txn.into_raw();
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 1, data).await;
         assert_eq!(raw.gets, 0);
         assert!(
             raw.batch_sizes.len() <= 5,
@@ -2087,23 +1950,9 @@ mod tests {
             plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         assert_eq!(plan.ranges().len(), 3);
 
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-        let enumeration = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            &filter,
-            10,
-            ScanLimits {
-                item_limit: 256,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect("enumerate");
-        let raw = txn.into_raw();
-        assert_eq!(raw.batch_scan_sizes, vec![3]);
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 10, data).await;
+        // One round trip: the Active Manifest get pipelined with all three ranges.
+        assert_eq!(raw.batch_get_and_scan_sizes, vec![(1, 3)]);
         assert_eq!(enumeration.scanned_tree_keys(), 3);
         assert!(matches!(
             enumeration.predicates(),
@@ -2138,7 +1987,7 @@ mod tests {
             MAX_TREE_KEY_SCAN_RANGES,
         )
         .expect("plan");
-        let enumeration = enumerate(&i64_manifest, &plan, &filter, 10, i64_data).await;
+        let (_, enumeration) = enumerate(&i64_manifest, &plan, &filter, 10, i64_data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert_eq!(
             enumeration.trees(),
@@ -2171,7 +2020,7 @@ mod tests {
         ]);
         let (plan, filter) =
             plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
-        let enumeration = enumerate(&manifest, &plan, &filter, 10, data).await;
+        let (_, enumeration) = enumerate(&manifest, &plan, &filter, 10, data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert_eq!(
             enumeration.trees(),
@@ -2195,31 +2044,26 @@ mod tests {
         let data: Vec<(Vec<u8>, Vec<u8>)> = (1..=4)
             .map(|value| directory_item(&manifest, &types, &[i64_value(value)]))
             .collect();
-
-        // Multi-page cancellation on a single range.
-        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data.clone()), &manifest);
-        let calls = AtomicUsize::new(0);
-        let error = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            &filter,
-            10,
-            ScanLimits {
-                item_limit: 1,
-                byte_limit: 1 << 20,
-            },
-            &|| {
+        // Passes the opening check, then fails every later cooperative check.
+        let fail_after_first = |kind| {
+            let calls = AtomicUsize::new(0);
+            move || {
                 if calls.fetch_add(1, AtomicOrdering::Relaxed) >= 1 {
-                    Err(Error::new(ErrorKind::Cancelled))
+                    Err(Error::new(kind))
                 } else {
                     Ok(())
                 }
-            },
-        )
-        .await
-        .expect_err("cancelled between pages");
+            }
+        };
+
+        // Multi-page cancellation on a single range.
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let check = fail_after_first(ErrorKind::Cancelled);
+        let Err(error) =
+            enumerate_checked(&manifest, &plan, &filter, 10, 1, data.clone(), &check).await
+        else {
+            panic!("cancelled between pages");
+        };
         assert_eq!(error.kind(), ErrorKind::Cancelled);
 
         // Multi-range deadline check across an empty first range (`a < 0 OR a > 10`).
@@ -2233,28 +2077,20 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(disjoint.ranges().len(), 2);
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-        let calls = AtomicUsize::new(0);
-        let error = enumerate_tree_keys(
-            &mut txn,
+        let check = fail_after_first(ErrorKind::DeadlineExceeded);
+        let Err(error) = enumerate_checked(
             &manifest,
             &disjoint,
             &disjoint_filter,
             10,
-            ScanLimits {
-                item_limit: 1_024,
-                byte_limit: 1 << 20,
-            },
-            &|| {
-                if calls.fetch_add(1, AtomicOrdering::Relaxed) >= 1 {
-                    Err(Error::new(ErrorKind::DeadlineExceeded))
-                } else {
-                    Ok(())
-                }
-            },
+            1_024,
+            data,
+            &check,
         )
         .await
-        .expect_err("deadline exceeded before second range");
+        else {
+            panic!("deadline exceeded before second range");
+        };
         assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
     }
 
@@ -2267,7 +2103,7 @@ mod tests {
             .collect();
         let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
 
-        let short = enumerate(&manifest, &plan, &filter, 2, data.clone()).await;
+        let (_, short) = enumerate(&manifest, &plan, &filter, 2, data.clone()).await;
         assert_eq!(short.scanned_tree_keys(), 2);
         assert!(short.scanned_tree_key_budget_exhausted());
         assert_eq!(
@@ -2275,11 +2111,11 @@ mod tests {
             tree_ids(&types, vec![vec![i64_value(1)], vec![i64_value(2)]])
         );
 
-        let roomy = enumerate(&manifest, &plan, &filter, 10, data.clone()).await;
+        let (_, roomy) = enumerate(&manifest, &plan, &filter, 10, data.clone()).await;
         assert_eq!(roomy.scanned_tree_keys(), 5);
         assert!(!roomy.scanned_tree_key_budget_exhausted());
 
-        let exact = enumerate(&manifest, &plan, &filter, 5, data).await;
+        let (_, exact) = enumerate(&manifest, &plan, &filter, 5, data).await;
         assert_eq!(exact.scanned_tree_keys(), 5);
         assert!(!exact.scanned_tree_key_budget_exhausted());
     }
@@ -2302,12 +2138,12 @@ mod tests {
         .expect("plan");
         assert_eq!(plan.exact_keys().map(<[TreeKey]>::len), Some(2));
 
-        let short = enumerate(&manifest, &plan, &filter, 1, data.clone()).await;
+        let (_, short) = enumerate(&manifest, &plan, &filter, 1, data.clone()).await;
         assert_eq!(short.scanned_tree_keys(), 1);
         assert!(short.scanned_tree_key_budget_exhausted());
         assert_eq!(short.trees(), tree_ids(&types, vec![vec![i64_value(1)]]));
 
-        let full = enumerate(&manifest, &plan, &filter, 10, data).await;
+        let (_, full) = enumerate(&manifest, &plan, &filter, 10, data).await;
         assert_eq!(
             full.trees(),
             tree_ids(&types, vec![vec![i64_value(1)], vec![i64_value(3)]])
@@ -2335,7 +2171,7 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(plan.ranges().len(), 1);
-        let enumeration = enumerate(&manifest, &plan, &filter, 10, data).await;
+        let (_, enumeration) = enumerate(&manifest, &plan, &filter, 10, data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 3);
         assert_eq!(
             enumeration.trees(),
@@ -2350,44 +2186,18 @@ mod tests {
         let manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
         let types = [DataType::I64];
         let (key, _) = directory_item(&manifest, &types, &[i64_value(1)]);
-        let garbage = vec![0x00, 0x00];
-        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(vec![(key, garbage)]), &manifest);
-        let error = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            &filter,
-            10,
-            ScanLimits {
-                item_limit: 1_024,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect_err("garbage value");
-        assert_eq!(error.kind(), ErrorKind::Corruption);
-
         let bad_key = keys::tree_manifest_range(id(1)).start().to_vec();
         let value = TreeManifest::new(TreeId::INITIAL, pk(1)).encode();
-        let mut txn =
-            ReadLogicalTxn::for_index(MockReadTxn::new(vec![(bad_key, value)]), &manifest);
-        let error = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            &filter,
-            10,
-            ScanLimits {
-                item_limit: 1_024,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect_err("malformed key");
-        assert_eq!(error.kind(), ErrorKind::Corruption);
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        for row in [(key, vec![0x00, 0x00]), (bad_key, value)] {
+            let Err(error) =
+                enumerate_checked(&manifest, &plan, &filter, 10, 1_024, vec![row], &|| Ok(()))
+                    .await
+            else {
+                panic!("malformed directory row must fail closed");
+            };
+            assert_eq!(error.kind(), ErrorKind::Corruption);
+        }
     }
 
     // --- Property tests ---

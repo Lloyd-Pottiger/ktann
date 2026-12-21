@@ -1120,6 +1120,10 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
     }
 }
 
+/// A Record ID reachable from two leaves of one snapshot is Corruption, never
+/// silently deduplicated (design search.md section 6): across trees, and as
+/// the leftover of a torn split relocation where the `DrainingSplit` source
+/// and a `ReceivingSplit` target both still hold it.
 #[tokio::test]
 async fn duplicate_record_ids_across_leaves_are_corruption() {
     let mut f = Fixture::new();
@@ -1130,11 +1134,23 @@ async fn duplicate_record_ids_across_leaves_are_corruption() {
     f.header(&second, 1, 1, 1, PartitionState::Ready);
     f.entry(&second, 1, "dup", 0, [2.0, 0.0]);
 
-    let out = f.query(&[first, second], 16, LEAF_BEAM).ok().await;
-    assert_eq!(
-        out.into_candidates().select().err().map(|e| e.kind()),
-        Some(ErrorKind::Corruption)
-    );
+    let mut split = Fixture::new();
+    let tree = split.tree(1);
+    split.header(&tree, 1, 2, 2, PartitionState::Ready);
+    split.child(&tree, 1, 4, [1.0, 0.0]);
+    split.header(&tree, 4, 1, 1, PartitionState::DrainingSplit);
+    split.entry(&tree, 4, "dup", 1, [1.0, 0.0]);
+    split.child(&tree, 1, 2, [2.0, 0.0]);
+    split.header(&tree, 2, 1, 1, PartitionState::ReceivingSplit);
+    split.entry(&tree, 2, "dup", 1, [2.0, 0.0]);
+
+    for (f, trees) in [(&f, vec![first, second]), (&split, vec![tree])] {
+        let out = f.query(&trees, 16, LEAF_BEAM).ok().await;
+        assert_eq!(
+            out.into_candidates().select().err().map(|e| e.kind()),
+            Some(ErrorKind::Corruption)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1718,14 +1734,13 @@ async fn early_heavy_leaf_does_not_throttle_later_cold_speculation() {
 type OutcomeSignature = (Vec<(Vec<u8>, u64, LeafRef)>, u32, u64, bool);
 
 fn signature(outcome: &TraversalOutcome) -> OutcomeSignature {
-    let candidates = outcome
-        .candidates()
-        .iter()
-        .map(|c| {
+    let pool = outcome.candidates();
+    let candidates = (0..pool.len())
+        .map(|i| {
             (
-                c.record_id().to_vec(),
-                c.optimistic().to_bits(),
-                c.leaf_ref(),
+                pool.record_id(i).to_vec(),
+                pool.optimistic(i).to_bits(),
+                pool.leaf_ref(i),
             )
         })
         .collect();
@@ -2232,12 +2247,14 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
     let out = f.query(&[tree], 16, LEAF_BEAM).ok().await;
     let selected = out.into_candidates().select().unwrap().0;
     assert_eq!(selected.len(), 2);
-    let m1 = selected.iter().find(|c| c.record_id() == b"m1").unwrap();
-    let m2 = selected.iter().find(|c| c.record_id() == b"m2").unwrap();
+    let leaf_of = |id: &[u8]| {
+        let index = (0..2).find(|&i| selected.record_id(i) == id).unwrap();
+        selected.leaf_ref(index)
+    };
     // Every membership change advances the leaf epoch, so a `DrainingSplit`
     // leaf's records share the epoch-validated record cache like a `Ready` leaf's.
     assert_eq!(
-        m1.leaf_ref(),
+        leaf_of(b"m1"),
         LeafRef {
             tree: 0,
             partition: pk(2),
@@ -2245,7 +2262,7 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
         }
     );
     assert_eq!(
-        m2.leaf_ref(),
+        leaf_of(b"m2"),
         LeafRef {
             tree: 0,
             partition: pk(3),

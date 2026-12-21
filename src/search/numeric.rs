@@ -2045,8 +2045,55 @@ mod tests {
         }
     }
 
+    /// Routing and placement agree, stay symmetric, match an independent
+    /// compensated oracle, and use fixed-order f32 only when its result is
+    /// safe (otherwise bit-identical fixed-order f64), across random and
+    /// extreme components plus targeted overflow, subnormal, cancellation, and
+    /// high-dimensional sum-overflow inputs.
     #[test]
     fn routing_and_placement_preserve_symmetry_and_numerical_accuracy() {
+        let check = |kernel: &VectorKernel, vector: &[f32], centroid: &[f32], ctx: &str| {
+            let (dimension, metric) = (vector.len(), kernel.metric());
+            let distance = distance_validated(metric, vector, centroid);
+            let placement = kernel.placement_distance_validated(vector, centroid);
+            if metric != Metric::InnerProduct {
+                assert_eq!(placement.to_bits(), distance.to_bits(), "placement {ctx}");
+            }
+            // An independent compensated sum checks numerical accuracy;
+            // kernel parity alone would share the same mistakes.
+            let (expected, magnitude) = compensated_routing_distance(metric, vector, centroid);
+            // Normal-range distances use fixed-order f32 accumulation;
+            // overflow and subnormal-risk results (< 1e-24) fall back to
+            // fixed-order f64.
+            let approx = distance_f32_8(metric, vector, centroid);
+            let mag_bits = approx.to_bits() & 0x7fff_ffff;
+            let used_f32 = (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits);
+            let epsilon = if used_f32 {
+                f64::from(f32::EPSILON)
+            } else {
+                f64::EPSILON
+            };
+            let tolerance = (dimension + 4) as f64 * epsilon * magnitude;
+            assert!(
+                (distance - expected).abs() <= tolerance,
+                "routing accuracy {ctx} used_f32={used_f32} distance={distance} expected={expected} tol={tolerance}"
+            );
+            if used_f32 {
+                assert_eq!(distance.to_bits(), f64::from(approx).to_bits());
+            } else {
+                assert_eq!(
+                    distance.to_bits(),
+                    distance_validated_f64(metric, vector, centroid).to_bits(),
+                    "f64 fallback parity {ctx}"
+                );
+            }
+            assert_eq!(
+                distance_validated(metric, centroid, vector).to_bits(),
+                distance.to_bits(),
+                "symmetric {ctx}"
+            );
+        };
+
         let mut random = ChaCha8::new(SEED);
         let extremes = [
             0.0,
@@ -2058,7 +2105,28 @@ mod tests {
             1.0,
             -1.0,
         ];
+        let targeted: &[(Vec<f32>, Vec<f32>)] = &[
+            // Overflow to +inf / NaN in f32.
+            (vec![1.0e20, 1.0e20], vec![1.0e20, -1.0e20]),
+            (vec![f32::MAX, 0.0], vec![-f32::MAX, 0.0]),
+            (vec![f32::MAX, f32::MAX], vec![f32::MAX, -f32::MAX]),
+            // Subnormal / underflow-risk tiny vectors.
+            (vec![1.0e-20, 0.0], vec![2.0e-20, 0.0]),
+            (vec![f32::MIN_POSITIVE, 0.0], vec![0.0, 0.0]),
+            (vec![f32::from_bits(1), 0.0], vec![f32::from_bits(2), 0.0]),
+            // Mixed-scale near-identical vectors where f32 L2 collapses to 0.
+            (vec![1.0, 1.0e-25], vec![1.0, 0.0]),
+            // Exact zeros / duplicates.
+            (vec![0.0, -0.0], vec![0.0, 0.0]),
+            (vec![1.5, -2.5], vec![1.5, -2.5]),
+            // Individually finite products whose sum exceeds `f32::MAX`.
+            (vec![1.0e19; 128], vec![-1.0e19; 128]),
+        ];
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            for (a, b) in targeted {
+                let kernel = VectorKernel::new(a.len(), metric, SEED).unwrap();
+                check(&kernel, a, b, &format!("metric={metric:?} a={a:?} b={b:?}"));
+            }
             for dimension in [1, 2, 3, 7, 8, 9, 16, 17, 128, 768, MAX_DIMENSION] {
                 let kernel = VectorKernel::new(dimension, metric, SEED).unwrap();
                 for trial in 0..12 {
@@ -2077,50 +2145,9 @@ mod tests {
                     let centroid: Vec<_> = (0..dimension).map(|_| component()).collect();
                     let vectors: [Vec<f32>; 4] =
                         std::array::from_fn(|_| (0..dimension).map(|_| component()).collect());
+                    let ctx = format!("metric={metric:?} dimension={dimension} trial={trial}");
                     for vector in &vectors {
-                        let distance =
-                            distance_validated(kernel.metric_kernel().metric(), vector, &centroid);
-                        let placement = kernel.placement_distance_validated(vector, &centroid);
-                        if metric != Metric::InnerProduct {
-                            assert_eq!(placement.to_bits(), distance.to_bits());
-                        }
-                        // An independent compensated sum checks numerical accuracy;
-                        // kernel parity alone would share the same mistakes.
-                        let (expected, magnitude) =
-                            compensated_routing_distance(metric, vector, &centroid);
-                        // Normal-range distances use fixed-order f32 accumulation;
-                        // overflow and subnormal-risk results (< 1e-24) fall back
-                        // to fixed-order f64.
-                        let approx = distance_f32_8(metric, vector, &centroid);
-                        let mag_bits = approx.to_bits() & 0x7fff_ffff;
-                        let used_f32 =
-                            (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits);
-                        let epsilon = if used_f32 {
-                            f64::from(f32::EPSILON)
-                        } else {
-                            f64::EPSILON
-                        };
-                        let tolerance = (dimension + 4) as f64 * epsilon * magnitude;
-                        assert!(
-                            (distance - expected).abs() <= tolerance,
-                            "routing accuracy metric={metric:?} dimension={dimension} trial={trial} used_f32={used_f32} distance={distance} expected={expected} diff={} tol={tolerance}",
-                            (distance - expected).abs()
-                        );
-                        if used_f32 {
-                            assert_eq!(distance.to_bits(), f64::from(approx).to_bits());
-                        } else {
-                            assert_eq!(
-                                distance.to_bits(),
-                                distance_validated_f64(metric, vector, &centroid).to_bits(),
-                                "f64 fallback parity metric={metric:?} dimension={dimension} trial={trial}"
-                            );
-                        }
-                        assert_eq!(
-                            distance_validated(kernel.metric_kernel().metric(), &centroid, vector)
-                                .to_bits(),
-                            distance.to_bits(),
-                            "symmetric metric={metric:?} dimension={dimension} trial={trial}"
-                        );
+                        check(&kernel, vector, &centroid, &ctx);
                     }
                 }
             }
@@ -2166,56 +2193,6 @@ mod tests {
                     vector[position] = original;
                 }
             }
-        }
-    }
-
-    #[test]
-    fn routing_f32_falls_back_to_f64_on_overflow_subnormals_and_cancellation() {
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = MetricKernel::new(2, metric).unwrap();
-            let cases: &[([f32; 2], [f32; 2])] = &[
-                // Overflow to +inf / NaN in f32
-                ([1.0e20, 1.0e20], [1.0e20, -1.0e20]),
-                ([f32::MAX, 0.0], [-f32::MAX, 0.0]),
-                ([f32::MAX, f32::MAX], [f32::MAX, -f32::MAX]),
-                // Subnormal / underflow-risk tiny vectors
-                ([1.0e-20, 0.0], [2.0e-20, 0.0]),
-                ([f32::MIN_POSITIVE, 0.0], [0.0, 0.0]),
-                ([f32::from_bits(1), 0.0], [f32::from_bits(2), 0.0]),
-                // Mixed-scale near-identical vectors where f32 L2 collapses to 0
-                ([1.0, 1.0e-25], [1.0, 0.0]),
-                // Exact zeros / duplicates
-                ([0.0, -0.0], [0.0, 0.0]),
-                ([1.5, -2.5], [1.5, -2.5]),
-            ];
-            for (a, b) in cases {
-                let got = distance_validated(kernel.metric(), a, b);
-                let exact_f64 = distance_validated_f64(metric, a, b);
-                assert!(got.is_finite(), "metric={metric:?} a={a:?} b={b:?}");
-                // When the f32 path is unsafe, the result must be bit-identical to f64.
-                let approx = distance_f32_8(metric, a, b);
-                let mag_bits = approx.to_bits() & 0x7fff_ffff;
-                if !(F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
-                    assert_eq!(
-                        got.to_bits(),
-                        exact_f64.to_bits(),
-                        "expected exact f64 fallback for metric={metric:?} a={a:?} b={b:?}"
-                    );
-                }
-                // Symmetry holds across both f32 and f64 paths.
-                let rev = distance_validated(kernel.metric(), b, a);
-                assert_eq!(got.to_bits(), rev.to_bits());
-            }
-        }
-        // High-dimensional sum overflow (individually finite products summing > f32::MAX).
-        let big = vec![1.0e19_f32; 128];
-        let neg_big = vec![-1.0e19_f32; 128];
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = MetricKernel::new(128, metric).unwrap();
-            let got = distance_validated(kernel.metric(), &big, &neg_big);
-            let expected = distance_validated_f64(metric, &big, &neg_big);
-            assert!(got.is_finite());
-            assert_eq!(got.to_bits(), expected.to_bits());
         }
     }
 
@@ -2339,64 +2316,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_rankings_are_bit_identical_on_every_wide_path() {
-        let mut state = 0x1234_5678_9abc_def0_u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // Mix magnitudes so f64 accumulation order is observable.
-            let mantissa = (state >> 40) as f32 / (1_u64 << 24) as f32 - 0.5;
-            let exponent = ((state >> 8) % 24) as i32 - 12;
-            mantissa * 2.0_f32.powi(exponent)
-        };
-        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
-            for dimension in [1, 7, 8, 9, 31, 64, 768, 1_000] {
-                let kernel = MetricKernel::new(dimension, metric).unwrap();
-                let query: Vec<f32> = (0..dimension).map(|_| next()).collect();
-                let norm = kernel.norm_validated(&query);
-                for _ in 0..8 {
-                    let record: Vec<f32> = (0..dimension).map(|_| next()).collect();
-                    let raw: Vec<u8> = record.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    // 1-byte-shifted buffer mirrors the VectorRecord wire layout
-                    // after its tag byte, exercising unaligned SIMD loads.
-                    let mut unaligned = Vec::with_capacity(raw.len() + 1);
-                    unaligned.push(0xAA);
-                    unaligned.extend_from_slice(&raw);
-                    let reference = kernel
-                        .exact_query_from_validated(&query, norm, VectorPrecision::F32)
-                        .with_isa(WideIsa::Portable);
-                    let want = reference.distance_validated(&record).unwrap();
-                    assert_eq!(
-                        reference.distance_le_bytes(&raw).unwrap().to_bits(),
-                        want.to_bits()
-                    );
-                    for isa in WideIsa::supported() {
-                        let exact = kernel
-                            .exact_query_from_validated(&query, norm, VectorPrecision::F32)
-                            .with_isa(isa);
-                        assert_eq!(
-                            exact.distance_validated(&record).unwrap().to_bits(),
-                            want.to_bits(),
-                            "{isa:?} {metric:?} dimension={dimension}"
-                        );
-                        assert_eq!(
-                            exact.distance_le_bytes(&raw).unwrap().to_bits(),
-                            want.to_bits(),
-                            "{isa:?} {metric:?} dimension={dimension}"
-                        );
-                        assert_eq!(
-                            exact.distance_le_bytes(&unaligned[1..]).unwrap().to_bits(),
-                            want.to_bits(),
-                            "unaligned {isa:?} {metric:?} dimension={dimension}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn cached_and_paired_exact_rankings_match_validated_across_wide_paths() {
         use std::sync::Arc;
 
@@ -2412,7 +2331,7 @@ mod tests {
             mantissa * 2.0_f32.powi(exponent)
         };
         for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
-            for dimension in [1, 2, 7, 8, 9, 15, 16, 17, 31, 64, 128, 768] {
+            for dimension in [1, 2, 7, 8, 9, 15, 16, 17, 31, 64, 128, 768, 1_000] {
                 let kernel = MetricKernel::new(dimension, metric).unwrap();
                 let query: Vec<f32> = (0..dimension).map(|_| next()).collect();
                 let q_norm = kernel.norm_validated(&query);
@@ -2445,6 +2364,11 @@ mod tests {
 
                 let cached_l = CachedRecord::new(Arc::clone(&left_bytes), norm_l);
                 let cached_r = CachedRecord::new(Arc::clone(&right_bytes), norm_r);
+                // A 1-byte shift mirrors the VectorRecord wire layout after its
+                // tag byte, exercising unaligned SIMD loads.
+                let mut unaligned = Vec::with_capacity(left_bytes.len() + 1);
+                unaligned.push(0xAA);
+                unaligned.extend_from_slice(&left_bytes);
 
                 for isa in WideIsa::supported() {
                     let exact = kernel
@@ -2455,6 +2379,16 @@ mod tests {
                         exact.distance_le_bytes_with_norm(&left_bytes).unwrap();
                     assert_eq!(got_l.to_bits(), want_l.to_bits());
                     assert_eq!(got_norm_l.to_bits(), norm_l.to_bits());
+                    assert_eq!(
+                        exact.distance_validated(&left_vec).unwrap().to_bits(),
+                        want_l.to_bits(),
+                        "validated {isa:?} {metric:?} dim={dimension}"
+                    );
+                    assert_eq!(
+                        exact.distance_le_bytes(&unaligned[1..]).unwrap().to_bits(),
+                        want_l.to_bits(),
+                        "unaligned {isa:?} {metric:?} dim={dimension}"
+                    );
                     assert_eq!(
                         exact.distance_cached(&cached_l).unwrap().to_bits(),
                         want_l.to_bits(),
