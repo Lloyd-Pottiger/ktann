@@ -634,31 +634,18 @@ fn merge_followups(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, TreeId};
-    use crate::storage::ReadLogicalTxn;
+    use crate::api::{ErrorKind, IndexConfig, Metric, TreeId};
     use crate::storage::keys;
-    use crate::storage::test_support::MockReadTxn;
-    use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
-    };
+    use crate::storage::test_support::{TopologyFixture, id, pk, test_manifest};
+    use crate::storage::values::{ChildEntry, PartitionHeader, PartitionTransition};
 
     use super::load_internal_source;
 
-    fn pk(raw: u64) -> PartitionKey {
-        PartitionKey::new(raw).expect("nonzero partition key")
-    }
-
     #[tokio::test]
     async fn load_internal_source_fails_closed_early_on_excess_child_entries() {
-        let index = LogicalIndexId::new(1).expect("nonzero index");
-        let config = IndexConfig::new(2, Metric::L2).expect("valid config");
-        let manifest =
-            IndexManifest::new(IndexLifecycle::Active, index, config, [7; 32]).expect("manifest");
+        let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [7; 32]);
         let tree_id = TreeId::INITIAL;
         let source = pk(2);
-        let child_val = ChildEntry::new(vec![1.0, 0.0]).encode(&manifest).unwrap();
         let header = PartitionHeader::new_internal(
             2,
             1,
@@ -669,18 +656,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut data = BTreeMap::new();
-        data.insert(
-            keys::child_entry_key(index, tree_id, source, pk(10)),
-            child_val,
-        );
-        // Second entry exceeds `header.entry_count() == 1`; even with an
-        // invalid payload, `load_internal_source` must reject immediately.
-        data.insert(
-            keys::child_entry_key(index, tree_id, source, pk(11)),
-            vec![0xff; 3],
-        );
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let mut topo = TopologyFixture::new(&manifest, tree_id);
+        topo.child(source, pk(10), &ChildEntry::new(vec![1.0, 0.0]))
+            // Second entry exceeds `header.entry_count() == 1`; even with an
+            // invalid payload, `load_internal_source` must reject immediately.
+            .insert(
+                keys::child_entry_key(id(1), tree_id, source, pk(11)),
+                vec![0xff; 3],
+            );
+        let mut txn = topo.read_txn();
         assert_eq!(
             load_internal_source(&mut txn, &manifest, tree_id, source, header)
                 .await

@@ -459,9 +459,8 @@ pub(super) fn stage_child_delta(
 mod tests {
     use crate::api::{IndexConfig, Metric};
     use crate::storage::MutationBuilder;
-    use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::keys;
-    use crate::storage::test_support::{id, pk, test_manifest};
+    use crate::storage::test_support::{budget, id, limits, pk, test_manifest};
     use crate::storage::values::{CHILD_DELTA_WINDOW, ChildDelta, PartitionCentroid};
 
     use super::*;
@@ -469,20 +468,11 @@ mod tests {
     #[test]
     fn stage_child_delta_prunes_rolling_window_boundary() {
         let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]);
-        let limits = HardLimits {
-            max_key_bytes: 10_000,
-            max_value_bytes: 100_000,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 100,
-            max_mutation_bytes: 1 << 20,
-            mutation_key_overhead_bytes: 0,
-        };
         let c = PartitionCentroid::new(&[1.0_f32, 0.0]).unwrap();
         let delta = ChildDelta::new_inline(vec![(pk(2), c)], Vec::new()).unwrap();
 
         // At epoch == CHILD_DELTA_WINDOW (1_024), no expired epoch exists yet (only 1 put).
-        let mut at_window = MutationBuilder::for_index(&manifest, limits, budget);
+        let mut at_window = MutationBuilder::for_index(&manifest, limits(), budget());
         stage_child_delta(
             &mut at_window,
             id(1),
@@ -495,7 +485,7 @@ mod tests {
         assert_eq!(at_window.size().mutations, 1);
 
         // At epoch == CHILD_DELTA_WINDOW + 1 (1_025), stages the put plus exact delete of epoch 1.
-        let mut past_window = MutationBuilder::for_index(&manifest, limits, budget);
+        let mut past_window = MutationBuilder::for_index(&manifest, limits(), budget());
         stage_child_delta(
             &mut past_window,
             id(1),

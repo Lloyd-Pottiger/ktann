@@ -18,7 +18,13 @@ use super::backend::{
     ScanPage, ScanPageBuilder, TransactionSize, WriteTxn,
 };
 use super::keys::{self, KeyRange, TreeKey};
-use super::values::{IndexLifecycle, IndexManifest};
+use super::values::{
+    ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, MAINTENANCE_HINT_VALUE,
+    PartitionHeader, PartitionTransition, RecordLocation, TreeManifest, TreeReverse,
+    child_entries_digest,
+};
+use super::{ReadLogicalTxn, WriteLogicalTxn};
+use crate::search::rabitq::LeafCenter;
 
 /// Returns a test Logical Index ID.
 pub(crate) fn id(value: u64) -> LogicalIndexId {
@@ -48,6 +54,209 @@ pub(crate) fn i64_tree_key(value: i64) -> TreeKey {
 /// Builds an Active `IndexManifest` with a deterministic rotation seed.
 pub(crate) fn test_manifest(index_id: u64, config: IndexConfig, seed: [u8; 32]) -> IndexManifest {
     IndexManifest::new(IndexLifecycle::Active, id(index_id), config, seed).expect("valid manifest")
+}
+
+/// Hard limits that no unit-test fixture reaches.
+pub(crate) const fn limits() -> HardLimits {
+    HardLimits {
+        max_key_bytes: 10_000,
+        max_value_bytes: 1 << 20,
+    }
+}
+
+/// An admission budget that no unit-test fixture reaches; tests that depend
+/// on one bound override that field with struct-update syntax.
+pub(crate) const fn budget() -> AdmissionBudget {
+    AdmissionBudget {
+        max_mutations: 1_000,
+        max_mutation_bytes: 1 << 20,
+        mutation_key_overhead_bytes: 0,
+    }
+}
+
+/// Committed topology rows of one tree, encoded through the real key and
+/// value codecs so unit tests state partitions, edges, and records instead of
+/// hand-encoding them key by key.
+///
+/// Rows live in one ordered map: seeding a key again replaces its value, which
+/// is how tests rewrite one partition's state between cases.
+#[derive(Clone)]
+pub(crate) struct TopologyFixture<'m> {
+    manifest: &'m IndexManifest,
+    tree_id: TreeId,
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl<'m> TopologyFixture<'m> {
+    /// Starts an empty snapshot for `tree_id` of `manifest`'s Logical Index.
+    pub(crate) fn new(manifest: &'m IndexManifest, tree_id: TreeId) -> Self {
+        Self {
+            manifest,
+            tree_id,
+            rows: BTreeMap::new(),
+        }
+    }
+
+    fn index(&self) -> LogicalIndexId {
+        self.manifest.logical_index_id()
+    }
+
+    /// Seeds one raw row, such as a corrupt value or a non-topology key.
+    pub(crate) fn insert(
+        &mut self,
+        key: impl Into<Vec<u8>>,
+        value: impl Into<Vec<u8>>,
+    ) -> &mut Self {
+        self.rows.insert(key.into(), value.into());
+        self
+    }
+
+    /// Seeds the Index Manifest row.
+    pub(crate) fn index_manifest(&mut self) -> &mut Self {
+        let value = self.manifest.encode().expect("canonical manifest");
+        self.insert(keys::manifest_key(self.index()), value)
+    }
+
+    /// Seeds `tree_key`'s `TreeManifest` naming `root` and its `TreeReverse`.
+    pub(crate) fn tree(&mut self, tree_key: &TreeKey, root: PartitionKey) -> &mut Self {
+        let reverse = TreeReverse::new(tree_key.clone())
+            .encode(self.manifest)
+            .expect("canonical TreeReverse");
+        let (index, tree_id) = (self.index(), self.tree_id);
+        self.insert(
+            keys::tree_manifest_key(index, tree_key),
+            TreeManifest::new(tree_id, root).encode(),
+        )
+        .insert(keys::tree_reverse_key(index, tree_id), reverse)
+    }
+
+    /// Seeds `partition`'s `Header` and, for a leaf, its `LeafCounter`.
+    pub(crate) fn header(&mut self, partition: PartitionKey, header: PartitionHeader) -> &mut Self {
+        for (key, value) in
+            super::topology::header_entries(self.index(), self.tree_id, partition, header)
+        {
+            self.insert(key, value);
+        }
+        self
+    }
+
+    /// Seeds a `Ready` internal partition and its Child Entries, with the
+    /// Header's entry count and child digest matching `children`.
+    pub(crate) fn internal(
+        &mut self,
+        partition: PartitionKey,
+        level: u32,
+        cache_epoch: u64,
+        parent_hint: Option<PartitionKey>,
+        children: &[(PartitionKey, ChildEntry)],
+    ) -> &mut Self {
+        let digest = child_entries_digest(
+            children
+                .iter()
+                .map(|(child, entry)| (*child, entry.model())),
+        );
+        let header = PartitionHeader::new_internal(
+            level,
+            u32::try_from(children.len()).expect("test fanout fits u32"),
+            cache_epoch,
+            parent_hint,
+            PartitionTransition::Ready,
+            digest.to_be_bytes(),
+        )
+        .expect("valid internal Header");
+        self.header(partition, header);
+        for (child, entry) in children {
+            self.child(partition, *child, entry);
+        }
+        self
+    }
+
+    /// Seeds `parent`'s Child Entry for `child`.
+    pub(crate) fn child(
+        &mut self,
+        parent: PartitionKey,
+        child: PartitionKey,
+        entry: &ChildEntry,
+    ) -> &mut Self {
+        let value = entry.encode(self.manifest).expect("canonical ChildEntry");
+        self.insert(
+            keys::child_entry_key(self.index(), self.tree_id, parent, child),
+            value,
+        )
+    }
+
+    /// Seeds `leaf`'s immutable `LeafCenter`.
+    pub(crate) fn center(&mut self, leaf: PartitionKey, center: &LeafCenter) -> &mut Self {
+        let value = LeafCenterValue::new(center.clone())
+            .encode(self.manifest)
+            .expect("canonical LeafCenter");
+        self.insert(
+            keys::leaf_center_key(self.index(), self.tree_id, leaf),
+            value,
+        )
+    }
+
+    /// Seeds the origin `LeafCenter` for each of `leaves`.
+    pub(crate) fn origin_centers(&mut self, leaves: &[PartitionKey]) -> &mut Self {
+        let origin = LeafCenter::origin(self.manifest.config().dimension()).expect("origin center");
+        for &leaf in leaves {
+            self.center(leaf, &origin);
+        }
+        self
+    }
+
+    /// Seeds `partition`'s Maintenance Hint.
+    pub(crate) fn hint(&mut self, partition: PartitionKey) -> &mut Self {
+        self.insert(
+            keys::maintenance_hint_key(self.index(), self.tree_id, partition),
+            MAINTENANCE_HINT_VALUE,
+        )
+    }
+
+    /// Seeds a raw Leaf Entry of `record_id` in `leaf` and the record's
+    /// `RecordLocation` naming that leaf.
+    pub(crate) fn record(
+        &mut self,
+        leaf: PartitionKey,
+        record_id: &Bytes,
+        raw_leaf_entry: &[u8],
+    ) -> &mut Self {
+        let (index, tree_id) = (self.index(), self.tree_id);
+        self.insert(
+            keys::leaf_entry_key(index, tree_id, leaf, record_id).expect("valid record ID"),
+            raw_leaf_entry,
+        )
+        .insert(
+            keys::location_key(index, record_id).expect("valid record ID"),
+            RecordLocation::new(tree_id, leaf).encode(),
+        )
+    }
+
+    /// Returns the seeded rows.
+    pub(crate) fn rows(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
+        &self.rows
+    }
+
+    /// Opens a snapshot read mock over the seeded rows.
+    pub(crate) fn read(&self) -> MockReadTxn {
+        MockReadTxn::new(self.rows.clone())
+    }
+
+    /// Opens a recording write mock over the seeded rows.
+    pub(crate) fn write(&self) -> RecordingWriteTxn {
+        RecordingWriteTxn::new(self.read())
+    }
+
+    /// Binds a snapshot read over the seeded rows to the fixture's manifest.
+    pub(crate) fn read_txn(&self) -> ReadLogicalTxn<'m, MockReadTxn> {
+        ReadLogicalTxn::for_index(self.read(), self.manifest)
+    }
+
+    /// Binds a recording write over the seeded rows to the fixture's
+    /// manifest under [`limits`] and [`budget`].
+    pub(crate) fn write_txn(&self) -> WriteLogicalTxn<'m, RecordingWriteTxn> {
+        WriteLogicalTxn::for_index(self.write(), self.manifest, limits(), budget())
+    }
 }
 
 /// Deterministic PRNG shared by core unit tests.
@@ -280,13 +489,6 @@ impl RecordingWriteTxn {
             written: Vec::new(),
             cleared: Vec::new(),
         }
-    }
-
-    /// Stores one raw row.
-    pub(crate) fn insert(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
-        self.read
-            .data
-            .insert(key.as_ref().to_vec(), value.as_ref().to_vec());
     }
 
     /// Returns one stored row's value.
