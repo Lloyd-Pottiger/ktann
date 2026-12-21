@@ -2270,164 +2270,24 @@ async fn local_hint_confirmation_avoids_ring_scans_and_isolates_peers() {
     runtime_b.shutdown().await.expect("shutdown b");
 }
 
-/// Injects deterministic `LeafCounter` epoch bumps right before a write
-/// transaction commits:
-/// - when `hot_counter` is protected, forces a genuine `RetryableAbort` on the
-///   hot leaf while leaving cold neighbors untouched;
-/// - when `receiving_header` is protected, bumps `receiving_counter` to prove
-///   `ReceivingSplit` stale-hint cleanup protects only `Header` (never aborts).
-#[derive(Clone)]
-struct StaleCleanupHookBackend {
-    inner: MemoryBackend,
-    hot_counter: Bytes,
-    hot_bumps_left: Arc<std::sync::atomic::AtomicUsize>,
-    hot_aborts_injected: Arc<std::sync::atomic::AtomicUsize>,
-    receiving_header: Bytes,
-    receiving_counter: Bytes,
-    receiving_bumps: Arc<std::sync::atomic::AtomicUsize>,
-}
+/// Commits a canonical 17-byte `LeafCounter` add operand bumping only the
+/// epoch (tag 0 + (Δcount = 0, Δepoch = 1)) directly on `backend`.
+async fn bump_leaf_counter_epoch(
+    backend: &MemoryBackend,
+    counter: &Bytes,
+) -> ktann::api::Result<()> {
+    use ktann::storage::backend::WriteTxn;
 
-struct StaleCleanupHookWriteTxn<'a> {
-    inner: <MemoryBackend as Backend>::WriteTxn<'a>,
-    backend: StaleCleanupHookBackend,
-    protected_hot: bool,
-    protected_receiving: bool,
-}
-
-impl ReadOps for StaleCleanupHookWriteTxn<'_> {
-    async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
-        self.inner.get(key).await
-    }
-
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
-        self.inner.batch_get(keys).await
-    }
-
-    async fn scan(
-        &mut self,
-        range: &KeyRange,
-        limits: ScanLimits,
-    ) -> ktann::api::Result<ktann::storage::backend::ScanPage> {
-        self.inner.scan(range, limits).await
-    }
-
-    async fn batch_scan(
-        &mut self,
-        ranges: &[KeyRange],
-        limits: ScanLimits,
-    ) -> ktann::api::Result<Vec<ktann::storage::backend::ScanPage>> {
-        self.inner.batch_scan(ranges, limits).await
-    }
-}
-
-impl ktann::storage::backend::WriteTxn for StaleCleanupHookWriteTxn<'_> {
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-
-    fn protect(&mut self, keys: &[Bytes]) -> ktann::api::Result<()> {
-        if keys.iter().any(|k| k == &self.backend.hot_counter) {
-            self.protected_hot = true;
-        }
-        if keys.iter().any(|k| k == &self.backend.receiving_header) {
-            self.protected_receiving = true;
-        }
-        self.inner.protect(keys)
-    }
-
-    fn protect_range(&mut self, range: &KeyRange) -> ktann::api::Result<()> {
-        self.inner.protect_range(range)
-    }
-
-    async fn batch_mutate(
-        &mut self,
-        mutations: Vec<ktann::storage::backend::Mutation>,
-    ) -> ktann::api::Result<()> {
-        self.inner.batch_mutate(mutations).await
-    }
-
-    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> ktann::api::Result<()> {
-        self.inner.ingest_bulk_run(run).await
-    }
-
-    async fn clear_range(&mut self, range: &KeyRange) -> ktann::api::Result<()> {
-        self.inner.clear_range(range).await
-    }
-
-    async fn commit_with(
-        self,
-        start: ktann::storage::backend::CommitStart,
-    ) -> ktann::api::Result<()> {
-        use std::sync::atomic::Ordering;
-        // Canonical 17-byte LeafCounter add operand: tag 0 + (Δcount = 0, Δepoch = 1).
-        let mut epoch_bump = Vec::with_capacity(17);
-        epoch_bump.push(0);
-        epoch_bump.extend_from_slice(&(1_u128 << 64).to_le_bytes());
-        let epoch_bump = Bytes::from(epoch_bump);
-        if self.protected_hot
-            && self
-                .backend
-                .hot_bumps_left
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        {
-            let mut bump = self.backend.inner.begin_write().await?;
-            bump.batch_mutate(vec![ktann::storage::backend::Mutation::Add {
-                key: self.backend.hot_counter.clone(),
-                operand: epoch_bump.clone(),
-            }])
-            .await?;
-            bump.commit().await?;
-            self.backend
-                .hot_aborts_injected
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        if self.protected_receiving {
-            let mut bump = self.backend.inner.begin_write().await?;
-            bump.batch_mutate(vec![ktann::storage::backend::Mutation::Add {
-                key: self.backend.receiving_counter.clone(),
-                operand: epoch_bump,
-            }])
-            .await?;
-            bump.commit().await?;
-            self.backend.receiving_bumps.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.commit_with(start).await
-    }
-
-    async fn rollback(self) {
-        self.inner.rollback().await;
-    }
-}
-
-impl Backend for StaleCleanupHookBackend {
-    type ReadTxn<'a> = <MemoryBackend as Backend>::ReadTxn<'a>;
-    type WriteTxn<'a> = StaleCleanupHookWriteTxn<'a>;
-    type BulkRun = <MemoryBackend as Backend>::BulkRun;
-    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
-
-    fn hard_limits(&self) -> HardLimits {
-        self.inner.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.inner.admission_budget()
-    }
-
-    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
-        self.inner.begin_bulk_run()
-    }
-
-    async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
-        self.inner.begin_read().await
-    }
-
-    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
-        Ok(StaleCleanupHookWriteTxn {
-            inner: self.inner.begin_write().await?,
-            backend: self.clone(),
-            protected_hot: false,
-            protected_receiving: false,
-        })
-    }
+    let mut operand = Vec::with_capacity(17);
+    operand.push(0);
+    operand.extend_from_slice(&(1_u128 << 64).to_le_bytes());
+    let mut bump = backend.begin_write().await?;
+    bump.batch_mutate(vec![ktann::storage::backend::Mutation::Add {
+        key: counter.clone(),
+        operand: Bytes::from(operand),
+    }])
+    .await?;
+    bump.commit().await
 }
 
 /// Under continuous write contention on one hot `Ready` leaf, stale-hint
@@ -2489,20 +2349,59 @@ async fn stale_hint_cleanup_isolates_contended_hot_leaf_without_starving_cold_ne
     // 20 healthy Ready leaves + 1 DrainingSplit source + 1 ReceivingSplit target = 22 hints.
     assert_eq!(maintenance_hint_count(&backend, index_id).await, 22);
 
-    let hook = StaleCleanupHookBackend {
-        inner: backend.clone(),
-        hot_counter: Bytes::from(keys::leaf_counter_key(index_id, tid_hot, root)),
-        hot_bumps_left: Arc::new(AtomicUsize::new(1)),
-        hot_aborts_injected: Arc::new(AtomicUsize::new(0)),
-        receiving_header: Bytes::from(keys::header_key(index_id, tid_split, left)),
-        receiving_counter: Bytes::from(keys::leaf_counter_key(index_id, tid_split, left)),
-        receiving_bumps: Arc::new(AtomicUsize::new(0)),
+    // Injects deterministic `LeafCounter` epoch bumps right before a write
+    // transaction commits:
+    // - when `hot_counter` is protected, forces one genuine `RetryableAbort` on
+    //   the hot leaf while leaving cold neighbors untouched;
+    // - when `receiving_header` is protected, bumps `receiving_counter` to prove
+    //   `ReceivingSplit` stale-hint cleanup protects only `Header` (never aborts).
+    let hot_counter = Bytes::from(keys::leaf_counter_key(index_id, tid_hot, root));
+    let receiving_header = Bytes::from(keys::header_key(index_id, tid_split, left));
+    let receiving_counter = Bytes::from(keys::leaf_counter_key(index_id, tid_split, left));
+    let hot_bumps_left = Arc::new(AtomicUsize::new(1));
+    let hot_aborts_injected = Arc::new(AtomicUsize::new(0));
+    let receiving_bumps = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let raw = backend.clone();
+        let (hot_bumps_left, hot_aborts_injected, receiving_bumps) = (
+            Arc::clone(&hot_bumps_left),
+            Arc::clone(&hot_aborts_injected),
+            Arc::clone(&receiving_bumps),
+        );
+        HookBackend::new(backend.clone()).on_commit(move |protected| {
+            let raw = raw.clone();
+            let (hot_counter, receiving_header, receiving_counter) = (
+                hot_counter.clone(),
+                receiving_header.clone(),
+                receiving_counter.clone(),
+            );
+            let (hot_bumps_left, hot_aborts_injected, receiving_bumps) = (
+                Arc::clone(&hot_bumps_left),
+                Arc::clone(&hot_aborts_injected),
+                Arc::clone(&receiving_bumps),
+            );
+            Box::pin(async move {
+                if protected.contains(&hot_counter)
+                    && hot_bumps_left
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
+                    bump_leaf_counter_epoch(&raw, &hot_counter).await?;
+                    hot_aborts_injected.fetch_add(1, Ordering::SeqCst);
+                }
+                if protected.contains(&receiving_header) {
+                    bump_leaf_counter_epoch(&raw, &receiving_counter).await?;
+                    receiving_bumps.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+        })
     };
     let cfg = runtime_config(1, 64, 8)
         .with_background_hint_sweep(None)
         .expect("no sweep")
         .with_recovery_probe_interval(Duration::from_secs(86_400));
-    let runtime = Runtime::new(hook.clone(), cfg).expect("runtime");
+    let runtime = Runtime::new(hook, cfg).expect("runtime");
     let _index = runtime.open_index("stale-contend").await.expect("open");
 
     // Wait for the startup ring scan to finish: every cold healthy leaf (19) and
@@ -2538,12 +2437,12 @@ async fn stale_hint_cleanup_isolates_contended_hot_leaf_without_starving_cold_ne
     }
 
     assert_eq!(
-        hook.hot_aborts_injected.load(Ordering::SeqCst),
+        hot_aborts_injected.load(Ordering::SeqCst),
         1,
         "hot leaf must have triggered a real RetryableAbort before being dropped"
     );
     assert_eq!(
-        hook.receiving_bumps.load(Ordering::SeqCst),
+        receiving_bumps.load(Ordering::SeqCst),
         1,
         "ReceivingSplit cleanup must have succeeded despite concurrent LeafCounter bump"
     );

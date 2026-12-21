@@ -25,6 +25,7 @@ coverage even when their setup looks similar.
 | --- | --- |
 | Backend contract cases and byte-redacted comparisons | `support/backend_contract.rs`, used unchanged by every adapter |
 | Typed IDs, Tree Keys, transactions, initial trees | `support/builders.rs` |
+| Backend wrapper with read, write-op, and commit pause/fault/counting hooks | `support/hook_backend.rs` |
 | Committed topology reads, paged membership, maintenance candidate ordering, drained-branch fixtures | `support/topology_probe.rs` |
 | Core unit-test RNG, manifest/key builders, read instrumentation, and failing backend | `src/storage/test_support.rs` |
 | Independent numeric reference for core search tests | `src/search/test_support.rs` |

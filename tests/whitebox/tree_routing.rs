@@ -3,15 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use ktann::api::{DataType, ErrorKind, PartitionKey, Result, TreeId};
+use ktann::api::{DataType, ErrorKind, PartitionKey, TreeId};
 use ktann::maintenance::routing::{
     route_leaf, route_leaf_for_write, route_leaf_for_write_with_beam,
 };
-use ktann::storage::backend::{
-    Backend, CommitStart, Mutation as BackendMutation, ReadOps, ReadTxn, ScanLimits, ScanPage,
-    WriteTxn,
-};
-use ktann::storage::keys::{self, KeyRange, TreeKey};
+use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, PartitionHeader, PartitionTransition, StoredHeader, TreeManifest,
 };
@@ -22,6 +19,7 @@ use crate::support::builders::{
     complete_leaf_counters, create_committed_tree, id, manifest, pk, put_seed, read_txn,
     seed_key_allocator, tree_id_of, tree_key, write_txn,
 };
+use crate::support::hook_backend::{HookBackend, ReadHookEvent, WriteHookEvent};
 use crate::support::topology_probe::header_of;
 
 fn header_key_at(tree_id: TreeId, partition: PartitionKey) -> Bytes {
@@ -764,125 +762,41 @@ async fn a_merging_root_is_corruption() {
 
 type KeyLog = Arc<Mutex<Vec<Bytes>>>;
 
-/// A transparent transaction wrapper that records every point/batch read and
-/// update-protected read so routing tests can assert exact key-access and
-/// conflict-isolation contracts.
-struct RecordingTxn<T> {
-    inner: T,
-    read_keys: KeyLog,
-    locked_keys: KeyLog,
+/// Wraps `backend` so routing tests can assert exact key-access and
+/// conflict-isolation contracts. The first log records every point and batch
+/// read (including the read half of `*_for_update`); the second records every
+/// protected key. Open one transaction per wrapper so logs stay per-transaction.
+fn recording(backend: &MemoryBackend) -> (HookBackend, KeyLog, KeyLog) {
+    let reads = KeyLog::default();
+    let locks = KeyLog::default();
+    let (txn_reads, write_reads, write_locks) =
+        (Arc::clone(&reads), Arc::clone(&reads), Arc::clone(&locks));
+    let hooked = HookBackend::new(backend.clone())
+        .on_read_op(move |event| {
+            record_reads(&txn_reads, &event);
+            Box::pin(async { Ok(()) })
+        })
+        .on_write_op(move |event| match event {
+            WriteHookEvent::Read(event) => record_reads(&write_reads, &event),
+            WriteHookEvent::Protect(keys) => write_locks
+                .lock()
+                .expect("locked log lock")
+                .extend_from_slice(keys),
+        });
+    (hooked, reads, locks)
 }
 
-impl<T> RecordingTxn<T> {
-    fn new(inner: T) -> (Self, KeyLog, KeyLog) {
-        let read_keys = Arc::new(Mutex::new(Vec::new()));
-        let locked_keys = Arc::new(Mutex::new(Vec::new()));
-        (
-            Self {
-                inner,
-                read_keys: Arc::clone(&read_keys),
-                locked_keys: Arc::clone(&locked_keys),
-            },
-            read_keys,
-            locked_keys,
-        )
-    }
+fn record_reads(log: &KeyLog, event: &ReadHookEvent<'_>) {
+    let keys: &[Bytes] = match event {
+        ReadHookEvent::Get(key) => std::slice::from_ref(*key),
+        ReadHookEvent::BatchGet(keys) | ReadHookEvent::BatchGetAndScan(keys, _) => keys,
+        ReadHookEvent::Scan(_) | ReadHookEvent::BatchScan(_) => &[],
+    };
+    log.lock().expect("read log lock").extend_from_slice(keys);
 }
 
 fn logged_keys(log: &KeyLog) -> Vec<Bytes> {
     log.lock().expect("read log lock").clone()
-}
-
-impl<T: ReadOps> ReadOps for RecordingTxn<T> {
-    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        self.read_keys
-            .lock()
-            .expect("read log lock")
-            .push(key.clone());
-        self.inner.get(key).await
-    }
-
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.read_keys
-            .lock()
-            .expect("read log lock")
-            .extend(keys.iter().cloned());
-        self.inner.batch_get(keys).await
-    }
-
-    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        self.inner.scan(range, limits).await
-    }
-
-    async fn batch_scan(
-        &mut self,
-        ranges: &[KeyRange],
-        limits: ScanLimits,
-    ) -> Result<Vec<ScanPage>> {
-        self.inner.batch_scan(ranges, limits).await
-    }
-}
-
-impl<T: ReadTxn> ReadTxn for RecordingTxn<T> {}
-
-impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
-    type BulkRun = T::BulkRun;
-
-    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
-        self.locked_keys
-            .lock()
-            .expect("locked log lock")
-            .extend(keys.iter().cloned());
-        self.inner.protect(keys)
-    }
-
-    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
-        self.inner.protect_range(range)
-    }
-
-    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        self.read_keys
-            .lock()
-            .expect("read log lock")
-            .push(key.clone());
-        self.locked_keys
-            .lock()
-            .expect("locked log lock")
-            .push(key.clone());
-        self.inner.get_for_update(key).await
-    }
-
-    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.read_keys
-            .lock()
-            .expect("read log lock")
-            .extend(keys.iter().cloned());
-        self.locked_keys
-            .lock()
-            .expect("locked log lock")
-            .extend(keys.iter().cloned());
-        self.inner.batch_get_for_update(keys).await
-    }
-
-    async fn batch_mutate(&mut self, mutations: Vec<BackendMutation>) -> Result<()> {
-        self.inner.batch_mutate(mutations).await
-    }
-
-    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
-        self.inner.ingest_bulk_run(run).await
-    }
-
-    async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
-        self.inner.clear_range(range).await
-    }
-
-    async fn commit_with(self, start: CommitStart) -> Result<()> {
-        self.inner.commit_with(start).await
-    }
-
-    async fn rollback(self) {
-        self.inner.rollback().await;
-    }
 }
 
 #[tokio::test]
@@ -914,8 +828,8 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
 
     // Single-vector read descent through Ready partitions reads only single-key
     // Headers and TreeManifest.
-    let (raw_read, read_log, _) =
-        RecordingTxn::new(backend.begin_read().await.expect("begin read"));
+    let (recorded, read_log, _) = recording(&backend);
+    let raw_read = recorded.begin_read().await.expect("begin read");
     let mut rtxn = ReadLogicalTxn::for_index(raw_read, &manifest);
     let route = route_leaf(&mut rtxn, &key, &[3.5])
         .await
@@ -929,8 +843,8 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
 
     // Multi-partition wave write descent (beam = 4) visits both level-2 parents
     // and all four leaves, protecting only the chosen leaf Header.
-    let (raw_write, write_log, write_locks) =
-        RecordingTxn::new(backend.begin_write().await.expect("begin write"));
+    let (recorded, write_log, write_locks) = recording(&backend);
+    let raw_write = recorded.begin_write().await.expect("begin write");
     let mut wtxn = WriteLogicalTxn::for_index(
         raw_write,
         &manifest,
@@ -1276,8 +1190,8 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     // 1, a different parent body. The write must lock ONLY `Header(pk(4))`
     // without locking `Header(pk(3))`, so a concurrent split-drain update to
     // `Header(pk(3))` commits without conflict.
-    let (raw_write, _, write_locks) =
-        RecordingTxn::new(backend.begin_write().await.expect("begin write"));
+    let (recorded, _, write_locks) = recording(&backend);
+    let raw_write = recorded.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
         raw_write,
         &manifest,
