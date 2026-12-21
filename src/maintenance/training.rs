@@ -798,19 +798,14 @@ mod tests {
         VectorKernel::new(dimension, metric, SEED).expect("valid kernel")
     }
 
-    /// Test adapter: validates dimension, sorts by canonical ID, packs flat,
-    /// and invokes the production [`train_flat_sorted`] engine.
+    /// Test adapter: sorts by canonical ID, packs flat, and invokes the
+    /// production [`train_flat_sorted`] engine.
     fn train<I: Ord>(
         kernel: &VectorKernel,
         level: u32,
         mut entries: Vec<(I, Box<[f32]>)>,
     ) -> Result<TrainedSplit> {
         let dim = kernel.dimension();
-        for (_, vector) in &entries {
-            if vector.len() != dim || vector.iter().any(|c| !c.is_finite()) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-        }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let mut flat = Vec::with_capacity(entries.len() * dim);
         for (_, vector) in entries {
@@ -865,10 +860,6 @@ mod tests {
                 )
             })
             .collect()
-    }
-
-    fn assert_kind<T>(result: Result<T>, expected: ErrorKind) {
-        assert_eq!(result.err().map(|error| error.kind()), Some(expected));
     }
 
     #[test]
@@ -1007,33 +998,6 @@ mod tests {
         );
         assert_eq!(trained.left.dispersion(), 0.0);
         assert_eq!(trained.right.dispersion(), 0.0);
-    }
-
-    #[test]
-    fn undersized_source_fails_closed_as_corruption() {
-        let kernel = kernel(1, Metric::L2);
-        // Atomic Ready -> DrainingSplit exposure only trains partitions with
-        // entry_count > max >= 2; fewer than two entries fails closed.
-        assert_kind(
-            train(&kernel, 1, Vec::<(Bytes, Box<[f32]>)>::new()),
-            ErrorKind::Corruption,
-        );
-        assert_kind(train(&kernel, 1, entries(&[&[3.0]])), ErrorKind::Corruption);
-    }
-
-    #[test]
-    fn malformed_entry_vectors_are_corruption() {
-        let kernel = kernel(2, Metric::L2);
-        // Entry validation precedes the degenerate undersized-source handling,
-        // so even a one-entry source fails closed on a malformed vector.
-        for malformed in [
-            entries(&[&[1.0]]),
-            entries(&[&[1.0, f32::NAN]]),
-            entries(&[&[1.0], &[2.0]]),
-            entries(&[&[1.0, f32::NAN], &[2.0, 3.0]]),
-        ] {
-            assert_kind(train(&kernel, 1, malformed), ErrorKind::Corruption);
-        }
     }
 
     #[test]

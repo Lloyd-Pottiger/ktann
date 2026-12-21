@@ -1485,9 +1485,8 @@ mod tests {
     };
 
     use super::{
-        AtomicLeafSplitPlan, AtomicMergeOutcome, AtomicMergePlan, CollapseRootOutcome,
-        ExposeOutcome, RawLeafDrainEntry, ReservedSplitKeys, SplitStart, atomic_merge,
-        collapse_root, split_or_expose,
+        AtomicLeafSplitPlan, AtomicMergeOutcome, AtomicMergePlan, ExposeOutcome, RawLeafDrainEntry,
+        ReservedSplitKeys, SplitStart, atomic_merge, collapse_root, split_or_expose,
     };
 
     const TREE: TreeId = TreeId::INITIAL;
@@ -2081,21 +2080,19 @@ mod tests {
         );
     }
 
+    /// An internal merge into an undersized, hinted target that ends in range
+    /// deletes both the source's and the target's Maintenance Hints, while the
+    /// parent left with one child gains a collapse hint.
     #[tokio::test]
-    async fn atomic_internal_merge_and_collapse_root_commit_atomically() {
+    async fn atomic_internal_merge_deletes_the_in_range_target_hint() {
         let config = IndexConfig::new(2, Metric::L2)
-            .unwrap()
-            .with_leaf_partition_entries(2, 4)
             .unwrap()
             .with_internal_partition_entries(2, 4)
             .unwrap();
         let manifest = test_manifest(1, config, [9; 32]);
-        let tree_key = empty_tree_key();
         let (e0, e1) = (ChildEntry::new([0.0, 0.0]), ChildEntry::new([1.0, 0.0]));
-        let d2 = child_entry_digest(pk(4), e0.model());
-        let d3 = child_entry_digest(pk(5), e1.model());
         let mut topo = TopologyFixture::new(&manifest, TREE);
-        topo.tree(&tree_key, pk(1))
+        topo.tree(&empty_tree_key(), pk(1))
             .internal(
                 pk(1),
                 3,
@@ -2108,14 +2105,9 @@ mod tests {
             .hint(pk(2))
             .hint(pk(3));
 
-        // Atomic internal merge: pk(2) -> pk(3), root pk(1) drops to 1 child + hint.
         let moves = [(pk(4), e0, pk(3))];
         let mut txn = topo.write_txn();
-        let AtomicMergeOutcome::Completed {
-            updated_parent: (parent, after_root),
-            target_followups,
-            target_confirm_hints,
-        } = atomic_merge(
+        let outcome = atomic_merge(
             &mut txn,
             TREE,
             pk(2),
@@ -2126,36 +2118,13 @@ mod tests {
             &[],
         )
         .await
-        .unwrap()
-        else {
-            panic!("expected Completed");
-        };
-        assert_eq!((parent, after_root.entry_count()), (pk(1), 1));
-        assert!(target_followups.is_empty());
-        assert!(target_confirm_hints.is_empty());
-        let after_merge = txn.into_raw();
-        assert!(after_merge.contains(&keys::child_entry_key(id(1), TREE, pk(3), pk(4))));
-        assert!(after_merge.contains(&keys::maintenance_hint_key(id(1), TREE, pk(1))));
-        assert!(!after_merge.contains(&keys::maintenance_hint_key(id(1), TREE, pk(2))));
-        assert!(!after_merge.contains(&keys::maintenance_hint_key(id(1), TREE, pk(3))));
-
-        // Single-child root collapse: pk(1) retires and pk(3) becomes TreeManifest.root.
-        let mut txn = WriteLogicalTxn::for_index(after_merge, &manifest, limits(), budget());
-        let CollapseRootOutcome::Collapsed {
-            new_root,
-            new_root_header,
-            tree_key: collapsed_tk,
-        } = collapse_root(&mut txn, TREE, pk(1)).await.unwrap()
-        else {
-            panic!("expected Collapsed");
-        };
-        assert_eq!((new_root, collapsed_tk), (pk(3), tree_key));
-        assert!(new_root_header.is_root() && new_root_header.entry_count() == 2);
-        assert_eq!(new_root_header.child_digest(), (d2 + d3).to_be_bytes());
-        let after_collapse = txn.into_raw();
-        assert!(!after_collapse.contains(&keys::header_key(id(1), TREE, pk(1))));
-        assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), TREE, pk(1))));
-        assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), TREE, pk(3))));
+        .unwrap();
+        assert!(matches!(outcome, AtomicMergeOutcome::Completed { .. }));
+        let after = txn.into_raw();
+        assert!(after.contains(&keys::child_entry_key(id(1), TREE, pk(3), pk(4))));
+        assert!(!after.contains(&keys::maintenance_hint_key(id(1), TREE, pk(2))));
+        assert!(!after.contains(&keys::maintenance_hint_key(id(1), TREE, pk(3))));
+        assert!(after.contains(&keys::maintenance_hint_key(id(1), TREE, pk(1))));
     }
 
     #[tokio::test]

@@ -555,6 +555,7 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
     } = undersized_internal(&backend).await;
 
     let root = root_of(&backend, &manifest, &key).await;
+    assert!(hint_of(&backend, &manifest, &key, source).await);
     let ops_before = backend.operation_counts();
     let outcome = merge::advance(&backend, &manifest, tree_id, source, &retry())
         .await
@@ -563,10 +564,13 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
     assert_eq!(outcome, merge::Advance::Completed);
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
 
-    // The Child Entry moved to `other`, and `source` was retired atomically.
+    // The Child Entry moved to `other`, and `source` was retired atomically
+    // with its Maintenance Hint; the no-longer-actionable target keeps none.
     assert_eq!(edge_of(&backend, &manifest, &key, root, source).await, None);
     assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
     assert_eq!(state_of(&backend, &manifest, &key, source).await, None);
+    assert!(!hint_of(&backend, &manifest, &key, source).await);
+    assert!(!hint_of(&backend, &manifest, &key, other).await);
     assert!(
         scan_child_entries(&backend, &manifest, &key, source)
             .await
@@ -607,6 +611,7 @@ async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() 
     assert_eq!(root_of(&backend, &manifest, &key).await, other);
     assert_eq!(header_of(&backend, &manifest, &key, root).await, None);
     assert!(!hint_of(&backend, &manifest, &key, root).await);
+    assert!(!hint_of(&backend, &manifest, &key, other).await);
     let promoted = header_of(&backend, &manifest, &key, other)
         .await
         .expect("promoted root");

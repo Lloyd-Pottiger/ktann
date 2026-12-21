@@ -144,6 +144,7 @@ async fn check_paired_reads(backend: &FoundationDbBackend) {
 /// specific outcome or restart the external cluster from the shared suite.
 struct FoundationDbHarness {
     backend: FoundationDbBackend,
+    isolated: FoundationDbBackend,
 }
 
 impl BackendHarness for FoundationDbHarness {
@@ -168,61 +169,14 @@ impl BackendHarness for FoundationDbHarness {
     fn restart(&self) -> Self {
         unreachable!("FoundationDB process restart requires the external durability test");
     }
-}
 
-/// Proves that multi-entry ranges within 4 MiB fit in one scan page while
-/// unbounded scan requests still cap at the adapter's 4 MiB ceiling.
-async fn check_scan_page_cap(backend: &FoundationDbBackend) {
-    let mut seed = backend.begin_write().await.expect("begin scan cap seed");
-    let value = Bytes::from(vec![5_u8; 90_000]);
-    for idx in 0_u8..47 {
-        seed.put(Bytes::from(format!("cap/{idx:02}")), value.clone())
-            .await
-            .expect("seed cap key");
+    fn isolated_namespace(&self) -> Option<&FoundationDbBackend> {
+        Some(&self.isolated)
     }
-    seed.commit().await.expect("commit scan cap seed");
 
-    let mut read = backend.begin_read().await.expect("begin scan cap read");
-    let medium_page = read
-        .scan(
-            &range(b"cap/00", b"cap/02"),
-            ScanLimits {
-                item_limit: 10,
-                byte_limit: usize::MAX,
-            },
-        )
-        .await
-        .expect("medium scan fits in 4 MiB");
-    assert_eq!(medium_page.items().len(), 2);
-    assert!(medium_page.is_terminal());
-
-    let capped_page = read
-        .scan(
-            &range(b"cap/", b"cap0"),
-            ScanLimits {
-                item_limit: 50,
-                byte_limit: usize::MAX,
-            },
-        )
-        .await
-        .expect("adapter-capped scan");
-    assert_eq!(capped_page.items().len(), 46);
-    let next_start = capped_page.next_start().expect("adapter cursor");
-    assert_eq!(next_start.as_ref(), b"cap/45\x00");
-
-    let tail_page = read
-        .scan(
-            &range(next_start.as_ref(), b"cap0"),
-            ScanLimits {
-                item_limit: 50,
-                byte_limit: usize::MAX,
-            },
-        )
-        .await
-        .expect("tail scan");
-    assert_eq!(tail_page.items().len(), 1);
-    assert_eq!(tail_page.items()[0].key().as_ref(), b"cap/46");
-    assert!(tail_page.is_terminal());
+    fn scan_page_byte_ceiling(&self) -> Option<usize> {
+        Some(4 << 20)
+    }
 }
 
 /// Proves that FoundationDB's native transaction-size rejection is preserved.
@@ -552,37 +506,19 @@ async fn foundationdb_adapter_preserves_the_backend_contract() {
     assert_eq!(primary.admission_budget().max_mutation_bytes, 9_000_000);
     assert_eq!(primary.hard_limits().max_value_bytes, 100_000);
 
-    let harness = FoundationDbHarness { backend: primary };
+    let harness = FoundationDbHarness {
+        backend: primary,
+        isolated,
+    };
     shared_backend_contract::run_suite(&harness).await;
-    let primary = harness.backend;
+    let FoundationDbHarness {
+        backend: primary,
+        isolated,
+    } = harness;
 
     check_native_transaction_limit(cluster_file.as_deref()).await;
     check_paired_reads(&primary).await;
-    check_scan_page_cap(&primary).await;
     check_sorted_run_conflict_range(&primary, cluster_file.as_deref()).await;
-
-    // Adapter-specific: two namespaces over one cluster are isolated.
-    let mut write = primary.begin_write().await.expect("begin write");
-    write
-        .put(key(b"shared"), key(b"primary"))
-        .await
-        .expect("put");
-    write.commit().await.expect("commit primary");
-
-    let mut isolated_write = isolated.begin_write().await.expect("begin isolated write");
-    isolated_write
-        .put(key(b"shared"), key(b"isolated"))
-        .await
-        .expect("isolated put");
-    isolated_write.commit().await.expect("commit isolated");
-    let mut isolated_read = isolated.begin_read().await.expect("begin isolated read");
-    assert_eq!(
-        isolated_read
-            .get(key(b"shared"))
-            .await
-            .expect("isolated get"),
-        Some(key(b"isolated")),
-    );
 
     // Adapter-specific: a transactional range clear removes a bounded logical
     // range while a later point put in the same transaction is retained, and
@@ -607,10 +543,6 @@ async fn foundationdb_adapter_preserves_the_backend_contract() {
         BackendNamespace::new("ktann-issue-20-contract").expect("namespace"),
     );
     let mut durable = reopened.begin_read().await.expect("begin durable read");
-    assert_eq!(
-        durable.get(key(b"shared")).await.expect("durable get"),
-        Some(key(b"primary")),
-    );
     let after_clear = durable
         .scan(
             &range(b"scan/", b"scan0"),

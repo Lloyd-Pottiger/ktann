@@ -117,7 +117,9 @@ mod codec_tests;
 mod tests {
     use bytes::Bytes;
 
-    use crate::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Value};
+    use crate::api::{
+        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Value, VectorPrecision,
+    };
     use crate::search::rabitq::{CentroidFormat, ValidatedRaBitQ};
     use crate::storage::keys::{TreeKey, tree_key_hash};
     use crate::storage::test_support::id;
@@ -253,6 +255,31 @@ mod tests {
             )
             .unwrap_err()
             .kind(),
+            ErrorKind::Corruption
+        );
+
+        // Rejects a noncanonical F16 `-0.0` (`0x8000`) component, which
+        // streaming verify reports as `InvalidEncoding`.
+        let f16_manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(2),
+            IndexConfig::new(2, Metric::L2)
+                .unwrap()
+                .with_vector_precision(VectorPrecision::F16),
+            [9; 32],
+        )
+        .unwrap();
+        let mut f16_rec = VectorRecord::new([1.0_f32, -2.0_f32], Vec::<Value>::new())
+            .encode(&f16_manifest)
+            .unwrap();
+        VectorRecord::validate_and_project(&f16_manifest, &f16_rec, &mut leaf_enc, &mut tk_buf)
+            .unwrap()
+            .unwrap();
+        f16_rec[1..3].copy_from_slice(&0x8000_u16.to_le_bytes());
+        assert_eq!(
+            VectorRecord::validate_and_project(&f16_manifest, &f16_rec, &mut leaf_enc, &mut tk_buf)
+                .unwrap_err()
+                .kind(),
             ErrorKind::Corruption
         );
 

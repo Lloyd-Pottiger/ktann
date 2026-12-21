@@ -10,14 +10,18 @@
 //! error source.
 //!
 //! Case selection and assertions live entirely in this suite. A harness may
-//! only declare a capability unavailable ([`FaultInjection::Unavailable`] or
-//! [`RestartMode::Unsupported`]); it can never supply a weakened assertion.
+//! only declare a capability unavailable ([`FaultInjection::Unavailable`],
+//! [`RestartMode::Unsupported`], or no shared-store namespace) or report its
+//! documented scan-page ceiling; it can never supply a weakened assertion.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use bytes::Bytes;
 use ktann::api::ErrorKind;
-use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::backend::{
+    Backend, Mutation, ReadOps, ScanLimits, ScanPage, WriteTxn, fold_adds,
+};
 use ktann::storage::keys::KeyRange;
 
 /// Whether a harness can inject controlled commit faults.
@@ -103,6 +107,20 @@ pub trait BackendHarness: Send + Sync {
     fn restart(&self) -> Self
     where
         Self: Sized;
+
+    /// Returns a second backend bound to a distinct Backend Namespace over the
+    /// same physical store, or `None` when the adapter has no shared-store
+    /// namespaces, so the suite skips the namespace-isolation case.
+    fn isolated_namespace(&self) -> Option<&Self::Backend> {
+        None
+    }
+
+    /// The adapter's declared scan-page byte ceiling, or `None` when pages
+    /// honor only the caller's byte limit, so the suite skips the ceiling
+    /// case.
+    fn scan_page_byte_ceiling(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Runs every applicable contract case against `harness`.
@@ -133,7 +151,10 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_scan_no_skip(harness, "scan_no_skip").await;
     case_scan_empty_range(harness, "scan_empty_range").await;
     case_batch_scan(harness, "batch_scan").await;
+    case_batch_get(harness, "batch_get").await;
     case_batch_get_and_scan(harness, "batch_get_and_scan").await;
+    case_namespace_isolation(harness, "namespace_isolation").await;
+    case_scan_page_ceiling(harness, "scan_page_ceiling").await;
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +220,18 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
         }
     }
     Vec::new()
+}
+
+/// Asserts one empty terminal page per input of an all-empty batch scan.
+#[track_caller]
+fn check_empty_pages(ctx: &str, pages: &[ScanPage]) {
+    assert_eq!(pages.len(), 3, "case `{ctx}`: one page per empty range");
+    assert!(
+        pages
+            .iter()
+            .all(|page| page.items().is_empty() && page.is_terminal()),
+        "case `{ctx}`: empty ranges yield empty terminal pages"
+    );
 }
 
 /// Builds a static value fixture.
@@ -438,8 +471,8 @@ async fn case_sorted_put_run<H: BackendHarness>(harness: &H, ctx: &str) {
     check_batch(ctx, "run committed", &got, &[Some(&b"2"[..]), None]);
 }
 
-/// A scan returns ordered pages with a strictly advancing cursor and rejects
-/// zero limits.
+/// A scan returns ordered pages with a strictly advancing cursor, keeps every
+/// page on its snapshot across a concurrent commit, and rejects zero limits.
 async fn case_scan_pagination<H: BackendHarness>(harness: &H, ctx: &str) {
     let backend = harness.backend();
     {
@@ -456,7 +489,21 @@ async fn case_scan_pagination<H: BackendHarness>(harness: &H, ctx: &str) {
         txn.commit().await.expect("commit seed");
     }
 
+    // The snapshot opens before a commit that deletes `scan/c` and inserts
+    // `scan/b0`; the second page must still return exactly `scan/c`.
     let mut txn = backend.begin_read().await.expect("begin read");
+    {
+        let mut writer = backend.begin_write().await.expect("begin concurrent");
+        writer
+            .delete(case_key(ctx, "scan/c"))
+            .await
+            .expect("concurrent delete");
+        writer
+            .put(case_key(ctx, "scan/b0"), value(b"later"))
+            .await
+            .expect("concurrent insert");
+        writer.commit().await.expect("commit concurrent");
+    }
     let range = case_subrange(ctx, "scan/");
     let first = txn
         .scan(
@@ -672,192 +719,447 @@ async fn case_scan_empty_range<H: BackendHarness>(harness: &H, ctx: &str) {
     assert!(gap.is_terminal(), "case `{ctx}`: keyless range is terminal");
 }
 
-/// A batched scan returns one independently paginated page per input range,
-/// preserving input order, duplicates, and empty or inverted ranges.
+/// A batched scan returns, per input range and in input order, exactly the
+/// page a single-range `scan` returns from the same snapshot under the same
+/// limits. Ranges are unsorted, duplicate, overlapping, nested, adjacent,
+/// empty, inverted, gap-only, and oversized-item, and outnumber any adapter's
+/// batch chunk; lockstep pagination yields each range's complete stream, and a
+/// write transaction merges its staged puts, deletes, clears, and adds.
 async fn case_batch_scan<H: BackendHarness>(harness: &H, ctx: &str) {
     let backend = harness.backend();
+    let key = |suffix: &str| case_key(ctx, suffix);
+    let range = |start: &str, end: &str| KeyRange::new(key(start).to_vec(), key(end).to_vec());
+    let entries = |page: &ScanPage| -> Vec<(Bytes, Bytes)> {
+        page.items()
+            .iter()
+            .map(|item| (item.key().clone(), item.value().clone()))
+            .collect()
+    };
     {
         let mut txn = backend.begin_write().await.expect("begin seed");
-        txn.put(case_key(ctx, "a/1"), value(b"1"))
-            .await
-            .expect("put a1");
-        txn.put(case_key(ctx, "a/2"), value(b"22"))
-            .await
-            .expect("put a2");
-        txn.put(case_key(ctx, "a/3"), value(b"333"))
-            .await
-            .expect("put a3");
-        txn.put(case_key(ctx, "b/1"), value(b"x"))
-            .await
-            .expect("put b1");
-        txn.put(case_key(ctx, "b/2"), value(b"yy"))
-            .await
-            .expect("put b2");
-        txn.put(case_key(ctx, "big/k"), Bytes::from(vec![0x7f; 64]))
+        for i in 0_u8..6 {
+            let p0 = Bytes::from(vec![b'0' + i; usize::from(i + 1) * 4]);
+            let p1 = Bytes::from(vec![b'a' + i; usize::from(i + 1) * 5]);
+            txn.put(key(&format!("p0/{i}")), p0).await.expect("put p0");
+            txn.put(key(&format!("p1/{i}")), p1).await.expect("put p1");
+        }
+        for i in 0_u8..4 {
+            let p2 = Bytes::from(format!("v2-{i:02}"));
+            txn.put(key(&format!("p2/{i}")), p2).await.expect("put p2");
+        }
+        for i in 0_u8..3 {
+            let p4 = Bytes::from(format!("v4-{i:02}"));
+            txn.put(key(&format!("p4/{i}")), p4).await.expect("put p4");
+        }
+        txn.put(key("p5/big"), Bytes::from(vec![0xab; 200]))
             .await
             .expect("put big");
+        txn.put(key("p5/next"), value(b"tail"))
+            .await
+            .expect("put tail");
         txn.commit().await.expect("commit seed");
     }
 
-    let range_a = case_subrange(ctx, "a/");
-    let range_b = case_subrange(ctx, "b/");
-    let limits = ScanLimits {
-        item_limit: 2,
-        byte_limit: 1_024,
+    // Every range shape, including the exact boundary key `p0/3` shared by
+    // adjacent ranges. Adapters drop empty or inverted legs and merge identical
+    // ones before chunking, so the distinct non-empty legs alone must exceed
+    // any adapter's resident batch chunk (16 ranges).
+    let ranges = vec![
+        range("p4/", "p5/"),
+        range("p0/1", "p2/2"),
+        range("p1/2", "p1/2"),
+        range("p0/0", "p0/3"),
+        range("p0/3", "p1/0"),
+        range("p2/3", "p2/0"),
+        range("p0/1", "p2/2"),
+        range("p0/1", "p1/1"),
+        range("p3/", "p4/"),
+        range("a/", "b/"),
+        range("z/", "zz/"),
+        range("p5/", "p6/"),
+        range("p0/3", "p1/0"),
+        range("p1/", "p2/"),
+        range("p2/", "p3/"),
+        range("p5/big", "p5/next"),
+        range("p4/1", "p4/2"),
+        range("p0/0", "p0/1"),
+        range("p0/4", "p0/6"),
+        range("p1/3", "p1/5"),
+        range("p2/0", "p2/2"),
+        range("p4/0", "p4/1"),
+    ];
+    let distinct_non_empty: BTreeSet<(&[u8], &[u8])> = ranges
+        .iter()
+        .filter(|leg| leg.start() < leg.end())
+        .map(|leg| (leg.start(), leg.end()))
+        .collect();
+    assert!(
+        distinct_non_empty.len() > 16,
+        "case `{ctx}`: distinct non-empty legs span several resident chunks"
+    );
+    // Batches of only empty or inverted ranges return one empty terminal page
+    // per input without reading.
+    let all_empty = [range("b", "b"), range("z", "a"), range("q/", "q/")];
+    let limit_cases = [
+        ScanLimits {
+            item_limit: 100,
+            byte_limit: 1 << 20,
+        },
+        ScanLimits {
+            item_limit: 1,
+            byte_limit: 1_024,
+        },
+        ScanLimits {
+            item_limit: 2,
+            byte_limit: 1_024,
+        },
+        ScanLimits {
+            item_limit: 10,
+            byte_limit: 24,
+        },
+        ScanLimits {
+            item_limit: 10,
+            byte_limit: 100,
+        },
+    ];
+    let unbounded = ScanLimits {
+        item_limit: 1_000,
+        byte_limit: 1 << 20,
+    };
+    let small = ScanLimits {
+        item_limit: 4,
+        byte_limit: 256,
     };
 
-    let mut txn = backend.begin_read().await.expect("begin read");
+    let mut read = backend.begin_read().await.expect("begin read");
 
-    // An empty input succeeds with an empty result.
-    let none = txn.batch_scan(&[], limits).await.expect("empty batch scan");
-    assert_eq!(none.len(), 0, "case `{ctx}`: empty batch page count");
-
-    let inverted = KeyRange::new(case_key(ctx, "b/2").to_vec(), case_key(ctx, "b/1").to_vec());
-    let pages = txn
-        .batch_scan(
-            &[range_a.clone(), range_b.clone(), inverted, range_a.clone()],
-            limits,
-        )
-        .await
-        .expect("batch scan");
-    assert_eq!(pages.len(), 4, "case `{ctx}`: one page per input range");
-
-    // Range A paginates independently at the item limit.
-    assert_eq!(
-        pages[0].items().len(),
-        2,
-        "case `{ctx}`: range a first page count"
-    );
-    assert!(
-        pages[0].items()[0].key().as_ref() == case_key(ctx, "a/1").as_ref()
-            && pages[0].items()[1].key().as_ref() == case_key(ctx, "a/2").as_ref(),
-        "case `{ctx}`: range a page order"
-    );
-    let mut expected_next = case_key(ctx, "a/2").to_vec();
-    expected_next.push(0x00);
-    assert!(
-        pages[0]
-            .next_start()
-            .is_some_and(|next| next.as_ref() == expected_next.as_slice()),
-        "case `{ctx}`: range a cursor is the byte-successor of its last key"
-    );
-
-    // Range B exhausts in one terminal page.
-    assert_eq!(
-        pages[1].items().len(),
-        2,
-        "case `{ctx}`: range b page count"
-    );
-    assert!(
-        pages[1].is_terminal(),
-        "case `{ctx}`: range b page is terminal"
-    );
-
-    // The inverted range is a terminal empty page at its own position.
-    assert_eq!(
-        pages[2].items().len(),
-        0,
-        "case `{ctx}`: inverted range page count"
-    );
-    assert!(
-        pages[2].is_terminal(),
-        "case `{ctx}`: inverted range page is terminal"
-    );
-
-    // A repeated range is read independently and returns the same page.
-    assert!(
-        pages[3] == pages[0],
-        "case `{ctx}`: duplicate range repeats"
-    );
-
-    // Resuming range A in a later batch skips no key and repeats none.
-    let resume = KeyRange::new(expected_next, range_a.end().to_vec());
-    let pages = txn
-        .batch_scan(&[resume], limits)
-        .await
-        .expect("resumed batch scan");
-    assert_eq!(
-        pages[0].items().len(),
-        1,
-        "case `{ctx}`: resumed page count"
-    );
-    check_value(
+    // Zero limits fail closed even for an empty batch or an empty range.
+    for invalid in [
+        ScanLimits {
+            item_limit: 0,
+            byte_limit: 64,
+        },
+        ScanLimits {
+            item_limit: 4,
+            byte_limit: 0,
+        },
+    ] {
+        for batch in [Vec::new(), vec![range("p1/2", "p1/2")]] {
+            let error = read
+                .batch_scan(&batch, invalid)
+                .await
+                .expect_err("zero limit");
+            assert_eq!(
+                error.kind(),
+                ErrorKind::InvalidArgument,
+                "case `{ctx}`: zero batch scan limit is invalid"
+            );
+        }
+    }
+    let none = read.batch_scan(&[], small).await.expect("empty batch");
+    assert!(none.is_empty(), "case `{ctx}`: empty batch has no pages");
+    check_empty_pages(
         ctx,
-        "resumed value",
-        Some(pages[0].items()[0].value().as_ref()),
-        Some(b"333"),
-    );
-    assert!(
-        pages[0].is_terminal(),
-        "case `{ctx}`: resumed page is terminal"
+        &read.batch_scan(&all_empty, small).await.expect("all empty"),
     );
 
-    // A single oversized first item is returned alone even past the byte
-    // limit.
-    let pages = txn
-        .batch_scan(
-            &[case_subrange(ctx, "big/")],
-            ScanLimits {
-                item_limit: 8,
-                byte_limit: 48,
-            },
-        )
+    // Exact page-by-page parity with single-range `scan` under every limit,
+    // then lockstep pagination collects each range's complete stream.
+    for limits in limit_cases {
+        let batched = read.batch_scan(&ranges, limits).await.expect("batch scan");
+        assert_eq!(batched.len(), ranges.len(), "case `{ctx}`: page count");
+        for (idx, leg) in ranges.iter().enumerate() {
+            let expected = read.scan(leg, limits).await.expect("oracle scan");
+            assert!(
+                batched[idx] == expected,
+                "case `{ctx}`: batch page {idx} differs from scan under {limits:?}"
+            );
+        }
+
+        let mut active: Vec<(usize, KeyRange)> = ranges.iter().cloned().enumerate().collect();
+        let mut collected = vec![Vec::new(); ranges.len()];
+        while !active.is_empty() {
+            let wave: Vec<KeyRange> = active.iter().map(|(_, leg)| leg.clone()).collect();
+            let pages = read.batch_scan(&wave, limits).await.expect("lockstep wave");
+            let mut next_active = Vec::new();
+            for ((idx, leg), page) in active.into_iter().zip(pages) {
+                collected[idx].extend(entries(&page));
+                if let Some(next) = page.next_start() {
+                    next_active.push((idx, KeyRange::new(next.to_vec(), leg.end().to_vec())));
+                }
+            }
+            active = next_active;
+        }
+        for (idx, leg) in ranges.iter().enumerate() {
+            let full = read.scan(leg, unbounded).await.expect("full oracle scan");
+            assert!(full.is_terminal(), "case `{ctx}`: oracle scan is complete");
+            assert!(
+                collected[idx] == entries(&full),
+                "case `{ctx}`: lockstep stream {idx} differs under {limits:?}"
+            );
+        }
+    }
+    drop(read);
+
+    // A write transaction's merged stream equals the committed rows with its
+    // staged mutations applied, and its batched pages match its own scans.
+    let mut write = backend.begin_write().await.expect("begin write");
+    write
+        .put(key("p0/2"), value(b"overwritten"))
         .await
-        .expect("oversized batch scan");
-    assert_eq!(
-        pages[0].items().len(),
-        1,
-        "case `{ctx}`: oversized first item alone"
-    );
-    assert!(
-        pages[0].is_terminal(),
-        "case `{ctx}`: oversized page is terminal"
-    );
+        .expect("overwrite");
+    write.delete(key("p0/3")).await.expect("delete boundary");
+    write
+        .clear_range(&range("p1/1", "p1/4"))
+        .await
+        .expect("clear subrange");
+    write
+        .put(key("p1/2"), value(b"revived"))
+        .await
+        .expect("revive cleared key");
+    let operand = Bytes::copy_from_slice(&1_u64.to_le_bytes());
+    write
+        .batch_mutate(vec![Mutation::Add {
+            key: key("p2/1"),
+            operand: operand.clone(),
+        }])
+        .await
+        .expect("stage add");
+    write
+        .put(key("p3/1"), value(b"staged-gap"))
+        .await
+        .expect("stage gap key");
+    write
+        .put(key("p5/mid"), value(b"staged-mid"))
+        .await
+        .expect("stage mid key");
 
-    // A zero limit is invalid before any work.
-    let error = txn
+    let everything = range("p0/", "p6/");
+    let mut model_read = backend.begin_read().await.expect("begin model read");
+    let committed = model_read
+        .scan(&everything, unbounded)
+        .await
+        .expect("committed rows");
+    assert!(committed.is_terminal(), "case `{ctx}`: committed rows fit");
+    drop(model_read);
+    let mut model: BTreeMap<Bytes, Bytes> = entries(&committed).into_iter().collect();
+    model.insert(key("p0/2"), value(b"overwritten"));
+    model.remove(&key("p0/3"));
+    let cleared = range("p1/1", "p1/4");
+    model.retain(|k, _| !(cleared.start()..cleared.end()).contains(&k.as_ref()));
+    model.insert(key("p1/2"), value(b"revived"));
+    let added = fold_adds(model.get(&key("p2/1")).map(|v| v.as_ref()), &[operand]);
+    model.insert(key("p2/1"), added);
+    model.insert(key("p3/1"), value(b"staged-gap"));
+    model.insert(key("p5/mid"), value(b"staged-mid"));
+    let model: Vec<(Bytes, Bytes)> = model.into_iter().collect();
+    for limits in limit_cases {
+        let mut cursor = everything.clone();
+        let mut merged = Vec::new();
+        loop {
+            let page = write.scan(&cursor, limits).await.expect("merged page");
+            merged.extend(entries(&page));
+            let Some(next) = page.next_start() else {
+                break;
+            };
+            cursor = KeyRange::new(next.to_vec(), everything.end().to_vec());
+        }
+        assert!(
+            merged == model,
+            "case `{ctx}`: merged write scan differs from model under {limits:?}"
+        );
+    }
+    for limits in [limit_cases[0], limit_cases[2], limit_cases[4]] {
+        let batched = write
+            .batch_scan(&ranges, limits)
+            .await
+            .expect("write batch scan");
+        assert_eq!(batched.len(), ranges.len(), "case `{ctx}`: write pages");
+        for (idx, leg) in ranges.iter().enumerate() {
+            let expected = write.scan(leg, limits).await.expect("write oracle");
+            assert!(
+                batched[idx] == expected,
+                "case `{ctx}`: write batch page {idx} differs under {limits:?}"
+            );
+        }
+    }
+    check_empty_pages(
+        ctx,
+        &write
+            .batch_scan(&all_empty, small)
+            .await
+            .expect("all empty write"),
+    );
+    let error = write
         .batch_scan(
-            std::slice::from_ref(&range_a),
+            &[],
             ScanLimits {
                 item_limit: 0,
-                byte_limit: 1,
+                byte_limit: 16,
             },
         )
         .await
-        .expect_err("zero item limit");
+        .expect_err("zero write limit");
     assert_eq!(
         error.kind(),
         ErrorKind::InvalidArgument,
-        "case `{ctx}`: zero batch scan limit is invalid"
+        "case `{ctx}`: zero write batch scan limit is invalid"
     );
-    drop(txn);
+    write.rollback().await;
+}
 
-    // A write transaction's batched scan reads its own staged writes.
-    let mut txn = backend.begin_write().await.expect("begin write");
-    txn.put(case_key(ctx, "c/1"), value(b"staged"))
-        .await
-        .expect("put staged");
-    let pages = txn
-        .batch_scan(&[case_subrange(ctx, "c/"), range_b], limits)
-        .await
-        .expect("write batch scan");
-    assert_eq!(
-        pages[0].items().len(),
-        1,
-        "case `{ctx}`: staged range count"
+/// Point batch reads preserve caller order, duplicates, and missing keys
+/// across more keys than any adapter's point-read chunk, and a write
+/// transaction's batch read observes its staged puts and deletes.
+async fn case_batch_get<H: BackendHarness>(harness: &H, ctx: &str) {
+    const COUNT: usize = 1_100;
+    let backend = harness.backend();
+    let key = |i: usize| case_key(ctx, &format!("k/{i:04}"));
+    let val = |i: usize| Bytes::from(format!("v/{i:04}"));
+    // Seed in chunks that fit every harness's admission budget.
+    for start in (0..COUNT).step_by(500) {
+        let mut txn = backend.begin_write().await.expect("begin seed");
+        for i in start..(start + 500).min(COUNT) {
+            txn.put(key(i), val(i)).await.expect("seed put");
+        }
+        txn.commit().await.expect("commit seed");
+    }
+
+    let mut requested = Vec::new();
+    let mut expected = Vec::new();
+    for step in 0..COUNT {
+        let index = (step * 73 + 19) % COUNT;
+        let copies = if step % 17 == 0 { 2 } else { 1 };
+        for _ in 0..copies {
+            requested.push(key(index));
+            expected.push(Some(val(index)));
+        }
+        if step % 23 == 0 {
+            requested.push(case_key(ctx, &format!("missing/{step:04}")));
+            expected.push(None);
+        }
+    }
+
+    let mut read = backend.begin_read().await.expect("begin read");
+    let empty = read.batch_get(Vec::new()).await.expect("empty batch get");
+    assert!(empty.is_empty(), "case `{ctx}`: empty batch get");
+    let single = read.batch_get(vec![key(42)]).await.expect("single get");
+    assert!(single == [Some(val(42))], "case `{ctx}`: single batch get");
+    let got = read.batch_get(requested).await.expect("large batch get");
+    assert!(
+        got == expected,
+        "case `{ctx}`: large batch get preserves order, duplicates, and gaps"
     );
-    check_value(
+    drop(read);
+
+    let mut write = backend.begin_write().await.expect("begin write");
+    write
+        .put(key(19), value(b"staged"))
+        .await
+        .expect("staged put");
+    write.delete(key(92)).await.expect("staged delete");
+    let got = write
+        .batch_get(vec![
+            key(92),
+            key(19),
+            key(0),
+            key(19),
+            case_key(ctx, "missing/x"),
+        ])
+        .await
+        .expect("write batch get");
+    check_batch(
         ctx,
-        "staged value is visible",
-        Some(pages[0].items()[0].value().as_ref()),
-        Some(b"staged"),
+        "write batch get observes staged writes",
+        &got,
+        &[
+            None,
+            Some(b"staged"),
+            Some(b"v/0000"),
+            Some(b"staged"),
+            None,
+        ],
     );
+    write.rollback().await;
+}
+
+/// Two adapters bound to distinct Backend Namespaces over one physical store
+/// never observe each other's keys.
+async fn case_namespace_isolation<H: BackendHarness>(harness: &H, ctx: &str) {
+    let Some(isolated) = harness.isolated_namespace() else {
+        return;
+    };
+    let key = case_key(ctx, "shared");
+    let writes: [(&H::Backend, &'static [u8]); 2] =
+        [(harness.backend(), b"primary"), (isolated, b"isolated")];
+    for (backend, written) in writes {
+        let mut txn = backend.begin_write().await.expect("begin write");
+        txn.put(key.clone(), value(written)).await.expect("put");
+        txn.commit().await.expect("commit");
+    }
+    for (backend, written) in writes {
+        let mut txn = backend.begin_read().await.expect("begin read");
+        let got = txn.get(key.clone()).await.expect("get");
+        check_value(ctx, "namespace-local value", got.as_deref(), Some(written));
+    }
+}
+
+/// Multi-entry pages under the adapter's scan-page byte ceiling stay whole,
+/// while an unbounded caller byte limit still pages at the ceiling.
+async fn case_scan_page_ceiling<H: BackendHarness>(harness: &H, ctx: &str) {
+    let Some(ceiling) = harness.scan_page_byte_ceiling() else {
+        return;
+    };
+    let backend = harness.backend();
+    let key = |i: usize| case_key(ctx, &format!("cap/{i:03}"));
+    let item = Bytes::from(vec![
+        5_u8;
+        backend.hard_limits().max_value_bytes.min(90_000)
+    ]);
+    let fitting = ceiling / (key(0).len() + item.len());
+    assert!(fitting >= 2, "case `{ctx}`: ceiling holds several items");
+    {
+        let mut txn = backend.begin_write().await.expect("begin seed");
+        for i in 0..=fitting {
+            txn.put(key(i), item.clone()).await.expect("seed put");
+        }
+        txn.commit().await.expect("commit seed");
+    }
+    let unbounded_bytes = |item_limit| ScanLimits {
+        item_limit,
+        byte_limit: usize::MAX,
+    };
+
+    let mut txn = backend.begin_read().await.expect("begin read");
+    let pair = KeyRange::new(key(0).to_vec(), key(2).to_vec());
+    let page = txn.scan(&pair, unbounded_bytes(10)).await.expect("pair");
+    assert_eq!(page.items().len(), 2, "case `{ctx}`: pair fits one page");
+    assert!(page.is_terminal(), "case `{ctx}`: pair page is terminal");
+
+    let all = case_subrange(ctx, "cap/");
+    let page = txn
+        .scan(&all, unbounded_bytes(fitting + 10))
+        .await
+        .expect("capped page");
     assert_eq!(
-        pages[1].items().len(),
-        2,
-        "case `{ctx}`: committed range count"
+        page.items().len(),
+        fitting,
+        "case `{ctx}`: unbounded request pages at the ceiling"
     );
-    txn.rollback().await;
+    let next = page.next_start().expect("capped page continues").clone();
+    let mut expected_next = key(fitting - 1).to_vec();
+    expected_next.push(0x00);
+    assert!(
+        next.as_ref() == expected_next.as_slice(),
+        "case `{ctx}`: capped cursor is the byte-successor of its last key"
+    );
+    let tail = KeyRange::new(next.to_vec(), all.end().to_vec());
+    let page = txn
+        .scan(&tail, unbounded_bytes(fitting + 10))
+        .await
+        .expect("tail page");
+    assert_eq!(page.items().len(), 1, "case `{ctx}`: tail page count");
+    assert!(page.is_terminal(), "case `{ctx}`: tail page is terminal");
 }
 
 /// Combined `batch_get_and_scan` reads point keys and range pages from one

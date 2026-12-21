@@ -1168,6 +1168,7 @@ mod tests {
     use super::*;
     use crate::api::{
         BulkWorkerOptions, DataType, FieldId, FieldSchema, IndexConfig, Metric, Value,
+        VectorPrecision,
     };
     use crate::bulk::BuildSpec;
     use crate::bulk::test_support::assert_send_sync;
@@ -1310,6 +1311,64 @@ mod tests {
         };
         assert_eq!(*shard_count, MAX_TOTAL_SHARDS as u32);
         assert_eq!(bucket_sub_ks.iter().copied().sum::<u32>(), *shard_count);
+    }
+
+    /// Stage 0b routes F16 records by their persisted binary16 values, so
+    /// inputs that differ only below binary16 precision emit identical rows.
+    #[test]
+    fn route_plan_sample_routes_f16_records_by_their_rounded_vectors() {
+        let config = IndexConfig::new(4, Metric::Cosine)
+            .unwrap()
+            .with_vector_precision(VectorPrecision::F16);
+        let spec = building_spec(config, 4, 11);
+        // Every component is exact in binary16; `+1e-4` stays below half an ulp.
+        let exact: Vec<Record> = (0..64_u64)
+            .map(|i| {
+                let v = vec![
+                    1.0 + (i % 8) as f32 / 8.0,
+                    0.5 + (i / 8) as f32 / 16.0,
+                    0.25,
+                    0.75,
+                ];
+                make_record(i, v, vec![])
+            })
+            .collect();
+        let nudged: Vec<Record> = (0..64_u64)
+            .zip(&exact)
+            .map(|(i, record)| {
+                make_record(
+                    i,
+                    record.vector().iter().map(|c| c + 1.0e-4).collect(),
+                    vec![],
+                )
+            })
+            .collect();
+        let worker = BulkWorkerOptions::new()
+            .with_memory_bytes(256 * 1024)
+            .unwrap();
+        let options = BulkBuildOptions::new().with_sample_items(16).unwrap();
+        let coarse = spec
+            .plan_coarse(
+                exact.iter().cloned().map(Ok),
+                Some(1_000_000),
+                1,
+                options,
+                &worker,
+            )
+            .unwrap();
+        assert!(coarse.plan_buckets() > 0);
+        let route = |records: &[Record]| {
+            let mut rows = Vec::new();
+            let routed = spec
+                .route_plan_sample(&coarse, records.iter().cloned().map(Ok), |bucket, row| {
+                    rows.push((bucket, row.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(routed, records.len() as u64);
+            rows
+        };
+        assert_eq!(route(&exact), route(&nudged));
     }
 
     /// Exercises the full two-stage pipeline (`plan_coarse -> route_plan_sample ->
