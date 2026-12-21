@@ -106,7 +106,8 @@ impl HookBackend {
         self
     }
 
-    /// Observes write-transaction point reads, scans, and protected keys.
+    /// Observes write-transaction point reads, scans, and point-protected keys
+    /// (`protect`, `*_for_update`); `protect_range` is not observed.
     pub fn on_write_op(
         mut self,
         f: impl for<'a> Fn(WriteHookEvent<'a>) + Send + Sync + 'static,
@@ -115,8 +116,9 @@ impl HookBackend {
         self
     }
 
-    /// Runs before every write-transaction commit with every key that
-    /// transaction protected; an error fails the commit without committing.
+    /// Runs before every write-transaction commit with the keys that
+    /// transaction point-protected (`protect`, `*_for_update`; `protect_range`
+    /// is not recorded); an error fails the commit without committing.
     pub fn on_commit(
         mut self,
         f: impl for<'a> Fn(&'a [Bytes]) -> BoxHookFuture<'a> + Send + Sync + 'static,
@@ -196,8 +198,8 @@ impl ReadTxn for HookReadTxn {}
 pub struct HookWriteTxn<'a> {
     inner: MemoryWriteTxn<'a>,
     hooks: Arc<Hooks>,
-    /// Keys protected so far (including via `*_for_update`), recorded only
-    /// when a commit hook is installed.
+    /// Keys point-protected so far (including via `*_for_update`, excluding
+    /// `protect_range`), recorded only when a commit hook is installed.
     protected: Vec<Bytes>,
 }
 

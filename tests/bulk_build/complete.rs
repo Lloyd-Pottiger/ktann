@@ -17,7 +17,7 @@ use crate::bulk_driver::load;
 use crate::common::{
     assert_verified, config, construction_options, record, runtime, with_contents,
 };
-use crate::hook_backend::{HookBackend, ReadHookEvent};
+use crate::hook_backend::{HookBackend, ReadHookEvent, WriteHookEvent};
 use crate::load::{Gate, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
 
 fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
@@ -426,12 +426,10 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publication_does_not_read_back_serving_data() {
     let dir = tempfile::tempdir().unwrap();
-    // Counts serving-data (`0x01..=0x05`) scans issued by any read transaction.
-    let serving_scans = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&serving_scans);
-    let backend = HookBackend::new(MemoryBackend::new()).on_read_op(move |event| {
+    // Counts serving-data (`0x01..=0x05`) scans issued by any read or write transaction.
+    fn count_serving_scans(counter: &AtomicUsize, event: &ReadHookEvent<'_>) {
         let ranges = match event {
-            ReadHookEvent::Scan(range) => std::slice::from_ref(range),
+            ReadHookEvent::Scan(range) => std::slice::from_ref(*range),
             ReadHookEvent::BatchScan(ranges) | ReadHookEvent::BatchGetAndScan(_, ranges) => ranges,
             ReadHookEvent::Get(_) | ReadHookEvent::BatchGet(_) => &[],
         };
@@ -439,8 +437,19 @@ async fn publication_does_not_read_back_serving_data() {
             r.start().len() >= 10 && r.start()[0] == 0x01 && (1..=5).contains(&r.start()[9])
         });
         counter.fetch_add(serving.count(), Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
-    });
+    }
+    let serving_scans = Arc::new(AtomicUsize::new(0));
+    let (read_counter, write_counter) = (Arc::clone(&serving_scans), Arc::clone(&serving_scans));
+    let backend = HookBackend::new(MemoryBackend::new())
+        .on_read_op(move |event| {
+            count_serving_scans(&read_counter, &event);
+            Box::pin(async { Ok(()) })
+        })
+        .on_write_op(move |event| {
+            if let WriteHookEvent::Read(event) = event {
+                count_serving_scans(&write_counter, &event);
+            }
+        });
     let rt = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
     let (job, records) = reservation(&rt, 73).await;
     let index = job
