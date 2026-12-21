@@ -1,8 +1,7 @@
-# Routing Experiments and Mutable Trees
+# Routing Experiments
 
-This guide covers controlled frozen-layout routing sweeps and multi-round
-mutable tree lifecycle measurements. For main benchmark profiles and report
-comparison rules, see the [benchmark guide](README.md).
+This guide covers controlled frozen-layout routing sweeps. For main benchmark
+profiles and report comparison rules, see the [benchmark guide](README.md).
 
 ## Frozen-layout routing experiments
 
@@ -54,27 +53,3 @@ Untimed `quality_diagnostics` run after all timed snapshots and record per-query
 true-neighbor leaf coverage, rerank candidate coverage, final recall, and
 `truth_leaves`. `summarize-routing` emits TSV rows for matched recall
 comparisons (without automatically declaring a winner).
-
-## Mutable-tree update history (`ktann-mutable-tree`)
-
-`ktann-mutable-tree` exercises ordinary online writes and real background
-split/merge maintenance on a bounded prefix of `sift-1m` or `cohere-1m`:
-
-```sh
-KTANN_BENCH_DATASET_CACHE=/tmp/vectordb_bench/dataset \
-  cargo run --release -p ktann-benchmarks --bin ktann-mutable-tree -- \
-  sift-1m /tmp/ktann-mutable-sift-65536 65536 8
-```
-
-The output directory must be new. Defaults are `65,536` records and `8` rounds,
-with optional trailing `INTERNAL_MIN:MAX` (default `64:2048`, e.g. `64:4096`).
-Each round rotates update/delete windows, updates 10% from reserved rows,
-deletes 10%, settles maintenance, reinserts that count with fresh IDs, and
-settles again. One hundred held-out queries (`offset 100`) run at the first
-beam in `8/16/32/64/128/256` that reaches `>= 92%` mean recall@100 on a 50-query
-calibration window (`offset 0`), using KTANN's engine-sized certified exact-rerank pool.
-
-`report.json` records initial, per-round, and fresh-rebuild recall@100 against
-exact ground truth, latency/CPU/RSS, uncached topology verification, attempted
-logical mutation bytes/commits/conflicts, maintenance steps, and mutation
-throughput.

@@ -45,13 +45,3 @@ xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "deny"
-
-[[bin]]
-name = "ktann-mutable-tree"
-path = "src/bin/mutable_tree.rs"
-required-features = ["rocksdb"]
-
-[[bin]]
-name = "ktann-multi-tenant"
-path = "src/bin/multi_tenant.rs"
-required-features = ["rocksdb"]

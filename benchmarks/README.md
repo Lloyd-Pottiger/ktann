@@ -14,8 +14,6 @@ comparisons. Results are empirical measurements, not an SLA.
 | `ktann-bench run --profile xlarge` | Cohere 10M streaming Bulk Build and recall versus query cost | Opt-in 10M-scale construction and serving evaluation |
 | `ktann-bench run --profile diagnostic` | Fashion-MNIST high-dimensional queries and sustained admission saturation | On demand for relevant query or admission changes |
 | [`ktann-vdbbench-bridge`](vdbbench.md) | Bulk Build phase costs and VectorDBBench query/filter workloads | Construction changes and external benchmark comparisons |
-| [`ktann-mutable-tree`](routing-experiments.md#mutable-tree-update-history-ktann-mutable-tree) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to routing or maintenance |
-| `ktann-multi-tenant` | Recall, visited partitions, and concurrent QPS for `tenant IN (T)` [AND residual] over a skewed Tree-Key forest (usage in [`multi_tenant.rs`](src/bin/multi_tenant.rs)) | Changes to multi-tree traversal, Tree Key planning, or filtered beams |
 
 Frozen-layout routing sweeps are documented in
 [Routing experiments](routing-experiments.md). Keep exact-rerank budgets fixed
@@ -24,8 +22,7 @@ when comparing partition sizing and routing.
 Note on workload focus: `SIFTsmall` provides a quick real-data lifecycle signal,
 `Fashion-MNIST` has only 20 queries in `diagnostic`, and the mixed 95/5 and hot
 50/50 workloads toggle one vector component on at most eight hot keys to measure
-transaction contention rather than sustained topology evolution (use
-`ktann-mutable-tree` for topology evolution).
+transaction contention rather than sustained topology evolution.
 
 ## Run
 
@@ -189,8 +186,6 @@ Default regression thresholds (overridable via
   split into `benchmarks/src/runner/construction.rs`, `benchmarks/src/runner/workload.rs`,
   `benchmarks/src/runner/lifecycle.rs`, and `benchmarks/src/runner/quality.rs`.
 - `benchmarks/src/bridge.rs` and `benchmarks/src/bridge/bulk.rs`: VectorDBBench Unix socket bridge.
-- `benchmarks/src/bin/mutable_tree.rs`: multi-round mutable tree lifecycle runner.
-- `benchmarks/src/bin/multi_tenant.rs`: multi-tenant filtered Tree-Key forest experiment runner.
 
 Keep setup, warmup, timed execution, resource sampling, maintenance waits, and
 verification in order so report comparability stays intact.

@@ -11,7 +11,7 @@ use crate::report::DatasetMetadata;
 
 mod large;
 
-pub use large::{StreamingParquetBase, load_large};
+pub use large::StreamingParquetBase;
 pub(crate) use large::{load_large_for_scenario, streaming_dataset_checksum};
 
 #[path = "../../tests/support/dataset.rs"]

@@ -471,17 +471,6 @@ impl Iterator for ParquetRecordIter {
     }
 }
 
-/// Loads and validates one manifest-defined large-profile dataset from the shared cache.
-///
-/// # Errors
-///
-/// Returns an error when the manifest is invalid, a required file is absent or
-/// fails its checksum, or its decoded vectors and supplied ground truth do not
-/// match the declared shape.
-pub fn load_large(name: &str) -> Result<BenchmarkDataset, String> {
-    load_large_for_scenario(name, None, false)
-}
-
 /// Loads a large/xlarge dataset, streaming multi-million-vector Parquet base shards
 /// lazily from disk instead of holding all base vectors in RAM.
 ///
