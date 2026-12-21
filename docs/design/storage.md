@@ -103,9 +103,7 @@ covering write-conflict range `[first, keyAfter(last))` via
 the native `ADD` atomic operation, maps `TxnPriority::Background` to
 `PriorityBatch`, and supports transactional range clear.
 `ReadTxn` disables native read-your-writes bookkeeping (preserving its pinned
-snapshot), may opt into `TransactionOption::UseGrvCache` via
-`FoundationDbConfig` (default `false`; up to 5s snapshot staleness when
-enabled), and may coalesce up to three adjacent equal-length keys (notably
+snapshot) and may coalesce up to three adjacent equal-length keys (notably
 `Record`/`Location`/`Payload`) into one bounded range request; `WriteTxn`
 retains read-your-writes for `WriteMode::Standard` and disables it for
 `WriteMode::BlindBulk`. Snapshot expiry (`1007 transaction_too_old`, 5s native

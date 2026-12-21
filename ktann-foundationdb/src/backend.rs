@@ -61,41 +61,6 @@ fn fdb_budget(prefix: &PhysicalPrefix) -> AdmissionBudget {
     prefix.admission_budget(DEFAULT_MAX_MUTATIONS, DEFAULT_MAX_MUTATION_BYTES)
 }
 
-/// Process-local configuration for [`FoundationDbBackend`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct FoundationDbConfig {
-    use_grv_cache: bool,
-}
-
-impl FoundationDbConfig {
-    /// Controls whether read transactions enable FoundationDB's client-side
-    /// GRV (GetReadVersion) cache (`TransactionOption::UseGrvCache`).
-    ///
-    /// Defaults to `false` so every read transaction fetches a fresh cluster
-    /// read version and preserves strict read-after-write consistency across
-    /// transactions.
-    ///
-    /// # Consistency trade-off
-    ///
-    /// Enabling this option allows FoundationDB's client to reuse a cached
-    /// read version for up to 5 seconds (the native GRV cache window),
-    /// reducing GRV proxy load at the cost of serving snapshots up to 5
-    /// seconds stale relative to concurrent commits. Only enable this when
-    /// up-to-5-second snapshot staleness on read transactions is acceptable.
-    #[must_use]
-    pub const fn with_use_grv_cache(mut self, enabled: bool) -> Self {
-        self.use_grv_cache = enabled;
-        self
-    }
-
-    /// Returns whether read transactions enable FoundationDB's GRV cache.
-    #[must_use]
-    pub const fn use_grv_cache(&self) -> bool {
-        self.use_grv_cache
-    }
-}
-
 /// The FoundationDB adapter for KTANN's backend-neutral transaction seam.
 ///
 /// The caller owns FoundationDB's process-global network lifecycle and passes
@@ -105,37 +70,20 @@ pub struct FoundationDbBackend {
     database: Database,
     namespace: BackendNamespace,
     prefix: PhysicalPrefix,
-    config: FoundationDbConfig,
 }
 
 impl FoundationDbBackend {
-    /// Constructs an adapter over `database` and one Backend Namespace using
-    /// [`FoundationDbConfig::default`].
+    /// Constructs an adapter over `database` and one Backend Namespace.
     ///
     /// FoundationDB's network must already be running and must outlive this
     /// adapter and all transactions opened from it.
     #[must_use]
     pub fn new(database: Database, namespace: BackendNamespace) -> Self {
-        Self::with_config(database, namespace, FoundationDbConfig::default())
-    }
-
-    /// Constructs an adapter over `database` and one Backend Namespace with
-    /// explicit [`FoundationDbConfig`] options.
-    ///
-    /// FoundationDB's network must already be running and must outlive this
-    /// adapter and all transactions opened from it.
-    #[must_use]
-    pub fn with_config(
-        database: Database,
-        namespace: BackendNamespace,
-        config: FoundationDbConfig,
-    ) -> Self {
         let prefix = fdb_prefix(&namespace);
         Self {
             database,
             namespace,
             prefix,
-            config,
         }
     }
 
@@ -145,26 +93,11 @@ impl FoundationDbBackend {
         &self.namespace
     }
 
-    /// Returns this adapter's process-local configuration.
-    #[must_use]
-    pub fn config(&self) -> &FoundationDbConfig {
-        &self.config
-    }
-
-    async fn begin_transaction(
-        &self,
-        priority: TxnPriority,
-        use_grv_cache: bool,
-    ) -> Result<Transaction> {
+    async fn begin_transaction(&self, priority: TxnPriority) -> Result<Transaction> {
         let transaction = self.database.create_trx().map_err(map_operation_error)?;
         if priority == TxnPriority::Background {
             transaction
                 .set_option(TransactionOption::PriorityBatch)
-                .map_err(map_operation_error)?;
-        }
-        if use_grv_cache {
-            transaction
-                .set_option(TransactionOption::UseGrvCache)
                 .map_err(map_operation_error)?;
         }
         transaction
@@ -180,7 +113,6 @@ impl fmt::Debug for FoundationDbBackend {
         formatter
             .debug_struct("FoundationDbBackend")
             .field("namespace", &self.namespace)
-            .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
@@ -245,9 +177,7 @@ impl Backend for FoundationDbBackend {
     }
 
     async fn begin_read_with(&self, priority: TxnPriority) -> Result<FoundationDbReadTxn<'_>> {
-        let transaction = self
-            .begin_transaction(priority, self.config.use_grv_cache)
-            .await?;
+        let transaction = self.begin_transaction(priority).await?;
         // ReadTxn cannot mutate; avoid native read-your-writes bookkeeping.
         // The read version is pinned, but no key reads have started yet.
         transaction
@@ -269,7 +199,7 @@ impl Backend for FoundationDbBackend {
         priority: TxnPriority,
         mode: WriteMode,
     ) -> Result<FoundationDbWriteTxn<'_>> {
-        let transaction = self.begin_transaction(priority, false).await?;
+        let transaction = self.begin_transaction(priority).await?;
         if mode == WriteMode::BlindBulk {
             transaction
                 .set_option(TransactionOption::ReadYourWritesDisable)
@@ -961,13 +891,6 @@ mod tests {
                 .kind(),
             ErrorKind::LimitExceeded,
         );
-    }
-
-    #[test]
-    fn foundationdb_config_defaults_grv_cache_off() {
-        let default = FoundationDbConfig::default();
-        assert!(!default.use_grv_cache());
-        assert!(default.with_use_grv_cache(true).use_grv_cache());
     }
 
     #[test]
