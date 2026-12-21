@@ -842,22 +842,11 @@ pub(super) fn refine_tree_leaves_flat(
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-
     use super::*;
     use crate::api::Metric;
-    use crate::bulk::sharded::CompactMeta;
+    use crate::bulk::test_support::row_meta;
     use crate::search::numeric::TrainedCentroid;
     use crate::storage::keys::TreeKey;
-
-    fn row_meta(tk: &TreeKey, id: u32) -> CompactMeta {
-        CompactMeta {
-            tree_key: tk.clone(),
-            id: Bytes::copy_from_slice(&id.to_be_bytes()),
-            fields: Bytes::new(),
-            record_fp: u64::from(id),
-        }
-    }
 
     #[test]
     fn flat_lloyd_handles_mutual_swaps_top2_fallback_and_exact_neighbors() {

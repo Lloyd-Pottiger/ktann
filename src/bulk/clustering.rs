@@ -1407,12 +1407,7 @@ mod tests {
             assert_eq!(seq.len(), k * dim);
             for p in [2, 4, 8] {
                 let par = train_centers_flat(&kernel, &flat_vecs, k, 8, p, &|| Ok(())).unwrap();
-                assert_eq!(seq.len(), par.len());
-                assert!(
-                    seq.iter()
-                        .zip(&par)
-                        .all(|(x, y)| x.to_bits() == y.to_bits())
-                );
+                assert_bits_eq(&seq, &par, "flat training across thread counts");
             }
         }
 
@@ -1429,171 +1424,189 @@ mod tests {
         let seq_h = train_centers_hierarchical_flat(&kernel, &flat, hk, 6, 1, &|| Ok(())).unwrap();
         let par_h = train_centers_hierarchical_flat(&kernel, &flat, hk, 6, 4, &|| Ok(())).unwrap();
         assert_eq!(seq_h.len(), hk * hdim);
+        assert_bits_eq(&seq_h, &par_h, "hierarchical training across thread counts");
+    }
+
+    fn assert_bits_eq(a: &[f32], b: &[f32], what: &str) {
         assert!(
-            seq_h
-                .iter()
-                .zip(&par_h)
-                .all(|(x, y)| x.to_bits() == y.to_bits())
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{what} must be bit-identical"
         );
     }
 
-    #[test]
-    fn lloyd_revives_dead_clusters_across_metrics_and_stays_bit_deterministic() {
-        let (dim, n, k) = (16_usize, 128_usize, 8_usize);
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = VectorKernel::new(dim, metric, [23; 32]).unwrap();
-            let mut flat_vecs = Vec::with_capacity(n * dim);
-            for i in 0..n {
-                let cluster = i % 4;
-                let raw: Vec<f32> = (0..dim)
-                    .map(|d| {
-                        let base = if d % 4 == cluster { 10.0 } else { 0.25 };
-                        base + (((i * 17 + d * 13) % 31) as f32) * 0.05
-                    })
-                    .collect();
-                flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
-            }
-            let vecs_max_abs = max_abs_finite(&flat_vecs);
+    /// Per-cluster labels and counts of `vecs` under `centers`.
+    fn assignments(
+        kernel: &VectorKernel,
+        vecs: &[f32],
+        centers: &[f32],
+    ) -> (Vec<usize>, Vec<usize>) {
+        let use_f32 = safe_for_f32_pair(kernel, max_abs_finite(vecs), max_abs_finite(centers));
+        let mut labels = vec![0_usize; vecs.len() / kernel.dimension()];
+        nearest_centers_flat(kernel, vecs, centers, use_f32, &mut labels);
+        let mut counts = vec![0_usize; centers.len() / kernel.dimension()];
+        for &l in &labels {
+            counts[l] += 1;
+        }
+        (labels, counts)
+    }
 
-            // Duplicate center 0 across slots 5..8 so 3 clusters start dead (`count == 0`).
-            let mut init_centers = Vec::with_capacity(k * dim);
-            for c in 0..5 {
-                let row = (c * 7) % n;
-                init_centers.extend_from_slice(&flat_vecs[row * dim..(row + 1) * dim]);
-            }
-            for _ in 5..k {
-                init_centers.extend_from_slice(&flat_vecs[..dim]);
-            }
-
-            let mut seq = init_centers.clone();
-            let mut par = init_centers;
+    /// Runs Lloyd from `init` with 1 and 4 workers and asserts bit-identical centers, finite
+    /// components, at least `min_count` rows per cluster, and (when `exact_means`) every final
+    /// centroid equal to the exact `f64` mean of its rows. Returns the per-cluster counts.
+    fn check_lloyd(
+        kernel: &VectorKernel,
+        vecs: &[f32],
+        init: &[f32],
+        max_iters: usize,
+        revival: RevivalPolicy,
+        min_count: usize,
+        exact_means: bool,
+    ) -> Vec<usize> {
+        let run = |parallelism| {
+            let mut centers = init.to_vec();
+            let params = LloydParams {
+                max_iters,
+                parallelism,
+                revival,
+            };
             run_lloyd_passes_flat(
-                &kernel,
-                &flat_vecs,
-                vecs_max_abs,
-                &mut seq,
-                LloydParams {
-                    max_iters: 6,
-                    parallelism: 1,
-                    revival: RevivalPolicy::EmptyOnly,
-                },
+                kernel,
+                vecs,
+                max_abs_finite(vecs),
+                &mut centers,
+                params,
                 &|| Ok(()),
             )
             .unwrap();
-            run_lloyd_passes_flat(
-                &kernel,
-                &flat_vecs,
-                vecs_max_abs,
-                &mut par,
-                LloydParams {
-                    max_iters: 6,
-                    parallelism: 4,
-                    revival: RevivalPolicy::EmptyOnly,
-                },
-                &|| Ok(()),
-            )
-            .unwrap();
-            assert!(
-                seq.iter()
-                    .zip(&par)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "revival must remain bit-identical across thread counts for {metric:?}"
-            );
-
-            let use_f32 = safe_for_f32_pair(&kernel, vecs_max_abs, max_abs_finite(&seq));
-            let mut labels = vec![0_usize; n];
-            nearest_centers_flat(&kernel, &flat_vecs, &seq, use_f32, &mut labels);
-            let mut counts = vec![0_usize; k];
-            for &l in &labels {
-                counts[l] += 1;
-            }
-            assert!(
-                counts.iter().all(|&c| c > 0),
-                "expected all {k} clusters non-empty after revival for {metric:?}, got {counts:?}"
-            );
-            for c in 0..k {
-                let center = &seq[c * dim..(c + 1) * dim];
-                assert!(center.iter().all(|x| x.is_finite()));
-                if metric == Metric::Cosine {
-                    let norm = kernel.metric_kernel().norm_validated(center);
-                    assert!(
-                        (norm - 1.0).abs() < 1e-5,
-                        "revived Cosine center must remain unit-normalized, got norm={norm}"
-                    );
-                }
-                let expected = kernel
-                    .centroid_mean(
-                        labels.iter().enumerate().filter_map(|(i, &l)| {
-                            (l == c).then_some(&flat_vecs[i * dim..(i + 1) * dim])
-                        }),
-                        2,
-                    )
-                    .unwrap();
-                assert!(
-                    center
-                        .iter()
-                        .zip(expected.components())
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "final non-empty centroid must equal exact f64 cluster mean"
+            centers
+        };
+        let centers = run(1);
+        assert_bits_eq(&centers, &run(4), "Lloyd centers across thread counts");
+        assert!(centers.iter().all(|x| x.is_finite()));
+        let dim = kernel.dimension();
+        let (labels, counts) = assignments(kernel, vecs, &centers);
+        assert!(
+            counts.iter().all(|&c| c >= min_count),
+            "expected >= {min_count} rows per cluster, got {counts:?}"
+        );
+        if exact_means {
+            for (c, center) in centers.chunks_exact(dim).enumerate() {
+                let members = labels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &l)| (l == c).then_some(&vecs[i * dim..(i + 1) * dim]));
+                let expected = kernel.centroid_mean(members, 2).unwrap();
+                assert_bits_eq(
+                    center,
+                    expected.components(),
+                    "final centroid vs exact f64 mean",
                 );
             }
         }
+        counts
     }
 
+    /// Preprocesses `n` rows produced by `row(i)` into one flat matrix.
+    fn flat_rows(kernel: &VectorKernel, n: usize, row: impl Fn(usize) -> Vec<f32>) -> Vec<f32> {
+        (0..n)
+            .flat_map(|i| kernel.preprocess(&row(i)).unwrap().to_vec())
+            .collect()
+    }
+
+    /// Revival datasets: dead clusters and outlier-captured starvation for every metric, plus
+    /// zero-mean, axis-aligned Cosine, and all-duplicate extreme-magnitude donors whose
+    /// multiplicative split collapses and must fall back to a distinct donor member.
     #[test]
-    fn lloyd_revival_handles_zero_axis_aligned_duplicates_extremes_and_bucket_scopes() {
-        // 1. Symmetric L2 pairs around the origin: donor mean is exact zero vector,
-        //    exercising the farthest-distinct-member fallback when multiplicative split collapses.
-        let kernel_l2 = VectorKernel::new(2, Metric::L2, [31; 32]).unwrap();
-        let sym_vecs = vec![-2.0_f32, 0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 3.0];
-        let mut sym_centers = vec![0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0];
-        run_lloyd_passes_flat(
-            &kernel_l2,
-            &sym_vecs,
-            max_abs_finite(&sym_vecs),
-            &mut sym_centers,
-            LloydParams {
-                max_iters: 4,
-                parallelism: 1,
-                revival: RevivalPolicy::EmptyOnly,
-            },
-            &|| Ok(()),
-        )
-        .unwrap();
-        let mut sym_labels = vec![0_usize; 4];
-        nearest_centers_flat(&kernel_l2, &sym_vecs, &sym_centers, true, &mut sym_labels);
-        let mut sym_counts = [0_usize; 3];
-        for &l in &sym_labels {
-            sym_counts[l] += 1;
+    fn lloyd_revival_cases_revive_clusters_and_stay_bit_deterministic() {
+        let dim = 16;
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let kernel = VectorKernel::new(dim, metric, [23; 32]).unwrap();
+
+            // Dead clusters: four true clusters, centers 5..8 duplicate center 0 (`count == 0`).
+            let vecs = flat_rows(&kernel, 128, |i| {
+                (0..dim)
+                    .map(|d| {
+                        let base = if d % 4 == i % 4 { 10.0 } else { 0.25 };
+                        base + (((i * 17 + d * 13) % 31) as f32) * 0.05
+                    })
+                    .collect()
+            });
+            let init: Vec<f32> = (0..8)
+                .flat_map(|c| {
+                    let row = if c < 5 { (c * 7) % 128 } else { 0 };
+                    vecs[row * dim..(row + 1) * dim].to_vec()
+                })
+                .collect();
+            assert!(assignments(&kernel, &vecs, &init).1.contains(&0));
+            check_lloyd(&kernel, &vecs, &init, 6, RevivalPolicy::EmptyOnly, 1, true);
+
+            // Outlier skew: two dense clusters plus four distant singletons, initialized with
+            // every outlier captured as its own center.
+            let (n_dense, n_outliers) = (156, 4);
+            let vecs = flat_rows(&kernel, n_dense + n_outliers, |i| {
+                if i < n_dense {
+                    (0..dim)
+                        .map(|d| {
+                            let base = if d % 2 == i % 2 { 4.0 } else { 0.5 };
+                            base + (((i * 23 + d * 11) % 29) as f32) * 0.12
+                        })
+                        .collect()
+                } else {
+                    let mut raw = vec![0.05_f32; dim];
+                    raw[(i - n_dense) * 4] = -8.0;
+                    raw[(i - n_dense) * 4 + 1] = -6.0;
+                    raw
+                }
+            });
+            let init: Vec<f32> = (0..n_outliers)
+                .map(|o| n_dense + o)
+                .chain((0..4).map(|d| d * 17))
+                .flat_map(|row| vecs[row * dim..(row + 1) * dim].to_vec())
+                .collect();
+            let empty_only =
+                check_lloyd(&kernel, &vecs, &init, 8, RevivalPolicy::EmptyOnly, 1, false);
+            assert_eq!(
+                empty_only.iter().filter(|&&c| c == 1).count(),
+                n_outliers,
+                "EmptyOnly must leave genuine outlier singletons intact for {metric:?}"
+            );
+            let starved = check_lloyd(&kernel, &vecs, &init, 8, RevivalPolicy::Starved, 2, true);
+            assert!(
+                starved.iter().max() < empty_only.iter().max(),
+                "Starved revival must reduce peak cluster size for {metric:?}: {starved:?} vs {empty_only:?}"
+            );
+            // Full `train_centers_flat` (`ClusteringProfile::Coarse`) on the same skewed input.
+            let trained = train_centers_flat(&kernel, &vecs, 8, 8, 1, &|| Ok(())).unwrap();
+            let trained_par = train_centers_flat(&kernel, &vecs, 8, 8, 4, &|| Ok(())).unwrap();
+            assert_bits_eq(
+                &trained,
+                &trained_par,
+                "Coarse training across thread counts",
+            );
+            let (_, counts) = assignments(&kernel, &vecs, &trained);
+            assert!(counts.iter().all(|&c| c >= 2), "{metric:?}: {counts:?}");
         }
-        assert!(sym_counts.iter().all(|&c| c > 0), "got {sym_counts:?}");
 
-        // 2. Axis-aligned Cosine donor (`mean = [1, 0]`): normalized multiplicative split
-        //    collapses back to `[1, 0]`, so fallback seeds from a distinct donor member.
-        let kernel_cos = VectorKernel::new(2, Metric::Cosine, [37; 32]).unwrap();
-        let cos_a = (0.2_f32).cos();
-        let sin_a = (0.2_f32).sin();
-        let cos_vecs = vec![cos_a, sin_a, cos_a, -sin_a, cos_a, sin_a, cos_a, -sin_a];
-        let mut cos_centers = vec![1.0_f32, 0.0, 1.0, 0.0];
-        run_lloyd_passes_flat(
-            &kernel_cos,
+        let l2 = VectorKernel::new(2, Metric::L2, [31; 32]).unwrap();
+        // Symmetric pairs around the origin: the donor mean is the exact zero vector.
+        let sym = [-2.0_f32, 0.0, 2.0, 0.0, 0.0, -3.0, 0.0, 3.0];
+        check_lloyd(&l2, &sym, &[0.0; 6], 4, RevivalPolicy::EmptyOnly, 1, false);
+        // Axis-aligned Cosine donor (`mean = [1, 0]`): the normalized split collapses back.
+        let cos = VectorKernel::new(2, Metric::Cosine, [37; 32]).unwrap();
+        let (c, s) = (0.2_f32.cos(), 0.2_f32.sin());
+        let cos_vecs = [c, s, c, -s, c, s, c, -s];
+        check_lloyd(
+            &cos,
             &cos_vecs,
-            max_abs_finite(&cos_vecs),
-            &mut cos_centers,
-            LloydParams {
-                max_iters: 4,
-                parallelism: 1,
-                revival: RevivalPolicy::EmptyOnly,
-            },
-            &|| Ok(()),
-        )
-        .unwrap();
-        let mut cos_labels = vec![0_usize; 4];
-        nearest_centers_flat(&kernel_cos, &cos_vecs, &cos_centers, true, &mut cos_labels);
-        assert!(cos_labels.contains(&0) && cos_labels.contains(&1));
-
-        // 3. All-duplicate cluster + extreme `f32::MAX` magnitudes stay finite and terminate cleanly.
-        let dup_vecs: Vec<f32> = std::iter::repeat_n([f32::MAX / 1.001, -f32::MAX / 1.001], 6)
+            &[1.0, 0.0, 1.0, 0.0],
+            4,
+            RevivalPolicy::EmptyOnly,
+            1,
+            false,
+        );
+        // All-duplicate cluster at `f32::MAX` magnitudes stays finite and terminates.
+        let big = [f32::MAX / 1.001, -f32::MAX / 1.001];
+        let dup_vecs: Vec<f32> = std::iter::repeat_n(big, 6)
             .flatten()
             .chain([
                 f32::MAX / 2.0,
@@ -1602,231 +1615,20 @@ mod tests {
                 -f32::MAX / 3.0,
             ])
             .collect();
-        let mut dup_centers = vec![
-            f32::MAX / 1.001,
-            -f32::MAX / 1.001,
-            f32::MAX / 2.0,
-            -f32::MAX / 2.0,
-            f32::MAX / 1.001,
-            -f32::MAX / 1.001,
-            f32::MAX / 1.001,
-            -f32::MAX / 1.001,
-        ];
-        run_lloyd_passes_flat(
-            &kernel_l2,
+        let dup_init: Vec<f32> = [big, [f32::MAX / 2.0, -f32::MAX / 2.0], big, big].concat();
+        check_lloyd(
+            &l2,
             &dup_vecs,
-            max_abs_finite(&dup_vecs),
-            &mut dup_centers,
-            LloydParams {
-                max_iters: 5,
-                parallelism: 1,
-                revival: RevivalPolicy::EmptyOnly,
-            },
-            &|| Ok(()),
-        )
-        .unwrap();
-        assert!(dup_centers.iter().all(|x| x.is_finite()));
-
-        // 4. `run_super_lloyd_passes_flat` revives dead clusters strictly within their owning
-        //    super-bucket so centers never jump into another bucket's coordinates.
-        let super_centers = vec![-100.0_f32, 0.0, 100.0, 0.0];
-        let bucket_ranges = [0..2_usize, 2..4_usize];
-        let mut b_vecs = Vec::new();
-        for i in 0..8 {
-            b_vecs.extend_from_slice(&[-100.0 + i as f32, (i % 3) as f32]);
-        }
-        for i in 0..8 {
-            b_vecs.extend_from_slice(&[100.0 + i as f32, (i % 3) as f32]);
-        }
-        // Center 1 is dead (duplicate of center 0) inside bucket 0; bucket 1 has two live centers.
-        let mut b_centers = vec![-100.0_f32, 0.0, -100.0, 0.0, 101.0, 0.0, 106.0, 2.0];
-        run_super_lloyd_passes_flat(
-            &kernel_l2,
-            &b_vecs,
-            max_abs_finite(&b_vecs),
-            &super_centers,
-            &bucket_ranges,
-            &mut b_centers,
-            3,
-            2,
-            &|| Ok(()),
-        )
-        .unwrap();
-        assert!(
-            b_centers[0] < -50.0 && b_centers[2] < -50.0,
-            "bucket 0 centers must remain in bucket 0, got {:?}",
-            &b_centers[..4]
-        );
-        assert!(
-            b_centers[4] > 50.0 && b_centers[6] > 50.0,
-            "bucket 1 centers must remain in bucket 1, got {:?}",
-            &b_centers[4..]
-        );
-        assert_ne!(
-            &b_centers[0..2],
-            &b_centers[2..4],
-            "dead center 1 in bucket 0 must be revived by splitting bucket 0's donor"
+            &dup_init,
+            5,
+            RevivalPolicy::EmptyOnly,
+            0,
+            false,
         );
     }
 
     #[test]
-    fn starved_revival_breaks_outlier_skew_and_stays_bit_deterministic() {
-        let (dim, n_dense, n_outliers, k) = (16_usize, 156_usize, 4_usize, 8_usize);
-        let n = n_dense + n_outliers;
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let kernel = VectorKernel::new(dim, metric, [41; 32]).unwrap();
-            let mut flat_vecs = Vec::with_capacity(n * dim);
-            // 2 dense clusters (78 points each) on positive coordinates.
-            for i in 0..n_dense {
-                let cluster = i % 2;
-                let raw: Vec<f32> = (0..dim)
-                    .map(|d| {
-                        let base = if d % 2 == cluster { 4.0 } else { 0.5 };
-                        base + (((i * 23 + d * 11) % 29) as f32) * 0.12
-                    })
-                    .collect();
-                flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
-            }
-            // 4 distant single-point outliers in orthogonal negative directions.
-            for out_idx in 0..n_outliers {
-                let mut raw = vec![0.05_f32; dim];
-                raw[out_idx * 4] = -8.0;
-                raw[out_idx * 4 + 1] = -6.0;
-                flat_vecs.extend_from_slice(&kernel.preprocess(&raw).unwrap());
-            }
-            let vecs_max_abs = max_abs_finite(&flat_vecs);
-
-            // Worst-case outlier-captured initialization: 4 outliers + 4 dense points.
-            let mut init_centers = Vec::with_capacity(k * dim);
-            for out_idx in 0..n_outliers {
-                let row = n_dense + out_idx;
-                init_centers.extend_from_slice(&flat_vecs[row * dim..(row + 1) * dim]);
-            }
-            for dense_idx in 0..(k - n_outliers) {
-                let row = dense_idx * 17;
-                init_centers.extend_from_slice(&flat_vecs[row * dim..(row + 1) * dim]);
-            }
-
-            let count_assignments = |centers: &[f32]| -> (Vec<usize>, Vec<usize>) {
-                let use_f32 = safe_for_f32_pair(&kernel, vecs_max_abs, max_abs_finite(centers));
-                let mut labels = vec![0_usize; n];
-                nearest_centers_flat(&kernel, &flat_vecs, centers, use_f32, &mut labels);
-                let mut counts = vec![0_usize; k];
-                for &l in &labels {
-                    counts[l] += 1;
-                }
-                (labels, counts)
-            };
-
-            let mut empty_only = init_centers.clone();
-            run_lloyd_passes_flat(
-                &kernel,
-                &flat_vecs,
-                vecs_max_abs,
-                &mut empty_only,
-                LloydParams {
-                    max_iters: 8,
-                    parallelism: 1,
-                    revival: RevivalPolicy::EmptyOnly,
-                },
-                &|| Ok(()),
-            )
-            .unwrap();
-            let (_, empty_only_counts) = count_assignments(&empty_only);
-            let empty_only_singletons = empty_only_counts.iter().filter(|&&c| c == 1).count();
-            assert_eq!(
-                empty_only_singletons, n_outliers,
-                "EmptyOnly must leave genuine small/outlier singletons intact for {metric:?}, got {empty_only_counts:?}"
-            );
-
-            let mut starved_seq = init_centers.clone();
-            let mut starved_par = init_centers;
-            run_lloyd_passes_flat(
-                &kernel,
-                &flat_vecs,
-                vecs_max_abs,
-                &mut starved_seq,
-                LloydParams {
-                    max_iters: 8,
-                    parallelism: 1,
-                    revival: RevivalPolicy::Starved,
-                },
-                &|| Ok(()),
-            )
-            .unwrap();
-            run_lloyd_passes_flat(
-                &kernel,
-                &flat_vecs,
-                vecs_max_abs,
-                &mut starved_par,
-                LloydParams {
-                    max_iters: 8,
-                    parallelism: 4,
-                    revival: RevivalPolicy::Starved,
-                },
-                &|| Ok(()),
-            )
-            .unwrap();
-            assert!(
-                starved_seq
-                    .iter()
-                    .zip(&starved_par)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "Starved revival must be bit-identical across thread counts for {metric:?}"
-            );
-
-            let (labels, starved_counts) = count_assignments(&starved_seq);
-            let starved_min = starved_counts.iter().copied().min().unwrap();
-            let starved_max = starved_counts.iter().copied().max().unwrap();
-            let empty_only_max = empty_only_counts.iter().copied().max().unwrap();
-            assert!(
-                starved_min >= 2,
-                "Starved revival must eliminate outlier singletons for {metric:?}, got {starved_counts:?}"
-            );
-            assert!(
-                starved_max < empty_only_max,
-                "Starved revival must reduce peak cluster size for {metric:?}: starved={starved_counts:?} vs empty_only={empty_only_counts:?}"
-            );
-            for c in 0..k {
-                let center = &starved_seq[c * dim..(c + 1) * dim];
-                assert!(center.iter().all(|x| x.is_finite()));
-                let expected = kernel
-                    .centroid_mean(
-                        labels.iter().enumerate().filter_map(|(i, &l)| {
-                            (l == c).then_some(&flat_vecs[i * dim..(i + 1) * dim])
-                        }),
-                        2,
-                    )
-                    .unwrap();
-                assert!(
-                    center
-                        .iter()
-                        .zip(expected.components())
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "final centroid must equal exact f64 cluster mean for {metric:?}"
-                );
-            }
-
-            // Full `train_centers_flat` (`ClusteringProfile::Coarse`) stays bit-deterministic
-            // and free of outlier singletons on the same skewed input.
-            let trained_seq = train_centers_flat(&kernel, &flat_vecs, k, 8, 1, &|| Ok(())).unwrap();
-            let trained_par = train_centers_flat(&kernel, &flat_vecs, k, 8, 4, &|| Ok(())).unwrap();
-            assert!(
-                trained_seq
-                    .iter()
-                    .zip(&trained_par)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-            );
-            let (_, trained_counts) = count_assignments(&trained_seq);
-            assert!(
-                trained_counts.iter().all(|&c| c >= 2),
-                "Coarse profile must avoid singletons for {metric:?}, got {trained_counts:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn super_lloyd_uses_exact_f64_when_magnitudes_exceed_f32_range() {
+    fn super_lloyd_uses_exact_f64_at_extreme_magnitudes_and_revives_within_buckets() {
         let dim = 4;
         let kernel = VectorKernel::new(dim, Metric::L2, [0x42; 32]).unwrap();
         // Two super-buckets with 2 centers each at `1e19` scale (forces `!use_f32`).
@@ -1883,11 +1685,37 @@ mod tests {
         )
         .unwrap();
         assert!(flat_centers.iter().all(|v| v.is_finite()));
-        assert!(
-            flat_centers
-                .iter()
-                .zip(&centers_par)
-                .all(|(a, b)| a.to_bits() == b.to_bits())
+        assert_bits_eq(
+            &flat_centers,
+            &centers_par,
+            "super-Lloyd centers across thread counts",
         );
+
+        // Revival stays inside each center's owning super-bucket: dead center 1 (a duplicate of
+        // center 0) is revived from bucket 0's donor and never jumps into bucket 1.
+        let kernel = VectorKernel::new(2, Metric::L2, [31; 32]).unwrap();
+        let b_vecs: Vec<f32> = [-100.0_f32, 100.0]
+            .iter()
+            .flat_map(|&x| (0..8).flat_map(move |i| [x + i as f32, (i % 3) as f32]))
+            .collect();
+        let mut b_centers = vec![-100.0_f32, 0.0, -100.0, 0.0, 101.0, 0.0, 106.0, 2.0];
+        run_super_lloyd_passes_flat(
+            &kernel,
+            &b_vecs,
+            max_abs_finite(&b_vecs),
+            &[-100.0, 0.0, 100.0, 0.0],
+            &[0..2, 2..4],
+            &mut b_centers,
+            3,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(
+            b_centers[0] < -50.0 && b_centers[2] < -50.0,
+            "{b_centers:?}"
+        );
+        assert!(b_centers[4] > 50.0 && b_centers[6] > 50.0, "{b_centers:?}");
+        assert_ne!(&b_centers[0..2], &b_centers[2..4]);
     }
 }

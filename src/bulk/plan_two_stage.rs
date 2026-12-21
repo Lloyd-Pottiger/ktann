@@ -1170,11 +1170,10 @@ mod tests {
         BulkWorkerOptions, DataType, FieldId, FieldSchema, IndexConfig, Metric, Value,
     };
     use crate::bulk::BuildSpec;
+    use crate::bulk::test_support::assert_send_sync;
     use crate::storage::backend::HardLimits;
     use crate::storage::test_support::test_manifest;
     use crate::storage::values::IndexLifecycle;
-
-    fn assert_send_sync<T: Send + Sync>() {}
 
     fn building_spec(config: IndexConfig, id: u64, seed: u8) -> BuildSpec {
         let manifest =

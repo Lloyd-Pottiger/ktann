@@ -1,4 +1,4 @@
-//! Sharded Bulk Build parity tests: resident vs. disk spill, online codec parity,
+//! Sharded Bulk Build parity tests: resident round trips, online codec parity,
 //! canonical key ordering, cross-segment deduplication, and payload residency.
 
 use std::fs;
@@ -127,9 +127,10 @@ async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
-    // Cover all three metrics, both keyed (0 leaf fields) and unkeyed (projected leaf fields)
-    // layouts, and all three build modes without repeating orthogonal combinations.
+async fn resident_build_round_trips_records_and_matches_online_leaf_values() {
+    // Cover all three metrics and both keyed (0 leaf fields) and unkeyed (projected leaf
+    // fields) layouts. Resident vs. spill serving-byte parity is covered by
+    // `distributed::drivers_write_identical_serving_bytes`.
     for (metric, keyed) in [
         (Metric::L2, false),
         (Metric::L2, true),
@@ -142,113 +143,62 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         let cfg = config(metric, keyed);
         let records: Arc<Vec<Record>> = Arc::new((0..73).rev().map(record).collect());
 
-        // Build 1: zero-disk in-memory mode with workspace supplied (still zero disk I/O).
-        let job_mem = rt.start_bulk_build("bulk-mem", cfg.clone()).await.unwrap();
-        let work_mem = directory.path().join("work-mem");
-        fs::create_dir(&work_mem).unwrap();
-        let recs_mem = Arc::clone(&records);
-        let (idx_mem, rep_mem) = job_mem
+        // Zero-disk resident mode even with a workspace supplied.
+        let job = rt.start_bulk_build("bulk", cfg.clone()).await.unwrap();
+        let workspace = directory.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let (index, report) = job
             .complete_with_report(
-                super::common::record_stream(recs_mem),
+                super::common::record_stream(records),
                 construction_options(),
                 BulkWorkerOptions::new()
-                    .with_workspace(work_mem.clone())
+                    .with_workspace(workspace.clone())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert!(rep_mem.in_memory_mode);
-        assert_eq!(rep_mem.scratch_written_bytes, 0);
+        assert!(report.in_memory_mode);
+        assert_eq!(report.scratch_written_bytes, 0);
         assert!(
-            fs::read_dir(&work_mem).unwrap().next().is_none(),
+            fs::read_dir(&workspace).unwrap().next().is_none(),
             "zero-disk in_memory_mode must not create workspace files"
         );
 
-        // Build 2: constrained spill mode (`memory_bytes` forces disk spill).
-        let job_disk = rt.start_bulk_build("bulk-disk", cfg.clone()).await.unwrap();
-        let work_disk = directory.path().join("work-disk");
-        fs::create_dir(&work_disk).unwrap();
-        let disk_opts = BulkWorkerOptions::new()
-            .with_workspace(work_disk)
-            .unwrap()
-            .with_memory_bytes(8 * 1024) // < needed resident footprint, >= 16 rows
-            .unwrap();
-        let recs_disk = Arc::clone(&records);
-        let (idx_disk, rep_disk) = job_disk
-            .complete_with_report(
-                super::common::record_stream(recs_disk),
-                construction_options(),
-                disk_opts,
-            )
-            .await
-            .unwrap();
-        assert!(!rep_disk.in_memory_mode);
-        assert!(rep_disk.scratch_written_bytes > 0);
-
-        // Build 3: spill mode with multi-round refinement (heavy + light shards).
-        let job_disk_ref = rt
-            .start_bulk_build("bulk-disk-ref", cfg.clone())
-            .await
-            .unwrap();
-        let work_disk_ref = directory.path().join("work-disk-ref");
-        fs::create_dir(&work_disk_ref).unwrap();
-        let disk_ref_opts = BulkWorkerOptions::new()
-            .with_workspace(work_disk_ref)
-            .unwrap()
-            .with_memory_bytes(16 * 1024)
-            .unwrap();
-        let recs_ref = Arc::clone(&records);
-        let (idx_disk_ref, rep_disk_ref) = job_disk_ref
-            .complete_with_report(
-                super::common::record_stream(recs_ref),
-                construction_options().with_refinement_rounds(2).unwrap(),
-                disk_ref_opts,
-            )
-            .await
-            .unwrap();
-        assert!(!rep_disk_ref.in_memory_mode);
-        assert!(rep_disk_ref.scratch_written_bytes > 0);
-        assert_eq!(
-            job_disk_ref.status().await.unwrap(),
-            BulkBuildStatus::Published
-        );
-
-        for idx in [&idx_mem, &idx_disk, &idx_disk_ref] {
-            assert_verified(idx, Some(73)).await;
-            for id in 0..73 {
-                let expected = record(id);
-                let actual = idx
-                    .get(expected.id().clone(), GetOptions::default().with_payload())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(actual.vector(), expected.vector());
-                assert_eq!(actual.fields(), expected.fields());
-                let payload = expected.payload().map_or(PayloadProjection::Absent, |p| {
-                    PayloadProjection::Present(p.clone())
-                });
-                assert_eq!(actual.payload(), &payload);
-            }
-            // Activation deletes the transient `BuildState` and `UnitAttempt` rows atomically.
-            let lid = idx.logical_index_id();
-            let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-            assert!(
-                rtxn.get_raw(Bytes::from(keys::build_state_key(lid)))
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                rtxn.get_raw(Bytes::from(keys::unit_attempt_key(lid, 0)))
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+        assert_verified(&index, Some(73)).await;
+        for id in 0..73 {
+            let expected = record(id);
+            let actual = index
+                .get(expected.id().clone(), GetOptions::default().with_payload())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(actual.vector(), expected.vector());
+            assert_eq!(actual.fields(), expected.fields());
+            let payload = expected.payload().map_or(PayloadProjection::Absent, |p| {
+                PayloadProjection::Present(p.clone())
+            });
+            assert_eq!(actual.payload(), &payload);
         }
+        // Activation deletes the transient `BuildState` and `UnitAttempt` rows atomically.
+        let lid = index.logical_index_id();
+        let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
+        assert!(
+            rtxn.get_raw(Bytes::from(keys::build_state_key(lid)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rtxn.get_raw(Bytes::from(keys::unit_attempt_key(lid, 0)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(rtxn);
 
         // Idempotent `complete_with_report` after publication returns the Active index
         // without reading reclaimed `BuildState` counts or re-reading the source.
-        let (idx_again, rep_again) = job_mem
+        let (idx_again, rep_again) = job
             .complete_with_report(
                 std::iter::empty,
                 construction_options(),
@@ -256,21 +206,21 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             )
             .await
             .unwrap();
-        assert_eq!(idx_again.logical_index_id(), idx_mem.logical_index_id());
+        assert_eq!(idx_again.logical_index_id(), index.logical_index_id());
         assert_eq!(rep_again.records, 0);
-        assert_eq!(rep_again.rotation_seed, rep_mem.rotation_seed);
+        assert_eq!(rep_again.rotation_seed, report.rotation_seed);
 
         // Compare Leaf Entry field projections against online inserts sharing
         // rotation_seed; codes differ because Bulk Build centers each leaf on
         // its centroid while an online root leaf centers on its first vector.
         let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
         let raw_manifest = rtxn
-            .get_raw(Bytes::from(keys::manifest_key(idx_mem.logical_index_id())))
+            .get_raw(Bytes::from(keys::manifest_key(index.logical_index_id())))
             .await
             .unwrap()
             .expect("manifest");
         let manifest =
-            IndexManifest::decode_for_id(idx_mem.logical_index_id(), &raw_manifest).unwrap();
+            IndexManifest::decode_for_id(index.logical_index_id(), &raw_manifest).unwrap();
         drop(rtxn);
         let online = rt.create_index("online", cfg.clone()).await.unwrap();
         let online_manifest = IndexManifest::new(

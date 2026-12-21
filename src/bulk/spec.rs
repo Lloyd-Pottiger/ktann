@@ -384,9 +384,8 @@ impl fmt::Debug for BuildSpec {
 mod tests {
     use super::*;
     use crate::api::{DataType, ErrorKind, FieldId, FieldSchema, Metric, Value};
+    use crate::bulk::test_support::{assert_send_sync, building_manifest};
     use crate::storage::test_support::test_manifest;
-
-    fn assert_send_sync<T: Send + Sync>() {}
 
     #[test]
     fn build_spec_round_trips_and_rejects_corrupt_active_and_zero_limits() {
@@ -474,7 +473,7 @@ mod tests {
             .unwrap()
             .with_tree_key_fields(vec![FieldId(0)])
             .unwrap();
-        let manifest = test_manifest(1, config, [3; 32]).with_lifecycle(IndexLifecycle::Building);
+        let manifest = building_manifest(config, 3);
         let spec = BuildSpec::from_bytes(
             &BuildSpec::new(
                 manifest,
