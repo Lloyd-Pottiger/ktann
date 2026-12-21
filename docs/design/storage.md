@@ -110,9 +110,10 @@ snapshot) and may coalesce up to three adjacent equal-length keys (notably
 retains read-your-writes for `WriteMode::Standard` and disables it for
 `WriteMode::BlindBulk`. Snapshot expiry during an operation read
 (`1007 transaction_too_old`, 5s native window) surfaces directly as `Backend`
-rather than `RetryableAbort`, since a replay would expire again; at commit,
-`1007` is a definite not-committed `RetryableAbort`, because it also follows
-cluster recoveries. Native affected-data accounting maps oversized
+rather than `RetryableAbort`, because a replay of a read that outlived the
+window would typically expire again; this includes read expiry caused by
+cluster recovery. At commit, `1007` is a definite not-committed
+`RetryableAbort`, because it also follows cluster recoveries. Native affected-data accounting maps oversized
 transactions to `TransactionTooLarge`.
 Callers must not set causal-read-risky or GRV-cache options on the `Database`
 they pass in, because those options let a new transaction miss acknowledged

@@ -18,8 +18,9 @@
 //! [`TxnPriority::Background`] to `PriorityBatch`, and surfaces native error
 //! `2101` (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
 //! Native `1007` (`transaction_too_old`) during an operation read surfaces as
-//! `ErrorKind::Backend`, because replaying the same long read would expire
-//! again; at commit it is a definite not-committed `ErrorKind::RetryableAbort`,
+//! `ErrorKind::Backend`, because a replay of a read that outlived the window
+//! would typically expire again; this includes read expiry caused by cluster
+//! recovery. At commit it is a definite not-committed `ErrorKind::RetryableAbort`,
 //! as FoundationDB raises it for any stale read version, including one that
 //! spans a cluster recovery.
 
