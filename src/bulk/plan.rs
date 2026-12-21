@@ -2739,54 +2739,7 @@ fn compute_light_tree_key_bounds(
 mod tests {
     use super::*;
     use crate::api::{DataType, Metric, Value};
-
-    /// End to end through `build_from_sample` with a small internal fan-out: the old
-    /// `max(4 * min_internal * max_leaf, 16,384)`-row target would give a 3-level heavy tree
-    /// more shards (one level-2 node each) than one root's `3/4 * max_internal`, while the
-    /// grown target keeps them under it.
-    #[test]
-    fn build_from_sample_sizes_three_level_heavy_shards_under_one_root() {
-        let config = IndexConfig::new(2, Metric::L2)
-            .unwrap()
-            .with_internal_partition_entries(4, 128)
-            .unwrap();
-        let max_internal = u64::from(config.max_internal_partition_entries());
-        let manifest = IndexManifest::new(
-            crate::storage::values::IndexLifecycle::Building,
-            crate::api::LogicalIndexId::new(1).unwrap(),
-            config.clone(),
-            [3; 32],
-        )
-        .unwrap();
-        // The sample stands for `total` rows, so the plan sizes a 2M-row tree from it.
-        let total = 2_000_000_u64;
-        assert!(total > super::super::stage::three_level_row_threshold(&config));
-        let old_target = 16_384_u64;
-        assert!(total.div_ceil(old_target) > max_internal * 3 / 4);
-        let sample = (0..16_384_u32).map(|i| {
-            let x = (i.wrapping_mul(2_654_435_761) % 10_007) as f32;
-            let y = (i.wrapping_mul(40_503) % 9_973) as f32;
-            Record::new(Bytes::copy_from_slice(&i.to_be_bytes()), vec![x, y], vec![])
-        });
-        let (plan, fp) = ShardPlan::build_from_sample(
-            sample,
-            Some(total),
-            &manifest,
-            1_024,
-            64 << 20,
-            2,
-            FootprintMode::Skip,
-            &|| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(fp.seen, 16_384);
-        assert_eq!(plan.heavy_trees.len(), 1);
-        let shards = u64::from(plan.heavy_trees[0].shard_count);
-        assert!(
-            shards >= 2 && shards <= max_internal * 3 / 4,
-            "{shards} shards"
-        );
-    }
+    use crate::bulk::test_support::building_manifest;
 
     /// Plan math at `10^8..10^10` rows with the default `64..512` leaves and
     /// `64..4,096` internal capacities at `768` dimensions: a 3-level-capable heavy tree
@@ -2857,15 +2810,45 @@ mod tests {
             three_level_shard_rows(10_000_000, base, usize::MAX, &config),
             base
         );
-    }
 
-    fn building_manifest(dim: usize, metric: Metric, seed: u8) -> IndexManifest {
-        crate::storage::test_support::test_manifest(
-            1,
-            IndexConfig::new(dim, metric).unwrap(),
-            [seed; 32],
+        // End to end through `build_from_sample` with a small internal fan-out: the old
+        // `max(4 * min_internal * max_leaf, 16,384)`-row target would give a 3-level heavy tree
+        // more shards (one level-2 node each) than one root's `3/4 * max_internal`, while the
+        // grown target keeps them under it.
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_internal_partition_entries(4, 128)
+            .unwrap();
+        let max_internal = u64::from(config.max_internal_partition_entries());
+        let manifest = building_manifest(config.clone(), 3);
+        // The sample stands for `total` rows, so the plan sizes a 2M-row tree from it.
+        let total = 2_000_000_u64;
+        assert!(total > super::super::stage::three_level_row_threshold(&config));
+        let old_target = 16_384_u64;
+        assert!(total.div_ceil(old_target) > max_internal * 3 / 4);
+        let sample = (0..16_384_u32).map(|i| {
+            let x = (i.wrapping_mul(2_654_435_761) % 10_007) as f32;
+            let y = (i.wrapping_mul(40_503) % 9_973) as f32;
+            Record::new(Bytes::copy_from_slice(&i.to_be_bytes()), vec![x, y], vec![])
+        });
+        let (plan, fp) = ShardPlan::build_from_sample(
+            sample,
+            Some(total),
+            &manifest,
+            1_024,
+            64 << 20,
+            2,
+            FootprintMode::Skip,
+            &|| Ok(()),
         )
-        .with_lifecycle(crate::storage::values::IndexLifecycle::Building)
+        .unwrap();
+        assert_eq!(fp.seen, 16_384);
+        assert_eq!(plan.heavy_trees.len(), 1);
+        let shards = u64::from(plan.heavy_trees[0].shard_count);
+        assert!(
+            shards >= 2 && shards <= max_internal * 3 / 4,
+            "{shards} shards"
+        );
     }
 
     fn heavy_plan(
@@ -2955,8 +2938,8 @@ mod tests {
     }
 
     #[test]
-    fn super_index_bounds_and_routing_match_single_row_routing() {
-        let manifest4 = building_manifest(4, Metric::L2, 5);
+    fn super_index_routing_matches_single_row_routing_at_any_magnitude() {
+        let manifest4 = building_manifest(IndexConfig::new(4, Metric::L2).unwrap(), 5);
         let kernel = manifest4.vector_kernel().unwrap();
         let below_count = SUPER_INDEX_MIN_CENTERS - 1;
         let below_f32: Vec<f32> = (0..below_count)
@@ -2998,10 +2981,8 @@ mod tests {
                 assert_eq!(routed, p.route_shard(kernel, &tk, row));
             }
         }
-    }
 
-    #[test]
-    fn super_index_and_routing_handle_extreme_magnitudes_without_overflow() {
+        // Extreme `1e19` magnitudes route through super-children without overflow.
         let dim = 4;
         let kernel = VectorKernel::new(dim, Metric::L2, [0x42; 32]).unwrap();
         let super_centers: Vec<f32> = vec![
@@ -3097,13 +3078,7 @@ mod tests {
             .unwrap()
             .with_leaf_partition_entries(4, 16)
             .unwrap();
-        let manifest = IndexManifest::new(
-            crate::storage::values::IndexLifecycle::Building,
-            crate::api::LogicalIndexId::new(1).unwrap(),
-            config,
-            [7; 32],
-        )
-        .unwrap();
+        let manifest = building_manifest(config, 7);
         let mut records = Vec::new();
         let mut next_id = 0_u32;
         for i in 0..400_u32 {
@@ -3161,10 +3136,7 @@ mod tests {
             assert!(shard >= prev_shard && shard < plan.total_shards);
             prev_shard = shard;
         }
-    }
 
-    #[test]
-    fn truncated_heavy_candidates_reenter_light_tree_key_bounds_in_order() {
         // More than `MAX_TOTAL_SHARDS / 2` heavy candidates force `allocate_shard_budgets`
         // to demote the smallest heavy candidates back into the light pool.
         let total_candidates = (MAX_TOTAL_SHARDS / 2) + 20;
@@ -3356,7 +3328,7 @@ mod tests {
         // 1. InnerProduct must route by L2 clustering geometry (norm shells), NOT `-dot`.
         //    Center 0 = [1, 0, 0, 0], Center 1 = [10, 0, 0, 0]. A query at [1.1, 0, 0, 0]
         //    has a larger inner product with Center 1, but is closer in L2 to Center 0.
-        let ip_manifest = building_manifest(4, Metric::InnerProduct, 13);
+        let ip_manifest = building_manifest(IndexConfig::new(4, Metric::InnerProduct).unwrap(), 13);
         let ip_kernel = ip_manifest.vector_kernel().unwrap();
         let ip_centers =
             PackedI8Centers::from_flat_f32(4, &[1.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0]).unwrap();
@@ -3374,7 +3346,7 @@ mod tests {
         assert_eq!(out, [0, 1, 0]);
 
         // 2. Cosine routes by `-dot`, and duplicate centers tie-break to lowest shard index.
-        let cos_manifest = building_manifest(4, Metric::Cosine, 17);
+        let cos_manifest = building_manifest(IndexConfig::new(4, Metric::Cosine).unwrap(), 17);
         let cos_kernel = cos_manifest.vector_kernel().unwrap();
         let cos_centers = PackedI8Centers::from_flat_f32(
             4,
@@ -3395,7 +3367,7 @@ mod tests {
 
         // 3. Super-index routing with overlapping sorted candidate lists matches exhaustive
         //    scoring over their union and breaks ties by lowest center index.
-        let l2_manifest = building_manifest(4, Metric::L2, 19);
+        let l2_manifest = building_manifest(IndexConfig::new(4, Metric::L2).unwrap(), 19);
         let l2_kernel = l2_manifest.vector_kernel().unwrap();
         let centers_f32 = vec![
             0.0, 0.0, 0.0, 0.0, // 0
@@ -3508,7 +3480,7 @@ mod tests {
     #[test]
     fn salted_i8_centers_handle_exact_and_near_duplicate_spikes_and_remap() {
         let dim = 8_usize;
-        let manifest = building_manifest(dim, Metric::L2, 23);
+        let manifest = building_manifest(IndexConfig::new(dim, Metric::L2).unwrap(), 23);
         let kernel = manifest.vector_kernel().unwrap();
 
         let n = 1_024_usize;
@@ -3603,7 +3575,7 @@ mod tests {
         // Shard 1 (center 1) is under `min_leaf = 10` and must coalesce into sibling shard 2
         // (same center 1), NOT shard 0 (center 0).
         let remap = compute_shard_remap(
-            building_manifest(4, Metric::L2, 29)
+            building_manifest(IndexConfig::new(4, Metric::L2).unwrap(), 29)
                 .vector_kernel()
                 .unwrap(),
             &remap_plan,
@@ -3633,7 +3605,7 @@ mod tests {
             total_shards: 10,
         };
         let pack_remap = compute_shard_remap(
-            building_manifest(4, Metric::L2, 29)
+            building_manifest(IndexConfig::new(4, Metric::L2).unwrap(), 29)
                 .vector_kernel()
                 .unwrap(),
             &pack_plan,
@@ -3808,7 +3780,7 @@ mod tests {
         //    initially-empty shards, and both L2 and Cosine metrics.
         for metric in [Metric::L2, Metric::Cosine] {
             let dim = 8_usize;
-            let manifest = building_manifest(dim, metric, 31);
+            let manifest = building_manifest(IndexConfig::new(dim, metric).unwrap(), 31);
             let kernel = manifest.vector_kernel().unwrap();
             let mut flat = Vec::new();
             for c in 0..12_usize {
@@ -3850,7 +3822,7 @@ mod tests {
         //    deterministic, idempotent, conserves all rows, and leaves every surviving shard >= floor.
         let dim = 16_usize;
         let k = 512_usize;
-        let manifest = building_manifest(dim, Metric::L2, 37);
+        let manifest = building_manifest(IndexConfig::new(dim, Metric::L2).unwrap(), 37);
         let kernel = manifest.vector_kernel().unwrap();
         let mut flat = Vec::with_capacity(k * dim);
         for i in 0..k {

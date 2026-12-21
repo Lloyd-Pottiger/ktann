@@ -19,6 +19,8 @@ pub(crate) mod sharded;
 pub(crate) mod spec;
 pub(crate) mod spill;
 pub(crate) mod stage;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) use plan::ShardPlan;
 pub use plan_two_stage::{CoarsePlan, PlanBucket};

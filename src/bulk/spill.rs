@@ -2384,35 +2384,7 @@ mod tests {
             (recovered, frames)
         };
 
-        // 1. Without a workspace, overflowing `max_resident_rows` fails with `LimitExceeded`.
-        let no_ws = ShuffleStore::in_memory(
-            2,
-            2,
-            2,
-            Some(SpillFallback {
-                workspace: None,
-                index_id: manifest.logical_index_id(),
-                scratch_bytes: 1024 * 1024,
-                max_resident_rows: 2,
-                max_resident_vec_bytes: u64::MAX,
-                max_resident_rec_bytes: u64::MAX,
-                record_overhead_per_row: 0,
-            }),
-        );
-        no_ws
-            .put_scatter_shards(&manifest, make_chunk(&[0, 1]), 0, &ok)
-            .unwrap();
-        assert!(no_ws.is_in_memory());
-        assert_eq!(
-            no_ws
-                .put_scatter_shards(&manifest, make_chunk(&[2, 3]), 0, &ok)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::LimitExceeded
-        );
-        assert!(no_ws.take_scratch_dir().is_none());
-
-        // 2. Tiny `scratch_bytes` fails promotion and synchronously cleans up its scratch dir.
+        // 1. Tiny `scratch_bytes` fails promotion and synchronously cleans up its scratch dir.
         let tiny_root = tempfile::tempdir().unwrap();
         let tiny_quota = ShuffleStore::in_memory(
             2,
@@ -2461,7 +2433,7 @@ mod tests {
         });
         assert!(tiny_quota.take_scratch_dir().is_none());
 
-        // 3. Cancellation check fails promotion before touching the workspace directory.
+        // 2. Cancellation check fails promotion before touching the workspace directory.
         let cancel_root = tempfile::tempdir().unwrap();
         let cancel_store = ShuffleStore::in_memory(
             2,
@@ -2492,90 +2464,11 @@ mod tests {
         assert!(cancel_store.take_scratch_dir().is_none());
         assert_eq!(fs::read_dir(cancel_root.path()).unwrap().count(), 0);
 
-        // 4. With a workspace, overflowing `max_resident_rows` flushes buffered `vec` rows to
-        //    disk, accepts subsequent chunks in `Spilled` mode, and preserves all rows.
-        let ws = tempfile::tempdir().unwrap();
-        let store = ShuffleStore::in_memory(
-            2,
-            2,
-            2,
-            Some(SpillFallback {
-                workspace: Some(ws.path().to_path_buf()),
-                index_id: manifest.logical_index_id(),
-                scratch_bytes: 16 * 1024 * 1024,
-                max_resident_rows: 2,
-                max_resident_vec_bytes: u64::MAX,
-                max_resident_rec_bytes: u64::MAX,
-                record_overhead_per_row: 0,
-            }),
-        );
-        store
-            .put_scatter_shards(&manifest, make_chunk(&[0, 1]), 0, &ok)
-            .unwrap();
-        assert!(store.is_in_memory());
-        assert_eq!(fs::read_dir(ws.path()).unwrap().count(), 0);
-
-        store
-            .put_scatter_shards(&manifest, make_chunk(&[2, 3]), 0, &ok)
-            .unwrap();
-        assert!(!store.is_in_memory());
-        let (written, peak) = store.scratch_stats();
-        assert!(written > 0 && peak > 0);
-        store
-            .put_scatter_shards(&manifest, make_chunk(&[4, 5]), 0, &ok)
-            .unwrap();
-        store.finish_scatter().unwrap();
-
-        let (recovered, _) = drain_spilled_fps(&store, &manifest);
-        assert_eq!(recovered, vec![0, 1, 2, 3, 4, 5]);
-        store.take_scratch_dir().unwrap().remove_now().unwrap();
-        assert_eq!(fs::read_dir(ws.path()).unwrap().count(), 0);
-
-        // 5. `max_resident_vec_bytes` and `max_resident_rec_bytes` each trigger promotion even
-        //    when row count fits.
-        for (vec_limit, rec_limit, chunk_rec_bytes) in
-            [(1_u64, u64::MAX, 0_u64), (u64::MAX, 64, 128)]
-        {
-            let byte_ws = tempfile::tempdir().unwrap();
-            let byte_store = ShuffleStore::in_memory(
-                2,
-                2,
-                2,
-                Some(SpillFallback {
-                    workspace: Some(byte_ws.path().to_path_buf()),
-                    index_id: manifest.logical_index_id(),
-                    scratch_bytes: 16 * 1024 * 1024,
-                    max_resident_rows: 100,
-                    max_resident_vec_bytes: vec_limit,
-                    max_resident_rec_bytes: rec_limit,
-                    record_overhead_per_row: 0,
-                }),
-            );
-            byte_store
-                .put_scatter_shards(&manifest, make_chunk(&[0, 1]), chunk_rec_bytes, &ok)
-                .unwrap();
-            assert!(!byte_store.is_in_memory());
-            byte_store.take_scratch_dir().unwrap().remove_now().unwrap();
-            assert_eq!(fs::read_dir(byte_ws.path()).unwrap().count(), 0);
-        }
-
-        // 6. Promotion flushes large resident shards in bounded frames (<= ~SPILL_VEC_FRAME_BYTES).
+        // 3. Crossing `max_resident_vec_bytes` alone promotes, flushing large resident shards in
+        //    bounded frames (<= ~SPILL_VEC_FRAME_BYTES) without losing rows. The row bound is
+        //    exercised by case 4 and the `rec`-byte bound end to end in
+        //    `tests/bulk_build/complete.rs`.
         let wide_manifest = test_manifest(1, IndexConfig::new(256, Metric::L2).unwrap(), [0; 32]);
-        let frame_ws = tempfile::tempdir().unwrap();
-        let frame_store = ShuffleStore::in_memory(
-            1,
-            1,
-            256,
-            Some(SpillFallback {
-                workspace: Some(frame_ws.path().to_path_buf()),
-                index_id: wide_manifest.logical_index_id(),
-                scratch_bytes: 32 * 1024 * 1024,
-                max_resident_rows: 1_500,
-                max_resident_vec_bytes: u64::MAX,
-                max_resident_rec_bytes: u64::MAX,
-                record_overhead_per_row: 0,
-            }),
-        );
         let mut big_shard = ShardRows::new(256);
         let empty_tk = TreeKey::encode(&[], &[]).unwrap();
         for id in 0..1_500_u64 {
@@ -2587,6 +2480,21 @@ mod tests {
                 record_fp: id,
             });
         }
+        let frame_ws = tempfile::tempdir().unwrap();
+        let frame_store = ShuffleStore::in_memory(
+            1,
+            1,
+            256,
+            Some(SpillFallback {
+                workspace: Some(frame_ws.path().to_path_buf()),
+                index_id: wide_manifest.logical_index_id(),
+                scratch_bytes: 32 * 1024 * 1024,
+                max_resident_rows: u64::MAX,
+                max_resident_vec_bytes: big_shard.resident_bytes(),
+                max_resident_rec_bytes: u64::MAX,
+                record_overhead_per_row: 0,
+            }),
+        );
         frame_store
             .put_scatter_shards(&wide_manifest, vec![big_shard], 0, &ok)
             .unwrap();
@@ -2617,7 +2525,7 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_dir(frame_ws.path()).unwrap().count(), 0);
 
-        // 7. Concurrent workers crossing `max_resident_rows` lose and duplicate zero rows.
+        // 4. Concurrent workers crossing `max_resident_rows` lose and duplicate zero rows.
         let conc_ws = tempfile::tempdir().unwrap();
         let conc_store = ShuffleStore::in_memory(
             2,

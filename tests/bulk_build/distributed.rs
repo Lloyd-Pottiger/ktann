@@ -33,13 +33,14 @@ struct Cluster {
 }
 
 impl Cluster {
-    /// `keyed` builds many light trees; unkeyed with `8 KiB` builds one grouped heavy tree.
-    async fn new(keyed: bool, count: u64) -> Self {
+    /// `keyed` builds many light trees and unkeyed one grouped heavy tree; `spill` gives
+    /// workers `8 KiB` (the local driver spills) instead of `8 MiB` (it stays resident).
+    async fn new(metric: Metric, keyed: bool, spill: bool, count: u64) -> Self {
         let memory = MemoryBackend::new();
         let records: Arc<Vec<Record>> = Arc::new((0..count).rev().map(record).collect());
         let first = runtime(memory.clone());
         let job = first
-            .start_bulk_build("bulk", config(Metric::L2, keyed))
+            .start_bulk_build("bulk", config(metric, keyed))
             .await
             .unwrap();
         let mut runtimes = vec![first];
@@ -49,7 +50,7 @@ impl Cluster {
             workers.push(rt.open_bulk_build("bulk").await.unwrap());
             runtimes.push(rt);
         }
-        let memory_bytes = if keyed { 8 << 20 } else { 8 * 1024 };
+        let memory_bytes = if spill { 8 * 1024 } else { 8 << 20 };
         // Workers differ in parallelism; output bytes must not.
         let options = [1, 2, 4]
             .map(|p| {
@@ -131,17 +132,49 @@ impl Cluster {
     }
 }
 
+/// How the local driver's plan input is supplied in [`drivers_write_identical_serving_bytes`].
+#[derive(Clone, Copy, Debug)]
+enum LocalPlan {
+    /// Full scan of `records()`; the engine plans from all records.
+    FullScan,
+    /// The full source passed as a `SampledSource` sample with `estimated_items = count`.
+    FullSample,
+    /// Every fifth record as a `SampledSource` sample; the engine plans from the same sample.
+    Sampled,
+}
+
 /// The engine, with speculative duplicates and interrupted retries across workers of
-/// different parallelism, writes exactly the local driver's bytes and publishes them.
+/// different parallelism, and the local driver write identical serving bytes for the same
+/// plan input across metrics, keyed (many light trees, Tree Keys with embedded NUL strings)
+/// and unkeyed (grouped heavy tree) layouts, resident and spilled local builds, and
+/// full-scan, full-sample, and bounded-sample planning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
-    for keyed in [true, false] {
-        let cluster = Cluster::new(keyed, if keyed { 300 } else { 1_500 }).await;
+async fn drivers_write_identical_serving_bytes() {
+    for (metric, keyed, spill, plan) in [
+        (Metric::L2, true, false, LocalPlan::FullScan),
+        (Metric::L2, false, true, LocalPlan::FullScan),
+        (Metric::Cosine, false, true, LocalPlan::FullScan),
+        (Metric::InnerProduct, true, true, LocalPlan::FullScan),
+        (Metric::L2, false, true, LocalPlan::FullSample),
+        (Metric::L2, true, false, LocalPlan::Sampled),
+        (Metric::L2, false, true, LocalPlan::Sampled),
+    ] {
+        let count = if keyed { 300 } else { 1_500 };
+        let cluster = Cluster::new(metric, keyed, spill, count).await;
+        let records = Arc::clone(&cluster.engine.records);
         let faults = Faults {
             duplicate: true,
             interrupt: true,
         };
-        let (prepared, _, receipts) = cluster.engine.load(faults).await.unwrap();
+        let sample: Arc<Vec<Record>> = match plan {
+            LocalPlan::FullScan | LocalPlan::FullSample => Arc::clone(&records),
+            LocalPlan::Sampled => Arc::new(records.iter().step_by(5).cloned().collect()),
+        };
+        let (prepared, _, receipts) = match plan {
+            LocalPlan::Sampled => cluster.engine.load_with_sample(&sample, faults).await,
+            LocalPlan::FullScan | LocalPlan::FullSample => cluster.engine.load(faults).await,
+        }
+        .unwrap();
         if !keyed {
             assert!(
                 prepared
@@ -152,30 +185,42 @@ async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
                 "the unkeyed build must exercise multi-shard heavy-tree EmitTreeTop units"
             );
         }
-        // Every unit completed at least once under speculative duplicates and 2ms
-        // interruptions (losing copies are fenced with `BulkBuildSuperseded` via
-        // `UnitAttempt`), and serving KVs match the local driver byte-for-byte.
+        // Every unit completed at least once; losing copies are fenced via `UnitAttempt`.
         assert!(receipts.len() >= prepared.map.units().len());
         let engine_bytes = cluster.serving().await;
         assert!(!engine_bytes.is_empty());
 
-        // The local driver (spilling to a private workspace) rebuilds the same reservation
-        // in a new epoch.
+        // The local driver rebuilds the same reservation in a new epoch.
         let workspace = tempfile::tempdir().unwrap();
-        let recs = Arc::clone(&cluster.engine.records);
-        let local = cluster
-            .job()
-            .complete(
-                super::common::record_stream(recs),
-                cluster.engine.build_options,
-                cluster.engine.options[1]
-                    .clone()
-                    .with_workspace(workspace.path().to_path_buf())
-                    .unwrap(),
-            )
-            .await
+        let worker = cluster.engine.options[1]
+            .clone()
+            .with_workspace(workspace.path().to_path_buf())
             .unwrap();
-        assert_eq!(cluster.serving().await, engine_bytes);
+        let build_options = cluster.engine.build_options;
+        let (local, report) = match plan {
+            LocalPlan::FullScan => {
+                let src = super::common::record_stream(Arc::clone(&records));
+                cluster
+                    .job()
+                    .complete_with_report(src, build_options, worker)
+                    .await
+            }
+            LocalPlan::FullSample | LocalPlan::Sampled => {
+                let src = SampledSource::new(
+                    super::common::record_stream(Arc::clone(&records)),
+                    super::common::record_stream(sample),
+                    count,
+                )
+                .unwrap();
+                cluster
+                    .job()
+                    .complete_with_report(src, build_options, worker)
+                    .await
+            }
+        }
+        .unwrap();
+        assert_eq!(report.in_memory_mode, !spill, "{metric:?} {plan:?}");
+        assert_eq!(cluster.serving().await, engine_bytes, "{metric:?} {plan:?}");
         let verified = local
             .verify(ktann::api::VerifyOptions::default())
             .await
@@ -185,7 +230,22 @@ async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
             "{:?}",
             verified.issues
         );
+        assert_eq!(verified.objects.vector_records, count);
         assert_eq!(verified.topology.actionable_partitions, 0);
+        for expected in records.iter() {
+            let actual = local
+                .get(expected.id().clone(), GetOptions::default().with_payload())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(actual.vector(), expected.vector());
+            assert_eq!(actual.fields(), expected.fields());
+            let payload = expected.payload().cloned();
+            assert_eq!(
+                actual.payload(),
+                &payload.map_or(PayloadProjection::Absent, PayloadProjection::Present)
+            );
+        }
         cluster.shutdown().await;
     }
 }
@@ -193,7 +253,7 @@ async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
 /// Lost receipts and lost tasks block publication until the engine re-runs those units.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_receipts_block_publication_until_units_rerun() {
-    let cluster = Cluster::new(true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let lost: Vec<u32> = (0..prepared.map.units().len() as u32).step_by(3).collect();
     let kept: Vec<UnitReceipt> = receipts
@@ -232,7 +292,7 @@ async fn lost_receipts_block_publication_until_units_rerun() {
 /// genuine set then publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adversarial_receipts_fail_before_activation() {
-    let cluster = Cluster::new(true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let map = &prepared.map;
 
@@ -345,7 +405,7 @@ async fn adversarial_receipts_fail_before_activation() {
 /// the successful attempt (blind puts, no deletes) never overwrites.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn payload_drift_fails_and_leaves_no_stale_payload() {
-    let cluster = Cluster::new(true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let map = &prepared.map;
     let (unit, records, bare, full) = map
@@ -435,7 +495,7 @@ async fn payload_drift_fails_and_leaves_no_stale_payload() {
 /// before any write, without failing the build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_reject_bad_artifacts_before_writing() {
-    let cluster = Cluster::new(false, 1_500).await;
+    let cluster = Cluster::new(Metric::L2, false, true, 1_500).await;
     let mut prepared = cluster.engine.prepare().await.unwrap();
     let job = cluster.job();
     let options = &cluster.engine.options[0];
@@ -1701,7 +1761,7 @@ async fn publish_protect_range_aborts_on_concurrent_unit_retry() {
 /// attempt state and bumps `map_epoch`, blocking ABA reuse of pre-switch receipts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_map_reclaim_reuses_completed_units_and_map_switch_prevents_aba() {
-    let cluster = Cluster::new(true, 200).await;
+    let cluster = Cluster::new(Metric::L2, true, false, 200).await;
     let mut prep_a = cluster.engine.prepare().await.unwrap();
     let engine_b = Engine {
         workers: cluster.engine.workers.clone(),
@@ -2075,76 +2135,4 @@ async fn distributed_two_stage_plan_builds_verifies_and_bounds_skewed_shards() {
     let m_index = mjob.publish(m_receipts).await.unwrap();
     assert_verified(&m_index, Some(multi_recs.len() as u64)).await;
     mrt.shutdown().await.unwrap();
-}
-
-/// Local `SampledSource` writes byte-for-byte identical serving KVs to distributed
-/// `BuildSpec::plan_from_sample` given the same bounded sample and `estimated_items`, and
-/// matches full-scan `complete` when passed the full record stream as its sample.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sampled_local_complete_matches_distributed_plan_from_sample_byte_for_byte() {
-    for keyed in [true, false] {
-        let count = if keyed { 300 } else { 1_500 };
-        let cluster = Cluster::new(keyed, count).await;
-        let sample: Arc<Vec<Record>> =
-            Arc::new(cluster.engine.records.iter().step_by(5).cloned().collect());
-        let mut prepared = cluster.engine.prepare_with_sample(&sample).await.unwrap();
-        let grant = cluster.job().claim(&prepared.map).await.unwrap();
-        let receipts = cluster
-            .engine
-            .run_units(&mut prepared, &grant, Faults::default())
-            .await
-            .unwrap();
-        assert_eq!(receipts.len(), prepared.map.units().len());
-        let engine_bytes = cluster.serving().await;
-        assert!(!engine_bytes.is_empty());
-
-        let workspace = tempfile::tempdir().unwrap();
-        let src = SampledSource::new(
-            super::common::record_stream(Arc::clone(&cluster.engine.records)),
-            super::common::record_stream(Arc::clone(&sample)),
-            count,
-        )
-        .unwrap();
-        let local = cluster
-            .job()
-            .complete(
-                src,
-                cluster.engine.build_options,
-                cluster.engine.options[1]
-                    .clone()
-                    .with_workspace(workspace.path().to_path_buf())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cluster.serving().await, engine_bytes);
-        assert_verified(&local, Some(count)).await;
-        cluster.shutdown().await;
-    }
-
-    // Passing the full source as `SampledSource` with `estimated_items = count` matches
-    // default full-scan `complete` byte-for-byte.
-    let cluster = Cluster::new(false, 300).await;
-    let ws1 = tempfile::tempdir().unwrap();
-    let opts1 = cluster.engine.options[0]
-        .clone()
-        .with_workspace(ws1.path().to_path_buf())
-        .unwrap();
-    let full_src = SampledSource::new(
-        super::common::record_stream(Arc::clone(&cluster.engine.records)),
-        super::common::record_stream(Arc::clone(&cluster.engine.records)),
-        300,
-    )
-    .unwrap();
-    let (prepared, _, _) = cluster.engine.load(Faults::default()).await.unwrap();
-    assert!(!prepared.map.units().is_empty());
-    let full_scan_bytes = cluster.serving().await;
-    let index = cluster
-        .job()
-        .complete(full_src, cluster.engine.build_options, opts1)
-        .await
-        .unwrap();
-    assert_eq!(cluster.serving().await, full_scan_bytes);
-    assert_verified(&index, Some(300)).await;
-    cluster.shutdown().await;
 }

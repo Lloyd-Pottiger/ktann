@@ -1606,12 +1606,7 @@ pub(crate) fn decode_shard_locations(
 mod tests {
     use super::*;
     use crate::api::{FieldSchema, IndexConfig, Metric, Value};
-    use crate::storage::values::IndexLifecycle;
-
-    fn test_manifest(config: IndexConfig, seed: u8) -> IndexManifest {
-        crate::storage::test_support::test_manifest(1, config, [seed; 32])
-            .with_lifecycle(IndexLifecycle::Building)
-    }
+    use crate::bulk::test_support::{building_manifest, row_meta};
 
     fn write_shard_rows(
         w: &mut Encoder,
@@ -1714,7 +1709,7 @@ mod tests {
             .unwrap()
             .with_leaf_partition_entries(8, 24)
             .unwrap();
-        let manifest = test_manifest(config.clone(), 13);
+        let manifest = building_manifest(config.clone(), 13);
         let kernel = manifest.vector_kernel().unwrap();
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let n = 1_400_usize;
@@ -1844,7 +1839,7 @@ mod tests {
             ErrorKind::Cancelled
         );
 
-        let m2 = test_manifest(IndexConfig::new(2, Metric::Cosine).unwrap(), 7);
+        let m2 = building_manifest(IndexConfig::new(2, Metric::Cosine).unwrap(), 7);
         let entries = vec![(
             PartitionKey::new(2).unwrap(),
             TrainedCentroid::new(vec![1.0, 0.0], 0.125).unwrap(),
@@ -1888,20 +1883,10 @@ mod tests {
         assert_eq!(decoded, batch);
     }
 
-    /// Metadata of one field-less test row with Record ID `id`.
-    fn row_meta(tree_key: &TreeKey, id: u32) -> CompactMeta {
-        CompactMeta {
-            tree_key: tree_key.clone(),
-            id: Bytes::copy_from_slice(&id.to_be_bytes()),
-            fields: Bytes::new(),
-            record_fp: 0,
-        }
-    }
-
     #[test]
     fn plain_row_and_location_codecs_concatenate_arbitrarily_and_reject_truncation() {
         let cfg = IndexConfig::new(2, Metric::L2).unwrap();
-        let manifest = test_manifest(cfg, 9);
+        let manifest = building_manifest(cfg, 9);
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let mut r1 = ShardRows::new(2);
         r1.push_packed(row_meta(&tk, 1), &[1.0, 2.0]);
@@ -2016,7 +2001,7 @@ mod tests {
             .unwrap()
             .with_leaf_partition_entries(2, 4)
             .unwrap();
-        let manifest = test_manifest(config, 19);
+        let manifest = building_manifest(config, 19);
         let kernel = manifest.vector_kernel().unwrap();
         let opts = BulkBuildOptions::new()
             .with_sample_items(64)
@@ -2171,7 +2156,7 @@ mod tests {
         use super::super::stage::{BuildPlan, ShardMapData};
 
         let cfg = IndexConfig::new(2, Metric::L2).unwrap();
-        let manifest = test_manifest(cfg, 29);
+        let manifest = building_manifest(cfg, 29);
         let kernel = manifest.vector_kernel().unwrap();
         let shard_plan = ShardPlan {
             id_bounds: vec![Bytes::from_static(b"m")],
