@@ -26,19 +26,23 @@ impl Default for Experiment {
     }
 }
 
+#[cfg(feature = "backend")]
 impl Experiment {
-    /// Validates semantic and resource inputs before a worker creates an index.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.sample_items < 2 {
+    /// Decodes a command-line experiment and validates its semantic and
+    /// resource inputs before a worker creates an index.
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let experiment: Self = serde_json::from_str(json)
+            .map_err(|e| format!("invalid routing experiment JSON: {e}"))?;
+        if experiment.sample_items < 2 {
             return Err("routing experiment sample_items must be at least 2".into());
         }
-        if self.routing_working_bytes == 0
-            || self.build_memory_bytes == 0
-            || self.build_scratch_bytes == 0
+        if experiment.routing_working_bytes == 0
+            || experiment.build_memory_bytes == 0
+            || experiment.build_scratch_bytes == 0
         {
             return Err("routing experiment controls must be positive".into());
         }
-        Ok(())
+        Ok(experiment)
     }
 
     /// Resolves semantic Bulk Build options for the native runner and bridge.

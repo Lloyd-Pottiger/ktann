@@ -168,6 +168,9 @@ cargo run --release -p ktann-benchmarks --bin ktann-bench -- \
   --output comparison.json
 ```
 
+`compare` and `summarize-routing` need no Backend adapter; add
+`--no-default-features` to build them without RocksDB or FoundationDB.
+
 Default regression thresholds (overridable via
 `--maximum-relative-regression`, `--maximum-recall-drop`, and
 `--maximum-rejection-rate-increase`):
@@ -185,6 +188,8 @@ Default regression thresholds (overridable via
 - `benchmarks/src/runner.rs`: dataset loading, measurement dispatch, and report assembly,
   split into `benchmarks/src/runner/construction.rs`, `benchmarks/src/runner/workload.rs`,
   `benchmarks/src/runner/lifecycle.rs`, and `benchmarks/src/runner/quality.rs`.
+- `benchmarks/src/cli.rs` and `benchmarks/src/cli/suite.rs`: command dispatch, report
+  comparison, and the `run` suite orchestrator with its isolated scenario workers.
 - `benchmarks/src/bridge.rs` and `benchmarks/src/bridge/bulk.rs`: VectorDBBench Unix socket bridge.
 
 Keep setup, warmup, timed execution, resource sampling, maintenance waits, and
