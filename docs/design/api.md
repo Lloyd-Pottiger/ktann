@@ -354,8 +354,10 @@ are deterministic.
 `OperationOptions` is a public value containing an optional monotonic
 `std::time::Instant` deadline and optional cloneable `CancellationToken`.
 Cancellation/deadline is checked before admission, between bounded work units,
-and before starting commit. Once commit starts it is not cancelled; the real
-result wins.
+and before starting commit. Once commit starts, cancellation and deadlines no
+longer apply and the real result wins. The commit is awaited inside the
+caller's operation future, so a caller that drops that future after commit
+starts must treat the outcome as `CommitOutcomeUnknown`.
 
 Errors are non-exhaustive and preserve a diagnostic source. Stable kinds are:
 
@@ -367,9 +369,10 @@ Errors are non-exhaustive and preserve a diagnostic source. Stable kinds are:
 - `Unsupported`, `Backend`, `Other`, and `Corruption`.
 
 Malformed input, schema mismatch, and non-finite caller-derived arithmetic are
-`InvalidArgument`. Adapter-declared transaction admission failure is
-`TransactionTooLarge`. A full bounded process-local admission queue is
-`LimitExceeded`. Bounded whole-operation retry exhaustion is
+`InvalidArgument`. Exceeding an adapter-declared hard limit or admission
+budget ([Storage](storage.md#34-limits-and-budgets)) or a full bounded
+process-local admission queue is `LimitExceeded`; `TransactionTooLarge` is
+reserved for a backend's native transaction-size rejection. Bounded whole-operation retry exhaustion is
 `ContentionExhausted`. Invalid persistent encoding or an invariant mismatch is
 `Corruption`.
 
@@ -393,7 +396,8 @@ source-agnostic record streams and atomically publishes it as an ordinary Active
 stage primitives let an external engine run the same build across machines over
 native splits (for example Parquet, Iceberg, S3, or GCS) without any POSIX mount
 ([Bulk Build](bulk-build.md#3-stage-primitives)). The public surface, whose
-exact signatures are the Rustdoc of `ktann::api` and `ktann::bulk`, is:
+exact signatures are the Rustdoc of `ktann::runtime::Runtime`, `ktann::api`,
+and `ktann::bulk`, is:
 
 | Entry point | Role |
 | --- | --- |
@@ -403,7 +407,8 @@ exact signatures are the Rustdoc of `ktann::api` and `ktann::bulk`, is:
 | `BuildSpec::plan_from_sample`, or `plan_coarse` -> `route_plan_sample` -> `train_plan_bucket` -> `finish_plan` | Pure single-driver or distributed two-stage planning into a `BuildPlan` |
 | `BuildSpec::scatter_records` -> `merge_summaries` -> `shard_map` | Pure scatter into plain row shuffles and the deterministic `ShardMap` |
 | `BulkBuildJob::claim` -> `WriterGrant` | Bind one epoch and Shard Map generation |
-| `BulkBuildJob::emit_shard`, `emit_tree_top`, `emit_records` | Execute one fenced Build Unit (`UnitSpec` / `UnitKind`) and return its `UnitReceipt` |
+| `BulkBuildJob::emit_shard` -> `ShardOutput` | Execute one Wave 0 `EmitShard` unit, returning its `UnitReceipt`, per-bucket location rows for `emit_records`, and an optional `ShardUpper` for `emit_tree_top` |
+| `BulkBuildJob::emit_tree_top`, `emit_records` -> `UnitReceipt` | Execute one Wave 1 fenced Build Unit (`UnitSpec` / `UnitKind`) |
 | `BulkBuildJob::publish` / `abort` / `status` | Receipt-verified activation, cancellation, and `BulkBuildStatus` |
 
 Every barrier token (`CoarsePlan`, `PlanBucket`, `BuildPlan`,
