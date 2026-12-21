@@ -471,40 +471,27 @@ impl Iterator for ParquetRecordIter {
     }
 }
 
-/// Loads and validates one manifest-defined large-profile dataset from the shared cache.
-///
-/// # Errors
-///
-/// Returns an error when the manifest is invalid, a required file is absent or
-/// fails its checksum, or its decoded vectors and supplied ground truth do not
-/// match the declared shape.
-pub fn load_large(name: &str) -> Result<BenchmarkDataset, String> {
-    load_large_for_scenario(name, None, false)
-}
-
 /// Loads a large/xlarge dataset, streaming multi-million-vector Parquet base shards
 /// lazily from disk instead of holding all base vectors in RAM.
 ///
-/// When `reuse_index` is true and `requested_base_vectors` covers the full manifest
-/// corpus, base shard files are not required on disk because queries and supplied
+/// When `reuse_index` is true and `base_vectors` equals the manifest corpus size, base shard files are not required on disk because queries and supplied
 /// ground truth suffice to reopen and measure a persisted fixture.
 pub(crate) fn load_large_for_scenario(
     name: &str,
-    requested_base_vectors: Option<usize>,
+    base_vectors: usize,
     reuse_index: bool,
 ) -> Result<BenchmarkDataset, String> {
     let manifest = parse_manifest(name)?;
     validate_manifest(&manifest)?;
     let cache = cache_dir();
     let streaming = should_stream_base(&manifest);
-    let effective_base = requested_base_vectors.unwrap_or(manifest.base_vectors);
-    if effective_base == 0 || effective_base > manifest.base_vectors {
+    if base_vectors == 0 || base_vectors > manifest.base_vectors {
         return Err(format!(
-            "requested base_vectors {effective_base} is outside manifest {} (1..={})",
+            "requested base_vectors {base_vectors} is outside manifest {} (1..={})",
             manifest.id, manifest.base_vectors
         ));
     }
-    let need_base_files = !streaming || !reuse_index || effective_base != manifest.base_vectors;
+    let need_base_files = !streaming || !reuse_index || base_vectors != manifest.base_vectors;
     validate_files(&cache, &manifest, need_base_files)?;
     let source = DatasetSourceMetadata {
         manifest_id: manifest.id.clone(),
