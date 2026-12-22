@@ -1422,6 +1422,24 @@ fn tier_eviction_preserves_strict_priority_internal_leaf_record() {
     assert!(lookup_internal(&int_full, 1, 1).is_some());
     assert!(int_full.total_bytes() <= internal_bytes + 16);
     int_full.assert_invariants();
+
+    // 4. Dropping an index frees its Internal and Leaf bodies, which live
+    //    lower-priority entries could otherwise never displace.
+    let dropped = id(99);
+    let after_drop = PartitionCache::new(internal_bytes.max(leaf_bytes).max(rec_bytes) + 16);
+    after_drop.install_internal(dropped, tree, pk(1), 1, 2, Arc::clone(&internal));
+    after_drop.evict_index(dropped);
+    after_drop.install_leaf(index(), tree, pk(10), 1, Arc::clone(&leaf));
+    assert!(lookup_leaf(&after_drop, 10, 1).is_some());
+    after_drop.evict_index(dropped);
+    assert!(lookup_leaf(&after_drop, 10, 1).is_some());
+
+    after_drop.evict_index(index());
+    after_drop.install_leaf(dropped, tree, pk(10), 1, Arc::clone(&leaf));
+    after_drop.evict_index(dropped);
+    after_drop.install_record_batch(vec![record_install(tree, 10, b"rec1", 1, &vec_data)]);
+    assert!(after_drop.lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])[0].is_some());
+    after_drop.assert_invariants();
 }
 
 #[test]
