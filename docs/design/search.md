@@ -135,12 +135,14 @@ For the preprocessed rotated vector `x` and residual `r = x - ĉ` (`f64`), let
 an unsigned `B`-bit code `c_i ∈ {0, ..., 2^B - 1}` mapping to symmetric odd
 levels `g_i = 2 c_i - (2^B - 1)`:
 
-- **`B = 1` (`D > 256`)**: `g_i ∈ {-1, +1}` with `c_i = 1` iff `r_i`'s sign bit
-  is clear.
-- **`B = 2` (`D <= 256`)**: `g_i ∈ {-3, -1, +1, +3}` with sign matching `r_i`
-  and magnitudes `|g_i| ∈ {1, 3}` chosen by an exact deterministic `O(D log D)`
+- **`B = 1` (`D > 256`)**: `g_i ∈ {-1, +1}` with `c_i = 1` iff `r_i >= 0`.
+- **`B = 2` (`D <= 256`)**: `g_i ∈ {-3, -1, +1, +3}`, positive iff `r_i >= 0`,
+  with magnitudes `|g_i| ∈ {1, 3}` chosen by an exact deterministic `O(D log D)`
   sweep over descending `(|r_i| / ||r||, ascending index)` maximizing
   `<r, g> / ||g||` (skipping the collinear all-3 assignment).
+
+Both `-0.0` and `+0.0` satisfy `r_i >= 0`, so codes do not depend on the sign of
+zero: rotation and raw `F32` input carry both, while persisted records fold them.
 
 The wire payload holds five little-endian `f32` factors followed by `B`
 contiguous bit-planes of `ceil(D / 64)` little-endian `u64` words each in

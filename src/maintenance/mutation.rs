@@ -738,9 +738,11 @@ impl PreparedRecord {
         let leaf_fields = manifest.project_leaf_fields(record.fields())?;
         let encoded_record =
             VectorRecord::encode_parts(manifest, record.vector(), record.fields())?;
-        // Quantize-then-widen before preprocessing so routing, RaBitQ coding,
-        // Cosine zero-norm checks, and `verify_partition` all observe the exact
-        // persisted vector value.
+        // Routing, RaBitQ coding, Cosine zero-norm checks, and
+        // `verify_partition` must all observe the persisted vector value, so
+        // `F16` input is quantized then widened before preprocessing. Raw `F32`
+        // input already equals it: encoding folds only the sign of zero, which
+        // none of them depends on.
         let routing = match manifest.config().vector_precision() {
             VectorPrecision::F32 => kernel.preprocess(record.vector())?,
             VectorPrecision::F16 => {
