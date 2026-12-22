@@ -1980,14 +1980,17 @@ mod tests {
             async move {
                 runtime
                     .run_foreground(Operation::Insert, None, options, async |context| {
-                        context
+                        let committed = context
                             .commit(move |commit_start| async move {
                                 commit_start.begin()?;
                                 commit_started.notify_one();
                                 finish_commit.notified().await;
                                 Err::<(), _>(Error::new(ErrorKind::CommitOutcomeUnknown))
                             })
-                            .await
+                            .await;
+                        // Recovery observes the cancellation before its first read.
+                        context.checkpoint()?;
+                        committed
                     })
                     .await
             }

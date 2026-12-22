@@ -1027,6 +1027,64 @@ async fn drop_unknown_outcome_shares_attempt_budget_and_honors_backoff_control()
     }
 }
 
+/// Recovery of an unknown reservation reports a name that another index took,
+/// but never adopts another caller's matching reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_reservation_recovery_classifies_a_replaced_name() {
+    use crate::support::hook_backend::HookBackend;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Replacement {
+        Active,
+        OtherConfig,
+        SameConfig,
+    }
+
+    for (replacement, expected) in [
+        (Replacement::Active, ErrorKind::IndexAlreadyExists),
+        (Replacement::OtherConfig, ErrorKind::IndexAlreadyExists),
+        (Replacement::SameConfig, ErrorKind::CommitOutcomeUnknown),
+    ] {
+        let shared = backend(durable_config());
+        shared
+            .set_fault_plan(vec![CommitFault::UnknownApplied])
+            .expect("fault plan");
+        let other = make_runtime(shared.clone());
+        let replacer = other.clone();
+        // The recovery read is the operation's only read transaction.
+        let hooked = HookBackend::new(shared.clone()).on_before_read(move || {
+            let other = replacer.clone();
+            async move {
+                other.open_bulk_build("bulk").await?.abort().await?;
+                match replacement {
+                    Replacement::Active => other.create_index("bulk", config()).await.map(drop),
+                    Replacement::OtherConfig => other
+                        .start_bulk_build("bulk", config_with_dimension(8))
+                        .await
+                        .map(drop),
+                    Replacement::SameConfig => {
+                        other.start_bulk_build("bulk", config()).await.map(drop)
+                    }
+                }
+            }
+        });
+        let runtime =
+            ktann::runtime::Runtime::new(hooked, RuntimeConfig::read_only()).expect("runtime");
+        assert_eq!(
+            runtime
+                .start_bulk_build("bulk", config())
+                .await
+                .expect_err("replaced reservation")
+                .kind(),
+            expected,
+            "{replacement:?}"
+        );
+        assert_eq!(read_allocator(&shared).await, 2, "{replacement:?}");
+        runtime.shutdown().await.expect("shutdown");
+        other.shutdown().await.expect("shutdown");
+    }
+}
+
 /// Whatever stops the recovery of an unknown commit, the operation reports the
 /// unknown outcome promptly and a repeated call converges on the same identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

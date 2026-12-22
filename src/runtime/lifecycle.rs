@@ -437,25 +437,23 @@ enum ReservationAttempt {
     Recover(LogicalIndexId),
 }
 
-/// Resolves an uncertain reservation from a fresh snapshot. Bulk recovery must
-/// match the attempted ID so name reuse cannot retarget it.
+/// Reads the Manifest that `name` maps to; an absent name is `missing_kind`.
 async fn read_named_manifest<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     name: &IndexName,
     missing_kind: ErrorKind,
-    expected_id: Option<LogicalIndexId>,
 ) -> Result<IndexManifest> {
     let raw = txn
         .get_raw(Bytes::from(keys::name_directory_key(name)))
         .await?
         .ok_or_else(|| Error::new(missing_kind))?;
     let entry = IndexNameEntry::decode(raw)?;
-    if expected_id.is_some_and(|id| id != entry.logical_index_id()) {
-        return Err(Error::new(missing_kind));
-    }
     read_manifest(txn, entry.logical_index_id()).await
 }
 
+/// Resolves an uncertain reservation from a fresh snapshot. A matching Bulk
+/// Build reservation must also carry the attempted ID, so name reuse cannot
+/// retarget the job to another caller's reservation.
 async fn recover_create<B: Backend>(
     backend: &B,
     options: &OperationOptions,
@@ -466,11 +464,17 @@ async fn recover_create<B: Backend>(
 ) -> Result<IndexManifest> {
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let manifest =
-            read_named_manifest(&mut txn, name, ErrorKind::CommitOutcomeUnknown, build_id).await?;
-        if let Some(id) = build_id {
-            let stored = txn.get_raw(Bytes::from(keys::build_state_key(id))).await?;
-            return classify_build(manifest, config, stored);
+        let manifest = read_named_manifest(&mut txn, name, ErrorKind::CommitOutcomeUnknown).await?;
+        if let Some(attempted) = build_id {
+            let found = manifest.logical_index_id();
+            let stored = txn
+                .get_raw(Bytes::from(keys::build_state_key(found)))
+                .await?;
+            let manifest = classify_build(manifest, config, stored)?;
+            if found != attempted {
+                return Err(Error::new(ErrorKind::CommitOutcomeUnknown));
+            }
+            return Ok(manifest);
         }
         classify_existing(manifest, config)
     })
@@ -515,7 +519,7 @@ pub(crate) async fn open_index<B: Backend>(
 ) -> Result<IndexManifest> {
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let manifest = read_named_manifest(&mut txn, name, ErrorKind::IndexNotFound, None).await?;
+        let manifest = read_named_manifest(&mut txn, name, ErrorKind::IndexNotFound).await?;
         match manifest.lifecycle() {
             IndexLifecycle::Active => Ok(manifest),
             IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
@@ -688,7 +692,7 @@ pub(crate) async fn open_build<B: Backend>(
 ) -> Result<IndexManifest> {
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let manifest = read_named_manifest(&mut txn, name, ErrorKind::IndexNotFound, None).await?;
+        let manifest = read_named_manifest(&mut txn, name, ErrorKind::IndexNotFound).await?;
         match manifest.lifecycle() {
             IndexLifecycle::Active => return Err(Error::invalid_argument()),
             IndexLifecycle::Building => {}
