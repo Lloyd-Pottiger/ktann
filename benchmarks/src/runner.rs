@@ -150,7 +150,7 @@ pub async fn run_scenario<B: Backend>(
             index_field_count: index_config.fields().len(),
             tree_key_field_count: index_config.tree_key_fields().len(),
             search_percent: spec.search_percent,
-            hot_updates: spec.hot_updates,
+            update_keys: (spec.search_percent < 100).then(|| spec.update_keys()),
             min_leaf_partition_entries: index_config.min_leaf_partition_entries(),
             max_leaf_partition_entries: index_config.max_leaf_partition_entries(),
             min_internal_partition_entries: index_config.min_internal_partition_entries(),
@@ -348,10 +348,6 @@ pub(crate) fn error_at(phase: &str, error: ktann::api::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use crate::report::{Distribution, OperationSummary};
-
     #[test]
     fn benchmark_error_keeps_arbitrary_source_messages_private() {
         let error = ktann::api::Error::with_source(
@@ -362,32 +358,5 @@ mod tests {
             super::error_at("construction", error),
             "construction: Backend"
         );
-    }
-
-    pub(super) fn operation_summary(
-        attempted: u64,
-        accepted: u64,
-        rejected: u64,
-    ) -> OperationSummary {
-        let other_failures = attempted
-            .checked_sub(accepted + rejected)
-            .expect("outcomes fit attempts");
-        let mut errors = BTreeMap::new();
-        if rejected > 0 {
-            errors.insert("LimitExceeded".to_owned(), rejected);
-        }
-        if other_failures > 0 {
-            errors.insert("Backend".to_owned(), other_failures);
-        }
-        OperationSummary {
-            attempted,
-            accepted,
-            rejected,
-            errors,
-            latency_ms: Distribution {
-                count: accepted,
-                ..Default::default()
-            },
-        }
     }
 }

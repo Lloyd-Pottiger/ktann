@@ -68,9 +68,8 @@ Neighbor**).
 
 #### Benchmarks & Examples
 
-- Benchmark harness (`ktann-bench`), VectorDBBench bridge, Cohere 1M/10M and
-  SIFT1M quality profiles, plus `ktann-mutable-tree` and `ktann-multi-tenant`
-  experiment runners.
+- Benchmark harness (`ktann-bench`), VectorDBBench bridge, and Cohere 1M/10M and
+  SIFT1M quality profiles.
 - Runnable examples covering basic usage (`basic`), Tree-Key sharding and SQL
   filtering (`filtered_search`), local Bulk Build + verification (`bulk_build`),
   and RocksDB persistence across restarts (`ktann-rocksdb`'s

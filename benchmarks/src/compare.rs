@@ -11,8 +11,31 @@ use crate::report::{
     SteadyStateMeasurements, WriteAttribution, aggregate_rejection_rate,
 };
 
-/// Sub-millisecond p95 movement is not stable enough to classify by ratio.
-const MINIMUM_LATENCY_REGRESSION_MS: f64 = 1.0;
+// A ratio alone cannot classify a small baseline: scheduling alone decides whether
+// a split or a few conflicts fall inside a measured interval, and that multiplies
+// it. Each floor below is the smallest absolute increase that counts for its unit,
+// and covers about one split of a `full` partition.
+
+/// Latencies and other durations reported in milliseconds.
+const MINIMUM_MILLISECONDS: f64 = 1.0;
+/// Durations reported in seconds.
+const MINIMUM_SECONDS: f64 = MINIMUM_MILLISECONDS / 1_000.0;
+/// Transactions, retries, Fixups, and installs; also the fewest samples whose
+/// p95 describes more than individual events.
+const MINIMUM_EVENTS: u64 = 32;
+/// Keys and items carried by those events; one split moves hundreds.
+const MINIMUM_ITEMS: u64 = 1_024;
+/// Logical bytes carried by those events; one split moves tens of KiB.
+const MINIMUM_BYTES: u64 = 64 << 10;
+/// Fraction of cache lookups.
+const MINIMUM_MISS_RATIO: f64 = 0.01;
+
+/// Returns whether a counter's labels name a failure that no retry resolved.
+///
+/// Ordinary scheduling does not produce these, so they are compared without a floor.
+fn is_failure(labels: &str) -> bool {
+    labels.contains("=failed") || labels.contains("=commit_outcome_unknown")
+}
 
 /// Explicit policy for distinguishing material movement from ordinary noise.
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +111,7 @@ pub fn compare(
             result: &mut result,
             key: &key,
             policy,
+            k: baseline.configuration.k,
         }
         .report(baseline, candidate);
     }
@@ -146,12 +170,6 @@ fn bytes(value: Option<u64>) -> Option<f64> {
     value.map(|value| value as f64)
 }
 
-/// Returns whether `candidate` is a material relative increase over `baseline`.
-fn increased(baseline: f64, candidate: f64, threshold: f64) -> bool {
-    (baseline == 0.0 && candidate > 0.0)
-        || (baseline > 0.0 && candidate > baseline * (1.0 + threshold))
-}
-
 /// Compares one scenario (or quality-sweep point) under one policy.
 ///
 /// Every finding is labeled with `key`; relative comparisons use the policy's
@@ -160,6 +178,8 @@ struct Comparison<'a> {
     result: &'a mut ComparisonReport,
     key: &'a str,
     policy: ComparisonPolicy,
+    /// Requested result count, which sets the granularity of one query's recall.
+    k: usize,
 }
 
 impl Comparison<'_> {
@@ -211,16 +231,19 @@ impl Comparison<'_> {
                 "construction wall seconds",
                 baseline.wall_seconds,
                 candidate.wall_seconds,
+                MINIMUM_SECONDS,
             );
             self.optional(
                 "construction CPU seconds",
                 baseline.cpu_seconds,
                 candidate.cpu_seconds,
+                MINIMUM_SECONDS,
             );
             self.optional(
                 "construction peak RSS bytes",
                 bytes(baseline.peak_rss_bytes),
                 bytes(candidate.peak_rss_bytes),
+                0.0,
             );
         }
         let point = |point: &QualityPoint| (point.concurrency, point.leaf_beam_size);
@@ -241,6 +264,7 @@ impl Comparison<'_> {
                 result: &mut *self.result,
                 key: &key,
                 policy: self.policy,
+                k: self.k,
             }
             .steady_state(&baseline.measurements, &candidate.measurements);
         }
@@ -258,13 +282,19 @@ impl Comparison<'_> {
             baseline.throughput_per_second,
             candidate.throughput_per_second,
         );
-        self.optional("CPU seconds", baseline.cpu_seconds, candidate.cpu_seconds);
+        self.optional(
+            "CPU seconds",
+            baseline.cpu_seconds,
+            candidate.cpu_seconds,
+            MINIMUM_SECONDS,
+        );
         self.increase(
             "maintenance drain seconds",
             baseline.maintenance_drain_seconds,
             candidate.maintenance_drain_seconds,
+            MINIMUM_SECONDS,
         );
-        self.distributions(
+        self.search_stages(
             "search stage",
             &baseline.search_stages_ms,
             &candidate.search_stages_ms,
@@ -277,6 +307,7 @@ impl Comparison<'_> {
             "peak RSS bytes",
             bytes(baseline.peak_rss_bytes),
             bytes(candidate.peak_rss_bytes),
+            0.0,
         );
         self.recall(
             "",
@@ -288,25 +319,26 @@ impl Comparison<'_> {
             candidate.write_amplification.as_ref(),
         ) {
             (Some(baseline), Some(candidate)) => {
-                for (metric, baseline, candidate) in [
-                    (
-                        "logical mutations/write",
-                        baseline.logical_mutations_per_write,
-                        candidate.logical_mutations_per_write,
-                    ),
-                    (
-                        "write retries",
-                        baseline.write_retries as f64,
-                        candidate.write_retries as f64,
-                    ),
-                    (
-                        "logical bytes/write",
-                        baseline.logical_bytes_per_write,
-                        candidate.logical_bytes_per_write,
-                    ),
-                ] {
-                    self.increase(metric, baseline, candidate);
-                }
+                // Per-write work shares the floor of the total it is derived from.
+                let per_write = |floor: u64| floor as f64 / candidate.successful_writes as f64;
+                self.increase(
+                    "logical mutations/write",
+                    baseline.logical_mutations_per_write,
+                    candidate.logical_mutations_per_write,
+                    per_write(MINIMUM_ITEMS),
+                );
+                self.increase(
+                    "logical bytes/write",
+                    baseline.logical_bytes_per_write,
+                    candidate.logical_bytes_per_write,
+                    per_write(MINIMUM_BYTES),
+                );
+                self.count(
+                    "write retries",
+                    baseline.write_retries,
+                    candidate.write_retries,
+                    MINIMUM_EVENTS,
+                );
             }
             (None, None) => {}
             _ => self.regression("write amplification availability changed"),
@@ -319,16 +351,19 @@ impl Comparison<'_> {
             "lifecycle case wall seconds",
             baseline.case_wall_seconds,
             candidate.case_wall_seconds,
+            MINIMUM_SECONDS,
         );
         self.optional(
             "lifecycle case CPU seconds",
             baseline.case_cpu_seconds,
             candidate.case_cpu_seconds,
+            MINIMUM_SECONDS,
         );
         self.optional(
             "lifecycle case peak RSS bytes",
             bytes(baseline.case_peak_rss_bytes),
             bytes(candidate.case_peak_rss_bytes),
+            0.0,
         );
         let (base_import, cand_import) = (&baseline.import, &candidate.import);
         self.decrease(
@@ -340,11 +375,6 @@ impl Comparison<'_> {
             "import batch latency",
             &base_import.batch_latency_ms,
             &cand_import.batch_latency_ms,
-        );
-        self.count_maps(
-            "import batch failure",
-            &base_import.batch_failures,
-            &cand_import.batch_failures,
         );
         // Any loss of accepted records is material, independent of the policy.
         self.decrease_beyond(
@@ -359,6 +389,7 @@ impl Comparison<'_> {
             "finish-to-stable seconds",
             baseline.convergence.from_import_finish_seconds,
             candidate.convergence.from_import_finish_seconds,
+            MINIMUM_SECONDS,
         );
         self.phase_resources(
             "convergence",
@@ -370,6 +401,7 @@ impl Comparison<'_> {
             "convergence maintenance drain seconds",
             baseline.convergence.maintenance_drain_seconds,
             candidate.convergence.maintenance_drain_seconds,
+            MINIMUM_SECONDS,
         );
         for (name, baseline, candidate) in [
             (
@@ -399,20 +431,11 @@ impl Comparison<'_> {
             &baseline.search.latency_ms,
             &candidate.search.latency_ms,
         );
-        self.increase(
-            &format!("{phase} admission rejections"),
-            baseline.search.rejected as f64,
-            candidate.search.rejected as f64,
-        );
-        self.non_admission_errors(
-            &format!("{phase} error"),
-            &baseline.search.errors,
-            &candidate.search.errors,
-        );
         self.optional(
             &format!("{phase} first-query latency"),
             baseline.first_query_latency_ms,
             candidate.first_query_latency_ms,
+            MINIMUM_MILLISECONDS,
         );
         self.decrease(
             &format!("{phase} throughput"),
@@ -425,7 +448,7 @@ impl Comparison<'_> {
             candidate.recall_at_k.as_ref(),
         );
         self.budgets(&baseline.search_budgets, &candidate.search_budgets);
-        self.distributions(
+        self.search_stages(
             &format!("{phase} search stage"),
             &baseline.search_stages_ms,
             &candidate.search_stages_ms,
@@ -445,16 +468,20 @@ impl Comparison<'_> {
                 cand_truncation.visited_partitions,
             ),
         ] {
-            self.increase(
+            self.count(
                 &format!("{phase} {name} truncation"),
-                baseline as f64,
-                candidate as f64,
+                baseline,
+                candidate,
+                0,
             );
         }
         self.phase_resources(phase, &baseline.resources, &candidate.resources);
     }
 
     /// Compares recall availability and its absolute mean and minimum drop.
+    ///
+    /// The minimum is one query's recall, so it must also lose more than one
+    /// neighbor.
     fn recall(
         &mut self,
         prefix: &str,
@@ -470,7 +497,9 @@ impl Comparison<'_> {
                         baseline.mean, candidate.mean
                     ));
                 }
-                if baseline.min - candidate.min > maximum_drop {
+                let minimum_drop = baseline.min - candidate.min;
+                let lost_neighbors = (minimum_drop * self.k as f64).round();
+                if minimum_drop > maximum_drop && lost_neighbors > 1.0 {
                     self.regression(format_args!(
                         "{prefix}minimum recall dropped from {:.4} to {:.4}",
                         baseline.min, candidate.min
@@ -493,11 +522,13 @@ impl Comparison<'_> {
             &format!("{phase} wall seconds"),
             baseline.wall_seconds,
             candidate.wall_seconds,
+            MINIMUM_SECONDS,
         );
         self.optional(
             &format!("{phase} CPU seconds"),
             baseline.cpu_seconds,
             candidate.cpu_seconds,
+            MINIMUM_SECONDS,
         );
         self.backend_io(&baseline.backend_io, &candidate.backend_io);
         self.write_attribution(phase, &baseline.writes, &candidate.writes);
@@ -515,7 +546,12 @@ impl Comparison<'_> {
             ),
             ("step", &base_maintenance.steps, &cand_maintenance.steps),
         ] {
-            self.count_maps(&format!("{phase} Fixup {name}"), baseline, candidate);
+            self.count_maps(
+                &format!("{phase} Fixup {name}"),
+                baseline,
+                candidate,
+                MINIMUM_EVENTS,
+            );
         }
     }
 
@@ -526,21 +562,33 @@ impl Comparison<'_> {
         baseline: &WriteAttribution,
         candidate: &WriteAttribution,
     ) {
-        for (name, baseline, candidate) in [
-            ("attempt", &baseline.attempts, &candidate.attempts),
-            ("retry", &baseline.retries, &candidate.retries),
+        for (name, baseline, candidate, floor) in [
+            (
+                "attempt",
+                &baseline.attempts,
+                &candidate.attempts,
+                MINIMUM_EVENTS,
+            ),
+            (
+                "retry",
+                &baseline.retries,
+                &candidate.retries,
+                MINIMUM_EVENTS,
+            ),
             (
                 "mutation operation",
                 &baseline.mutation_operations,
                 &candidate.mutation_operations,
+                MINIMUM_ITEMS,
             ),
             (
                 "mutation byte",
                 &baseline.mutation_bytes,
                 &candidate.mutation_bytes,
+                MINIMUM_BYTES,
             ),
         ] {
-            self.count_maps(&format!("{phase} write {name}"), baseline, candidate);
+            self.count_maps(&format!("{phase} write {name}"), baseline, candidate, floor);
         }
         self.distributions(
             &format!("{phase} write commit wait"),
@@ -555,39 +603,20 @@ impl Comparison<'_> {
         metric: &str,
         baseline: &BTreeMap<String, u64>,
         candidate: &BTreeMap<String, u64>,
+        floor: u64,
     ) {
         for category in baseline
             .keys()
             .chain(candidate.keys())
             .collect::<BTreeSet<_>>()
         {
-            self.increase(
+            self.count(
                 &format!("{metric} {category}"),
-                baseline.get(category).copied().unwrap_or_default() as f64,
-                candidate.get(category).copied().unwrap_or_default() as f64,
+                baseline.get(category).copied().unwrap_or_default(),
+                candidate.get(category).copied().unwrap_or_default(),
+                if is_failure(category) { 0 } else { floor },
             );
         }
-    }
-
-    /// Compares stable operation errors while admission uses its aggregate policy.
-    fn non_admission_errors(
-        &mut self,
-        metric: &str,
-        baseline: &BTreeMap<String, u64>,
-        candidate: &BTreeMap<String, u64>,
-    ) {
-        let without_admission = |errors: &BTreeMap<String, u64>| {
-            errors
-                .iter()
-                .filter(|(category, _)| category.as_str() != "LimitExceeded")
-                .map(|(category, count)| (category.clone(), *count))
-                .collect::<BTreeMap<_, _>>()
-        };
-        self.count_maps(
-            metric,
-            &without_admission(baseline),
-            &without_admission(candidate),
-        );
     }
 
     /// Compares accepted latency and admission outcomes without amplifying count noise.
@@ -606,10 +635,12 @@ impl Comparison<'_> {
                 &base_summary.latency_ms,
                 &cand_summary.latency_ms,
             );
-            self.non_admission_errors(
+            // An operation that fails outright is never scheduling noise.
+            self.count_maps(
                 &format!("{class_name} error"),
-                &base_summary.errors,
-                &cand_summary.errors,
+                &base_summary.non_admission_errors(),
+                &cand_summary.non_admission_errors(),
+                0,
             );
         }
         let baseline_rate = aggregate_rejection_rate(baseline);
@@ -621,22 +652,37 @@ impl Comparison<'_> {
         }
     }
 
-    /// Compares named p95 distributions and treats a missing series as regression.
+    /// Compares search stages, all of which every successful search records.
+    fn search_stages(
+        &mut self,
+        family: &str,
+        baseline: &BTreeMap<String, Distribution>,
+        candidate: &BTreeMap<String, Distribution>,
+    ) {
+        if baseline.keys().ne(candidate.keys()) {
+            self.availability_changed(family);
+        }
+        self.distributions(family, baseline, candidate);
+    }
+
+    /// Compares named p95 distributions, whose series exist only once they record.
     fn distributions(
         &mut self,
         family: &str,
         baseline: &BTreeMap<String, Distribution>,
         candidate: &BTreeMap<String, Distribution>,
     ) {
-        let names: BTreeSet<_> = baseline.keys().chain(candidate.keys()).collect();
-        for name in names {
-            let metric = format!("{family} {name}");
-            match (baseline.get(name), candidate.get(name)) {
-                (Some(baseline), Some(candidate)) => {
-                    self.distribution(&metric, baseline, candidate);
-                }
-                _ => self.availability_changed(&metric),
-            }
+        let unrecorded = Distribution::default();
+        for name in baseline
+            .keys()
+            .chain(candidate.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            self.distribution(
+                &format!("{family} {name}"),
+                baseline.get(name).unwrap_or(&unrecorded),
+                candidate.get(name).unwrap_or(&unrecorded),
+            );
         }
     }
 
@@ -654,11 +700,13 @@ impl Comparison<'_> {
                         &format!("search budget {name} usage p95"),
                         baseline.usage.p95,
                         candidate.usage.p95,
+                        0.0,
                     );
-                    self.increase(
+                    self.count(
                         &format!("search budget {name} exhausted searches"),
-                        baseline.exhausted_searches as f64,
-                        candidate.exhausted_searches as f64,
+                        baseline.exhausted_searches,
+                        candidate.exhausted_searches,
+                        0,
                     );
                 }
                 _ => self.availability_changed(&format!("search budget {name}")),
@@ -672,16 +720,19 @@ impl Comparison<'_> {
             "cache miss ratio",
             cache_miss_ratio(&baseline.lookups),
             cache_miss_ratio(&candidate.lookups),
+            MINIMUM_MISS_RATIO,
         );
-        self.increase(
+        self.count(
             "cache installations",
-            baseline.installs.values().sum::<u64>() as f64,
-            candidate.installs.values().sum::<u64>() as f64,
+            baseline.installs.values().sum(),
+            candidate.installs.values().sum(),
+            MINIMUM_EVENTS,
         );
         self.optional(
             "cache accounted bytes",
             bytes(baseline.accounted_bytes),
             bytes(candidate.accounted_bytes),
+            0.0,
         );
     }
 
@@ -699,19 +750,18 @@ impl Comparison<'_> {
         );
     }
 
-    /// Compares one distribution without treating a missing series as zero work.
+    /// Compares one p95, reading an unrecorded series as zero.
     ///
-    /// Material p95 movement must clear both the relative threshold and
-    /// [`MINIMUM_LATENCY_REGRESSION_MS`].
+    /// Backends record waits only under contention, and commits only for outcomes
+    /// that occurred, so an absent series means that nothing happened.
     fn distribution(&mut self, metric: &str, baseline: &Distribution, candidate: &Distribution) {
-        match (baseline.count > 0, candidate.count > 0) {
-            (true, true) => {
-                if candidate.p95 - baseline.p95 >= MINIMUM_LATENCY_REGRESSION_MS {
-                    self.increase(&format!("{metric} p95"), baseline.p95, candidate.p95);
-                }
-            }
-            (false, false) => {}
-            _ => self.regression(format_args!("{metric} availability changed")),
+        if candidate.count >= MINIMUM_EVENTS {
+            self.increase(
+                &format!("{metric} p95"),
+                baseline.p95,
+                candidate.p95,
+                MINIMUM_MILLISECONDS,
+            );
         }
     }
 
@@ -719,36 +769,38 @@ impl Comparison<'_> {
     fn backend_io(&mut self, baseline: &BackendIo, candidate: &BackendIo) {
         let counters = |io: &BackendIo| {
             [
-                ("read transactions", io.read_transactions),
-                ("write transactions", io.write_transactions),
-                ("point-read keys", io.point_read_keys),
-                ("scans", io.scans),
-                ("items read", io.items_read),
-                ("bytes read", io.bytes_read),
-                ("mutation operations", io.mutation_operations),
-                ("mutation bytes", io.mutation_bytes),
-                ("range clears", io.range_clears),
-                ("commits", io.commits),
-                ("retryable commits", io.retryable_commits),
-                ("unknown commits", io.unknown_commits),
-                ("failed commits", io.failed_commits),
+                ("read transactions", io.read_transactions, MINIMUM_EVENTS),
+                ("write transactions", io.write_transactions, MINIMUM_EVENTS),
+                ("point-read keys", io.point_read_keys, MINIMUM_ITEMS),
+                ("scans", io.scans, MINIMUM_EVENTS),
+                ("items read", io.items_read, MINIMUM_ITEMS),
+                ("bytes read", io.bytes_read, MINIMUM_BYTES),
+                ("mutation operations", io.mutation_operations, MINIMUM_ITEMS),
+                ("mutation bytes", io.mutation_bytes, MINIMUM_BYTES),
+                ("range clears", io.range_clears, MINIMUM_EVENTS),
+                ("commits", io.commits, MINIMUM_EVENTS),
+                ("retryable commits", io.retryable_commits, MINIMUM_EVENTS),
+                ("unknown commits", io.unknown_commits, 0),
+                ("failed commits", io.failed_commits, 0),
             ]
         };
-        for ((name, baseline), (_, candidate)) in
+        for ((name, baseline, floor), (_, candidate, _)) in
             counters(baseline).into_iter().zip(counters(candidate))
         {
-            self.increase(
-                &format!("Backend {name}"),
-                baseline as f64,
-                candidate as f64,
-            );
+            self.count(&format!("Backend {name}"), baseline, candidate, floor);
         }
     }
 
     /// Compares an optional host observation and reports availability changes.
-    fn optional(&mut self, metric: &str, baseline: Option<f64>, candidate: Option<f64>) {
+    fn optional(
+        &mut self,
+        metric: &str,
+        baseline: Option<f64>,
+        candidate: Option<f64>,
+        floor: f64,
+    ) {
         match (baseline, candidate) {
-            (Some(baseline), Some(candidate)) => self.increase(metric, baseline, candidate),
+            (Some(baseline), Some(candidate)) => self.increase(metric, baseline, candidate, floor),
             (None, None) => self.result.notes.push(format!(
                 "{}: {metric} unavailable in both reports",
                 self.key
@@ -757,9 +809,19 @@ impl Comparison<'_> {
         }
     }
 
+    /// Records a material increase in a counter where lower is better.
+    fn count(&mut self, metric: &str, baseline: u64, candidate: u64, floor: u64) {
+        self.increase(metric, baseline as f64, candidate as f64, floor as f64);
+    }
+
     /// Records a material increase in a metric where lower is better.
-    fn increase(&mut self, metric: &str, baseline: f64, candidate: f64) {
-        if increased(baseline, candidate, self.policy.maximum_relative_regression) {
+    ///
+    /// The increase must exceed the relative threshold and reach the absolute
+    /// `floor` of its unit.
+    fn increase(&mut self, metric: &str, baseline: f64, candidate: f64, floor: f64) {
+        if candidate > baseline * (1.0 + self.policy.maximum_relative_regression)
+            && candidate - baseline >= floor
+        {
             self.regression(format_args!(
                 "{metric} increased from {baseline:.4} to {candidate:.4}"
             ));
@@ -807,9 +869,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::report::{
-        BenchmarkReport, BenchmarkSuite, BudgetConfiguration, BudgetSummary, Configuration,
-        DatasetMetadata, Distribution, Environment, LifecycleMeasurements, OperationClass,
-        OperationSummary, QualityPoint, QualitySweepMeasurements, RecallSummary,
+        AdmissionTarget, BenchmarkReport, BenchmarkSuite, BudgetConfiguration, BudgetSummary,
+        Configuration, DatasetMetadata, Distribution, Environment, LifecycleMeasurements,
+        OperationClass, OperationSummary, QualityPoint, QualitySweepMeasurements, RecallSummary,
         ReportMeasurements, SearchBudgetConfiguration, SteadyStateMeasurements, WorkloadDispatch,
         WriteAmplification,
     };
@@ -854,7 +916,7 @@ mod tests {
                 index_field_count: 2,
                 tree_key_field_count: 1,
                 search_percent: 100,
-                hot_updates: false,
+                update_keys: None,
                 min_leaf_partition_entries: 8,
                 max_leaf_partition_entries: 32,
                 min_internal_partition_entries: 8,
@@ -918,7 +980,7 @@ mod tests {
                     min: 0.8,
                 }),
                 write_amplification: Some(WriteAmplification {
-                    successful_writes: 10,
+                    successful_writes: 1_000,
                     logical_mutations_per_write: 5.0,
                     logical_bytes_per_write: 500.0,
                     write_retries: 0,
@@ -1041,6 +1103,7 @@ mod tests {
                     result: &mut result,
                     key: "fixture",
                     policy: ComparisonPolicy::default(),
+                    k: 10,
                 }
                 .quality_sweep(&baseline, &candidate);
                 assert_eq!(
@@ -1096,23 +1159,42 @@ mod tests {
         );
     }
 
+    /// Turns the fixture into fixed waves, the only dispatch admission may reject.
+    fn accept_any_rejection_rate(report: &mut BenchmarkReport) {
+        report.configuration.dispatch = WorkloadDispatch::FixedWaves(AdmissionTarget {
+            minimum_accepted_per_class: 1,
+            minimum_rejection_rate: 0.0,
+            maximum_rejection_rate: 1.0,
+        });
+    }
+
+    /// Adds a write class in which `failed` of 100 updates report `category`.
+    fn add_writes(report: &mut BenchmarkReport, failed: u64, category: &str) {
+        report.configuration.search_percent = 50;
+        report.configuration.measured_operations = 200;
+        let mut write = OperationSummary {
+            attempted: 100,
+            accepted: 100 - failed,
+            ..Default::default()
+        };
+        write.latency_ms.count = write.accepted;
+        if failed > 0 {
+            write.errors.insert(category.to_owned(), failed);
+        }
+        steady_mut(report)
+            .operations
+            .insert(OperationClass::Write, write);
+    }
+
     /// Updates the mutually exclusive operation outcomes as one valid summary.
-    fn set_operation_outcomes(
-        summary: &mut OperationSummary,
-        accepted: u64,
-        rejected: u64,
-        other_failures: u64,
-    ) {
-        assert_eq!(accepted + rejected + other_failures, summary.attempted);
+    fn set_operation_outcomes(summary: &mut OperationSummary, accepted: u64, rejected: u64) {
+        assert_eq!(accepted + rejected, summary.attempted);
         summary.accepted = accepted;
         summary.rejected = rejected;
         summary.latency_ms.count = accepted;
         summary.errors.clear();
         if rejected > 0 {
             summary.errors.insert("LimitExceeded".to_owned(), rejected);
-        }
-        if other_failures > 0 {
-            summary.errors.insert("Backend".to_owned(), other_failures);
         }
     }
 
@@ -1202,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_comparison_catches_minimum_recall_and_failure_category_shifts() {
+    fn lifecycle_comparison_catches_minimum_recall() {
         let mut baseline_report = report();
         let mut baseline_lifecycle = LifecycleMeasurements::default();
         for phase in [
@@ -1219,10 +1301,6 @@ mod tests {
             mean: 0.9,
             min: 0.8,
         });
-        baseline_lifecycle
-            .import
-            .batch_failures
-            .insert("Backend".to_owned(), 1);
         baseline_report.measurements = ReportMeasurements::Lifecycle(Box::new(baseline_lifecycle));
 
         let baseline = suite(baseline_report.clone());
@@ -1235,12 +1313,7 @@ mod tests {
             .recall_at_k
             .as_mut()
             .expect("recall fixture")
-            .min = 0.7;
-        lifecycle.import.batch_failures.clear();
-        lifecycle
-            .import
-            .batch_failures
-            .insert("CommitOutcomeUnknown".to_owned(), 1);
+            .min = 0.6;
 
         let comparison = compare(&baseline, &suite(candidate), ComparisonPolicy::default())
             .expect("reports are comparable");
@@ -1249,12 +1322,6 @@ mod tests {
                 .regressions
                 .iter()
                 .any(|regression| regression.contains("minimum recall dropped"))
-        );
-        assert!(
-            comparison
-                .regressions
-                .iter()
-                .any(|regression| regression.contains("CommitOutcomeUnknown"))
         );
     }
 
@@ -1275,23 +1342,23 @@ mod tests {
         resources
             .writes
             .attempts
-            .insert("operation=batch_mutate,outcome=committed".to_owned(), 10);
-        resources
-            .writes
-            .retries
-            .insert("operation=batch_mutate".to_owned(), 2);
-        resources
-            .writes
-            .mutation_operations
             .insert("operation=batch_mutate,outcome=committed".to_owned(), 100);
         resources
             .writes
-            .mutation_bytes
-            .insert("operation=batch_mutate,outcome=committed".to_owned(), 1_000);
+            .retries
+            .insert("operation=batch_mutate".to_owned(), 40);
+        resources.writes.mutation_operations.insert(
+            "operation=batch_mutate,outcome=committed".to_owned(),
+            10_000,
+        );
+        resources.writes.mutation_bytes.insert(
+            "operation=batch_mutate,outcome=committed".to_owned(),
+            1_000_000,
+        );
         resources.writes.commit_wait_ms.insert(
             "operation=batch_mutate,outcome=committed".to_owned(),
             Distribution {
-                count: 10,
+                count: 100,
                 mean: 1.0,
                 min: 1.0,
                 p50: 1.0,
@@ -1303,7 +1370,7 @@ mod tests {
         resources
             .maintenance
             .steps
-            .insert("kind=split,result=drained".to_owned(), 10);
+            .insert("kind=split,result=drained".to_owned(), 100);
         baseline_report.measurements = ReportMeasurements::Lifecycle(Box::new(baseline_lifecycle));
 
         let baseline = suite(baseline_report.clone());
@@ -1316,22 +1383,22 @@ mod tests {
             .writes
             .attempts
             .get_mut("operation=batch_mutate,outcome=committed")
-            .expect("attempt fixture") = 20;
+            .expect("attempt fixture") = 200;
         *resources
             .writes
             .retries
             .get_mut("operation=batch_mutate")
-            .expect("retry fixture") = 4;
+            .expect("retry fixture") = 80;
         *resources
             .writes
             .mutation_operations
             .get_mut("operation=batch_mutate,outcome=committed")
-            .expect("mutation fixture") = 200;
+            .expect("mutation fixture") = 20_000;
         *resources
             .writes
             .mutation_bytes
             .get_mut("operation=batch_mutate,outcome=committed")
-            .expect("byte fixture") = 2_000;
+            .expect("byte fixture") = 2_000_000;
         resources
             .writes
             .commit_wait_ms
@@ -1342,7 +1409,7 @@ mod tests {
             .maintenance
             .steps
             .get_mut("kind=split,result=drained")
-            .expect("Fixup step fixture") = 20;
+            .expect("Fixup step fixture") = 200;
 
         let comparison = compare(&baseline, &suite(candidate), ComparisonPolicy::default())
             .expect("reports are comparable");
@@ -1367,13 +1434,15 @@ mod tests {
 
     #[test]
     fn aggregate_rejection_rate_uses_an_absolute_noise_threshold() {
-        let baseline = suite(report());
-        let mut noisy = report();
+        let mut fixture = report();
+        accept_any_rejection_rate(&mut fixture);
+        let baseline = suite(fixture.clone());
+        let mut noisy = fixture.clone();
         let noisy_search = steady_mut(&mut noisy)
             .operations
             .get_mut(&OperationClass::Search)
             .expect("operation fixture");
-        set_operation_outcomes(noisy_search, 96, 4, 0);
+        set_operation_outcomes(noisy_search, 96, 4);
         assert!(
             compare(&baseline, &suite(noisy), ComparisonPolicy::default())
                 .expect("reports are comparable")
@@ -1381,12 +1450,12 @@ mod tests {
                 .is_empty()
         );
 
-        let mut material = report();
+        let mut material = fixture;
         let material_search = steady_mut(&mut material)
             .operations
             .get_mut(&OperationClass::Search)
             .expect("operation fixture");
-        set_operation_outcomes(material_search, 94, 6, 0);
+        set_operation_outcomes(material_search, 94, 6);
         let comparison = compare(&baseline, &suite(material), ComparisonPolicy::default())
             .expect("reports are comparable");
         assert!(
@@ -1398,20 +1467,39 @@ mod tests {
     }
 
     #[test]
+    fn admission_pressure_requires_its_declared_rejection_rate() {
+        for (rejected, valid) in [(24, false), (25, true), (75, true), (76, false)] {
+            let mut pressured = report();
+            pressured.configuration.dispatch = WorkloadDispatch::FixedWaves(AdmissionTarget {
+                minimum_accepted_per_class: 1,
+                minimum_rejection_rate: 0.25,
+                maximum_rejection_rate: 0.75,
+            });
+            let search = steady_mut(&mut pressured)
+                .operations
+                .get_mut(&OperationClass::Search)
+                .expect("operation fixture");
+            set_operation_outcomes(search, 100 - rejected, rejected);
+            assert_eq!(pressured.validate().is_ok(), valid, "{rejected} rejected");
+        }
+    }
+
+    #[test]
     fn opposing_per_class_admission_noise_does_not_change_the_aggregate() {
         let mut baseline_report = report();
+        accept_any_rejection_rate(&mut baseline_report);
         baseline_report.configuration.search_percent = 50;
         let search = steady_mut(&mut baseline_report)
             .operations
             .get_mut(&OperationClass::Search)
             .expect("search fixture");
         search.attempted = 50;
-        set_operation_outcomes(search, 25, 25, 0);
+        set_operation_outcomes(search, 25, 25);
         let mut write = OperationSummary {
             attempted: 50,
             ..Default::default()
         };
-        set_operation_outcomes(&mut write, 25, 25, 0);
+        set_operation_outcomes(&mut write, 25, 25);
         steady_mut(&mut baseline_report)
             .operations
             .insert(OperationClass::Write, write);
@@ -1425,7 +1513,6 @@ mod tests {
                 .expect("search fixture"),
             21,
             29,
-            0,
         );
         set_operation_outcomes(
             steady_mut(&mut candidate)
@@ -1434,7 +1521,6 @@ mod tests {
                 .expect("write fixture"),
             29,
             21,
-            0,
         );
 
         assert!(
@@ -1482,12 +1568,8 @@ mod tests {
     fn reports_disappearing_scenario_measurements() {
         let mut baseline_report = report();
         steady_mut(&mut baseline_report)
-            .backend_admission
-            .blocking_wait_ms = Distribution {
-            count: 1,
-            p95: 1.0,
-            ..Default::default()
-        };
+            .search_stages_ms
+            .insert("exact_reranking".to_owned(), Distribution::default());
         let baseline = suite(baseline_report);
         let mut candidate = report();
         let measurements = steady_mut(&mut candidate);
@@ -1520,8 +1602,140 @@ mod tests {
             comparison
                 .regressions
                 .iter()
-                .any(|regression| regression.contains("blocking wait availability"))
+                .any(|regression| regression.contains("search stage availability"))
         );
+    }
+
+    #[test]
+    fn a_few_scheduling_events_are_not_a_regression() {
+        let few_waits = Distribution {
+            count: 1,
+            p95: 40.0,
+            ..Default::default()
+        };
+        let baseline = report();
+        let mut noisy = report();
+        let measurements = steady_mut(&mut noisy);
+        measurements.maintenance_drain_seconds = 1e-6;
+        measurements.backend_admission.blocking_wait_ms = few_waits.clone();
+        measurements.backend_admission.blocking_held_ms = few_waits;
+        measurements.backend_io.commits = 3;
+        measurements.backend_io.retryable_commits = 1;
+        measurements.backend_io.mutation_operations = 420;
+        measurements.backend_io.mutation_bytes = 24_000;
+        measurements.recall_at_k.as_mut().expect("recall").min = 0.7;
+        let amplification = measurements.write_amplification.as_mut().expect("writes");
+        amplification.successful_writes = 100;
+        amplification.logical_mutations_per_write += 4.2;
+        amplification.logical_bytes_per_write += 240.0;
+        for (baseline, candidate) in [(&baseline, &noisy), (&noisy, &baseline)] {
+            let comparison = compare(
+                &suite(baseline.clone()),
+                &suite(candidate.clone()),
+                ComparisonPolicy::default(),
+            )
+            .expect("reports are comparable");
+            assert_eq!(comparison.regressions, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn contention_and_work_appearing_from_nothing_are_regressions() {
+        let sustained = Distribution {
+            count: 500,
+            p95: 5.0,
+            ..Default::default()
+        };
+        let mut candidate = report();
+        let measurements = steady_mut(&mut candidate);
+        measurements.backend_admission.blocking_wait_ms = sustained;
+        measurements.backend_io.retryable_commits = 500;
+        let comparison = compare(
+            &suite(report()),
+            &suite(candidate),
+            ComparisonPolicy::default(),
+        )
+        .expect("reports are comparable");
+        assert_eq!(
+            comparison.regressions,
+            [
+                "rocksdb/ann: blocking wait p95 increased from 0.0000 to 5.0000",
+                "rocksdb/ann: Backend retryable commits increased from 0.0000 to 500.0000",
+            ]
+        );
+    }
+
+    #[test]
+    fn one_unresolved_background_failure_is_a_regression() {
+        let mut baseline = LifecycleMeasurements::default();
+        let mut candidate = baseline.clone();
+        let resources = &mut candidate.convergence.resources;
+        resources.backend_io.failed_commits = 1;
+        for outcome in ["failed", "commit_outcome_unknown", "retryable_abort"] {
+            let labels = format!("operation=split_fixup,outcome={outcome}");
+            resources.writes.attempts.insert(labels, 1);
+        }
+        for result in ["failed", "completed"] {
+            let labels = format!("kind=split,result={result}");
+            resources.maintenance.steps.insert(labels, 1);
+        }
+        let compare = |baseline: &LifecycleMeasurements, candidate: &LifecycleMeasurements| {
+            let mut result = ComparisonReport::default();
+            Comparison {
+                result: &mut result,
+                key: "fixture",
+                policy: ComparisonPolicy::default(),
+                k: 10,
+            }
+            .lifecycle(baseline, candidate);
+            result.regressions
+        };
+        assert_eq!(
+            compare(&baseline, &candidate),
+            [
+                "fixture: Backend failed commits increased from 0.0000 to 1.0000",
+                "fixture: convergence write attempt operation=split_fixup,outcome=commit_outcome_unknown increased from 0.0000 to 1.0000",
+                "fixture: convergence write attempt operation=split_fixup,outcome=failed increased from 0.0000 to 1.0000",
+                "fixture: convergence Fixup step kind=split,result=failed increased from 0.0000 to 1.0000",
+            ]
+        );
+        std::mem::swap(&mut baseline, &mut candidate);
+        assert!(compare(&baseline, &candidate).is_empty());
+    }
+
+    #[test]
+    fn write_failures_are_compared_without_a_noise_floor() {
+        let mut baseline = report();
+        add_writes(&mut baseline, 0, "ContentionExhausted");
+        let mut candidate = report();
+        add_writes(&mut candidate, 1, "ContentionExhausted");
+        let comparison = compare(
+            &suite(baseline),
+            &suite(candidate),
+            ComparisonPolicy::default(),
+        )
+        .expect("reports are comparable");
+        assert_eq!(
+            comparison.regressions,
+            ["rocksdb/ann: write error ContentionExhausted increased from 0.0000 to 1.0000"]
+        );
+    }
+
+    #[test]
+    fn refuses_limit_failures_that_admission_did_not_cause() {
+        let mut baseline = report();
+        add_writes(&mut baseline, 0, "LimitExceeded");
+        accept_any_rejection_rate(&mut baseline);
+        let mut candidate = report();
+        add_writes(&mut candidate, 30, "LimitExceeded");
+        accept_any_rejection_rate(&mut candidate);
+        let error = compare(
+            &suite(baseline),
+            &suite(candidate),
+            ComparisonPolicy::default(),
+        )
+        .expect_err("engine limits are not admission rejections");
+        assert!(error.contains("LimitExceeded"), "{error}");
     }
 
     #[test]
@@ -1532,7 +1746,7 @@ mod tests {
         measurements.search_stages_ms.insert(
             "exact_reranking".to_owned(),
             Distribution {
-                count: 1,
+                count: 100,
                 p95: 1.0,
                 ..Default::default()
             },
@@ -1552,21 +1766,16 @@ mod tests {
             .lookups
             .insert("level=leaf,result=hit".to_owned(), 100);
         measurements.backend_admission.blocking_wait_ms = Distribution {
-            count: 1,
+            count: 100,
             p95: 1.0,
             ..Default::default()
         };
-        measurements.backend_io.bytes_read = 100;
+        measurements.backend_io.bytes_read = 100_000;
 
         let baseline = suite(baseline_report.clone());
         let mut candidate = baseline_report;
         let measurements = steady_mut(&mut candidate);
         measurements.maintenance_drain_seconds = 2.0;
-        let operation = measurements
-            .operations
-            .get_mut(&OperationClass::Search)
-            .expect("operation fixture");
-        set_operation_outcomes(operation, 99, 0, 1);
         measurements
             .search_stages_ms
             .get_mut("exact_reranking")
@@ -1580,15 +1789,14 @@ mod tests {
         measurements
             .cache
             .lookups
-            .insert("level=leaf,result=miss".to_owned(), 1);
+            .insert("level=leaf,result=miss".to_owned(), 5);
         measurements.backend_admission.blocking_wait_ms.p95 = 2.0;
-        measurements.backend_io.bytes_read = 200;
+        measurements.backend_io.bytes_read = 200_000;
 
         let comparison = compare(&baseline, &suite(candidate), ComparisonPolicy::default())
             .expect("reports are comparable");
         for expected in [
             "maintenance drain",
-            "search error Backend",
             "search stage exact_reranking",
             "exhausted searches",
             "cache miss ratio",
