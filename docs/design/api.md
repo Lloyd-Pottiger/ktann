@@ -456,8 +456,8 @@ missing or extra inputs) return `InvalidArgument` and are never persisted.
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
 | `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
-| `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; sizes samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode in `plan_from_sample`, `plan_coarse`, and `complete`; `plan_coarse` pins it in `CoarsePlan` and `train_plan_bucket` checks it as a worker ceiling against the pinned bucket working set (`LimitExceeded` if insufficient) |
+| `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency, the latter further bounded by `memory_bytes` ([Bulk Build §2.3](bulk-build.md#23-transaction-sizing-and-fenced-pipelining)); never changes output bytes |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; sizes samples, Coarse Shards, Record-ID buckets, and resident vs. spill mode in `plan_from_sample`, `plan_coarse`, and `complete`, and bounds commit lanes in `complete` and every `emit_*` call; `plan_coarse` pins it in `CoarsePlan` and `train_plan_bucket` checks it as a worker ceiling against the pinned bucket working set (`LimitExceeded` if insufficient) |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 

@@ -34,13 +34,13 @@ use crate::bulk::stage::{
 };
 use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
-use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::{
     AdmissionBudget, Backend, BulkRun, HardLimits, TxnPriority, WriteMode, WriteTxn,
 };
 use crate::storage::bulk_emit::{EmittedBatch, RecordBatchEmitter, TreeBatchEmitter};
 use crate::storage::keys::{self, KeyRange, TreeKey};
 use crate::storage::values::{IndexManifest, UnitAttempt, source};
+use crate::storage::{MAX_TXN_AFFECTED_BYTES, WriteLogicalTxn};
 
 use super::{
     BulkContext, BulkWriteCommit, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit,
@@ -58,14 +58,70 @@ const UPPER_BATCH_CHILDREN: usize = 4_096;
 // Fenced commit lanes
 // ============================================================================
 
+/// Encoded chunks a [`ChunkCommitPipeline`] queues ahead of its lanes. The lanes themselves
+/// overlap encoding with commit latency; the queue only hands a lane its next chunk.
+const COMMIT_QUEUE_CHUNKS: u64 = 1;
+
+/// Resident sizes of a [`ChunkCommitPipeline`] under one transaction budget: the one rule
+/// that turns memory into commit lanes and lanes into a memory charge.
+///
+/// A committing lane holds its chunk twice: the encoded KVs, kept to retry the commit, and
+/// the mutations its open transaction staged from them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommitSizing {
+    /// Resident bytes of one full transaction-sized streaming KV chunk (key/value bytes
+    /// plus `Vec<(Bytes, Bytes)>` slot overhead).
+    pub chunk_bytes: u64,
+    /// Lanes worth running however much memory is free.
+    pub max_lanes: usize,
+}
+
+impl CommitSizing {
+    pub(crate) fn new(options: &BulkWorkerOptions, budget: AdmissionBudget) -> Self {
+        let slot_bytes =
+            (budget.max_mutations as u64).saturating_mul(size_of::<(Bytes, Bytes)>() as u64);
+        Self {
+            chunk_bytes: (budget.max_mutation_bytes.min(MAX_TXN_AFFECTED_BYTES) as u64)
+                .saturating_add(slot_bytes),
+            max_lanes: options.parallelism.clamp(1, MAX_WRITER_LANES),
+        }
+    }
+
+    /// Bytes a pipeline of `lanes` lanes and its queue can hold.
+    pub(crate) fn pipeline_bytes(self, lanes: usize) -> u64 {
+        self.chunk_bytes
+            .saturating_mul(2 * lanes as u64 + COMMIT_QUEUE_CHUNKS)
+    }
+
+    /// Bytes `lanes` lanes stage in their transactions: all a pipeline adds to a wave that
+    /// frees its resident records as it encodes them.
+    pub(crate) fn staged_bytes(self, lanes: usize) -> u64 {
+        self.chunk_bytes.saturating_mul(lanes as u64)
+    }
+
+    /// Most lanes whose [`Self::pipeline_bytes`] fit `bytes`, but always the one lane a
+    /// build needs to make progress.
+    pub(crate) fn lanes_within(self, bytes: u64) -> usize {
+        let chunks = bytes / self.chunk_bytes;
+        self.clamp_lanes(chunks.saturating_sub(COMMIT_QUEUE_CHUNKS) / 2)
+    }
+
+    /// Most lanes whose [`Self::staged_bytes`] fit `bytes`; at least one lane.
+    pub(crate) fn lanes_staged_within(self, bytes: u64) -> usize {
+        self.clamp_lanes(bytes / self.chunk_bytes)
+    }
+
+    fn clamp_lanes(self, lanes: u64) -> usize {
+        usize::try_from(lanes)
+            .unwrap_or(usize::MAX)
+            .clamp(1, self.max_lanes)
+    }
+}
+
 /// Backend, fence, and admission context shared by the units of one epoch in one process.
 pub(crate) struct StageEnv<B: Backend> {
     pub backend: Arc<B>,
     pub control: OperationOptions,
-    /// Lanes of each [`ChunkCommitPipeline`]. Each lane commits one chunk at a time, and
-    /// the pipelines sharing one `StageEnv` run one after another, so this bounds its
-    /// concurrent chunk commits.
-    pub writer_lanes: usize,
     pub admission: CpuAdmission<B>,
     pub manifest: IndexManifest,
     pub fence: WriterGrant,
@@ -78,7 +134,6 @@ impl<B: Backend> Clone for StageEnv<B> {
         Self {
             backend: Arc::clone(&self.backend),
             control: self.control.clone(),
-            writer_lanes: self.writer_lanes,
             admission: self.admission.clone(),
             manifest: self.manifest.clone(),
             fence: self.fence,
@@ -90,7 +145,7 @@ impl<B: Backend> Clone for StageEnv<B> {
 
 impl<B: Backend> StageEnv<B> {
     /// Binds the units of `fence`'s epoch to `bulk`'s backend under `options`' transaction
-    /// budget and writer-lane count.
+    /// budget.
     pub(crate) fn new(
         bulk: &BulkContext<'_, B>,
         manifest: &IndexManifest,
@@ -102,11 +157,9 @@ impl<B: Backend> StageEnv<B> {
             options.max_txn_mutations,
             options.max_txn_bytes,
         )?;
-        let writer_lanes = options.parallelism.clamp(1, MAX_WRITER_LANES);
         Ok(Self {
             backend: bulk.backend(),
             control: bulk.options().clone(),
-            writer_lanes,
             admission: bulk.cpu_admission(),
             manifest: manifest.clone(),
             fence,
@@ -610,6 +663,9 @@ impl<B: Backend> UnitChunkSender<B> {
 
 /// Bounded multi-lane commit pipeline overlapping CPU KV encoding with backend commit RTTs.
 ///
+/// Each lane commits one chunk at a time, and pipelines sharing one [`StageEnv`] run one after
+/// another. [`CommitSizing`] owns the memory a pipeline holds.
+///
 /// The lanes stop once every [`ChunkCommitSender`] is dropped and the queue drains.
 pub(crate) struct ChunkCommitPipeline {
     failed: Arc<AtomicBool>,
@@ -617,11 +673,10 @@ pub(crate) struct ChunkCommitPipeline {
 }
 
 impl ChunkCommitPipeline {
-    /// Starts the epoch's writer lanes, returning the pipeline and its producer handle.
-    pub(crate) fn new<B: Backend>(env: &StageEnv<B>) -> (Self, ChunkCommitSender<B>) {
-        let lanes = env.writer_lanes;
+    /// Starts `lanes` writer lanes, returning the pipeline and its producer handle.
+    pub(crate) fn new<B: Backend>(env: &StageEnv<B>, lanes: usize) -> (Self, ChunkCommitSender<B>) {
         let (tx, rx) =
-            tokio::sync::mpsc::channel::<CommitItem<B::BulkRun>>(lanes.saturating_mul(2).max(2));
+            tokio::sync::mpsc::channel::<CommitItem<B::BulkRun>>(COMMIT_QUEUE_CHUNKS as usize);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let failed = Arc::new(AtomicBool::new(false));
         let mut workers = tokio::task::JoinSet::<Result<()>>::new();
@@ -1315,6 +1370,34 @@ mod tests {
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::storage::test_support::{FailingBackend, test_manifest};
 
+    /// Lanes grow with memory up to parallelism, never charge more than they were given, and
+    /// one lane remains however little that is.
+    #[test]
+    fn commit_lanes_fit_the_memory_they_are_given() {
+        const MIB: u64 = 1 << 20;
+        let options = BulkWorkerOptions::new().with_parallelism(256).unwrap();
+        let budget = AdmissionBudget {
+            max_mutations: 2,
+            max_mutation_bytes: 64 << 20,
+            mutation_key_overhead_bytes: 0,
+        };
+        let sizing = CommitSizing::new(&options, budget);
+        assert_eq!(sizing.max_lanes, MAX_WRITER_LANES);
+        // One transaction never holds more than `MAX_TXN_AFFECTED_BYTES`.
+        assert_eq!(sizing.chunk_bytes, 8 * MIB + 128);
+
+        for bytes in [0, MIB, 25 * MIB, 64 * MIB, 512 * MIB, 4_096 * MIB] {
+            let lanes = sizing.lanes_within(bytes);
+            assert!(lanes == 1 || sizing.pipeline_bytes(lanes) <= bytes);
+            assert!(lanes == MAX_WRITER_LANES || sizing.pipeline_bytes(lanes + 1) > bytes);
+            let staged = sizing.lanes_staged_within(bytes);
+            assert!(staged == 1 || sizing.staged_bytes(staged) <= bytes);
+            assert!(staged >= lanes);
+        }
+        assert_eq!(sizing.lanes_within(0), 1);
+        assert_eq!(sizing.lanes_within(4_096 * MIB), MAX_WRITER_LANES);
+    }
+
     /// Once a commit lane fails, a producer's next `check` or send fails with the
     /// stand-in error, so units stop computing output that can no longer commit, and
     /// `finish` reports the lane's own error instead of the stand-in.
@@ -1323,7 +1406,6 @@ mod tests {
         let env = StageEnv {
             backend: Arc::new(FailingBackend),
             control: OperationOptions::default(),
-            writer_lanes: 2,
             admission: CpuAdmission(None, std::marker::PhantomData),
             manifest: test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]),
             fence: WriterGrant {
@@ -1334,7 +1416,7 @@ mod tests {
             budget: FailingBackend.admission_budget(),
             retry: RetryPolicy::from_config(&RuntimeConfig::default()),
         };
-        let (pipeline, sender) = ChunkCommitPipeline::new(&env);
+        let (pipeline, sender) = ChunkCommitPipeline::new(&env, 2);
         let unit_sender = sender.for_unit(0, UnitAttempt::FIRST);
         drop(sender);
         let body = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -1605,7 +1687,6 @@ mod tests {
         let env = StageEnv {
             backend: Arc::clone(&backend),
             control: OperationOptions::default(),
-            writer_lanes: 1,
             admission: CpuAdmission(None, std::marker::PhantomData),
             manifest,
             fence: WriterGrant {

@@ -27,8 +27,8 @@ use crate::storage::values::{IndexManifest, UnitAttempt};
 
 use super::BulkContext;
 use super::units::{
-    ChunkCommitPipeline, ShardUpperEntries, SortedRecordSource, StageEnv, UnitChunkSender,
-    UnitContext, emit_records_verified,
+    ChunkCommitPipeline, CommitSizing, ShardUpperEntries, SortedRecordSource, StageEnv,
+    UnitChunkSender, UnitContext, emit_records_verified,
 };
 
 // ============================================================================
@@ -57,12 +57,14 @@ async fn preflight_unit<B: Backend, T>(
 }
 
 /// Claims a fresh `UnitAttempt` for `unit` and runs `emit` on a compute worker
-/// streaming into a bounded [`ChunkCommitPipeline`].
+/// streaming into a bounded [`ChunkCommitPipeline`]. The plan sizes a unit's shard or
+/// Record-ID bucket for a quarter of `memory_bytes`, so the pipeline takes up to half.
 async fn run_unit_pipeline<B, T>(
     env: &StageEnv<B>,
     map: &ShardMap,
     heavy_trees: &[crate::storage::keys::TreeKey],
     unit: u32,
+    options: &BulkWorkerOptions,
     emit: impl FnOnce(&OperationOptions, &UnitChunkSender<B>) -> Result<T> + Send + 'static,
 ) -> Result<(UnitAttempt, T)>
 where
@@ -70,7 +72,9 @@ where
     T: Send + 'static,
 {
     let attempt = env.begin_unit_attempt(map, heavy_trees, unit).await?;
-    let (pipeline, sender) = ChunkCommitPipeline::new(env);
+    let lanes =
+        CommitSizing::new(options, env.budget).lanes_within(options.memory_bytes as u64 / 2);
+    let (pipeline, sender) = ChunkCommitPipeline::new(env, lanes);
     let unit_sender = sender.for_unit(unit, attempt);
     drop(sender);
     let body = env.spawn_cpu(move |ctrl| emit(ctrl, &unit_sender)).await;
@@ -282,18 +286,25 @@ where
         .await?;
 
     let (manifest, map_c, heavy_c) = (index.clone(), map.clone(), Arc::clone(&heavy_trees));
-    run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
-        let check = || crate::runtime::check_control(ctrl);
-        let ctx = UnitContext {
-            manifest: &manifest,
-            kernel: &kernel,
-            map: &map_c,
-            heavy_trees: &heavy_c,
-            hard_limits,
-            parallelism,
-        };
-        emit(prepared, &ctx, unit_sender, &check)
-    })
+    run_unit_pipeline(
+        &env,
+        &map,
+        &heavy_trees,
+        unit,
+        options,
+        move |ctrl, unit_sender| {
+            let check = || crate::runtime::check_control(ctrl);
+            let ctx = UnitContext {
+                manifest: &manifest,
+                kernel: &kernel,
+                map: &map_c,
+                heavy_trees: &heavy_c,
+                hard_limits,
+                parallelism,
+            };
+            emit(prepared, &ctx, unit_sender, &check)
+        },
+    )
     .await
 }
 
@@ -352,8 +363,13 @@ where
         .await?;
 
     let manifest = index.clone();
-    let (attempt, tally) =
-        run_unit_pipeline(&env, &map, &heavy_trees, unit, move |ctrl, unit_sender| {
+    let (attempt, tally) = run_unit_pipeline(
+        &env,
+        &map,
+        &heavy_trees,
+        unit,
+        options,
+        move |ctrl, unit_sender| {
             let check = || crate::runtime::check_control(ctrl);
             emit_records_verified(
                 &manifest,
@@ -363,8 +379,9 @@ where
                 unit_sender,
                 &check,
             )
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(tally.into_receipt(grant, unit, attempt))
 }
 
