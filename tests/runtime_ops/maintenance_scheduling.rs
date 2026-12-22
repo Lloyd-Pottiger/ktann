@@ -16,7 +16,8 @@
 //!   bounded hint-based recovery resumes the state machine idempotently;
 //! - `Index::search` performs zero backend writes and zero Fixup admissions;
 //! - `drop_index` clears all `MaintenanceHint` keys;
-//! - stale hints are deleted cleanly without disturbing healthy or actionable partitions.
+//! - stale hints are deleted cleanly without disturbing healthy or actionable partitions;
+//! - a corrupt hinted partition keeps its hint and never blocks its neighbors' recovery.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -112,6 +113,17 @@ async fn scan_raw_range(backend: &MemoryBackend, range: KeyRange) -> Vec<(Bytes,
         current = KeyRange::new(next_start.to_vec(), current.end().to_vec());
     }
     items
+}
+
+/// Deletes one raw key in its own transaction.
+async fn raw_delete(backend: &MemoryBackend, key: Bytes) {
+    use ktann::storage::backend::WriteTxn;
+
+    let mut txn = backend.begin_write().await.expect("begin write");
+    txn.batch_mutate(vec![ktann::storage::backend::Mutation::Delete { key }])
+        .await
+        .expect("delete");
+    txn.commit().await.expect("commit");
 }
 
 /// Counts persisted `MaintenanceHint` keys for one Logical Index.
@@ -1948,6 +1960,124 @@ async fn background_hint_sweep_recovers_orphaned_peer_hints_without_reopen() {
     assert_converged(&backend, &index_a, &model).await;
     assert_records(&index_a, &model).await;
     runtime_a.shutdown().await.expect("shutdown a");
+}
+
+/// Sweeps recover every healthy hinted partition of an index that also holds a
+/// corrupt one, which keeps its bytes and its hint: neither a partition nor its
+/// hint is acted on, repaired, or cleared while its view does not decode.
+///
+/// Both hints fit one scan page and the corrupt one has the higher bucket, so
+/// a page that failed as a whole would hide the healthy leaf from every random
+/// ring start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_hinted_partition_does_not_block_recovery_of_its_neighbors() {
+    for corrupt_counter in [false, true] {
+        let backend = backend();
+        let quiet = runtime_config(0, 16, 8);
+        let retry = RetryPolicy::for_fixup(&quiet);
+        let seed = Runtime::new(backend.clone(), quiet).expect("runtime");
+        let index = seed
+            .create_index("corrupt-hint", index_config(2, 4))
+            .await
+            .expect("create index");
+        let index_id = index.logical_index_id();
+        let manifest = crate::support::read_manifest(&backend, index_id).await;
+
+        // Two trees, each split into two leaves and left with one of them
+        // undersized: `(hint key, tree, leaf)`.
+        let mut undersized = Vec::new();
+        for bucket in [1_i64, 2] {
+            for i in 0..5_u8 {
+                let id = rid(10 * bucket as u8 + i);
+                index
+                    .insert(record_in_bucket(id, f32::from(i), bucket))
+                    .await
+                    .expect("insert");
+            }
+            let tree =
+                crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(bucket))
+                    .await;
+            let root = PartitionKey::new(1).expect("root");
+            while bucket_leaves(&backend, index_id, bucket).await.len() != 2 {
+                fixup::advance_partition(
+                    StepDriver::Standalone(&backend),
+                    &manifest,
+                    tree,
+                    root,
+                    None,
+                    &retry,
+                )
+                .await
+                .expect("split root");
+            }
+            let (leaf, _, _) = bucket_leaves(&backend, index_id, bucket).await[0];
+            for id in &leaf_record_ids(&backend, index_id, bucket, leaf).await[1..] {
+                assert!(index.delete(id.clone()).await.expect("delete"));
+            }
+            undersized.push((keys::maintenance_hint_key(index_id, tree, leaf), tree, leaf));
+        }
+        seed.shutdown().await.expect("shutdown seed");
+        undersized.sort();
+        let [
+            (_, healthy_tree, healthy),
+            (corrupt_hint, corrupt_tree, corrupt),
+        ] = &undersized[..]
+        else {
+            panic!("one undersized leaf per tree");
+        };
+        let corrupt_key = if corrupt_counter {
+            keys::leaf_counter_key(index_id, *corrupt_tree, *corrupt)
+        } else {
+            keys::header_key(index_id, *corrupt_tree, *corrupt)
+        };
+        // Only the two undersized leaves stay hinted.
+        for (key, _) in scan_raw_range(&backend, keys::maintenance_hint_range(index_id)).await {
+            if undersized.iter().all(|(hint, _, _)| key != hint.as_slice()) {
+                raw_delete(&backend, key).await;
+            }
+        }
+        let junk = Bytes::from_static(b"junk");
+        raw_put(&backend, corrupt_key.clone(), junk.clone()).await;
+
+        let runtime = Runtime::new(
+            backend.clone(),
+            runtime_config(1, 16, 8)
+                .with_background_hint_sweep(Some(Duration::from_millis(20)))
+                .expect("sweep config"),
+        )
+        .expect("runtime");
+        runtime.open_index("corrupt-hint").await.expect("open");
+
+        let healthy_header = Bytes::from(keys::header_key(index_id, *healthy_tree, *healthy));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut read = backend.begin_read().await.expect("begin read");
+            let retired = read
+                .get(healthy_header.clone())
+                .await
+                .expect("get")
+                .is_none();
+            let hints = scan_raw_range(&backend, keys::maintenance_hint_range(index_id)).await;
+            assert!(
+                hints.iter().any(|(key, _)| key == corrupt_hint.as_slice()),
+                "the corrupt leaf lost its hint"
+            );
+            if retired && hints.len() == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "corrupt_counter={corrupt_counter}: healthy leaf not recovered: {runtime:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut read = backend.begin_read().await.expect("begin read");
+        assert!(
+            read.get(corrupt_key.into()).await.expect("get") == Some(junk),
+            "the corrupt view was rewritten"
+        );
+        runtime.shutdown().await.expect("shutdown");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

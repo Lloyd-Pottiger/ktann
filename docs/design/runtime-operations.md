@@ -160,6 +160,18 @@ RTT 1) and, on `RetryableAbort`, drop candidates whose snapshot view changed
 (actively contended hot leaves) or bisect unchanged batches under a bounded
 attempt cap so one hot leaf cannot starve cold neighbors.
 
+Corruption fails closed per partition. A hinted partition whose `Header`,
+`LeafCounter`, or `MaintenanceHint` value does not decode is reported and
+then left alone: it is neither admitted nor cleaned, its hint stays marked, and
+the rest of its page, ring scan, or confirmation batch proceeds. A failure that
+no single partition owns (a backend error, a corrupt Manifest, or a malformed
+hint key) fails the whole read. Corruption is not transient, so it is never
+retried under error backoff, and each scan, confirmation, or Fixup turn that
+meets it emits one ERROR event ([Metrics](#5-metrics-tracing-and-privacy)).
+Each Runtime therefore reports a corrupt partition about once per ring scan
+(one per background hint sweep when idle), plus about once per `1 s`
+confirmation delay while foreground writes keep marking its hint.
+
 Stateless `FixupWorker` tasks pop from `FixupQueue`, read one single-key
 `PartitionHeader`, classify it via `maintenance_hints::classify`, dispatch to
 the split or merge driver, observe every flat
@@ -228,6 +240,9 @@ search/mutation `stage`, verification `kind`). Raw Index Name, IDs,
 Tree Key, Record ID, field values, vector, and payload are forbidden labels.
 Tracing may include `LogicalIndexId`, `TreeId`, and `PartitionKey`, never raw
 caller data (including raw `TreeKey` bytes) or unredacted adapter error sources.
+Corruption is logged at ERROR wherever it surfaces: by the failed foreground
+operation, or by maintenance as `ktann.fixup failed` with the Logical Index ID
+and, when one partition is affected, its Tree ID and Partition Key.
 
 Prebuilt `ktann.*` metric families cover:
 

@@ -10,13 +10,13 @@
 //!    record expected labels and deltas across every operation outcome.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation,
-    OperationOptions, Predicate, Record, RuntimeConfig, SearchOptions, SearchRequest, UpsertResult,
-    Value, VerifyOptions,
+    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchOptions, SearchRequest,
+    TreeId, UpsertResult, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::keys;
@@ -29,7 +29,7 @@ mod observe;
 mod support;
 
 use observe::{CounterSeries, audit_lock, capture};
-use support::builders::raw_put;
+use support::builders::{raw_put, tree_id_of, tree_key};
 use support::{CommitFault, MemoryBackend, TestConfig, audit, verify};
 
 /// Canary-shaped sensitive values covering Index Names, Tree Keys (`bucket`),
@@ -204,6 +204,102 @@ async fn foreground_batches_offer_only_coalesced_actionable_partitions() {
     }
 
     runtime.shutdown().await.expect("shutdown");
+}
+
+/// Maintenance reports corruption at every layer that meets it, naming only
+/// numeric identifiers: a hinted partition that does not decode, a Fixup that
+/// reads corrupt entries, and a corrupt Manifest that fails the whole scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_reports_corruption_without_caller_data() {
+    let _serial = audit_lock().await;
+    let capture = capture();
+    let backend = MemoryBackend::with_test_config(TestConfig::default());
+    let seed = Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("runtime");
+    let index = seed
+        .create_index(DIRTY_INDEX_NAME, index_config())
+        .await
+        .expect("create index");
+    let index_id = index.logical_index_id();
+    // Two oversized, hinted root leaves of different trees, one without a
+    // decodable Header and one holding a corrupt record.
+    for n in 0..10_u32 {
+        index
+            .insert(record(n, i64::from(n / 5)))
+            .await
+            .expect("insert");
+    }
+    seed.shutdown().await.expect("shutdown");
+    let root = PartitionKey::new(1).expect("root");
+    let manifest = support::read_manifest(&backend, index_id).await;
+    let undecodable = tree_id_of(&backend, &manifest, &tree_key(0)).await;
+    let unsplittable = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+    raw_put(
+        &backend,
+        keys::header_key(index_id, undecodable, root),
+        Bytes::from_static(b"junk"),
+    )
+    .await;
+    raw_put(
+        &backend,
+        keys::record_key(index_id, &Bytes::from(format!("{RECORD_ID_PREFIX}5")))
+            .expect("record key"),
+        Bytes::from_static(b"junk"),
+    )
+    .await;
+
+    // Waits until a sweep reports corruption with exactly these identifiers.
+    let reported = async |partition: Option<TreeId>| {
+        let mut expected = vec![
+            ("logical_index_id", index_id.get().to_string()),
+            ("error_kind", "corruption".to_owned()),
+            ("message", "ktann.fixup failed".to_owned()),
+        ];
+        if let Some(tree_id) = partition {
+            expected.push(("tree_id", tree_id.get().to_string()));
+            expected.push(("partition_key", root.get().to_string()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !capture.events().iter().any(|fields| {
+            fields.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|(name, value)| fields.iter().any(|(n, v)| n == name && v == value))
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "missing event {expected:?}; captured: {:?}",
+                capture.events()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    capture.clear();
+    let runtime = Runtime::new(
+        backend.clone(),
+        RuntimeConfig::default()
+            .with_maintenance(1, 16)
+            .and_then(|config| config.with_background_hint_sweep(Some(Duration::from_millis(20))))
+            .expect("valid runtime config"),
+    )
+    .expect("runtime");
+    runtime
+        .open_index(DIRTY_INDEX_NAME)
+        .await
+        .expect("open index");
+    reported(Some(undecodable)).await;
+    reported(Some(unsplittable)).await;
+    raw_put(
+        &backend,
+        keys::manifest_key(index_id),
+        Bytes::from_static(b"junk"),
+    )
+    .await;
+    reported(None).await;
+    runtime.shutdown().await.expect("shutdown");
+
+    capture.assert_no_canaries(CANARIES);
+    capture.assert_labels_bounded();
+    capture.assert_trace_fields_bounded();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

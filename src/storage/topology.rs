@@ -288,12 +288,27 @@ pub(crate) async fn read_headers<R: LogicalReader>(
 
 /// Reads the complete [`PartitionHeader`] views of `(tree, partition)` pairs
 /// across any trees from `reader` in one batch (each `Header` with its
-/// `LeafCounter`), `None` for absent partitions.
+/// `LeafCounter`), `None` for absent partitions, failing if any view is
+/// corrupt.
 pub(crate) async fn read_views<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
     partitions: impl IntoIterator<Item = (TreeId, PartitionKey)>,
 ) -> Result<Vec<Option<PartitionHeader>>> {
+    read_each_view(reader, index, partitions)
+        .await?
+        .into_iter()
+        .collect()
+}
+
+/// Reads the same batch as [`read_views`] for callers that treat the
+/// partitions independently: a view that does not decode is an error in its
+/// own slot, while a failed read fails the whole batch.
+pub(crate) async fn read_each_view<R: LogicalReader>(
+    reader: &mut R,
+    index: LogicalIndexId,
+    partitions: impl IntoIterator<Item = (TreeId, PartitionKey)>,
+) -> Result<Vec<Result<Option<PartitionHeader>>>> {
     let refs: Vec<(TreeId, PartitionKey)> = partitions.into_iter().collect();
     let keys: Vec<Bytes> = refs
         .iter()
@@ -309,7 +324,7 @@ pub(crate) async fn read_views<R: LogicalReader>(
         let (Some(header), Some(counter)) = (values.next(), values.next()) else {
             return Err(Error::new(ErrorKind::Backend));
         };
-        views.push(compose_header(partition, header, counter)?);
+        views.push(compose_header(partition, header, counter));
     }
     Ok(views)
 }
