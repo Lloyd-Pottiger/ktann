@@ -983,8 +983,9 @@ pub(super) fn prepare_plan_layout(
     }
 }
 
-/// Gathers up to `train_cap` strided rows from `vec_slab` for `sample_slots`, trains one
-/// heavy tree's quantized `i8` centers + optional `super_index`, and builds its [`HeavyTreePlan`].
+/// Gathers up to `train_cap` rows of `vec_slab`, evenly spaced over the Record-ID-ordered
+/// `sample_slots` so training covers the whole ID range, trains one heavy tree's quantized `i8`
+/// centers + optional `super_index`, and builds its [`HeavyTreePlan`].
 #[expect(
     clippy::too_many_arguments,
     reason = "shared single-driver / Stage 0a heavy-tree trainer binds kernel, tree metadata, sample slab, training cap, parallelism, and cancellation"
@@ -1001,10 +1002,11 @@ pub(super) fn train_ready_heavy_tree(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<HeavyTreePlan> {
     let dim = kernel.dimension();
-    let cap = train_cap.min(sample_slots.len());
-    let stride = (sample_slots.len() / cap.max(1)).max(1);
+    let retained = sample_slots.len();
+    let cap = train_cap.min(retained);
     let mut flat_train = Vec::with_capacity(cap.saturating_mul(dim));
-    for &slot in sample_slots.iter().step_by(stride).take(cap) {
+    for i in 0..cap {
+        let slot = sample_slots[(i as u128 * retained as u128 / cap as u128) as usize];
         flat_train.extend_from_slice(&vec_slab[slot * dim..(slot + 1) * dim]);
     }
     let trained = train_and_finalize_heavy_tree(
@@ -3472,6 +3474,49 @@ mod tests {
         let cap_4g = s_4g.sample_cap_for(1_000_000_000, 1_024, &cfg);
         assert_eq!(cap_4g, 3_072 * SHARD_PLAN_SAMPLES_PER_SHARD);
         assert!(cap_4g <= s_4g.mem_sample_cap);
+    }
+
+    /// A heavy tree can retain more samples than it trains on. When vectors follow Record ID
+    /// order, training must still see the whole ID range, or every row past the covered part
+    /// piles into one shard.
+    #[test]
+    fn thinned_heavy_tree_training_balances_id_ordered_vectors() {
+        let manifest = building_manifest(IndexConfig::new(2, Metric::L2).unwrap(), 7);
+        let kernel = manifest.vector_kernel().unwrap();
+        let (retained, train_cap, shards) = (1_920_usize, 1_024, 8_u32);
+        let rows: Vec<f32> = (0..retained).flat_map(|i| [i as f32, 0.0]).collect();
+        let slots: Vec<usize> = (0..retained).collect();
+        let heavy = train_ready_heavy_tree(
+            kernel,
+            TreeKey::encode(&[], &[]).unwrap(),
+            0,
+            shards,
+            &rows,
+            &slots,
+            train_cap,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let plan = ShardPlan {
+            heavy_trees: vec![heavy],
+            total_shards: shards,
+            ..ShardPlan::default()
+        };
+
+        let mut scratch = RouteScratch::new(2).unwrap();
+        let mut counts = vec![0_usize; shards as usize];
+        for (i, row) in rows.as_chunks::<2>().0.iter().enumerate() {
+            let shard = plan
+                .route_heavy_one(kernel, 0, row, &i.to_be_bytes(), &mut scratch)
+                .unwrap();
+            counts[shard as usize] += 1;
+        }
+        let mean = retained / shards as usize;
+        assert!(
+            counts.iter().all(|&count| count <= 2 * mean),
+            "mean {mean}, shards {counts:?}"
+        );
     }
 
     /// Post-`i8` collapse/overload salting splits 100% exact duplicates, 50% exact duplicates,
