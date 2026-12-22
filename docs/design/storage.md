@@ -108,13 +108,27 @@ the native `ADD` atomic operation, maps `TxnPriority::Background` to
 snapshot) and may coalesce up to three adjacent equal-length keys (notably
 `Record`/`Location`/`Payload`) into one bounded range request; `WriteTxn`
 retains read-your-writes for `WriteMode::Standard` and disables it for
-`WriteMode::BlindBulk`. Snapshot expiry during an operation read
-(`1007 transaction_too_old`, 5s native window) surfaces directly as `Backend`
-rather than `RetryableAbort`, because a replay of a read that outlived the
-window would typically expire again; this includes read expiry caused by
-cluster recovery. At commit, `1007` is a definite not-committed
-`RetryableAbort`, because it also follows cluster recoveries. Native affected-data accounting maps oversized
-transactions to `TransactionTooLarge`.
+`WriteMode::BlindBulk`.
+
+Native errors map by whether the commit has started. During an operation
+(transaction opening, reads, and staging) every natively retryable error is
+`RetryableAbort`, because nothing has been sent to commit. This includes
+`1039 cluster_version_changed`, with which the multi-version client aborts
+pending reads when it first connects and when the cluster's protocol version
+changes. The exception is `1007 transaction_too_old` (5s native window), which
+surfaces as `Backend` because a replay of a read that outlived the window would
+typically expire again; this includes read expiry caused by cluster recovery.
+At commit, `1007` is a definite not-committed `RetryableAbort`, because it also
+follows cluster recoveries, and every error after which the commit may still
+have applied is `CommitOutcomeUnknown`: `1021 commit_unknown_result`, `1039`,
+and two codes that depend on options of the caller's `Database`,
+`1031 transaction_timed_out` (transaction timeout) and
+`1022 commit_unknown_result_fatal` (automatic idempotency). After `1031` and
+`1039` the commit may even still be in flight, so a read that does not observe
+it does not prove that it failed. A timeout during an operation is `Backend`.
+Native affected-data accounting maps oversized transactions to
+`TransactionTooLarge`.
+
 Callers must not set causal-read-risky or GRV-cache options on the `Database`
 they pass in, because those options let a new transaction miss acknowledged
 commits. The physical key format and setup live in the
