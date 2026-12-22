@@ -17,12 +17,11 @@
 //! adds with the native `ADD` atomic operation, maps
 //! [`TxnPriority::Background`] to `PriorityBatch`, and surfaces native error
 //! `2101` (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
-//! Native `1007` (`transaction_too_old`) during an operation read surfaces as
-//! `ErrorKind::Backend`, because a replay of a read that outlived the window
-//! would typically expire again; this includes read expiry caused by cluster
-//! recovery. At commit it is a definite not-committed `ErrorKind::RetryableAbort`,
-//! as FoundationDB raises it for any stale read version, including one that
-//! spans a cluster recovery.
+//!
+//! Other native errors map by whether the commit has started: before it, every
+//! natively retryable error except `1007` (`transaction_too_old`) is
+//! `ErrorKind::RetryableAbort`; from it, every error after which the commit may
+//! have applied is `ErrorKind::CommitOutcomeUnknown`.
 
 use std::fmt;
 
@@ -54,6 +53,8 @@ const MAX_CONCURRENT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann";
 
 const FDB_TRANSACTION_TOO_OLD: i32 = 1007;
+const FDB_COMMIT_UNKNOWN_RESULT_FATAL: i32 = 1022;
+const FDB_TRANSACTION_TIMED_OUT: i32 = 1031;
 const FDB_TRANSACTION_TOO_LARGE: i32 = 2101;
 const FDB_KEY_TOO_LARGE: i32 = 2102;
 const FDB_VALUE_TOO_LARGE: i32 = 2103;
@@ -721,8 +722,16 @@ async fn batch_get_and_scan(
     Ok((values, pages))
 }
 
+/// Maps a failure raised before the commit starts.
+///
+/// Nothing has been sent to commit yet, so a replay is safe after every
+/// natively retryable error, whatever its commit certainty. This includes
+/// `1039` (`cluster_version_changed`), with which the multi-version client
+/// aborts pending reads whenever it switches connections. Only `1007` is
+/// excluded: a replay of a read that outlived the window would typically
+/// expire again, and expiry caused by a cluster recovery is indistinguishable.
 fn map_operation_error(error: FdbError) -> Error {
-    let kind = if error.code() != FDB_TRANSACTION_TOO_OLD && error.is_retryable_not_committed() {
+    let kind = if error.code() != FDB_TRANSACTION_TOO_OLD && error.is_retryable() {
         ErrorKind::RetryableAbort
     } else {
         map_non_commit_error_kind(error.code())
@@ -732,11 +741,20 @@ fn map_operation_error(error: FdbError) -> Error {
 
 /// Maps a commit failure onto the shared three-outcome commit contract.
 ///
+/// The native maybe-committed predicate omits two codes that only appear under
+/// options the embedder may set on its `Database`, and after which the commit
+/// may still have applied: `1031` (`transaction_timed_out`, transaction
+/// timeouts) and `1022` (`commit_unknown_result_fatal`, automatic idempotency).
+///
 /// Unlike [`map_operation_error`], commit-time `1007` stays `RetryableAbort`:
 /// FoundationDB guarantees it was not committed, and it also follows cluster
 /// recoveries, so callers must replay rather than fail the mutation.
 fn map_commit_error(error: FdbError) -> Error {
-    let kind = if error.is_maybe_committed() {
+    let kind = if error.is_maybe_committed()
+        || matches!(
+            error.code(),
+            FDB_TRANSACTION_TIMED_OUT | FDB_COMMIT_UNKNOWN_RESULT_FATAL
+        ) {
         ErrorKind::CommitOutcomeUnknown
     } else if error.is_retryable_not_committed() {
         ErrorKind::RetryableAbort
@@ -770,34 +788,40 @@ mod tests {
 
     #[test]
     fn fdb_errors_map_to_stable_backend_categories() {
-        assert_eq!(
-            map_operation_error(FdbError::from_code(FDB_KEY_TOO_LARGE)).kind(),
-            ErrorKind::LimitExceeded,
-        );
-        assert_eq!(
-            map_operation_error(FdbError::from_code(FDB_TRANSACTION_TOO_LARGE)).kind(),
-            ErrorKind::TransactionTooLarge,
-        );
-        assert_eq!(
-            map_operation_error(FdbError::from_code(1009)).kind(),
-            ErrorKind::RetryableAbort,
-        );
-        assert_eq!(
-            map_operation_error(FdbError::from_code(FDB_TRANSACTION_TOO_OLD)).kind(),
-            ErrorKind::Backend,
-        );
-        assert_eq!(
-            map_commit_error(FdbError::from_code(1020)).kind(),
-            ErrorKind::RetryableAbort,
-        );
-        assert_eq!(
-            map_commit_error(FdbError::from_code(1021)).kind(),
-            ErrorKind::CommitOutcomeUnknown,
-        );
-        assert_eq!(
-            map_commit_error(FdbError::from_code(FDB_TRANSACTION_TOO_OLD)).kind(),
-            ErrorKind::RetryableAbort,
-        );
+        let operation = |code| map_operation_error(FdbError::from_code(code)).kind();
+        let commit = |code| map_commit_error(FdbError::from_code(code)).kind();
+
+        for (code, during_operation, at_commit) in [
+            // transaction_too_old
+            (1007, ErrorKind::Backend, ErrorKind::RetryableAbort),
+            // future_version
+            (1009, ErrorKind::RetryableAbort, ErrorKind::RetryableAbort),
+            // transaction_timed_out
+            (1031, ErrorKind::Backend, ErrorKind::CommitOutcomeUnknown),
+            // cluster_version_changed
+            (
+                1039,
+                ErrorKind::RetryableAbort,
+                ErrorKind::CommitOutcomeUnknown,
+            ),
+            // transaction_too_large
+            (
+                2101,
+                ErrorKind::TransactionTooLarge,
+                ErrorKind::TransactionTooLarge,
+            ),
+            // key_too_large
+            (2102, ErrorKind::LimitExceeded, ErrorKind::LimitExceeded),
+        ] {
+            assert_eq!(operation(code), during_operation, "operation {code}");
+            assert_eq!(commit(code), at_commit, "commit {code}");
+        }
+
+        // not_committed, commit_unknown_result, and commit_unknown_result_fatal
+        // arise only from a commit.
+        assert_eq!(commit(1020), ErrorKind::RetryableAbort);
+        assert_eq!(commit(1021), ErrorKind::CommitOutcomeUnknown);
+        assert_eq!(commit(1022), ErrorKind::CommitOutcomeUnknown);
     }
 
     #[test]

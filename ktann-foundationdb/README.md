@@ -96,10 +96,11 @@ database handle to prove the adapter's `TransactionTooLarge` mapping without
 generating a large cluster workload.
 
 The separate fault-test process enables FoundationDB's Client Buggify facility.
-It makes at most 256 small commits and requires one transaction that is applied
-by the real cluster while the client reports `CommitOutcomeUnknown`; the test
-then disables fault injection, verifies the committed key, and clears the
-namespace. FoundationDB cannot deterministically stage each exact commit result,
+For `commit_unknown_result` and for `transaction_timed_out` (on a `Database`
+with a transaction timeout), it makes at most 256 small commits and requires one
+transaction that the real cluster applies although the client reported
+`CommitOutcomeUnknown`; the test then clears the namespace.
+FoundationDB cannot deterministically stage each exact commit result,
 so the shared suite declares controlled fault injection unavailable for this
 adapter. `ktann-memory` (with `test-support`) remains the exhaustive evidence for both
 applied and unapplied unknown outcomes.

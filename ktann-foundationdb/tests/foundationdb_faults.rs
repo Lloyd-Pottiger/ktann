@@ -1,8 +1,10 @@
 //! FoundationDB-specific commit-outcome fault checks against a real cluster.
 
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 use foundationdb::api::{FdbApiBuilder, NetworkAutoStop};
-use foundationdb::options::NetworkOption;
+use foundationdb::options::{DatabaseOption, NetworkOption};
 use foundationdb::{Database, FdbError};
 use ktann::api::ErrorKind;
 use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
@@ -49,67 +51,87 @@ fn set_client_buggify(enabled: bool) {
     unsafe { option.apply() }.expect("set client buggify state");
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires a local FoundationDB 7.3 client and cluster"]
-async fn foundationdb_maps_an_applied_unknown_commit_outcome() {
-    let _network = boot_foundationdb_for_faults();
-    let cluster_file = std::env::var("FDB_CLUSTER_FILE").ok();
-    let backend = FoundationDbBackend::new(
-        Database::new(cluster_file.as_deref()).expect("open FoundationDB"),
-        BackendNamespace::new("ktann-issue-20-commit-faults").expect("namespace"),
-    );
-    let mut observed_applied_unknown = false;
-
-    // Start from an empty namespace while fault injection is disabled. Client
-    // Buggify short-circuits before registering fault sites when disabled, so
-    // the following enable still activates every commit site.
-    clear_test_keys(&backend).await;
-    set_client_buggify(true);
-
-    // Client Buggify injects the same commit errors as the production client.
-    // Attempts are bounded; each key is unique so an unknown result can be
-    // classified afterward without retrying or overwriting that mutation.
+/// Commits unique keys under Client Buggify until one commit that reported
+/// `CommitOutcomeUnknown` from `native_code` is found applied within
+/// `landing_window` of the report.
+///
+/// Client Buggify injects the same commit errors as the production client.
+/// Attempts are bounded; each key is unique so an unknown result can be
+/// classified afterward without retrying or overwriting that mutation.
+async fn observe_applied_unknown_commit(
+    backend: &FoundationDbBackend,
+    native_code: i32,
+    landing_window: Duration,
+) {
     for attempt in 0..MAX_BUGGIFIED_COMMITS {
-        let key = Bytes::from(format!("unknown-{attempt:03}").into_bytes());
+        let key = Bytes::from(format!("unknown-{native_code}-{attempt:03}").into_bytes());
+        set_client_buggify(true);
         let mut transaction = backend.begin_write().await.expect("begin faulted write");
         transaction
             .put(key.clone(), Bytes::from_static(b"committed"))
             .await
             .expect("stage faulted write");
+        let committed = transaction.commit().await;
+        set_client_buggify(false);
 
-        match transaction.commit().await {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::RetryableAbort => {}
-            Err(error) if error.kind() == ErrorKind::CommitOutcomeUnknown => {
-                set_client_buggify(false);
-                let mut read = backend.begin_read().await.expect("read unknown outcome");
-                if read
-                    .get(key.clone())
-                    .await
-                    .expect("get unknown outcome")
-                    .is_some()
+        let Err(error) = committed else { continue };
+        let observed_code = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<FdbError>())
+            .map(|source| source.code());
+        match error.kind() {
+            ErrorKind::RetryableAbort => {}
+            ErrorKind::CommitOutcomeUnknown => {
+                if observed_code == Some(native_code)
+                    && becomes_visible(backend, &key, landing_window).await
                 {
-                    observed_applied_unknown = true;
-                    break;
+                    return;
                 }
-                set_client_buggify(true);
             }
-            Err(error) => {
-                let native_code = std::error::Error::source(&error)
-                    .and_then(|source| source.downcast_ref::<FdbError>())
-                    .map(|source| source.code());
-                panic!(
-                    "unexpected commit error category: {:?} (native FDB code: {native_code:?})",
-                    error.kind()
-                );
-            }
+            kind => panic!(
+                "unexpected commit error category: {kind:?} (native FDB code: {observed_code:?})"
+            ),
         }
     }
+    panic!("no applied {native_code} commit within {MAX_BUGGIFIED_COMMITS} bounded attempts");
+}
 
-    set_client_buggify(false);
-    assert!(
-        observed_applied_unknown,
-        "no applied unknown commit observed within {MAX_BUGGIFIED_COMMITS} bounded attempts"
-    );
+/// Polls fresh snapshots until `key` exists or `window` elapses.
+async fn becomes_visible(backend: &FoundationDbBackend, key: &Bytes, window: Duration) -> bool {
+    let deadline = Instant::now() + window;
+    loop {
+        let mut read = backend.begin_read().await.expect("read unknown outcome");
+        let value = read.get(key.clone()).await.expect("get unknown outcome");
+        if value.is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a local FoundationDB 7.3 client and cluster"]
+async fn foundationdb_maps_applied_unknown_commit_outcomes() {
+    let _network = boot_foundationdb_for_faults();
+    let cluster_file = std::env::var("FDB_CLUSTER_FILE").ok();
+    let database = Database::new(cluster_file.as_deref()).expect("open FoundationDB");
+    let timeout_database = Database::new(cluster_file.as_deref()).expect("open FoundationDB");
+    // Client Buggify injects `transaction_timed_out` only into transactions
+    // that have a timeout; this one is too long to elapse by itself.
+    timeout_database
+        .set_option(DatabaseOption::TransactionTimeout(60_000))
+        .expect("set transaction timeout");
+    let namespace = BackendNamespace::new("ktann-issue-20-commit-faults").expect("namespace");
+    let backend = FoundationDbBackend::new(database, namespace.clone());
+    let timeout_backend = FoundationDbBackend::new(timeout_database, namespace);
+
+    clear_test_keys(&backend).await;
+    // commit_unknown_result is reported once the commit is no longer in flight.
+    observe_applied_unknown_commit(&backend, 1021, Duration::ZERO).await;
+    // transaction_timed_out leaves the commit in flight; the injected fault
+    // lands it up to five seconds after the report.
+    observe_applied_unknown_commit(&timeout_backend, 1031, Duration::from_secs(8)).await;
     clear_test_keys(&backend).await;
 }
