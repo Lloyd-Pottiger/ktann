@@ -377,8 +377,19 @@ reserved for a backend's native transaction-size rejection. Bounded whole-operat
 `Corruption`.
 
 `Display` and `Debug` redact Index Name, raw Tree Key, Record ID, field values,
-vectors, and payload. Cancellation never rewrites a successful commit or a
-commit of unknown outcome.
+vectors, and payload. Cancellation never rewrites a successful commit.
+
+Once a commit of an operation has an unknown outcome, the operation returns
+either its resolved result or `CommitOutcomeUnknown`. The resolved result may be
+an error that recovery read from persistent state, such as `IndexAlreadyExists`,
+`BulkBuildSuperseded`, or `Corruption`. Cancellation, a deadline, retry
+exhaustion, and backend failures end recovery promptly, but they do not settle
+the commit: the operation returns `CommitOutcomeUnknown` with that error as its
+source. Neither does a later attempt that definitely aborts, nor a read that
+does not observe the commit, because the commit may still be in flight. This
+covers `create_index`, `drop_index`, `start_bulk_build`, `claim`, `publish`, and
+`abort`, and those steps inside `complete`. All of them except `claim` are
+idempotent, so the caller resolves the outcome by repeating the call.
 
 ## 7. Loading and verification
 

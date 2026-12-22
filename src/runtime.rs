@@ -391,10 +391,9 @@ impl<B: Backend> CpuAdmission<B> {
 /// [`OperationContext::commit`].
 ///
 /// Each commit attempt arms a fresh `(CommitCancellation, CommitStart)` pair.
-/// A definite [`ErrorKind::RetryableAbort`] resets the gate to `Idle` so
-/// retry attempts keep full `tokio::select!` and `CommitStart` enforcement.
-/// Non-retryable outcomes (`Ok`, `CommitOutcomeUnknown`, or fatal error) latch
-/// the gate permanently.
+/// [`ErrorKind::RetryableAbort`] and [`ErrorKind::CommitOutcomeUnknown`] reset
+/// the gate to `Idle` so retries and recovery keep full `tokio::select!` and
+/// `CommitStart` enforcement. `Ok` and fatal errors latch the gate permanently.
 struct CommitGate {
     state: std::sync::Mutex<CommitGateInner>,
 }
@@ -464,7 +463,7 @@ impl CommitGate {
         }
     }
 
-    fn rearm_after_abort(&self) {
+    fn rearm(&self) {
         let mut guard = lock_mutex(&self.state);
         if matches!(guard.phase, CommitGatePhase::InFlight(_)) {
             guard.phase = CommitGatePhase::Idle;
@@ -522,13 +521,31 @@ impl Drop for InFlightCommitGuard {
 ///
 /// Read-only operations fail closed if [`OperationContext::commit`] is ever
 /// invoked. Mutating operations arm a re-armable [`CommitGate`] when a
-/// cancellation token or deadline is configured (`None` otherwise), re-arming
-/// after definite [`ErrorKind::RetryableAbort`] outcomes and latching
-/// [`Self::Committed`] on non-retryable commit outcomes.
+/// cancellation token or deadline is configured (`None` otherwise).
 enum CommitBoundary {
     ReadOnly,
+    /// Every commit so far definitely failed.
     Armed(Option<Arc<CommitGate>>),
+    /// A commit has an unknown outcome that no later commit has settled. The
+    /// gate stays armed so interruption ends recovery promptly, and
+    /// [`OperationContext::report`] keeps the unknown outcome visible.
+    Unknown(Option<Arc<CommitGate>>),
     Committed,
+}
+
+/// Whether an error states a persisted fact that recovery found, rather than
+/// why recovery stopped. Only such a fact may replace an unknown commit outcome.
+fn is_recovered_fact(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::IndexAlreadyExists
+            | ErrorKind::IndexBuilding
+            | ErrorKind::IndexNotFound
+            | ErrorKind::BulkBuildSuperseded
+            | ErrorKind::InvalidArgument
+            | ErrorKind::UnsupportedFormat
+            | ErrorKind::Corruption
+    )
 }
 
 pub(crate) struct OperationContext<B: Backend> {
@@ -632,20 +649,22 @@ impl<B: Backend> OperationContext<B> {
     /// Build `ScratchDir` removal) always executes before returning.
     pub(crate) fn defer_cancellation_drop(&self) -> CancellationDropGuard {
         let gate = match &self.commit_boundary {
-            CommitBoundary::Armed(Some(gate)) => {
+            CommitBoundary::Armed(Some(gate)) | CommitBoundary::Unknown(Some(gate)) => {
                 gate.inc_defer_drop();
                 Some(Arc::clone(gate))
             }
-            CommitBoundary::Armed(None) | CommitBoundary::Committed | CommitBoundary::ReadOnly => {
-                None
-            }
+            CommitBoundary::Armed(None)
+            | CommitBoundary::Unknown(None)
+            | CommitBoundary::Committed
+            | CommitBoundary::ReadOnly => None,
         };
         CancellationDropGuard { gate }
     }
 
     /// Runs one inner commit step under `self.options` cancellation/deadline
     /// with a fresh re-armable [`CommitGate`], restoring the previous boundary
-    /// when the step completes.
+    /// when the step completes. A step that ends with an unknown outcome leaves
+    /// the enclosing operation's outcome unknown too.
     pub(crate) async fn run_commit_step<T>(
         &mut self,
         work: impl AsyncFnOnce(&mut Self) -> Result<T>,
@@ -653,17 +672,48 @@ impl<B: Backend> OperationContext<B> {
         let prev = std::mem::replace(&mut self.commit_boundary, CommitBoundary::Armed(None));
         let result = run_with_commit_gate(self, work).await;
         self.commit_boundary = prev;
+        if matches!(&result, Err(error) if error.kind() == ErrorKind::CommitOutcomeUnknown) {
+            self.mark_unknown();
+        }
         result
+    }
+
+    /// Records that a started commit has an unknown outcome.
+    fn mark_unknown(&mut self) {
+        if let CommitBoundary::Armed(gate) = &mut self.commit_boundary {
+            self.commit_boundary = CommitBoundary::Unknown(gate.take());
+        }
+    }
+
+    /// Returns the operation's result once its work has ended.
+    ///
+    /// After a commit of unknown outcome, that is the resolved result or
+    /// [`ErrorKind::CommitOutcomeUnknown`]: whatever stopped the recovery
+    /// (interruption, exhausted retries, or a backend failure) says nothing
+    /// about the commit and becomes the diagnostic source.
+    fn report<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            if matches!(self.commit_boundary, CommitBoundary::Unknown(_))
+                && error.kind() != ErrorKind::CommitOutcomeUnknown
+                && !is_recovered_fact(error.kind())
+            {
+                Error::with_source(ErrorKind::CommitOutcomeUnknown, error)
+            } else {
+                error
+            }
+        })
     }
 
     /// Starts one commit attempt at the Runtime's cancellation boundary.
     ///
-    /// Each attempt claims a fresh [`CommitStart`] when controlled. A definite
-    /// [`ErrorKind::RetryableAbort`] (nothing committed) re-arms the boundary
-    /// so retry attempts retain `tokio::select!` and `CommitStart`
-    /// cancellation/deadline enforcement. Non-retryable outcomes (`Ok`,
-    /// `CommitOutcomeUnknown`, or fatal error) latch [`CommitBoundary::Committed`].
-    /// Read-only contexts fail closed.
+    /// Each attempt claims a fresh [`CommitStart`] when controlled.
+    /// [`ErrorKind::RetryableAbort`] (nothing committed) and
+    /// [`ErrorKind::CommitOutcomeUnknown`] re-arm the boundary so retries and
+    /// recovery retain `tokio::select!` and `CommitStart` cancellation/deadline
+    /// enforcement. `Ok` and fatal errors latch it. An unknown outcome stays
+    /// recorded until a later attempt commits: a later abort or fatal error
+    /// does not make the earlier attempt definite. Read-only contexts fail
+    /// closed.
     pub(crate) async fn commit<T, F, Fut>(&mut self, commit: F) -> Result<T>
     where
         F: FnOnce(CommitStart) -> Fut,
@@ -672,10 +722,10 @@ impl<B: Backend> OperationContext<B> {
         self.checkpoint()?;
         let (start, gate) = match &self.commit_boundary {
             CommitBoundary::ReadOnly => return Err(Error::new(ErrorKind::Other)),
-            CommitBoundary::Committed | CommitBoundary::Armed(None) => {
-                (CommitStart::uncontrolled(), None)
-            }
-            CommitBoundary::Armed(Some(gate)) => {
+            CommitBoundary::Committed
+            | CommitBoundary::Armed(None)
+            | CommitBoundary::Unknown(None) => (CommitStart::uncontrolled(), None),
+            CommitBoundary::Armed(Some(gate)) | CommitBoundary::Unknown(Some(gate)) => {
                 let Some(start) = gate.begin_attempt() else {
                     return Err(control_error_or_cancelled(&self.options));
                 };
@@ -686,17 +736,17 @@ impl<B: Backend> OperationContext<B> {
         let result = commit(start).await;
         let gate = in_flight.gate.take();
 
-        if matches!(&result, Err(error) if error.kind() == ErrorKind::RetryableAbort) {
-            if let Some(gate) = gate {
-                gate.rearm_after_abort();
+        let outcome = result.as_ref().map(|_| ()).map_err(Error::kind);
+        if let Some(gate) = gate {
+            match outcome {
+                Err(ErrorKind::RetryableAbort | ErrorKind::CommitOutcomeUnknown) => gate.rearm(),
+                _ => gate.latch(),
             }
-        } else {
-            if let Some(gate) = gate {
-                gate.latch();
-            }
-            if !matches!(self.commit_boundary, CommitBoundary::ReadOnly) {
-                self.commit_boundary = CommitBoundary::Committed;
-            }
+        }
+        match outcome {
+            Ok(()) => self.commit_boundary = CommitBoundary::Committed,
+            Err(ErrorKind::CommitOutcomeUnknown) => self.mark_unknown(),
+            Err(_) => {}
         }
         result
     }
@@ -1283,11 +1333,23 @@ impl<B: Backend> Drop for InlineAdmission<'_, B> {
     }
 }
 
+/// Runs `work` under `ctx`'s cancellation and deadline and reports its result
+/// at the commit boundary.
 async fn run_with_commit_gate<T, B: Backend>(
     ctx: &mut OperationContext<B>,
     work: impl AsyncFnOnce(&mut OperationContext<B>) -> Result<T>,
 ) -> Result<T> {
     ctx.checkpoint()?;
+    let result = run_until_interrupted(ctx, work).await;
+    ctx.report(result)
+}
+
+/// Runs `work` until it completes or, outside a started commit, until
+/// cancellation or the deadline drops it.
+async fn run_until_interrupted<T, B: Backend>(
+    ctx: &mut OperationContext<B>,
+    work: impl AsyncFnOnce(&mut OperationContext<B>) -> Result<T>,
+) -> Result<T> {
     let cancellation = ctx.options.cancellation().cloned();
     let deadline = ctx.options.deadline();
     if cancellation.is_none() && deadline.is_none() {
@@ -1939,6 +2001,63 @@ mod tests {
             .expect("caller task did not panic")
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
+        runtime.shutdown().await.expect("shutdown succeeds");
+    }
+
+    /// After an unknown commit, only a fact that recovery found replaces the
+    /// unknown outcome; the error that stopped recovery becomes its source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_recovered_facts_replace_an_unknown_commit_outcome() {
+        let (runtime, _drops) = test_runtime(1);
+        let run = async |later: ErrorKind| {
+            runtime
+                .run_foreground(
+                    Operation::DropIndex,
+                    None,
+                    OperationOptions::default(),
+                    async |context| {
+                        let unknown = context
+                            .commit(|_| {
+                                ready(Err::<(), _>(Error::new(ErrorKind::CommitOutcomeUnknown)))
+                            })
+                            .await;
+                        assert_eq!(unknown.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
+                        context
+                            .commit(|_| ready(Err::<(), _>(Error::new(later))))
+                            .await
+                    },
+                )
+                .await
+                .unwrap_err()
+        };
+        for stopped in [
+            ErrorKind::Cancelled,
+            ErrorKind::DeadlineExceeded,
+            ErrorKind::ContentionExhausted,
+            ErrorKind::RetryableAbort,
+            ErrorKind::Backend,
+            ErrorKind::Other,
+            ErrorKind::LimitExceeded,
+            ErrorKind::TransactionTooLarge,
+        ] {
+            let error = run(stopped).await;
+            assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown, "{stopped:?}");
+            let source = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<Error>())
+                .expect("the stopping error is the source");
+            assert_eq!(source.kind(), stopped);
+        }
+        for fact in [
+            ErrorKind::IndexAlreadyExists,
+            ErrorKind::IndexBuilding,
+            ErrorKind::IndexNotFound,
+            ErrorKind::BulkBuildSuperseded,
+            ErrorKind::InvalidArgument,
+            ErrorKind::UnsupportedFormat,
+            ErrorKind::Corruption,
+        ] {
+            assert_eq!(run(fact).await.kind(), fact);
+        }
         runtime.shutdown().await.expect("shutdown succeeds");
     }
 
