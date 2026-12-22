@@ -6,17 +6,21 @@
 //! commits — and each injected invariant violation surfaces as a structured,
 //! redacted issue of its documented kind. Reaching the issue, object, or
 //! memory limit stops the audit with `complete: false`; cancellation and
-//! deadline surface as errors. Verification never writes persistent data.
+//! deadline surface as errors. A transient read abort is retried within the
+//! audit's snapshot contract without changing its report. Verification never
+//! writes persistent data.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildOptions, BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema,
-    Index, IndexConfig, Metric, Mutation, OperationOptions, PartitionKey, Predicate, Record,
-    RuntimeConfig, SearchRequest, TreeId, Value, VectorPrecision, VerifyIssueKind, VerifyMode,
-    VerifyOptions, VerifyReport, VerifyShardRange, VerifyShardSummary, merge_verify_shards,
+    BulkBuildOptions, BulkWorkerOptions, CompareOp, DataType, Error, ErrorKind, FieldId,
+    FieldSchema, Index, IndexConfig, Metric, Mutation, OperationOptions, PartitionKey, Predicate,
+    Record, RuntimeConfig, SearchRequest, TreeId, Value, VectorPrecision, VerifyIssueKind,
+    VerifyMode, VerifyOptions, VerifyReport, VerifyShardRange, VerifyShardSummary,
+    merge_verify_shards,
 };
 use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::maintenance::split;
@@ -31,7 +35,9 @@ use ktann::storage::values::{
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
+use crate::reads::{FaultingReadBackend, ReadFaultPoint, retry_runtime, single_txn_memory_backend};
 use crate::support::builders::{header_entries, pk, raw_put, tree_id_of, tree_key};
+use crate::support::hook_backend::{HookBackend, ReadHookEvent};
 use crate::support::topology_probe::{backend, make_runtime};
 use crate::support::{MemoryBackend, TestConfig, assert_clean, audit, verify};
 
@@ -96,7 +102,7 @@ async fn setup(
     (backend, runtime, index)
 }
 
-async fn insert_all(index: &Index<MemoryBackend>, records: Vec<Record>) {
+async fn insert_all<B: Backend>(index: &Index<B>, records: Vec<Record>) {
     // The deterministic backend's default admission budget bounds one
     // transaction, so loads commit in bounded batches.
     for chunk in records.chunks(100) {
@@ -3366,4 +3372,396 @@ async fn verify_detects_missing_leading_child_deltas_in_rolling_window() {
     assert_eq!(kinds(&unpruned_expired), vec![VerifyIssueKind::Membership]);
 
     runtime.shutdown().await.expect("shutdown");
+}
+
+/// Whole-attempt budget of every retry test Runtime.
+const RETRY_ATTEMPTS: u32 = 3;
+
+/// Records in the retry fixture's single leaf: enough for more than sixteen
+/// scan pages (one Quiescent renewal) and several batched
+/// `Record`+`Location` lookups.
+const RETRY_RECORDS: u32 = 2_000;
+
+/// One index whose every read can be aborted. The backend admits one open
+/// transaction, so an audit that kept a failed snapshot while opening the next
+/// would fail.
+struct RetryFixture {
+    memory: MemoryBackend,
+    faults: FaultingReadBackend,
+    runtime: Runtime<HookBackend>,
+    index: Index<HookBackend>,
+}
+
+async fn retry_fixture() -> RetryFixture {
+    let memory = single_txn_memory_backend();
+    let faults = FaultingReadBackend::new(memory.clone());
+    let runtime = retry_runtime(faults.clone(), RETRY_ATTEMPTS, Duration::from_nanos(1));
+    let index = runtime
+        .create_index("verify", config())
+        .await
+        .expect("create index");
+    insert_all(
+        &index,
+        (0..RETRY_RECORDS)
+            .map(|id| record(id, id as f32, 1))
+            .collect(),
+    )
+    .await;
+    RetryFixture {
+        memory,
+        faults,
+        runtime,
+        index,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Audit {
+    Full,
+    Tree,
+    Partition,
+    Shards,
+}
+
+/// Runs one audit of the retry fixture's index; `Shards` plans, audits, and
+/// merges the whole shard schedule.
+async fn run_audit(
+    index: &Index<HookBackend>,
+    audit: Audit,
+    options: VerifyOptions,
+) -> ktann::api::Result<VerifyReport> {
+    let tree_key = [Value::I64(1)];
+    match audit {
+        Audit::Full => index.verify(options).await,
+        Audit::Tree => index.verify_tree(&tree_key, options).await,
+        Audit::Partition => index.verify_partition(&tree_key, pk(1), options).await,
+        Audit::Shards => {
+            let mut summaries = Vec::new();
+            for range in index.plan_verify_shards(&[], 1).await? {
+                summaries.push(index.verify_shard(range, options.clone()).await?);
+            }
+            merge_verify_shards(summaries)
+        }
+    }
+}
+
+fn mode_options(mode: VerifyMode) -> VerifyOptions {
+    VerifyOptions::default().with_mode(mode)
+}
+
+/// Compile-time check that callers generic over the backend can spawn every
+/// audit; the borrowed retry steps must not cost the futures their `Send`.
+#[allow(dead_code, reason = "compile-time assertion")]
+fn verify_futures_are_send<B: Backend>(index: &Index<B>, partition: PartitionKey) {
+    fn assert_send(_: impl Send) {}
+    let options = VerifyOptions::default;
+    assert_send(index.verify(options()));
+    assert_send(index.verify_tree(&[], options()));
+    assert_send(index.verify_partition(&[], partition, options()));
+    assert_send(index.verify_shard(VerifyShardRange::Metadata, options()));
+    assert_send(index.plan_verify_shards(&[], 1));
+}
+
+/// Asserts `actual` reports exactly what the unfaulted `expected` audit did.
+fn assert_same_report(actual: &VerifyReport, expected: &VerifyReport, case: &str) {
+    assert_eq!(actual.complete, expected.complete, "{case}");
+    assert_eq!(kinds(actual), kinds(expected), "{case}");
+    assert_eq!(actual.objects, expected.objects, "{case}");
+    assert_eq!(actual.topology, expected.topology, "{case}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiescent_audit_retries_only_the_aborted_step() {
+    let fixture = retry_fixture().await;
+    let RetryFixture { faults, index, .. } = &fixture;
+
+    for (audit, point, skip) in [
+        // The first snapshot: transaction open, Manifest, IndexIdAllocator.
+        (Audit::Full, ReadFaultPoint::BeginRead, 0),
+        (Audit::Full, ReadFaultPoint::Get, 0),
+        (Audit::Full, ReadFaultPoint::Get, 1),
+        // A middle page.
+        (Audit::Full, ReadFaultPoint::Scan, 9),
+        // The first proactive renewal: transaction open and Manifest.
+        (Audit::Full, ReadFaultPoint::BeginRead, 1),
+        (Audit::Full, ReadFaultPoint::Get, 2),
+        // The batched KeyAllocator + TreeManifest lookup, then a middle page.
+        (Audit::Tree, ReadFaultPoint::BatchGet, 0),
+        (Audit::Tree, ReadFaultPoint::Scan, 4),
+        // A middle page of the Records shard.
+        (Audit::Shards, ReadFaultPoint::Scan, 9),
+    ] {
+        let case = format!("{audit:?} {point:?} after {skip}");
+        faults.arm(point, 0, ErrorKind::RetryableAbort);
+        let baseline = run_audit(index, audit, mode_options(VerifyMode::Quiescent))
+            .await
+            .expect("unfaulted audit");
+        assert_clean(&baseline);
+        let pages = faults.scan_calls();
+
+        // An object limit equal to the visited total proves no step is charged
+        // twice.
+        faults.arm_after(point, skip, vec![ErrorKind::RetryableAbort]);
+        let report = run_audit(
+            index,
+            audit,
+            mode_options(VerifyMode::Quiescent)
+                .with_object_limit(baseline.objects.total)
+                .expect("valid limit"),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_same_report(&report, &baseline, &case);
+        assert_eq!(faults.pending_errors(), 0, "{case}: fault injected");
+        assert_eq!(
+            faults.scan_calls(),
+            pages + usize::from(point == ReadFaultPoint::Scan),
+            "{case}: completed pages are never re-read"
+        );
+        assert_eq!(faults.active_transactions(), 0, "{case}");
+    }
+
+    fixture.runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiescent_retry_budget_bounds_consecutive_failures_not_the_audit() {
+    // Every page aborts twice before it succeeds, so the audit absorbs far more
+    // aborts than one budget while each step stays inside it.
+    let scans = Arc::new(AtomicUsize::new(0));
+    let backend = HookBackend::new(backend()).on_read_op({
+        let scans = Arc::clone(&scans);
+        move |event| {
+            let aborted = matches!(event, ReadHookEvent::Scan(_))
+                && scans.fetch_add(1, Ordering::Relaxed) % 3 != 2;
+            Box::pin(std::future::ready(if aborted {
+                Err(Error::new(ErrorKind::RetryableAbort))
+            } else {
+                Ok(())
+            }))
+        }
+    });
+    let runtime = Runtime::new(
+        backend,
+        RuntimeConfig::read_only()
+            .with_attempts(RETRY_ATTEMPTS, RETRY_ATTEMPTS)
+            .and_then(|config| {
+                config.with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+            })
+            .expect("valid config"),
+    )
+    .expect("valid runtime");
+    let index = runtime
+        .create_index("verify", config())
+        .await
+        .expect("create index");
+    insert_all(
+        &index,
+        (0..1_000_u32).map(|id| record(id, id as f32, 1)).collect(),
+    )
+    .await;
+
+    scans.store(0, Ordering::Relaxed);
+    let report = index
+        .verify(mode_options(VerifyMode::Quiescent))
+        .await
+        .expect("every step succeeds within its own budget");
+    assert_clean(&report);
+    assert_eq!(report.objects.vector_records, 1_000);
+    assert!(scans.load(Ordering::Relaxed) > 3 * RETRY_ATTEMPTS as usize);
+
+    // One snapshot must cover the whole audit, so the same faults exhaust it.
+    scans.store(0, Ordering::Relaxed);
+    let error = index
+        .verify(mode_options(VerifyMode::SingleSnapshot))
+        .await
+        .expect_err("no single snapshot survives");
+    assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_snapshot_audit_restarts_with_fresh_state() {
+    let fixture = retry_fixture().await;
+    let RetryFixture { faults, index, .. } = &fixture;
+
+    for (audit, point, skip) in [
+        (Audit::Full, ReadFaultPoint::BeginRead, 0),
+        (Audit::Full, ReadFaultPoint::Get, 0),
+        (Audit::Full, ReadFaultPoint::Scan, 9),
+        (Audit::Tree, ReadFaultPoint::BatchGet, 0),
+        (Audit::Tree, ReadFaultPoint::Scan, 4),
+        (Audit::Partition, ReadFaultPoint::BeginRead, 0),
+        (Audit::Partition, ReadFaultPoint::Scan, 4),
+        // The second batched Record + Location lookup, behind the two metadata
+        // lookups.
+        (Audit::Partition, ReadFaultPoint::BatchGet, 3),
+        // The plan's snapshot, then a middle page of the Records shard.
+        (Audit::Shards, ReadFaultPoint::BeginRead, 0),
+        (Audit::Shards, ReadFaultPoint::Scan, 9),
+    ] {
+        let case = format!("{audit:?} {point:?} after {skip}");
+        faults.arm(point, 0, ErrorKind::RetryableAbort);
+        let baseline = run_audit(index, audit, mode_options(VerifyMode::SingleSnapshot))
+            .await
+            .expect("unfaulted audit");
+        assert_clean(&baseline);
+        let snapshots = faults.begin_read_calls();
+
+        // An object limit equal to the visited total only suffices when the
+        // aborted attempt's charges are discarded.
+        faults.arm_after(point, skip, vec![ErrorKind::RetryableAbort]);
+        let report = run_audit(
+            index,
+            audit,
+            mode_options(VerifyMode::SingleSnapshot)
+                .with_object_limit(baseline.objects.total)
+                .expect("valid limit"),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_same_report(&report, &baseline, &case);
+        assert_eq!(faults.pending_errors(), 0, "{case}: fault injected");
+        assert_eq!(faults.begin_read_calls(), snapshots + 1, "{case}");
+        assert_eq!(faults.active_transactions(), 0, "{case}");
+    }
+
+    // Planning retries its KeyAllocator read and TreeReverse probe as well.
+    faults.arm(ReadFaultPoint::Get, 0, ErrorKind::RetryableAbort);
+    let plan = index.plan_verify_shards(&[], 4).await.expect("plan");
+    for (point, skip) in [(ReadFaultPoint::Get, 1), (ReadFaultPoint::Scan, 0)] {
+        faults.arm_after(point, skip, vec![ErrorKind::RetryableAbort]);
+        assert_eq!(
+            index
+                .plan_verify_shards(&[], 4)
+                .await
+                .expect("plan retries"),
+            plan
+        );
+        assert_eq!(faults.begin_read_calls(), 2, "plan {point:?}");
+        assert_eq!(faults.active_transactions(), 0);
+    }
+
+    fixture.runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audits_exhaust_persistent_aborts_and_never_retry_other_errors() {
+    let fixture = retry_fixture().await;
+    let RetryFixture { faults, index, .. } = &fixture;
+
+    for (fault, expected, attempts) in [
+        (
+            ErrorKind::RetryableAbort,
+            ErrorKind::ContentionExhausted,
+            RETRY_ATTEMPTS as usize,
+        ),
+        (ErrorKind::Backend, ErrorKind::Backend, 1),
+        (ErrorKind::Corruption, ErrorKind::Corruption, 1),
+    ] {
+        for mode in [VerifyMode::SingleSnapshot, VerifyMode::Quiescent] {
+            for audit in [Audit::Full, Audit::Tree, Audit::Partition, Audit::Shards] {
+                for point in [ReadFaultPoint::BeginRead, ReadFaultPoint::Scan] {
+                    let case = format!("{audit:?} {mode:?} {point:?} {fault:?}");
+                    faults.arm(point, 10, fault);
+                    let error = run_audit(index, audit, mode_options(mode))
+                        .await
+                        .expect_err(&case);
+                    assert_eq!(error.kind(), expected, "{case}");
+                    let observed = match point {
+                        ReadFaultPoint::Scan => faults.scan_calls(),
+                        _ => faults.begin_read_calls(),
+                    };
+                    assert_eq!(observed, attempts, "{case}");
+                    assert_eq!(faults.active_transactions(), 0, "{case}");
+                }
+            }
+        }
+    }
+
+    fixture.runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retried_audits_still_report_corruption() {
+    let fixture = retry_fixture().await;
+    let RetryFixture {
+        memory,
+        faults,
+        index,
+        ..
+    } = &fixture;
+    let id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(memory, id).await;
+    let tid = tree_id_of(memory, &manifest, &tree_key(1)).await;
+    // The first Record Group and the leaf's exact count sit before and after
+    // the aborted pages.
+    raw_delete(memory, keys::location_key(id, &rid(0)).expect("key")).await;
+    raw_put(
+        memory,
+        keys::leaf_counter_key(id, tid, pk(1)),
+        LeafCounter::new(7, 1).encode().into(),
+    )
+    .await;
+
+    for mode in [VerifyMode::SingleSnapshot, VerifyMode::Quiescent] {
+        for (audit, point, skip) in [
+            (Audit::Full, ReadFaultPoint::Scan, 9),
+            (Audit::Tree, ReadFaultPoint::Scan, 4),
+            (Audit::Partition, ReadFaultPoint::BatchGet, 3),
+            (Audit::Shards, ReadFaultPoint::Scan, 9),
+        ] {
+            let case = format!("{audit:?} {mode:?}");
+            faults.arm(point, 0, ErrorKind::RetryableAbort);
+            let expected = run_audit(index, audit, mode_options(mode))
+                .await
+                .expect("unfaulted audit");
+            assert!(
+                kinds(&expected).contains(&VerifyIssueKind::CountMismatch),
+                "{case}"
+            );
+
+            faults.arm_after(point, skip, vec![ErrorKind::RetryableAbort]);
+            let report = run_audit(index, audit, mode_options(mode))
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_same_report(&report, &expected, &case);
+            assert_eq!(faults.pending_errors(), 0, "{case}: fault injected");
+        }
+    }
+
+    fixture.runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retried_audit_revalidates_the_manifest() {
+    for mode in [VerifyMode::SingleSnapshot, VerifyMode::Quiescent] {
+        // The aborted page drops the index before the retry opens its snapshot.
+        let memory = backend();
+        let hook = HookBackend::new(memory.clone()).on_read_op({
+            let memory = memory.clone();
+            move |event| {
+                let aborted = matches!(event, ReadHookEvent::Scan(_));
+                let memory = memory.clone();
+                Box::pin(async move {
+                    if !aborted {
+                        return Ok(());
+                    }
+                    make_runtime(memory).drop_index("verify").await?;
+                    Err(Error::new(ErrorKind::RetryableAbort))
+                })
+            }
+        });
+        let runtime = Runtime::new(hook, RuntimeConfig::read_only()).expect("valid runtime");
+        let index = runtime
+            .create_index("verify", config())
+            .await
+            .expect("create index");
+        let error = index
+            .verify(mode_options(mode))
+            .await
+            .expect_err("dropped index");
+        assert_eq!(error.kind(), ErrorKind::IndexNotFound, "{mode:?}");
+        runtime.shutdown().await.expect("shutdown");
+    }
 }

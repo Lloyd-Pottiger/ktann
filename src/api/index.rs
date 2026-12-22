@@ -301,10 +301,18 @@ impl<B: Backend> Index<B> {
     /// Logical Index ID, a stable hash of the Tree Key, the Partition Key,
     /// and an optional Record ID — never raw Tree Keys, vectors, payloads,
     /// or filter values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidArgument`] when `options` fails validation
+    /// and [`ErrorKind::ContentionExhausted`] when transient backend aborts
+    /// outlast the retry policy, or surfaces backend, lifecycle, deadline, or
+    /// cancellation errors fail-closed.
     pub async fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
         options.validate()?;
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_context_read_inline(Operation::Verify, async |context| {
-            verify::verify(context, &self.manifest, options).await
+            verify::verify(context, &self.manifest, options, retry).await
         })
         .await
     }
@@ -326,8 +334,9 @@ impl<B: Backend> Index<B> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidArgument`] when `options` or `tree_key`
-    /// fails validation, or surfaces backend, lifecycle, deadline, or
-    /// cancellation errors fail-closed.
+    /// fails validation and [`ErrorKind::ContentionExhausted`] when transient
+    /// backend aborts outlast the retry policy, or surfaces backend, lifecycle,
+    /// deadline, or cancellation errors fail-closed.
     pub async fn verify_tree(
         &self,
         tree_key: &[Value],
@@ -335,8 +344,9 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyReport> {
         options.validate()?;
         let encoded_tree_key = self.encode_tree_key(tree_key)?;
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_context_read_inline(Operation::Verify, async |context| {
-            verify::verify_tree(context, &self.manifest, &encoded_tree_key, options).await
+            verify::verify_tree(context, &self.manifest, &encoded_tree_key, options, retry).await
         })
         .await
     }
@@ -359,8 +369,9 @@ impl<B: Backend> Index<B> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidArgument`] when `options` or `tree_key`
-    /// fails validation, or surfaces backend, lifecycle, deadline, or
-    /// cancellation errors fail-closed.
+    /// fails validation and [`ErrorKind::ContentionExhausted`] when transient
+    /// backend aborts outlast the retry policy, or surfaces backend, lifecycle,
+    /// deadline, or cancellation errors fail-closed.
     pub async fn verify_partition(
         &self,
         tree_key: &[Value],
@@ -369,6 +380,7 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyReport> {
         options.validate()?;
         let encoded_tree_key = self.encode_tree_key(tree_key)?;
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_context_read_inline(Operation::Verify, async |context| {
             verify::verify_partition(
                 context,
@@ -376,6 +388,7 @@ impl<B: Backend> Index<B> {
                 &encoded_tree_key,
                 partition,
                 options,
+                retry,
             )
             .await
         })
@@ -394,8 +407,9 @@ impl<B: Backend> Index<B> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidArgument`] when `range` or `options` fails
-    /// validation, or surfaces backend, lifecycle, deadline, or cancellation
-    /// errors fail-closed.
+    /// validation and [`ErrorKind::ContentionExhausted`] when transient backend
+    /// aborts outlast the retry policy, or surfaces backend, lifecycle,
+    /// deadline, or cancellation errors fail-closed.
     pub async fn verify_shard(
         &self,
         range: VerifyShardRange,
@@ -403,8 +417,9 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyShardSummary> {
         range.validate()?;
         options.validate()?;
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_context_read_inline(Operation::Verify, async |context| {
-            verify::verify_shard(context, &self.manifest, range, options).await
+            verify::verify_shard(context, &self.manifest, range, options, retry).await
         })
         .await
     }
@@ -423,17 +438,25 @@ impl<B: Backend> Index<B> {
     /// Returns [`ErrorKind::InvalidArgument`] when `partition_shards` is zero
     /// or exceeds `65_536`, when `record_splits.len()` is at least `65_536`, or
     /// when `record_splits` contains an empty, oversized, duplicate, or
-    /// unsorted Record ID; surfaces backend, lifecycle, deadline, or
-    /// cancellation errors fail-closed.
+    /// unsorted Record ID, and [`ErrorKind::ContentionExhausted`] when transient
+    /// backend aborts outlast the retry policy; surfaces backend, lifecycle,
+    /// deadline, or cancellation errors fail-closed.
     pub async fn plan_verify_shards(
         &self,
         record_splits: &[Bytes],
         partition_shards: usize,
     ) -> Result<Vec<VerifyShardRange>> {
         verify::shard::validate_plan_inputs(record_splits, partition_shards)?;
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         self.run_context_read_inline(Operation::Verify, async |context| {
-            verify::plan_verify_shards(context, &self.manifest, record_splits, partition_shards)
-                .await
+            verify::plan_verify_shards(
+                context,
+                &self.manifest,
+                record_splits,
+                partition_shards,
+                retry,
+            )
+            .await
         })
         .await
     }

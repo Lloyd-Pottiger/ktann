@@ -24,7 +24,9 @@ pub enum VerifyMode {
     ///
     /// Safe alongside concurrent Foreground Mutations and Structure
     /// Maintenance. Fails closed on snapshot expiry, deadline, or cancellation
-    /// without returning a cross-snapshot conclusion.
+    /// without returning a cross-snapshot conclusion. A transient backend abort
+    /// restarts the whole audit on a fresh snapshot under the Runtime's bounded
+    /// retry policy.
     #[default]
     SingleSnapshot,
     /// Renews the read snapshot proactively at scan-page boundaries.
@@ -33,7 +35,9 @@ pub enum VerifyMode {
     /// full-index and single-tree audits complete on short-snapshot backends
     /// such as FoundationDB when writes are paused or against a read-only or
     /// restored cluster. Assumes no concurrent mutations; concurrent writes or
-    /// maintenance may produce transient false positives.
+    /// maintenance may produce transient false positives. A transient backend
+    /// abort repeats only the failed read on a renewed snapshot, with the
+    /// Runtime's retry policy bounding consecutive failures.
     Quiescent,
 }
 

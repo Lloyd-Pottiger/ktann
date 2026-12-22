@@ -350,6 +350,27 @@ against a read-only/restored backup cluster; concurrent writes or maintenance
 may produce transient false positives in `Quiescent` mode. `verify_partition`
 always runs in one single snapshot.
 
+A transient `RetryableAbort` follows the bounded
+[retry rule](storage.md#2-transaction-sizing-and-retry), where the logical
+attempt is whatever the snapshot contract lets stand alone:
+
+- **One snapshot** (`SingleSnapshot` audits, `verify_partition`, and
+  `plan_verify_shards`): the attempt is the whole call. A retry restarts it on a
+  fresh snapshot with empty ledgers, counts, and limits, because no partial
+  result may join two snapshots. The cost is bounded by the snapshot's own
+  lifetime where reads can abort (about 5 s on FoundationDB).
+- **`Quiescent`**: the attempt is one read step (a scan page or point-read
+  batch, including any snapshot open and Manifest validation it needs). A retry
+  repeats that step on a renewed snapshot; results are absorbed only from
+  successful steps, so completed pages are neither re-read nor counted twice.
+  Each step starts a new budget: the bound is on consecutive failures without
+  progress, since one budget shared by an hours-long audit would eventually fail
+  a healthy one.
+
+Exhausting a budget returns `ContentionExhausted`. Snapshot expiry, `Corruption`,
+and a dropped or changed Manifest are never retried, and cancellation and
+deadline interrupt the backoff.
+
 `VerifyReport` includes `complete`, coarse issue kinds (`InvalidEncoding`,
 `Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`) with
 safe identifiers, and topology/actionable counts. Because `verify` and
