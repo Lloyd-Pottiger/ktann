@@ -485,11 +485,14 @@ async fn tree_id_refill_does_not_depend_on_background_priority() {
 /// a `TreeId` refill and one that waits for another caller's refill.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_and_deadline_interrupt_a_tree_id_refill_and_its_waiters() {
+    use std::pin::Pin;
     use std::sync::Arc;
 
     use tokio::sync::Semaphore;
 
     use crate::support::hook_backend::HookBackend;
+
+    type BoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
     let shared = MemoryBackend::new();
     // Holds every `KeyAllocator` commit until the test releases it.
@@ -512,18 +515,20 @@ async fn cancellation_and_deadline_interrupt_a_tree_id_refill_and_its_waiters() 
     let index = runtime.create_index("keyed", keyed_config()).await.unwrap();
     assert_eq!(index.logical_index_id().get(), 1);
 
-    let interrupted = async |tenant: i64, deadline: bool| {
+    // Inserts a record of a new tenant and interrupts it once `reached`
+    // resolves, or by a deadline that leaves ample time to get there.
+    let interrupted = async |tenant: i64, deadline: bool, reached: BoxFuture<'_>| {
         let cancel = CancellationToken::new();
         let options = if deadline {
             OperationOptions::default()
-                .with_deadline(std::time::Instant::now() + Duration::from_millis(50))
+                .with_deadline(std::time::Instant::now() + Duration::from_millis(500))
         } else {
             OperationOptions::default().with_cancellation(cancel.clone())
         };
         let scoped = index.with_operation(options);
         let insert = scoped.insert(keyed_record(tenant));
         let trigger = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            reached.await;
             cancel.cancel();
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -540,21 +545,27 @@ async fn cancellation_and_deadline_interrupt_a_tree_id_refill_and_its_waiters() 
             }
         );
     };
+    let refill_started =
+        || -> BoxFuture<'_> { Box::pin(async { entered.acquire().await.unwrap().forget() }) };
 
     for deadline in [false, true] {
-        interrupted(1, deadline).await;
-        entered
-            .try_acquire()
-            .expect("insert ran the refill")
-            .forget();
+        interrupted(1, deadline, refill_started()).await;
     }
     let refiller = {
         let index = index.clone();
         tokio::spawn(async move { index.insert(keyed_record(2)).await })
     };
-    entered.acquire().await.unwrap().forget();
+    refill_started().await;
     for deadline in [false, true] {
-        interrupted(3, deadline).await;
+        // The waiter has rolled back the attempt that found the pool empty,
+        // leaving only the refill transaction open.
+        shared.reset_operation_counts();
+        let waiting = Box::pin(async {
+            while shared.operation_counts().begin_write == 0 || shared.active_transactions() > 1 {
+                tokio::task::yield_now().await;
+            }
+        });
+        interrupted(3, deadline, waiting).await;
     }
     assert_eq!(entered.available_permits(), 0, "waiters started no refill");
 

@@ -400,7 +400,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::api::{IndexConfig, Metric, OperationOptions, RuntimeConfig};
+    use crate::api::{IndexConfig, Metric, OperationOptions, PartitionKey, RuntimeConfig, TreeId};
     use crate::runtime::Runtime;
     use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::{CommitFault, MockBackend};
@@ -683,7 +683,7 @@ mod tests {
         .expect("abort retries and commits");
         assert_eq!(commit_attempts.load(Ordering::SeqCst), 2);
 
-        // Unknown commit outcome is never retried.
+        // A maintenance commit of unknown outcome is not replayed.
         backend.push_commit_fault(CommitFault::UnknownApplied);
         let err = run_write_step(
             &backend,
@@ -693,7 +693,13 @@ mod tests {
             Operation::SplitFixup,
             |txn| {
                 boxed_step(async move {
-                    let _ = tree_manifest::reserve_keys(txn, 1).await?;
+                    let index = txn.require_manifest()?.logical_index_id();
+                    let hint = keys::maintenance_hint_key(
+                        index,
+                        TreeId::INITIAL,
+                        PartitionKey::INITIAL_ROOT,
+                    );
+                    txn.put_bytes(hint, Bytes::new()).await?;
                     Ok(StepControl::Commit(()))
                 })
             },
