@@ -294,8 +294,7 @@ async fn quality_diagnostics<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{Distribution, RecallSummary, SteadyStateMeasurements};
-    use crate::runner::tests::operation_summary;
+    use crate::report::{Distribution, OperationSummary, RecallSummary, SteadyStateMeasurements};
 
     fn quality_point(beam: u32, searches: u64, recall: f64, leaf_work: f64) -> QualityPoint {
         let mut measurements = SteadyStateMeasurements {
@@ -308,7 +307,11 @@ mod tests {
         };
         measurements.operations.insert(
             OperationClass::Search,
-            operation_summary(searches, searches, 0),
+            OperationSummary {
+                attempted: searches,
+                accepted: searches,
+                ..Default::default()
+            },
         );
         measurements.visited_leaf_entries = Distribution {
             count: searches,

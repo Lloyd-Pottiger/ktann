@@ -206,7 +206,7 @@ async fn run_import_phase<B: Backend>(
     let submitted_batches =
         u64::try_from(batches.len()).map_err(|_| "import batch count overflow".to_owned())?;
     let mut batch_latency_ms = Vec::with_capacity(batches.len());
-    let mut failures = BTreeMap::new();
+    let mut failures = BTreeMap::<String, u64>::new();
     let mut accepted_batches = 0_u64;
     let mut accepted_records = 0_u64;
     let mut submitted_records = 0_u64;
@@ -257,7 +257,6 @@ async fn run_import_phase<B: Backend>(
             0.0
         },
         batch_latency_ms: Distribution::from_samples(batch_latency_ms),
-        batch_failures: failures,
         admission: metrics.admission_summary(),
     };
     Ok((

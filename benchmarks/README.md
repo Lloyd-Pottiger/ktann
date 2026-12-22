@@ -20,9 +20,10 @@ Frozen-layout routing sweeps are documented in
 when comparing partition sizing and routing.
 
 Note on workload focus: `SIFTsmall` provides a quick real-data lifecycle signal,
-`Fashion-MNIST` has only 20 queries in `diagnostic`, and the mixed 95/5 and hot
-50/50 workloads toggle one vector component on at most eight hot keys to measure
-transaction contention rather than sustained topology evolution.
+`Fashion-MNIST` has only 20 queries in `diagnostic`, and mixed workloads toggle
+one vector component of existing records to measure transaction costs rather than
+sustained topology evolution: the 95/5 mix updates a different record each time,
+while the hot 50/50 mix cycles through eight records to add write contention.
 
 ## Run
 
@@ -149,11 +150,15 @@ reported observationally in `exact_rerank_candidates`.
 - **`quality_sweep`**: Construction spans import through the first converged
   audit. Compare actual operating points at equal or better recall (excluding
   worker-wide peak RSS from per-beam comparisons).
+- **Accepted outcomes**: `run` and `compare` refuse a report with an unexpected
+  failure. Every search must succeed; writes may also end in `ContentionExhausted`
+  or `CommitOutcomeUnknown`, but some must succeed. Only
+  `backend-admission-saturated` may additionally reject operations at admission.
 - **`backend-admission-saturated`**: Submits concurrent waves requiring `>= 100`
   accepted searches and writes with `25–75%` overall rejection.
 - **`import-to-search-lifecycle`**: Measures continuous phases: `import`
-  (all batches accepted) -> `immediate_search` -> `convergence` (3 unchanged
-  topology observations + empty Fixup Backlog) -> `cache_reset` (reopen in new
+  (all batches accepted) -> `immediate_search` -> `convergence` (Fixup Backlog
+  drained and the first settled topology audit) -> `cache_reset` (reopen in new
   `Runtime`) -> `stable_cold_search` -> `stable_warm_search`.
 
 ## Compare
@@ -180,6 +185,16 @@ Default regression thresholds (overridable via
 | p95 latency (`>= 1 ms` abs), throughput, CPU, peak RSS, logical write amp | `> 20%` relative regression |
 | Mean recall | `> 0.02` absolute drop |
 | Overall admission rejection rate | `> 0.05` absolute increase |
+
+Other compared costs use the same relative threshold. Because one split or a few
+conflicts can multiply a small baseline, an increase must also reach a floor:
+1 ms for durations, 32 for transactions, retries, Fixups, and cache installs,
+1,024 for keys and mutations, 64 KiB for logical IO (both spread over the writes
+for write amplification), or 0.01 for the cache miss ratio. A p95 needs 32
+candidate samples, and a wait or commit series that recorded nothing counts as
+zero. Failed operations, commits, and Fixup steps, exhausted Search Budgets, and
+truncated searches have no floor. The minimum recall of any one query may drop by
+one neighbor, and otherwise follows the mean recall threshold.
 
 ## Harness source layout
 

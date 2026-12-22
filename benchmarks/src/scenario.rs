@@ -16,6 +16,9 @@ pub(crate) const CONVERGENCE_MAINTENANCE_WORKERS: usize = 2;
 /// Queue capacity for demand-driven Structure Maintenance.
 const FIXUP_QUEUE_CAPACITY: usize = 1_024;
 
+/// Vector Records sharing every update of a hot workload.
+const HOT_UPDATE_KEYS: usize = 8;
+
 /// One fixed scenario in a named scale profile.
 #[derive(Clone, Debug)]
 pub struct ScenarioSpec {
@@ -98,6 +101,16 @@ pub(crate) fn is_large_profile(profile: &str) -> bool {
 }
 
 impl ScenarioSpec {
+    /// Returns how many Vector Records the updates cycle through.
+    #[must_use]
+    pub(crate) fn update_keys(&self) -> usize {
+        if self.hot_updates {
+            self.base_vectors.min(HOT_UPDATE_KEYS)
+        } else {
+            self.base_vectors
+        }
+    }
+
     /// Returns whether index construction runs through Bulk Build.
     #[must_use]
     pub(crate) const fn uses_bulk_build(&self) -> bool {

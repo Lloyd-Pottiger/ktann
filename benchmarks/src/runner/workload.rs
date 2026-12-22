@@ -15,7 +15,7 @@ use crate::metrics::{CapturedMetrics, MetricCapture};
 use crate::oracle;
 use crate::report::{
     BudgetSummary, Distribution, OperationClass, OperationSummary, RecallSummary,
-    SteadyStateMeasurements, WorkloadDispatch, WriteAmplification, aggregate_rejection_rate,
+    SteadyStateMeasurements, WorkloadDispatch, WriteAmplification,
 };
 use crate::resource::ResourceSnapshot;
 use crate::runner::construction::{settle_timeout, wait_for_maintenance};
@@ -72,9 +72,10 @@ pub(super) async fn measure_steady_workload<B: Backend>(
         execute_items(index.clone(), warmup, spec.concurrency, spec.dispatch).await?;
     phase_completed(spec, &warmup_phase, warmup_started);
 
+    // Warmup Fixups must finish before either accounting baseline is taken.
+    wait_for_maintenance(metric_capture, settle_timeout(spec)).await?;
     // Reset setup counters and histograms; gauges retain current process state.
     let _ = metric_capture.snapshot();
-    wait_for_maintenance(metric_capture, settle_timeout(spec)).await?;
     let backend_before = backend_counters.snapshot();
     let measured_items = work_items(
         dataset,
@@ -115,7 +116,6 @@ pub(super) async fn measure_steady_workload<B: Backend>(
     });
     let successful_operations = workload.successful_operations();
     let operations = workload.into_operation_summaries(&metrics);
-    validate_admission_target(&operations, spec)?;
     let measurements = SteadyStateMeasurements {
         quality_diagnostics: None,
         recall_at_k: recall_summary(&recalls),
@@ -148,39 +148,6 @@ pub(super) async fn measure_steady_workload<B: Backend>(
         write_amplification,
     };
     Ok(measurements)
-}
-
-/// Rejects pressure samples that do not occupy their declared operating region.
-fn validate_admission_target(
-    operations: &BTreeMap<OperationClass, OperationSummary>,
-    spec: &ScenarioSpec,
-) -> Result<(), String> {
-    let WorkloadDispatch::FixedWaves(target) = spec.dispatch else {
-        return Ok(());
-    };
-    for class in OperationClass::for_mix(spec.search_percent) {
-        let accepted = operations.get(&class).map_or(0, |summary| summary.accepted);
-        if accepted < target.minimum_accepted_per_class {
-            return Err(format!(
-                "admission sample has {} accepted {} operations; target requires at least {}",
-                accepted,
-                class.as_str(),
-                target.minimum_accepted_per_class
-            ));
-        }
-    }
-    let rejection_rate = aggregate_rejection_rate(operations);
-    if rejection_rate < target.minimum_rejection_rate
-        || rejection_rate > target.maximum_rejection_rate
-    {
-        let attempted: u64 = operations.values().map(|summary| summary.attempted).sum();
-        let rejected: u64 = operations.values().map(|summary| summary.rejected).sum();
-        return Err(format!(
-            "admission sample has {rejected}/{attempted} rejected operations ({rejection_rate:.4}); target rate is [{:.4}, {:.4}]",
-            target.minimum_rejection_rate, target.maximum_rejection_rate
-        ));
-    }
-    Ok(())
 }
 
 /// One fully materialized operation; construction stays outside measurement.
@@ -233,6 +200,9 @@ struct OperationClassObservation {
 }
 
 /// Materializes deterministic operation choices before the timed region.
+///
+/// Queries, update keys, and update vectors follow each class's own ordinal, so
+/// their coverage does not depend on how the mix interleaves the classes.
 fn work_items(
     dataset: &BenchmarkDataset,
     truth: Option<&[ExactTruth]>,
@@ -242,46 +212,53 @@ fn work_items(
 ) -> Result<Vec<WorkItem>, String> {
     let mut items = Vec::with_capacity(count);
     for operation in offset..offset.saturating_add(count) {
-        let searches = is_search_operation(operation, spec.search_percent);
-        if searches {
-            let query_index = operation % dataset.queries.len();
-            // Recall is meaningful only while the indexed vectors remain the
-            // immutable oracle model. Mixed workloads still report budgets and
-            // latency, but never compare against stale pre-update truth.
-            let truth = truth.map(|truth| Arc::clone(&truth[query_index]));
-            let request = search_request(dataset, spec, query_index)?;
-            items.push(WorkItem::Search { request, truth });
-        } else {
-            let ordinal = if spec.hot_updates {
-                operation % dataset.base.len().min(8)
-            } else {
-                operation % dataset.base.len()
-            };
-            let mut vector = dataset.base[ordinal].to_vec();
-            // Toggle one finite component around the original vector. Every
-            // operation remains a replacement rather than accumulating drift,
-            // so the workload is replayable under arbitrary task scheduling.
-            vector[0] += if operation % 2 == 0 { 0.001 } else { -0.001 };
-            let generation = i64::try_from(operation).unwrap_or(i64::MAX);
-            let record = Record::new(
-                dataset.ids[ordinal].clone(),
-                Arc::<[f32]>::from(vector),
-                vec![Value::I64(0), Value::I64(generation)],
-            )
-            .map_err(|error| error_at("construct update record", error))?;
-            items.push(WorkItem::Upsert { record });
-        }
+        items.push(match scheduled_operation(operation, spec.search_percent) {
+            (OperationClass::Search, ordinal) => {
+                let query_index = ordinal % dataset.queries.len();
+                WorkItem::Search {
+                    request: search_request(dataset, spec, query_index)?,
+                    // Recall is meaningful only while the indexed vectors remain
+                    // the immutable oracle model. Mixed workloads still report
+                    // budgets and latency, but never compare against stale
+                    // pre-update truth.
+                    truth: truth.map(|truth| Arc::clone(&truth[query_index])),
+                }
+            }
+            (OperationClass::Write, ordinal) => {
+                let keys = spec.update_keys();
+                let (round, key) = (ordinal / keys, ordinal % keys);
+                let mut vector = dataset.base[key].to_vec();
+                // Alternate one finite component around the original vector on
+                // each round over the keys. Every update changes its record
+                // without accumulating drift, so the workload is replayable
+                // under arbitrary task scheduling.
+                vector[0] += if round % 2 == 0 { 0.001 } else { -0.001 };
+                let generation = i64::try_from(operation).unwrap_or(i64::MAX);
+                let record = Record::new(
+                    dataset.ids[key].clone(),
+                    Arc::<[f32]>::from(vector),
+                    vec![Value::I64(0), Value::I64(generation)],
+                )
+                .map_err(|error| error_at("construct update record", error))?;
+                WorkItem::Upsert { record }
+            }
+        });
     }
     Ok(items)
 }
 
-/// Spreads a percentage mix uniformly instead of clustering one operation kind.
-fn is_search_operation(operation: usize, search_percent: u8) -> bool {
-    // Multiplication by the percentage permutes a short modulo-100 cycle. For
-    // 95/5 this yields one update every 20 operations; for 50/50 it alternates.
-    // Reducing the ordinal first keeps the arithmetic bounded independently of
-    // how many warmup or measurement operations a future profile requests.
-    (operation % 100) * usize::from(search_percent) % 100 < usize::from(search_percent)
+/// Returns an operation's class and its zero-based ordinal within that class.
+///
+/// `operation * search_percent / 100` searches precede each operation, which
+/// spreads the mix uniformly instead of clustering one operation kind.
+fn scheduled_operation(operation: usize, search_percent: u8) -> (OperationClass, usize) {
+    let searches_before = |operation: usize| operation * usize::from(search_percent) / 100;
+    let searches = searches_before(operation);
+    if searches_before(operation + 1) > searches {
+        (OperationClass::Search, searches)
+    } else {
+        (OperationClass::Write, operation - searches)
+    }
 }
 
 /// Maintains bounded in-flight concurrency while retaining each task's latency.
@@ -599,8 +576,9 @@ pub(super) fn budget_summaries(metrics: &CapturedMetrics) -> BTreeMap<String, Bu
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
-    use crate::runner::tests::operation_summary;
     use crate::scenario::scenarios;
 
     #[test]
@@ -609,7 +587,10 @@ mod tests {
             for scenario in scenarios(profile).expect("known profile") {
                 let searches = (scenario.warmup_operations
                     ..scenario.warmup_operations + scenario.measured_operations)
-                    .filter(|operation| is_search_operation(*operation, scenario.search_percent))
+                    .filter(|operation| {
+                        let (class, _) = scheduled_operation(*operation, scenario.search_percent);
+                        class == OperationClass::Search
+                    })
                     .count();
                 assert_eq!(
                     searches * 100,
@@ -622,25 +603,74 @@ mod tests {
     }
 
     #[test]
-    fn admission_target_rejects_weak_samples() {
-        let scenario = scenarios("diagnostic")
-            .expect("known profile")
-            .into_iter()
-            .find(|scenario| scenario.name == "backend-admission-saturated")
-            .expect("admission scenario");
-        let mut operations = BTreeMap::from([
-            (OperationClass::Search, operation_summary(200, 100, 100)),
-            (OperationClass::Write, operation_summary(200, 100, 100)),
-        ]);
-        assert!(validate_admission_target(&operations, &scenario).is_ok());
+    fn mixed_workloads_change_every_update_and_cycle_every_query() {
+        for profile in ["smoke", "full", "diagnostic"] {
+            for spec in scenarios(profile).expect("known profile") {
+                if spec.search_percent == 100 {
+                    continue;
+                }
+                let dataset = crate::dataset::load(
+                    spec.dataset,
+                    spec.base_vectors,
+                    spec.query_vectors,
+                    spec.dimension,
+                    spec.seed,
+                )
+                .expect("dataset");
+                let window = |count, offset| {
+                    work_items(&dataset, None, &spec, count, offset).expect("work items")
+                };
+                let warmup = window(spec.warmup_operations, 0);
+                let measured = window(spec.measured_operations, spec.warmup_operations);
 
-        operations.insert(OperationClass::Search, operation_summary(200, 99, 100));
-        assert!(validate_admission_target(&operations, &scenario).is_err());
-
-        for summary in operations.values_mut() {
-            *summary = operation_summary(500, 100, 400);
+                let mut stored: BTreeMap<_, _> = dataset
+                    .ids
+                    .iter()
+                    .cloned()
+                    .zip(dataset.base.iter().map(|vector| vector.to_vec()))
+                    .collect();
+                let mut updated = BTreeSet::new();
+                let mut queried = BTreeSet::new();
+                let mut updates = 0;
+                for (item, is_measured) in (warmup.into_iter().map(|item| (item, false)))
+                    .chain(measured.into_iter().map(|item| (item, true)))
+                {
+                    match item {
+                        WorkItem::Upsert { record } => {
+                            let previous =
+                                stored.insert(record.id().clone(), record.vector().to_vec());
+                            assert_ne!(
+                                previous.expect("updates replace records"),
+                                record.vector(),
+                                "{} rewrites an identical vector",
+                                spec.name
+                            );
+                            if is_measured {
+                                updates += 1;
+                                updated.insert(record.id().clone());
+                            }
+                        }
+                        WorkItem::Search { request, .. } if is_measured => {
+                            queried.insert(
+                                request
+                                    .vector()
+                                    .iter()
+                                    .map(|value| value.to_bits())
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                        WorkItem::Search { .. } => {}
+                    }
+                }
+                assert_eq!(
+                    updated.len(),
+                    spec.update_keys().min(updates),
+                    "{} updated records",
+                    spec.name
+                );
+                assert_eq!(queried.len(), spec.query_vectors, "{} queries", spec.name);
+            }
         }
-        assert!(validate_admission_target(&operations, &scenario).is_err());
     }
 
     #[test]

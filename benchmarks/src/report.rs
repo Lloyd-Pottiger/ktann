@@ -95,12 +95,15 @@ impl BenchmarkReport {
             &lifecycle.stable_cold_search,
             &lifecycle.stable_warm_search,
         ] {
-            phase.search.validate().map_err(|error| {
-                format!(
-                    "scenario {}/{} has invalid lifecycle search results: {error}",
-                    self.configuration.backend, self.configuration.scenario
-                )
-            })?;
+            phase
+                .search
+                .validate(OperationClass::Search, self.configuration.dispatch)
+                .map_err(|error| {
+                    format!(
+                        "scenario {}/{} has invalid lifecycle search results: {error}",
+                        self.configuration.backend, self.configuration.scenario
+                    )
+                })?;
             if phase.search.attempted != configured_attempts {
                 return Err(format!(
                     "scenario {}/{} lifecycle query attempts differ from its configuration",
@@ -111,7 +114,7 @@ impl BenchmarkReport {
         Ok(())
     }
 
-    /// Rejects one steady measurement whose operation totals do not match config.
+    /// Rejects one steady measurement whose operations do not match its config.
     fn validate_steady_operation_summaries(
         &self,
         measurements: &SteadyStateMeasurements,
@@ -126,11 +129,11 @@ impl BenchmarkReport {
         }
         let attempted = measurements
             .operations
-            .values()
-            .try_fold(0_u64, |sum, summary| {
-                summary.validate()?;
+            .iter()
+            .try_fold(0_u64, |sum, (class, summary)| {
+                summary.validate(*class, self.configuration.dispatch)?;
                 sum.checked_add(summary.attempted)
-                    .ok_or("operation attempt count overflow")
+                    .ok_or_else(|| "operation attempt count overflow".to_owned())
             })
             .map_err(|error| {
                 format!(
@@ -150,6 +153,18 @@ impl BenchmarkReport {
                 "scenario {}/{} operation attempts differ from its configuration",
                 self.configuration.backend, self.configuration.scenario
             ));
+        }
+        if let WorkloadDispatch::FixedWaves(target) = self.configuration.dispatch {
+            let rate = aggregate_rejection_rate(&measurements.operations);
+            if !(target.minimum_rejection_rate..=target.maximum_rejection_rate).contains(&rate) {
+                return Err(format!(
+                    "scenario {}/{} rejected {rate:.4} of its operations; target rate is [{:.4}, {:.4}]",
+                    self.configuration.backend,
+                    self.configuration.scenario,
+                    target.minimum_rejection_rate,
+                    target.maximum_rejection_rate
+                ));
+            }
         }
         Ok(())
     }
@@ -205,8 +220,8 @@ pub struct Configuration {
     pub tree_key_field_count: usize,
     /// Percentage of workload operations that are searches.
     pub search_percent: u8,
-    /// Whether writes target a small conflict set.
-    pub hot_updates: bool,
+    /// Vector Records the updates cycle through, absent for read-only workloads.
+    pub update_keys: Option<usize>,
     /// Minimum non-root leaf occupancy.
     pub min_leaf_partition_entries: u32,
     /// Leaf split threshold.
@@ -619,8 +634,6 @@ pub struct ImportPhase {
     pub records_per_second: f64,
     /// End-to-end atomic batch latency, including foreground admission and retries.
     pub batch_latency_ms: Distribution,
-    /// Failed atomic batches by stable error category.
-    pub batch_failures: BTreeMap<String, u64>,
     /// Backend admission wait distributions.
     pub admission: AdmissionSummary,
 }
@@ -740,8 +753,17 @@ pub struct OperationSummary {
 }
 
 impl OperationSummary {
-    /// Checks that serialized outcome counts agree with each other.
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+    /// Checks that outcome counts agree and are ones the workload can produce.
+    ///
+    /// Continuous clients stay within the foreground limit, so only fixed waves
+    /// may be rejected by admission. Concurrent writes may also exhaust their
+    /// conflict retries or lose a commit outcome. Any other failure means the
+    /// run did not measure its declared workload.
+    pub(crate) fn validate(
+        &self,
+        class: OperationClass,
+        dispatch: WorkloadDispatch,
+    ) -> Result<(), String> {
         let failures = self
             .attempted
             .checked_sub(self.accepted)
@@ -752,7 +774,7 @@ impl OperationSummary {
             .try_fold(0_u64, |sum, count| sum.checked_add(*count))
             .ok_or("operation error count overflow")?;
         if failures != error_count {
-            return Err("operation errors do not account for failed attempts");
+            return Err("operation errors do not account for failed attempts".to_owned());
         }
         if self.rejected
             > self
@@ -761,12 +783,50 @@ impl OperationSummary {
                 .copied()
                 .unwrap_or_default()
         {
-            return Err("admission rejections exceed limit-exceeded failures");
+            return Err("admission rejections exceed limit-exceeded failures".to_owned());
         }
         if self.latency_ms.count != self.accepted {
-            return Err("accepted operation count differs from latency samples");
+            return Err("accepted operation count differs from latency samples".to_owned());
+        }
+        let minimum_accepted = match dispatch {
+            WorkloadDispatch::Continuous => 1,
+            WorkloadDispatch::FixedWaves(target) => target.minimum_accepted_per_class,
+        };
+        let rejection_expected = matches!(dispatch, WorkloadDispatch::FixedWaves(_));
+        let failures_expected = self.non_admission_errors().keys().all(|category| {
+            class == OperationClass::Write
+                && matches!(
+                    category.as_str(),
+                    "ContentionExhausted" | "CommitOutcomeUnknown"
+                )
+        });
+        if self.accepted < minimum_accepted
+            || (self.rejected > 0 && !rejection_expected)
+            || !failures_expected
+        {
+            return Err(format!(
+                "unexpected {} outcomes: {}/{} succeeded, {} rejected at admission, errors {:?}",
+                class.as_str(),
+                self.accepted,
+                self.attempted,
+                self.rejected,
+                self.errors
+            ));
         }
         Ok(())
+    }
+
+    /// Returns the failures that were not Runtime admission rejections.
+    ///
+    /// `LimitExceeded` also reports engine and transaction limits, so only the
+    /// rejections the Runtime counted are removed from it.
+    pub(crate) fn non_admission_errors(&self) -> BTreeMap<String, u64> {
+        let mut errors = self.errors.clone();
+        if let Some(limit_exceeded) = errors.get_mut("LimitExceeded") {
+            *limit_exceeded -= self.rejected;
+        }
+        errors.retain(|_, count| *count > 0);
+        errors
     }
 }
 
@@ -995,7 +1055,69 @@ pub(crate) fn bulk_build_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendIo, LifecycleMeasurements};
+    use std::collections::BTreeMap;
+
+    use super::{
+        AdmissionTarget, BackendIo, Distribution, LifecycleMeasurements, OperationClass,
+        OperationSummary, WorkloadDispatch,
+    };
+
+    /// Summarizes 100 attempts whose failures are given by category.
+    fn outcomes(rejected: u64, errors: &[(&str, u64)]) -> OperationSummary {
+        let failed: u64 = errors.iter().map(|(_, count)| count).sum();
+        OperationSummary {
+            attempted: 100,
+            accepted: 100 - failed,
+            rejected,
+            errors: errors
+                .iter()
+                .map(|(category, count)| ((*category).to_owned(), *count))
+                .collect::<BTreeMap<_, _>>(),
+            latency_ms: Distribution {
+                count: 100 - failed,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn continuous_workloads_tolerate_only_contended_writes() {
+        let accepts = |class, summary: OperationSummary| {
+            summary
+                .validate(class, WorkloadDispatch::Continuous)
+                .is_ok()
+        };
+        use OperationClass::{Search, Write};
+
+        assert!(accepts(Search, outcomes(0, &[])));
+        assert!(!accepts(Search, outcomes(0, &[("Backend", 100)])));
+        assert!(!accepts(Search, outcomes(0, &[("ContentionExhausted", 1)])));
+        assert!(!accepts(Search, outcomes(1, &[("LimitExceeded", 1)])));
+
+        let contended = [("CommitOutcomeUnknown", 1), ("ContentionExhausted", 9)];
+        assert!(accepts(Write, outcomes(0, &contended)));
+        assert!(!accepts(
+            Write,
+            outcomes(0, &[("ContentionExhausted", 100)])
+        ));
+        assert!(!accepts(Write, outcomes(0, &[("Backend", 1)])));
+        assert!(!accepts(Write, outcomes(1, &[("LimitExceeded", 1)])));
+    }
+
+    #[test]
+    fn fixed_waves_tolerate_admission_rejections_but_not_other_limits() {
+        let waves = WorkloadDispatch::FixedWaves(AdmissionTarget {
+            minimum_accepted_per_class: 50,
+            minimum_rejection_rate: 0.25,
+            maximum_rejection_rate: 0.75,
+        });
+        for class in [OperationClass::Search, OperationClass::Write] {
+            let accepts = |summary: OperationSummary| summary.validate(class, waves).is_ok();
+            assert!(accepts(outcomes(50, &[("LimitExceeded", 50)])));
+            assert!(!accepts(outcomes(51, &[("LimitExceeded", 51)])));
+            assert!(!accepts(outcomes(49, &[("LimitExceeded", 50)])));
+        }
+    }
 
     #[cfg(feature = "backend")]
     #[test]
