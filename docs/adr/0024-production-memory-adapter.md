@@ -18,7 +18,8 @@ Use `imbl`'s structurally shared ordered map instead of copying a complete
 stage changes privately, and commits apply changed keys to the latest root
 under an `RwLock`. Conflict metadata is bounded and old write snapshots may need
 to retry. Read snapshots retain their data until released. Individual mutation
-and transaction limits bound foreground commit work; callers still own dataset
+and transaction limits bound foreground commit work, except that a range clear
+costs work proportional to the keys it removes; callers still own dataset
 size and snapshot lifetimes. Conflict-history reclamation and releasing large
 snapshots can require work proportional to the retained data being freed.
 

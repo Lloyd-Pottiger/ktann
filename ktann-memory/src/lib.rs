@@ -541,18 +541,17 @@ impl std::fmt::Debug for MemoryWriteTxn<'_> {
     }
 }
 
-/// Removes all keys in the half-open `[start, end)` range from `map` in
-/// `O(log N)` structural splits rather than per-key removal.
+/// Removes all keys in the half-open `[start, end)` range from `map`, copying
+/// only the tree paths that hold them: `O(K log N)` for `K` removed keys.
 fn clear_range_from_map(map: &mut OrdMap<Bytes, Bytes>, range: &KeyRange) {
-    if range.is_empty() || map.is_empty() {
+    if range.is_empty() {
         return;
     }
-    let (left, ge_start) = map.split(range.start());
-    let (_, at_end, mut right) = ge_start.split_lookup(range.end());
-    if let Some(value) = at_end {
-        right.insert(Bytes::copy_from_slice(range.end()), value);
+    // Iterate a shared snapshot so removal can modify `map` during the scan.
+    let snapshot = map.clone();
+    for (key, _) in snapshot.range::<_, [u8]>((Included(range.start()), Excluded(range.end()))) {
+        map.remove(key);
     }
-    *map = left.union(right);
 }
 
 impl MemoryWriteTxn<'_> {
