@@ -8,8 +8,11 @@ on:
 permissions:
   contents: read
 
+# A pull request keeps only its newest run. Every push to main gets its own
+# group: runs sharing one group replace each other while pending, and each run
+# classifies only its own push, so a replaced push would never be tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -59,8 +62,29 @@ jobs:
         run: >-
           cargo +stable test --workspace --all-targets
           --exclude ktann-rocksdb --exclude ktann-foundationdb --exclude ktann-benchmarks
+      - name: Test core documentation examples
+        # `--all-targets` excludes doctests; the next step covers Memory's.
+        run: cargo +stable test -p ktann --doc
       - name: Test Memory without test controls, including quick start
         run: cargo +stable test -p ktann-memory
+
+  test-arm64:
+    name: Test core (ARM64)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The NEON kernels compile only for ARM64; their unit tests compare them
+    # bit for bit with the portable path.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-core-arm64-stable-v1
+      - name: Test the core library
+        run: cargo +stable test -p ktann --lib
 
   rocksdb:
     name: RocksDB integration
@@ -102,6 +126,8 @@ jobs:
           shared-key: test-rocksdb-stable-v2
       - name: Test RocksDB adapter
         run: cargo +stable test -p ktann-rocksdb --all-targets
+      - name: Test RocksDB documentation examples
+        run: cargo +stable test -p ktann-rocksdb --doc
       - name: Write RocksDB durability probe
         env:
           KTANN_ROCKSDB_DURABILITY_PHASE: write
@@ -148,6 +174,8 @@ jobs:
         run: .github/scripts/setup-foundationdb.sh server
       - name: Test FoundationDB without a cluster requirement
         run: cargo +stable test -p ktann-foundationdb --all-targets
+      - name: Test FoundationDB documentation examples
+        run: cargo +stable test -p ktann-foundationdb --doc
       - name: Test FoundationDB adapter
         run: >-
           cargo +stable test -p ktann-foundationdb

@@ -35,7 +35,7 @@ use ktann::storage::keys::TreeKey;
 
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::collect_candidates;
-use crate::support::{MemoryBackend, Rng, TestConfig, audit};
+use crate::support::{MemoryBackend, Rng, TestConfig, assert_clean, audit, verify};
 
 /// The base seed every per-task script derives from.
 const BASE_SEED: u64 = 0x5EED_D100_0000_0001;
@@ -129,7 +129,9 @@ async fn seeded_interleaving_converges_with_exact_membership() {
     let report = audit::run(&backend, logical_index_id, &model)
         .await
         .unwrap_or_else(|failure| panic!("exact-membership audit failed: {failure}"));
-    assert_eq!(report.records, model.len());
+    let verified = verify(&index).await;
+    assert_clean(&verified);
+    assert_eq!(verified.objects.vector_records, model.len() as u64);
     assert_eq!(report.trees, 1, "every record carries bucket={TREE_BUCKET}");
     assert!(
         report.partitions > 1,
@@ -175,7 +177,9 @@ async fn seeded_interleaving_with_background_fixups_converges() {
     let report = audit::run(&backend, logical_index_id, &model)
         .await
         .unwrap_or_else(|failure| panic!("exact-membership audit failed: {failure}"));
-    assert_eq!(report.records, model.len());
+    let verified = verify(&index).await;
+    assert_clean(&verified);
+    assert_eq!(verified.objects.vector_records, model.len() as u64);
     assert_eq!(report.trees, 1, "every record carries bucket={TREE_BUCKET}");
     assert!(
         report.partitions > 1,
