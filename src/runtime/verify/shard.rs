@@ -16,14 +16,14 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{
     Error, LogicalIndexId, MAX_RECORD_ID_BYTES, MAX_VERIFY_ISSUES, PartitionKey, Result, TreeId,
-    VerifyIssue, VerifyIssueKind, VerifyObjectCounts, VerifyOptions, VerifyPartitionStateCounts,
-    VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
+    VerifyIssue, VerifyIssueKind, VerifyMode, VerifyObjectCounts, VerifyOptions,
+    VerifyPartitionStateCounts, VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
 };
 use crate::observe::metrics;
-use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys;
+use crate::storage::backend::{Backend, ScanLimits};
+use crate::storage::keys::{self, KeyRange, VerifyKey};
 use crate::storage::values::wire::{ChecksummedFrame, Decoder, Encoder};
-use crate::storage::values::{IndexManifest, KeyAllocator};
+use crate::storage::values::{IndexManifest, LeafCounter};
 
 use super::super::OperationContext;
 use super::super::lifecycle::RetryPolicy;
@@ -41,8 +41,20 @@ const RANGE_TAG_RECORDS: u8 = 1;
 const RANGE_TAG_PARTITIONS: u8 = 2;
 
 const MAX_PLANNED_SHARDS: usize = 65_536;
-const PLAN_TREE_SCAN_LIMIT: usize = 1_024;
-const PLAN_TREE_SCAN_BYTES: usize = 1 << 20;
+
+/// The planner's page bound: about 24,000 Leaf Counters, so planning takes few
+/// round trips and one snapshot's renewal interval spans many pages.
+const PLAN_SCAN: ScanLimits = ScanLimits {
+    item_limit: 32_768,
+    byte_limit: 1 << 20,
+};
+
+/// Marks retained per planned shard; see [`LeafMarks`] for the balance it buys.
+const MARKS_PER_SHARD: usize = 32;
+
+/// Objects a leaf costs its audit besides its entries: Header, Leaf Center,
+/// Leaf Counter, and the Child Entry or Tree Manifest naming it.
+const LEAF_OVERHEAD: u64 = 4;
 
 /// Computes the canonical 32-byte digest binding a shard summary to one exact
 /// Active `IndexManifest`.
@@ -168,8 +180,7 @@ pub(crate) async fn verify_shard<B: Backend>(
 
 /// Plans a complete, disjoint, gapless shard schedule covering `Metadata`,
 /// `RecordGroup` (split at caller-supplied `record_splits`), and `Partitions`
-/// (up to `partition_shards` balanced ranges derived from `KeyAllocator` and a
-/// bounded `TreeReverse` probe).
+/// (up to `partition_shards` ranges balanced by leaf entries).
 pub(crate) async fn plan_verify_shards<B: Backend>(
     context: &OperationContext<B>,
     manifest: &IndexManifest,
@@ -178,10 +189,7 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<Vec<VerifyShardRange>> {
     validate_plan_inputs(record_splits, partition_shards)?;
-    let boundaries = retry_read(&context.options, retry, || {
-        plan_partition_boundaries(context.backend_ref(), manifest, partition_shards)
-    })
-    .await?;
+    let boundaries = plan_partition_boundaries(context, manifest, partition_shards, retry).await?;
 
     let mut plan = Vec::with_capacity(1 + record_splits.len() + 2);
     plan.push(VerifyShardRange::Metadata);
@@ -195,35 +203,115 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
     Ok(plan)
 }
 
-/// Derives the `Partitions` boundaries from one validated snapshot, empty when
-/// the family stays one unsplit shard.
+/// Derives the ascending `Partitions` boundaries by streaming the dense
+/// `LeafCounter` family, which orders leaves exactly as `Partitions` ranges do
+/// and holds their entry counts.
+///
+/// Any ascending boundaries cover the family, so counters only steer balance:
+/// the scan may span snapshots, a malformed key is skipped, and a malformed
+/// count weighs as an empty leaf. Partitions without counters stay in the shard
+/// of their neighbours. The shards themselves report all of that damage.
 async fn plan_partition_boundaries<B: Backend>(
-    backend: &B,
+    context: &OperationContext<B>,
     manifest: &IndexManifest,
     partition_shards: usize,
+    retry: RetryPolicy,
 ) -> Result<Vec<(TreeId, PartitionKey)>> {
-    let mut raw = open_validated_read(backend, manifest).await?.into_raw();
     if partition_shards == 1 {
+        // Nothing to balance, but a dropped index still fails here.
+        retry_read(&context.options, retry, || async {
+            open_validated_read(context.backend_ref(), manifest)
+                .await
+                .map(drop)
+        })
+        .await?;
         return Ok(Vec::new());
     }
-    let key = keys::key_allocator_key(manifest.logical_index_id());
-    let high_water = raw.get(Bytes::from(key)).await?.and_then(|bytes| {
-        KeyAllocator::decode(&bytes)
-            .ok()
-            .map(KeyAllocator::high_water)
-    });
-    match high_water {
-        Some(hw) if hw > 1 => {
-            if manifest.is_zero_tree_key() {
-                Ok(split_single_tree(TreeId::INITIAL, hw, partition_shards))
-            } else {
-                plan_keyed_partition_boundaries(manifest, &mut raw, hw, partition_shards).await
+    let mut reader = SnapshotReader::new(context, manifest, VerifyMode::Quiescent, retry);
+    let range = keys::leaf_counter_range(manifest.logical_index_id());
+    let mut marks = LeafMarks::new(partition_shards);
+    let mut next_start = Some(range.start().to_vec());
+    while let Some(start) = next_start {
+        let page = reader
+            .scan(&KeyRange::new(start, range.end().to_vec()), PLAN_SCAN)
+            .await?;
+        for item in page.items() {
+            let Ok(VerifyKey::LeafCounter {
+                tree_id, partition, ..
+            }) = keys::decode_for_verify(&[], item.key())
+            else {
+                continue;
+            };
+            // Every valid count fits `u32`; a drifted one that wrapped below
+            // zero would otherwise outweigh the rest of the index.
+            let entries = LeafCounter::decode(item.value())
+                .ok()
+                .and_then(|counter| u32::try_from(counter.entry_count()).ok())
+                .unwrap_or(0);
+            marks.push((tree_id, partition), LEAF_OVERHEAD + u64::from(entries));
+        }
+        next_start = page.next_start().map(|next| next.to_vec());
+    }
+    Ok(marks.into_boundaries())
+}
+
+/// Candidate shard boundaries of a leaf stream whose total weight is unknown
+/// until it ends, in `O(shards)` memory.
+///
+/// A mark is a leaf and the total weight before it. Marks lie at least
+/// `spacing` apart; when more than [`MARKS_PER_SHARD`] per shard accumulate,
+/// `spacing` doubles and the marks thin to match. Neighbouring marks therefore
+/// lie less than `2 * spacing` plus one leaf apart, and `spacing` is at most
+/// `2 / MARKS_PER_SHARD` of the mean shard, so no shard exceeds the mean by more
+/// than an eighth plus one leaf.
+struct LeafMarks {
+    shards: usize,
+    spacing: u64,
+    total: u64,
+    marks: Vec<(u64, (TreeId, PartitionKey))>,
+}
+
+impl LeafMarks {
+    fn new(shards: usize) -> Self {
+        Self {
+            shards,
+            spacing: 1,
+            total: 0,
+            marks: Vec::new(),
+        }
+    }
+
+    /// Appends the next leaf in ascending order.
+    fn push(&mut self, leaf: (TreeId, PartitionKey), weight: u64) {
+        let last = self.marks.last().map_or(0, |&(before, _)| before);
+        if self.total - last >= self.spacing {
+            self.marks.push((self.total, leaf));
+            while self.marks.len() > self.shards * MARKS_PER_SHARD {
+                self.spacing *= 2;
+                let mut last = 0;
+                self.marks.retain(|&(before, _)| {
+                    let keep = before - last >= self.spacing;
+                    if keep {
+                        last = before;
+                    }
+                    keep
+                });
             }
         }
-        // Fall back to one unsplit Partition shard when `KeyAllocator` is
-        // missing, corrupt, or has <= 1 allocated ID so callers can still run
-        // verification to diagnose the index.
-        _ => Ok(Vec::new()),
+        self.total = self.total.saturating_add(weight);
+    }
+
+    /// Cuts at the first mark reaching each successive multiple of the mean
+    /// shard weight: at most `shards - 1` strictly ascending boundaries.
+    fn into_boundaries(self) -> Vec<(TreeId, PartitionKey)> {
+        let mut boundaries = Vec::new();
+        for (before, leaf) in self.marks {
+            let next_cut = u128::from(self.total) * (boundaries.len() as u128 + 1);
+            if u128::from(before) * self.shards as u128 >= next_cut {
+                boundaries.push(leaf);
+            }
+        }
+        boundaries
     }
 }
 
@@ -259,110 +347,6 @@ fn push_ranges<B: Clone>(
         prev = Some(bound.clone());
     }
     plan.push(make(prev, None));
-}
-
-/// Computes strictly ascending `(tree_id, pk)` boundaries inside `2..=high_water`
-/// for up to `shards` evenly spaced slices of one tree.
-fn split_single_tree(
-    tree_id: TreeId,
-    high_water: u64,
-    shards: usize,
-) -> Vec<(TreeId, PartitionKey)> {
-    let mut boundaries = Vec::new();
-    for cut in even_cuts(high_water, shards) {
-        if let Ok(pk) = PartitionKey::new(cut) {
-            boundaries.push((tree_id, pk));
-        }
-    }
-    boundaries
-}
-
-/// Computes strictly ascending integer cutpoints in `2..=high_water` dividing
-/// `1..=high_water` into up to `shards` equal-width numeric intervals.
-fn even_cuts(high_water: u64, shards: usize) -> Vec<u64> {
-    if shards <= 1 || high_water <= 1 {
-        return Vec::new();
-    }
-    let mut cuts = Vec::with_capacity(shards - 1);
-    let denom = u128::from(shards as u64);
-    let span = u128::from(high_water);
-    for i in 1..shards {
-        let cut = 1 + ((u128::from(i as u64) * span) / denom) as u64;
-        if cut > 1 && cut <= high_water && cuts.last().is_none_or(|&prev| cut > prev) {
-            cuts.push(cut);
-        }
-    }
-    cuts
-}
-
-/// Plans up to `partition_shards` balanced `(TreeId, PartitionKey)` boundaries
-/// for a keyed Sharded Forest using one bounded `TreeReverse` (`0x04`) probe.
-async fn plan_keyed_partition_boundaries<T: ReadOps>(
-    manifest: &IndexManifest,
-    raw: &mut T,
-    high_water: u64,
-    partition_shards: usize,
-) -> Result<Vec<(TreeId, PartitionKey)>> {
-    let index = manifest.logical_index_id();
-    let page = raw
-        .scan(
-            &keys::tree_reverse_range(index),
-            ScanLimits {
-                item_limit: PLAN_TREE_SCAN_LIMIT + 1,
-                byte_limit: PLAN_TREE_SCAN_BYTES,
-            },
-        )
-        .await?;
-
-    if page.is_terminal() {
-        let mut tree_ids: Vec<TreeId> = Vec::with_capacity(page.items().len());
-        for item in page.items() {
-            if let Ok(tree_id) = keys::parse_tree_reverse_key(index, item.key()) {
-                tree_ids.push(tree_id);
-            }
-        }
-        if tree_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let tree_count = tree_ids.len();
-        if tree_count <= partition_shards {
-            let mut boundaries = Vec::with_capacity(partition_shards - 1);
-            let base = partition_shards / tree_count;
-            let rem = partition_shards % tree_count;
-            for (idx, &tree_id) in tree_ids.iter().enumerate() {
-                if idx > 0 {
-                    boundaries.push((tree_id, PartitionKey::INITIAL_ROOT));
-                }
-                let shares = base + usize::from(idx < rem);
-                if shares > 1 {
-                    boundaries.extend(split_single_tree(tree_id, high_water, shares));
-                }
-            }
-            return Ok(boundaries);
-        }
-        // All trees fit in the bounded probe (`tree_count > partition_shards`):
-        // pick evenly spaced real `TreeId` boundaries instead of numeric
-        // `high_water` cuts so `KeyPool` chunk overshoot never skews shards.
-        let mut boundaries = Vec::with_capacity(partition_shards - 1);
-        for i in 1..partition_shards {
-            let idx = (i * tree_count) / partition_shards;
-            let tid = tree_ids[idx];
-            if boundaries.last().is_none_or(|&(prev, _)| tid > prev) {
-                boundaries.push((tid, PartitionKey::INITIAL_ROOT));
-            }
-        }
-        return Ok(boundaries);
-    }
-
-    // Many trees (> probe limit): split `TreeId` evenly across `1..=high_water`
-    // at `(TreeId(cut), PartitionKey(1))`.
-    let mut boundaries = Vec::new();
-    for cut in even_cuts(high_water, partition_shards) {
-        if let Ok(tree_id) = TreeId::new(cut) {
-            boundaries.push((tree_id, PartitionKey::INITIAL_ROOT));
-        }
-    }
-    Ok(boundaries)
 }
 
 /// Reduces a complete, disjoint, gapless set of [`VerifyShardSummary`] values
@@ -858,18 +842,44 @@ mod tests {
     }
 
     #[test]
-    fn even_cuts_handles_small_spans_and_u64_max_without_overflow() {
-        assert!(even_cuts(0, 4).is_empty());
-        assert!(even_cuts(1, 4).is_empty());
-        assert!(even_cuts(10, 1).is_empty());
-        assert_eq!(even_cuts(2, 4), vec![2]);
-        assert_eq!(even_cuts(3, 8), vec![2, 3]);
-        assert_eq!(even_cuts(100, 4), vec![26, 51, 76]);
+    fn leaf_marks_stay_bounded_and_balance_a_long_skewed_stream() {
+        // Weights span empty to over-full leaves, with one run of heavy ones.
+        let weight = |leaf: u64| match leaf {
+            40_000..41_000 => 5_000,
+            _ => leaf * 7_919 % 300 + 1,
+        };
+        for shards in [2, 7, 64, 1_000] {
+            let mut marks = LeafMarks::new(shards);
+            for leaf in 1..=100_000 {
+                marks.push((tid(leaf / 1_000 + 1), pk(leaf)), weight(leaf));
+                assert!(marks.marks.len() <= shards * MARKS_PER_SHARD);
+            }
+            let mean = marks.total / shards as u64;
+            let boundaries = marks.into_boundaries();
+            assert_eq!(boundaries.len(), shards - 1);
+            assert!(boundaries.is_sorted_by(|a, b| a < b));
 
-        let large = even_cuts(u64::MAX, 4);
-        assert_eq!(large.len(), 3);
-        assert!(large.windows(2).all(|w| w[0] < w[1]));
-        assert!(large.iter().all(|&c| c > 1));
+            let mut loads = vec![0; shards];
+            for leaf in 1..=100_000 {
+                let shard = boundaries.partition_point(|&(_, cut)| cut <= pk(leaf));
+                loads[shard] += weight(leaf);
+            }
+            let largest = loads.into_iter().max().unwrap();
+            assert!(
+                largest <= mean + mean / 8 + 5_000,
+                "{shards} shards: {largest} over mean {mean}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaf_marks_isolate_leaves_when_shards_outnumber_them() {
+        let mut marks = LeafMarks::new(8);
+        for leaf in 1..=3 {
+            marks.push((tid(1), pk(leaf)), 10);
+        }
+        assert_eq!(marks.into_boundaries(), [(tid(1), pk(2)), (tid(1), pk(3))]);
+        assert!(LeafMarks::new(8).into_boundaries().is_empty());
     }
 
     #[test]

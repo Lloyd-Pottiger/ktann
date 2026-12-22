@@ -275,9 +275,9 @@ struct Snapshot<T> {
     pages: usize,
 }
 
-/// The snapshot source of one audit attempt: opens validated snapshots on
-/// demand and runs every read as a [step](Self::step) whose answer to
-/// `RetryableAbort` follows the audit's snapshot contract:
+/// The snapshot source of one audit attempt or shard plan: opens validated
+/// snapshots on demand and runs every read as a [step](Self::step) whose answer
+/// to `RetryableAbort` follows the snapshot contract:
 ///
 /// - [`VerifyMode::SingleSnapshot`] promises one snapshot, so the abort ends the
 ///   attempt and the audit's own [`retry_read`] restarts it from empty state.
