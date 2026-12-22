@@ -242,7 +242,7 @@ fn two_bit_golden_encoding_is_deterministic_and_exact_on_magnitudes() {
 }
 
 /// Zero has one sign: equal vectors encode to equal bytes whichever zeros they
-/// carry, and a zero residual always takes the positive level.
+/// carry, and a zero residual coordinate takes a positive level.
 #[test]
 fn leaf_codes_ignore_the_sign_of_zero() {
     // One dimension per bit-width, each spanning a full word and a partial one.

@@ -17,8 +17,8 @@ use crate::bulk_driver::load;
 use crate::common::{
     assert_verified, config, construction_options, record, runtime, with_contents,
 };
-use crate::hook_backend::{HookBackend, ReadHookEvent, WriteHookEvent};
 use crate::load::{Gate, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
+use crate::support::hook_backend::{HookBackend, ReadHookEvent, WriteHookEvent};
 
 fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     let root = dir.path().join("work");

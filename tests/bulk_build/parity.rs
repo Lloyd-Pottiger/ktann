@@ -8,8 +8,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildStatus, BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema,
-    GetOptions, IndexConfig, LogicalIndexId, Metric, Mutation, PartitionKey, PayloadProjection,
-    Predicate, Record, RuntimeConfig, SearchRequest, Value, VerifyOptions,
+    GetOptions, IndexConfig, Metric, Mutation, PartitionKey, PayloadProjection, Predicate, Record,
+    RuntimeConfig, SearchRequest, Value, VerifyOptions,
 };
 use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::runtime::{RetryPolicy, Runtime};
@@ -23,6 +23,7 @@ use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::TestConfig;
 
 use crate::common::{assert_verified, config, construction_options, record, runtime};
+use crate::support::read_manifest;
 
 async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
     let mut txn = backend.begin_write().await.unwrap();
@@ -33,16 +34,6 @@ async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
     .await
     .unwrap();
     txn.commit().await.unwrap();
-}
-
-async fn read_manifest(backend: &MemoryBackend, index: LogicalIndexId) -> IndexManifest {
-    let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-    let raw = txn
-        .get_raw(Bytes::from(keys::manifest_key(index)))
-        .await
-        .unwrap()
-        .expect("manifest");
-    IndexManifest::decode_for_id(index, &raw).unwrap()
 }
 
 /// Returns one record's leaf and its stored Leaf Entry there.

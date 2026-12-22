@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bulk_driver::load;
 use crate::common::{assert_verified, config, construction_options, record, runtime};
-use crate::hook_backend::HookBackend;
+use crate::support::hook_backend::HookBackend;
 
 pub(crate) const TEST_MAX_TXN_MUTATIONS: usize = 7;
 pub(crate) const TEST_MAX_TXN_BYTES: usize = 2048;

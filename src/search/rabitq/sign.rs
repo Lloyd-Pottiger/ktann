@@ -18,10 +18,10 @@
 //!   `1 / sqrt(D - 1)` statistical error more than twofold where 1-bit bounds
 //!   otherwise amplify random `VectorRecord` reads.
 //!
-//! A zero residual takes a positive level whatever the sign of zero, so vectors
-//! that compare equal encode to equal bytes. Rotation and raw caller input carry
-//! zeros of both signs, while persisted records and spilled rows store only
-//! `+0.0`.
+//! A coordinate with `r_i = 0` takes a positive level whatever the sign of zero
+//! (`B = 2` stores zero planes when all of `r` is zero), so vectors that compare
+//! equal encode to equal bytes. Rotation and raw caller input carry zeros of both
+//! signs, while persisted records and spilled rows store only `+0.0`.
 //!
 //! For a query `q` (and its `i8` quantization `q̂ = s * a`), the RaBitQ
 //! estimator (Gao & Long, SIGMOD 2024/2025) gives

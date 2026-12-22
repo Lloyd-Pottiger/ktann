@@ -139,7 +139,8 @@ levels `g_i = 2 c_i - (2^B - 1)`:
 - **`B = 2` (`D <= 256`)**: `g_i ∈ {-3, -1, +1, +3}`, positive iff `r_i >= 0`,
   with magnitudes `|g_i| ∈ {1, 3}` chosen by an exact deterministic `O(D log D)`
   sweep over descending `(|r_i| / ||r||, ascending index)` maximizing
-  `<r, g> / ||g||` (skipping the collinear all-3 assignment).
+  `<r, g> / ||g||` (skipping the collinear all-3 assignment). When `r = 0`,
+  which leaves the magnitudes undefined, every plane is zero.
 
 Both `-0.0` and `+0.0` satisfy `r_i >= 0`, so codes do not depend on the sign of
 zero: rotation and raw `F32` input carry both, while persisted records fold them.

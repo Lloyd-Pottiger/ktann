@@ -306,8 +306,9 @@ impl VectorKernel {
     }
 
     /// Quantizes (when `precision == F16`), validates, metric-preprocesses, and
-    /// rotates a caller vector into caller-reused `out`, guaranteeing routing
-    /// and RaBitQ encoding observe the exact persisted element values.
+    /// rotates a caller vector into caller-reused `out`, so routing and RaBitQ
+    /// encoding observe values equal to the persisted elements (`F32` zeros keep
+    /// the caller's sign, which neither depends on).
     pub(crate) fn preprocess_for_precision_into(
         &self,
         precision: VectorPrecision,
