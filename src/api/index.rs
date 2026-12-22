@@ -430,8 +430,13 @@ impl<B: Backend> Index<B> {
     ///
     /// `record_splits` supplies strictly ascending Record ID split boundaries
     /// (empty yields one full `Records` shard); `partition_shards` sets the
-    /// target count (`1..=65_536`) of balanced `Partitions` ranges derived
-    /// read-only from `KeyAllocator` and a bounded `TreeReverse` probe.
+    /// maximum count (`1..=65_536`) of `Partitions` ranges, balanced by leaf
+    /// entries. A range never splits a leaf, so a small index yields fewer.
+    ///
+    /// Balancing reads every leaf's entry count, tens of bytes per leaf, in
+    /// `O(partition_shards)` memory across renewed snapshots. Concurrent writes
+    /// or damaged counts can only unbalance the ranges, never leave a gap or an
+    /// overlap.
     ///
     /// # Errors
     ///

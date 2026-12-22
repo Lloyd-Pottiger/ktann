@@ -2640,50 +2640,222 @@ async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_i
     assert_eq!(zero_sharded.objects, zero_full.objects);
     assert_eq!(zero_sharded.topology, zero_full.topology);
 
-    // Keyed forest with more trees than `partition_shards` splits on real TreeIds
-    // so every planned partition shard receives work even with KeyPool overshoot.
-    let many_trees = runtime
-        .create_index("many-trees-sharded", config())
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Bulk-builds `config` with the tightest worker memory, so every 64 rows of a
+/// multi-shard tree own a Coarse Shard with its own sparse Partition Key slice.
+async fn bulk_build_many_shards(
+    runtime: &Runtime<MemoryBackend>,
+    name: &str,
+    config: IndexConfig,
+    records: Vec<Record>,
+) -> Index<MemoryBackend> {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let records = Arc::new(records);
+    runtime
+        .start_bulk_build(name, config)
         .await
-        .expect("create many trees");
+        .expect("start bulk build")
+        .complete(
+            move || Vec::clone(&records).into_iter().map(Ok),
+            BulkBuildOptions::default(),
+            BulkWorkerOptions::new()
+                .with_workspace(workspace.path())
+                .and_then(|options| options.with_memory_bytes(32 * 1024))
+                .expect("worker options"),
+        )
+        .await
+        .expect("bulk build")
+}
+
+/// Splits every over-full leaf, as background maintenance would.
+async fn split_overfull_leaves(backend: &MemoryBackend, index: &Index<MemoryBackend>) {
+    let id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(backend, id).await;
+    let maximum = manifest.config().max_leaf_partition_entries();
+    loop {
+        let overfull: Vec<_> = audit::list_partitions(backend, id)
+            .await
+            .into_iter()
+            .filter(|(_, _, header)| header.level() == 1 && header.entry_count() > maximum)
+            .collect();
+        if overfull.is_empty() {
+            return;
+        }
+        for (tree_key, partition, _) in overfull {
+            let tree_id = tree_id_of(backend, &manifest, &tree_key).await;
+            advance_split_to_completion(backend, &manifest, tree_id, partition, 64).await;
+        }
+    }
+}
+
+/// Plans `shards` partition shards, proves they reduce to exactly the full
+/// audit, and returns the largest shard's leaf entries over the ideal mean.
+async fn partition_shard_imbalance(index: &Index<MemoryBackend>, shards: usize) -> f64 {
+    let options = VerifyOptions::default()
+        .with_issue_limit(10_000)
+        .expect("issue limit");
+    let plan = index.plan_verify_shards(&[], shards).await.expect("plan");
+    let mut entries = Vec::new();
+    let mut summaries = Vec::new();
+    for range in plan {
+        let summary = index
+            .verify_shard(range, options.clone())
+            .await
+            .expect("verify shard");
+        if matches!(summary.range(), VerifyShardRange::Partitions { .. }) {
+            // Entries read from the leaves, not claimed by their counters.
+            let topology = summary.topology();
+            let child_entries: u64 = topology.entries_by_level.range(2..).map(|(_, n)| n).sum();
+            entries.push(summary.objects().entries - child_entries);
+        }
+        summaries.push(summary);
+    }
+    assert!((1..=shards).contains(&entries.len()));
+
+    let merged = merge_verify_shards(summaries).expect("complete and disjoint shards");
+    let full = index.verify(options).await.expect("full verify");
+    assert!(merged.complete && full.complete);
+    assert_eq!(merged.objects, full.objects);
+    assert_eq!(merged.topology, full.topology);
+    let sorted = |report: &VerifyReport| {
+        let mut kinds: Vec<String> = kinds(report).iter().map(|k| format!("{k:?}")).collect();
+        kinds.sort();
+        kinds
+    };
+    assert_eq!(sorted(&merged), sorted(&full));
+
+    let largest = entries.iter().max().copied().unwrap_or(0);
+    largest as f64 * shards as f64 / entries.iter().sum::<u64>() as f64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planned_partition_shards_balance_leaf_entries_on_every_layout() {
+    let backend = backend();
+    let runtime = make_runtime(backend.clone());
+    let small = || {
+        config_with(1, None)
+            .with_leaf_partition_entries(4, 16)
+            .and_then(|config| config.with_internal_partition_entries(4, 16))
+            .expect("partition entries")
+    };
+    // Tree 0 holds 4,096 records; `light` more trees hold eight each.
+    let skewed = |light: u32| -> Vec<Record> {
+        (0..4_096 + light * 8)
+            .map(|i| record(i, i as f32, i64::from(i.saturating_sub(4_088) / 8)))
+            .collect()
+    };
+
+    let mut layouts = Vec::new();
+    layouts.push((
+        "bulk: heavy tree among few light trees",
+        bulk_build_many_shards(&runtime, "bulk-few", small(), skewed(4)).await,
+    ));
+    layouts.push((
+        "bulk: heavy tree among many light trees",
+        bulk_build_many_shards(&runtime, "bulk-many", small(), skewed(1_100)).await,
+    ));
+    let zero = IndexConfig::new(1, Metric::L2)
+        .and_then(|config| config.with_leaf_partition_entries(4, 16))
+        .and_then(|config| config.with_internal_partition_entries(4, 16))
+        .expect("zero-Tree-Key config");
+    let records = (0..4_096_u32)
+        .map(|i| Record::new(rid(i), Arc::from([i as f32]), vec![]).expect("record"))
+        .collect();
+    layouts.push((
+        "bulk: zero-Tree-Key tree with a tree top",
+        bulk_build_many_shards(&runtime, "bulk-zero", zero, records).await,
+    ));
+
+    let online = runtime
+        .create_index("online", small())
+        .await
+        .expect("create index");
     insert_all(
-        &many_trees,
-        (0..12_u32)
-            .map(|i| record(i, i as f32, i64::from(i)))
+        &online,
+        (0..600)
+            .map(|i| record(i, i as f32, i64::from(i % 60)))
             .collect(),
     )
     .await;
-    let mt_plan = many_trees
-        .plan_verify_shards(&[], 4)
-        .await
-        .expect("many trees plan");
-    let mut non_empty_part_shards = 0_usize;
-    let mut mt_summaries = Vec::with_capacity(mt_plan.len());
-    for range in mt_plan {
-        let summary = many_trees
-            .verify_shard(range, VerifyOptions::default())
-            .await
-            .expect("verify shard");
-        if matches!(summary.range(), VerifyShardRange::Partitions { .. })
-            && summary.topology().partitions > 0
-        {
-            non_empty_part_shards += 1;
-        }
-        mt_summaries.push(summary);
-    }
-    assert_eq!(
-        non_empty_part_shards, 4,
-        "every planned partition shard should receive trees"
-    );
-    let mt_report = merge_verify_shards(mt_summaries).expect("merge many trees");
-    assert_clean(&mt_report);
-    assert_eq!(mt_report.topology.trees, 12);
+    split_overfull_leaves(&backend, &online).await;
+    layouts.push(("online: even forest", online));
 
+    let giant = runtime
+        .create_index("online-giant", small())
+        .await
+        .expect("create index");
+    insert_all(
+        &giant,
+        (0..1_000)
+            .map(|i| record(i, i as f32, i64::from(i.saturating_sub(592) / 8)))
+            .collect(),
+    )
+    .await;
+    split_overfull_leaves(&backend, &giant).await;
+    layouts.push(("online: giant tree among small trees", giant));
+
+    // Mixed: Bulk Build's sparse IDs plus online trees and splits above them.
+    let mixed = bulk_build_many_shards(&runtime, "mixed", small(), skewed(40)).await;
+    insert_all(
+        &mixed,
+        (0..800)
+            .map(|i| record(100_000 + i, i as f32, i64::from(i % 80)))
+            .collect(),
+    )
+    .await;
+    split_overfull_leaves(&backend, &mixed).await;
+    layouts.push(("mixed: bulk-built then written online", mixed));
+
+    let mut unbalanced = Vec::new();
+    for (layout, index) in &layouts {
+        for shards in [1, 8, 32] {
+            let imbalance = partition_shard_imbalance(index, shards).await;
+            if imbalance > 1.35 {
+                unbalanced.push(format!("{layout}, {shards} shards: {imbalance:.2}x"));
+            }
+        }
+    }
+    assert!(unbalanced.is_empty(), "{unbalanced:#?}");
+
+    // Damaged counters stay diagnosable. Malformed keys and values and a count
+    // that drifted below zero barely move the plan.
+    let (_, damaged) = &layouts[0];
+    let id = damaged.logical_index_id();
+    let counters = keys::leaf_counter_range(id);
+    let keys: Vec<Bytes> = {
+        let limits = ScanLimits {
+            item_limit: 10_000,
+            byte_limit: 4 << 20,
+        };
+        let mut txn = backend.begin_read().await.expect("read");
+        let page = txn.scan(&counters, limits).await.expect("scan");
+        page.items().iter().map(|item| item.key().clone()).collect()
+    };
+    let wrapped = LeafCounter::new(u64::MAX, 1).encode();
+    raw_put(&backend, keys[5].to_vec(), Bytes::from(wrapped)).await;
+    raw_put(&backend, keys[9].to_vec(), Bytes::from_static(b"bad")).await;
+    raw_put(
+        &backend,
+        [keys[9].as_ref(), b"x"].concat(),
+        Bytes::from_static(b"bad"),
+    )
+    .await;
+    let imbalance = partition_shard_imbalance(damaged, 8).await;
+    assert!(imbalance <= 1.35, "damaged counters: {imbalance:.2}x");
+
+    // Without the family there is nothing to balance by, but still a full plan.
+    let mut txn = backend.begin_write().await.expect("write");
+    txn.clear_range(&counters).await.expect("clear counters");
+    txn.commit().await.expect("commit");
+    let imbalance = partition_shard_imbalance(damaged, 8).await;
+    assert_eq!(imbalance, 8.0, "one shard holds everything");
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merge_verify_shards_planner_and_allocator_fallbacks_fail_closed() {
+async fn sharded_verify_rejects_invalid_input_and_reports_allocator_damage() {
     let (backend, runtime, index, _manifest) = two_record_setup().await;
     let other_index = runtime
         .create_index("other", config())
@@ -2786,7 +2958,7 @@ async fn merge_verify_shards_planner_and_allocator_fallbacks_fail_closed() {
     let corrupt_plan = index
         .plan_verify_shards(&[], 4)
         .await
-        .expect("planner fallback on corrupt allocator");
+        .expect("plan with corrupt allocator");
     let corrupt_sharded = run_sharded_verify(&index, corrupt_plan, VerifyOptions::default()).await;
     assert!(corrupt_sharded.complete);
     assert_eq!(
@@ -2795,14 +2967,13 @@ async fn merge_verify_shards_planner_and_allocator_fallbacks_fail_closed() {
     );
     assert_eq!(corrupt_sharded.objects, corrupt_full.objects);
 
-    // 4. Missing KeyAllocator: planner still succeeds (falling back to 1 partition
-    //    shard) so sharded verify can diagnose and report Reachability.
+    // 4. Missing KeyAllocator: sharded verify reports Reachability.
     raw_delete(&backend, keys::key_allocator_key(index.logical_index_id())).await;
-    let fallback_plan = index
+    let missing_plan = index
         .plan_verify_shards(&[], 4)
         .await
-        .expect("planner fallback on missing allocator");
-    let diag = run_sharded_verify(&index, fallback_plan, VerifyOptions::default()).await;
+        .expect("plan with missing allocator");
+    let diag = run_sharded_verify(&index, missing_plan, VerifyOptions::default()).await;
     assert!(diag.complete && kinds(&diag).contains(&VerifyIssueKind::Reachability));
 
     runtime.shutdown().await.expect("shutdown");
@@ -3525,6 +3696,54 @@ async fn quiescent_audit_retries_only_the_aborted_step() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planning_retries_only_the_aborted_page_across_snapshots() {
+    // Four counters per page make 100 leaves span 25 pages and one renewal.
+    let faults = FaultingReadBackend::new(MemoryBackend::with_test_config(TestConfig {
+        max_active_transactions: 1,
+        max_scan_page_items: 4,
+        ..TestConfig::default()
+    }));
+    let runtime = retry_runtime(faults.clone(), RETRY_ATTEMPTS, Duration::from_nanos(1));
+    let index = runtime
+        .create_index("verify", config())
+        .await
+        .expect("create index");
+    insert_all(
+        &index,
+        (0..100).map(|i| record(i, 0.0, i64::from(i))).collect(),
+    )
+    .await;
+
+    faults.arm(ReadFaultPoint::Scan, 0, ErrorKind::RetryableAbort);
+    let plan = index.plan_verify_shards(&[], 4).await.expect("plan");
+    assert_eq!(plan.len(), 2 + 4);
+    assert_eq!((faults.scan_calls(), faults.begin_read_calls()), (25, 2));
+
+    for (point, skip) in [
+        (ReadFaultPoint::BeginRead, 0),
+        (ReadFaultPoint::Get, 1),
+        (ReadFaultPoint::Scan, 9),
+    ] {
+        faults.arm_after(point, skip, vec![ErrorKind::RetryableAbort]);
+        let retried = index.plan_verify_shards(&[], 4).await.expect("plan");
+        assert_eq!(retried, plan, "{point:?}");
+        assert_eq!(faults.pending_errors(), 0, "{point:?}: fault injected");
+        assert_eq!(
+            faults.scan_calls(),
+            25 + usize::from(point == ReadFaultPoint::Scan),
+            "{point:?}: completed pages are never re-read"
+        );
+        assert_eq!(faults.active_transactions(), 0, "{point:?}");
+    }
+
+    faults.arm(ReadFaultPoint::Scan, 10, ErrorKind::RetryableAbort);
+    let error = index.plan_verify_shards(&[], 4).await.expect_err("aborts");
+    assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
+    assert_eq!(faults.scan_calls(), RETRY_ATTEMPTS as usize);
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quiescent_retry_budget_bounds_consecutive_failures_not_the_audit() {
     // Every page aborts twice before it succeeds, so the audit absorbs far more
     // aborts than one budget while each step stays inside it.
@@ -3624,22 +3843,6 @@ async fn single_snapshot_audit_restarts_with_fresh_state() {
         assert_eq!(faults.pending_errors(), 0, "{case}: fault injected");
         assert_eq!(faults.begin_read_calls(), snapshots + 1, "{case}");
         assert_eq!(faults.active_transactions(), 0, "{case}");
-    }
-
-    // Planning retries its KeyAllocator read and TreeReverse probe as well.
-    faults.arm(ReadFaultPoint::Get, 0, ErrorKind::RetryableAbort);
-    let plan = index.plan_verify_shards(&[], 4).await.expect("plan");
-    for (point, skip) in [(ReadFaultPoint::Get, 1), (ReadFaultPoint::Scan, 0)] {
-        faults.arm_after(point, skip, vec![ErrorKind::RetryableAbort]);
-        assert_eq!(
-            index
-                .plan_verify_shards(&[], 4)
-                .await
-                .expect("plan retries"),
-            plan
-        );
-        assert_eq!(faults.begin_read_calls(), 2, "plan {point:?}");
-        assert_eq!(faults.active_transactions(), 0);
     }
 
     fixture.runtime.shutdown().await.expect("shutdown");

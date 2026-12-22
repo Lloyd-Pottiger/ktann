@@ -327,9 +327,21 @@ Every visited object, reported issue, and resident buffer byte charges
     Group never splits across shards), and `Partitions { start, end }` slices
     over `Partition` (`0x05`) merged with aligned `LeafCounter` (`0x02`) and a
     read-only `TreeReverse` (`0x04`) lookup cursor for `tree_key_hash`.
-  - `Index::plan_verify_shards(record_splits, partition_shards)` inspects
-    `KeyAllocator` and one bounded `TreeReverse` probe (1–2 RTTs, read-only) to
-    emit a complete, disjoint, gapless `Vec<VerifyShardRange>`.
+  - `Index::plan_verify_shards(record_splits, partition_shards)` emits a
+    complete, disjoint, gapless `Vec<VerifyShardRange>` whose `Partitions`
+    ranges carry similar work. It streams the `LeafCounter` family once: dense,
+    ordered exactly like `Partitions` ranges, and holding every leaf's entry
+    count, so balance does not depend on how Bulk Build or online allocation
+    spreads `TreeId`s and `PartitionKey`s. A leaf weighs its entries plus a
+    fixed `4` for its other objects. The planner keeps at most `32` candidate
+    boundaries per shard, so it uses `O(partition_shards)` memory, and no shard
+    exceeds the mean weight by more than an eighth plus one leaf. Leaves are
+    never split, so there may be fewer ranges than requested.
+  - Planning reads about `43` bytes per leaf in pages of up to `1 MiB`, a small
+    fraction of the leaf bodies it schedules; one partition shard needs no scan.
+    Any ascending boundaries are correct, so damaged counters only cost balance:
+    a malformed counter weighs as an empty leaf, and an empty family yields one
+    `Partitions` range.
   - Each worker calls `Index::verify_shard(range, options)` and ships its
     compact, checksummed `VerifyShardSummary` (`to_bytes`/`from_bytes`) to a
     stateless driver running `merge_verify_shards(shards) -> Result<VerifyReport>`,
@@ -354,12 +366,13 @@ A transient `RetryableAbort` follows the bounded
 [retry rule](storage.md#2-transaction-sizing-and-retry), where the logical
 attempt is whatever the snapshot contract lets stand alone:
 
-- **One snapshot** (`SingleSnapshot` audits, `verify_partition`, and
-  `plan_verify_shards`): the attempt is the whole call. A retry restarts it on a
-  fresh snapshot with empty ledgers, counts, and limits, because no partial
-  result may join two snapshots. The cost is bounded by the snapshot's own
-  lifetime where reads can abort (about 5 s on FoundationDB).
-- **`Quiescent`**: the attempt is one read step (a scan page or point-read
+- **One snapshot** (`SingleSnapshot` audits and `verify_partition`): the attempt
+  is the whole call. A retry restarts it on a fresh snapshot with empty ledgers,
+  counts, and limits, because no partial result may join two snapshots. The cost
+  is bounded by the snapshot's own lifetime where reads can abort (about 5 s on
+  FoundationDB).
+- **`Quiescent`** audits and `plan_verify_shards`, whose boundaries need no
+  common snapshot: the attempt is one read step (a scan page or point-read
   batch, including any snapshot open and Manifest validation it needs). A retry
   repeats that step on a renewed snapshot; results are absorbed only from
   successful steps, so completed pages are neither re-read nor counted twice.
