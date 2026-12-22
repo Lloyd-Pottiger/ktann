@@ -64,7 +64,12 @@ Foreground writes execute along a single atomic pipeline across
      refills `KeyPool` once under the per-index async refill mutex (so
      concurrent writers share one `65,536`-ID chunk advance), and retries;
      concurrent racers on the same new `TreeKey` retry on unique insertion
-     conflict.
+     conflict. Every `KeyAllocator` reservation, including one for a split,
+     runs at `TxnPriority::Normal`, because foreground writes can wait for it.
+     It retries aborts and unknown outcomes under one bounded `RetryPolicy`
+     ([ADR 0013](../adr/0013-stable-partition-identity.md)); exhaustion is
+     `ContentionExhausted`, never `CommitOutcomeUnknown`, because the mutation
+     itself has not started to commit.
    - Each descent wave loads its internal bodies through
      `load_internal_bodies`, the cache-backed lockstep body loader shared with
      search ([ADR 0010](../adr/0010-snapshot-validated-partition-cache.md)),

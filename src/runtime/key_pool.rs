@@ -16,10 +16,13 @@
 //! backend I/O. Exhausted refills (both split `PartitionKey` and foreground
 //! `TreeId` refills) serialize through one per-index `tokio::sync::Mutex` so
 //! concurrent callers share one 65,536-ID reservation instead of colliding on
-//! `KeyAllocator`. If a reservation commit returns
+//! `KeyAllocator`. Because foreground writes wait on that mutex, every refill
+//! runs as [`writes::WriteControl::Reservation`] at normal priority, whoever
+//! started it. If a reservation commit returns
 //! [`ErrorKind::CommitOutcomeUnknown`], the candidate range is abandoned
-//! without populating the pool; a later attempt reserves after the latest
-//! persisted high-water mark.
+//! without populating the pool and the bounded retry reserves after the latest
+//! persisted high-water mark. The caller only ever sees a definite failure,
+//! since its own mutation or split has not started to commit.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -196,8 +199,8 @@ impl KeyPool {
 
     /// Reserves `needed` distinct `TreeId`s for foreground lazy tree creation.
     ///
-    /// Refills run under [`writes::WriteControl::Background`] so the caller's
-    /// foreground commit boundary stays armed for the mutation commit itself.
+    /// The caller's foreground operation enforces its cancellation and deadline
+    /// by dropping this future, whether it runs a refill or waits for one.
     pub(crate) async fn reserve_tree_ids<B: Backend>(
         &self,
         backend: &B,
@@ -205,11 +208,10 @@ impl KeyPool {
         needed: usize,
         retry: &RetryPolicy,
         operation: Operation,
-        cancel: Option<&CancellationToken>,
     ) -> Result<Vec<TreeId>> {
         let count = u32::try_from(needed).map_err(|_| Error::new(ErrorKind::IdExhausted))?;
         let first = self
-            .reserve(backend, manifest, count, retry, operation, cancel)
+            .reserve(backend, manifest, count, retry, operation, None)
             .await?;
         (first..first + u64::from(count))
             .map(|raw| TreeId::new(raw).map_err(|_| Error::new(ErrorKind::Corruption)))
@@ -263,7 +265,7 @@ impl KeyPool {
         }
         let reservation = writes::run_write_step_with_prefetch(
             backend,
-            writes::WriteControl::Background(cancel),
+            writes::WriteControl::Reservation(cancel),
             manifest,
             retry,
             operation,
@@ -435,18 +437,12 @@ mod tests {
         let retry = RetryPolicy::for_fixup(runtime.config());
 
         backend.push_commit_fault(CommitFault::UnknownApplied);
-        let err = pool
-            .reserve_split_keys(&backend, &manifest, false, &retry, None)
-            .await
-            .expect_err("unknown commit surfaces");
-        assert_eq!(err.kind(), ErrorKind::CommitOutcomeUnknown);
-
-        // Next attempt reserves strictly after the applied chunk.
-        let after = pool
+        // The replay reserves strictly after the applied chunk.
+        let keys = pool
             .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
             .expect("reserve after unknown");
-        assert_eq!(after.left.get(), 1 + u64::from(RESERVATION_CHUNK) + 1);
+        assert_eq!(keys.left.get(), 1 + u64::from(RESERVATION_CHUNK) + 1);
         runtime.shutdown().await.expect("shutdown");
     }
 
@@ -496,16 +492,9 @@ mod tests {
             let backend = backend.clone();
             let manifest = manifest.clone();
             tasks.push(tokio::spawn(async move {
-                pool.reserve_tree_ids(
-                    &backend,
-                    &manifest,
-                    (i % 3) + 1,
-                    &retry,
-                    Operation::Insert,
-                    None,
-                )
-                .await
-                .expect("concurrent tree id reserve")
+                pool.reserve_tree_ids(&backend, &manifest, (i % 3) + 1, &retry, Operation::Insert)
+                    .await
+                    .expect("concurrent tree id reserve")
             }));
         }
         let mut seen = BTreeSet::new();

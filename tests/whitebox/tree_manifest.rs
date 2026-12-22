@@ -595,6 +595,105 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
     runtime.shutdown().await.expect("shutdown");
 }
 
+/// A `KeyAllocator` commit of unknown outcome is resolved by reserving again
+/// from a fresh snapshot: the insert that needed the `TreeId` commits, and no
+/// ID is issued twice whether or not the uncertain reservation applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_tree_id_reservations_leave_the_insert_certain() {
+    use std::time::Duration;
+
+    use ktann::api::{GetOptions, Record, RuntimeConfig, Value};
+    use ktann::runtime::Runtime;
+
+    use crate::support::{CommitFault, read_manifest};
+
+    const CHUNK: u64 = 65_536;
+    let config = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).expect("field"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let runtime_on = |backend: &MemoryBackend| {
+        let config = RuntimeConfig::read_only()
+            .with_attempts(3, 3)
+            .and_then(|c| c.with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1)))
+            .expect("runtime config");
+        Runtime::new(backend.clone(), config).expect("runtime")
+    };
+    let record = |bucket: i64| {
+        Record::new(
+            Bytes::from(format!("r{bucket}")),
+            vec![1.0, 2.0],
+            vec![Value::I64(bucket)],
+        )
+        .expect("record")
+    };
+
+    for (fault, first_id) in [
+        (CommitFault::UnknownApplied, 2 + CHUNK),
+        (CommitFault::UnknownNotApplied, 2),
+    ] {
+        let backend = MemoryBackend::new();
+        let runtime = runtime_on(&backend);
+        let index = runtime
+            .create_index("unknown-reservation", config.clone())
+            .await
+            .expect("create");
+        let manifest = read_manifest(&backend, index.logical_index_id()).await;
+
+        backend
+            .set_fault_plan(vec![CommitFault::Abort, fault])
+            .expect("fault plan");
+        index.insert(record(1)).await.expect("insert is certain");
+
+        // A second Runtime reserves its own range, and the first one keeps
+        // issuing from the range it committed.
+        let other = runtime_on(&backend);
+        let other_index = other.open_index("unknown-reservation").await.expect("open");
+        other_index.insert(record(2)).await.expect("insert");
+        index.insert(record(3)).await.expect("insert");
+        for (bucket, expected) in [(1, first_id), (2, first_id + CHUNK), (3, first_id + 1)] {
+            let tree = tree_manifest::read_tree_manifest(
+                &mut read_txn(&backend, &manifest).await,
+                &tree_key(bucket),
+            )
+            .await
+            .expect("read")
+            .expect("tree exists");
+            assert_eq!(tree.tree_id().get(), expected, "{fault:?}, bucket {bucket}");
+        }
+        assert_clean(&verify(&index).await);
+
+        // Aborted and unknown reservations share one bounded budget, and
+        // exhausting it reports that the insert did not apply.
+        let fresh = runtime_on(&backend);
+        let fresh_index = fresh.open_index("unknown-reservation").await.expect("open");
+        backend
+            .set_fault_plan(vec![CommitFault::Abort, fault, fault])
+            .expect("fault plan");
+        let commits = backend.history().len();
+        let error = fresh_index
+            .insert(record(4))
+            .await
+            .expect_err("reservation exhausts");
+        assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
+        assert_eq!(backend.history().len(), commits + 3);
+        assert!(
+            fresh_index
+                .get(Bytes::from_static(b"r4"), GetOptions::default())
+                .await
+                .expect("get")
+                .is_none()
+        );
+        for runtime in [runtime, other, fresh] {
+            runtime.shutdown().await.expect("shutdown");
+        }
+    }
+}
+
 #[tokio::test]
 async fn missing_key_allocator_fails_closed_as_corruption() {
     let backend = MemoryBackend::new();

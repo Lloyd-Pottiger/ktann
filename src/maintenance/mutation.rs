@@ -160,14 +160,7 @@ pub(crate) async fn mutate<B: Backend>(
             ApplyOutcome::NeedsTreeIds(needed) => {
                 context.checkpoint()?;
                 preallocated = key_pool
-                    .reserve_tree_ids(
-                        backend.as_ref(),
-                        handle_manifest,
-                        needed,
-                        &retry,
-                        operation,
-                        context.options.cancellation(),
-                    )
+                    .reserve_tree_ids(backend.as_ref(), handle_manifest, needed, &retry, operation)
                     .await?;
             }
         }

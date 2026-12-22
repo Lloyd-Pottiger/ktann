@@ -82,7 +82,8 @@ or writes, or commit restarts the complete logical attempt against a fresh
 snapshot under the configured bounded retry/backoff policy. Each failed
 transaction is discarded before retry; foreground cancellation and deadlines
 still apply. `CommitOutcomeUnknown` is surfaced unless a lifecycle operation has
-an idempotent persistent-state recovery rule.
+an idempotent persistent-state recovery rule, or the transaction only reserves
+IDs ([ADR 0013](../adr/0013-stable-partition-identity.md)).
 
 ## 3. Backend mappings
 

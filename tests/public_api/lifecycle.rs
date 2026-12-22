@@ -767,7 +767,7 @@ async fn in_flight_drop_preserves_same_name_replacement() {
                     Ok(())
                 }
             })
-            .on_before_write(move || {
+            .on_before_write(move |_| {
                 let (r, rel, w) = (Arc::clone(&r2), Arc::clone(&rel2), Arc::clone(&w2));
                 async move {
                     if w.fetch_add(1, Ordering::SeqCst) + 1 == pause_write {
