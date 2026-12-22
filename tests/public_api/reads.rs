@@ -9,7 +9,7 @@ use bytes::Bytes;
 use ktann::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, GetOptions, IndexConfig, IndexName,
     LogicalIndexId, Metric, OperationOptions, PartitionKey, PayloadProjection, Record,
-    RuntimeConfig, SearchRequest, Value, VerifyOptions,
+    RuntimeConfig, SearchRequest, Value, VerifyMode, VerifyOptions,
 };
 use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{Backend, HardLimits, WriteTxn};
@@ -728,7 +728,7 @@ async fn delete_raw(backend: &MemoryBackend, key: Vec<u8>) {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReadFaultPoint {
+pub(crate) enum ReadFaultPoint {
     BeginRead,
     Get,
     BatchGet,
@@ -786,24 +786,24 @@ impl ReadFaultControls {
 /// faults and counts read snapshot openings while keeping `MemoryBackend`'s
 /// transaction limits and snapshot isolation intact.
 #[derive(Clone)]
-struct FaultingReadBackend {
+pub(crate) struct FaultingReadBackend {
     inner: MemoryBackend,
     controls: Arc<ReadFaultControls>,
 }
 
 impl FaultingReadBackend {
-    fn new(inner: MemoryBackend) -> Self {
+    pub(crate) fn new(inner: MemoryBackend) -> Self {
         Self {
             inner,
             controls: Arc::new(ReadFaultControls::default()),
         }
     }
 
-    fn arm(&self, point: ReadFaultPoint, count: usize, kind: ErrorKind) {
+    pub(crate) fn arm(&self, point: ReadFaultPoint, count: usize, kind: ErrorKind) {
         self.arm_after(point, 0, vec![kind; count]);
     }
 
-    fn arm_after(&self, point: ReadFaultPoint, skip: usize, errors: Vec<ErrorKind>) {
+    pub(crate) fn arm_after(&self, point: ReadFaultPoint, skip: usize, errors: Vec<ErrorKind>) {
         let mut state = self.controls.state.lock().expect("fault lock poisoned");
         state.target = Some(point);
         state.skip = skip;
@@ -823,11 +823,17 @@ impl FaultingReadBackend {
         state.pause_on_begin_read = Some((call_number, reached, release));
     }
 
-    fn begin_read_calls(&self) -> usize {
+    /// Armed errors not injected yet; zero proves the audited path met them.
+    pub(crate) fn pending_errors(&self) -> usize {
+        let state = self.controls.state.lock().expect("fault lock poisoned");
+        state.errors.len()
+    }
+
+    pub(crate) fn begin_read_calls(&self) -> usize {
         self.controls.begin_read_calls.load(Ordering::Acquire)
     }
 
-    fn scan_calls(&self) -> usize {
+    pub(crate) fn scan_calls(&self) -> usize {
         self.controls.scan_calls.load(Ordering::Acquire)
     }
 
@@ -864,19 +870,19 @@ impl FaultingReadBackend {
             })
     }
 
-    fn active_transactions(&self) -> usize {
+    pub(crate) fn active_transactions(&self) -> usize {
         self.inner.active_transactions()
     }
 }
 
-fn single_txn_memory_backend() -> MemoryBackend {
+pub(crate) fn single_txn_memory_backend() -> MemoryBackend {
     MemoryBackend::with_test_config(TestConfig {
         max_active_transactions: 1,
         ..TestConfig::default()
     })
 }
 
-fn retry_runtime(
+pub(crate) fn retry_runtime(
     backend: FaultingReadBackend,
     attempts: u32,
     backoff: Duration,
@@ -1221,21 +1227,11 @@ async fn reads_and_search_exhaust_persistent_abort_and_never_retry_backend() {
     assert_eq!(backend.begin_read_calls(), 1);
     assert_eq!(backend.active_transactions(), 0);
 
-    // Index::verify remains strictly non-retrying even on RetryableAbort.
-    backend.arm(ReadFaultPoint::BeginRead, 10, ErrorKind::RetryableAbort);
-    let err = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect_err("verify does not retry RetryableAbort");
-    assert_eq!(err.kind(), ErrorKind::RetryableAbort);
-    assert_eq!(backend.begin_read_calls(), 1);
-    assert_eq!(backend.active_transactions(), 0);
-
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
+async fn cancellation_and_deadline_stop_read_search_and_verify_retries_cleanly() {
     for deadline in [false, true] {
         let backend = FaultingReadBackend::new(single_txn_memory_backend());
         let runtime = retry_runtime(backend.clone(), 8, Duration::from_secs(60));
@@ -1254,7 +1250,13 @@ async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
             ErrorKind::Cancelled
         };
 
-        for op in ["get", "batch_get", "search"] {
+        for (op, point) in [
+            ("get", ReadFaultPoint::BatchGet),
+            ("batch_get", ReadFaultPoint::BatchGet),
+            ("search", ReadFaultPoint::BatchGet),
+            ("verify_single_snapshot", ReadFaultPoint::Scan),
+            ("verify_quiescent", ReadFaultPoint::Scan),
+        ] {
             let cancel = CancellationToken::new();
             let options = if deadline {
                 OperationOptions::default()
@@ -1262,7 +1264,7 @@ async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
             } else {
                 OperationOptions::default().with_cancellation(cancel.clone())
             };
-            backend.arm(ReadFaultPoint::BatchGet, 10, ErrorKind::RetryableAbort);
+            backend.arm(point, 10, ErrorKind::RetryableAbort);
 
             let interrupt = async {
                 while backend.begin_read_calls() == 0 {
@@ -1282,6 +1284,16 @@ async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
                     "batch_get" => index
                         .with_operation(options)
                         .batch_get(vec![Bytes::from_static(b"alpha")], GetOptions::default())
+                        .await
+                        .map(|_| ()),
+                    "verify_single_snapshot" => index
+                        .with_operation(options)
+                        .verify(VerifyOptions::default())
+                        .await
+                        .map(|_| ()),
+                    "verify_quiescent" => index
+                        .with_operation(options)
+                        .verify(VerifyOptions::default().with_mode(VerifyMode::Quiescent))
                         .await
                         .map(|_| ()),
                     _ => index

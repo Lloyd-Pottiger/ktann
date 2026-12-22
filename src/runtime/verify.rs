@@ -22,7 +22,8 @@
 //!   [`VerifyMode::Quiescent`], [`SnapshotReader`] proactively renews the read
 //!   snapshot at scan-page boundaries (re-validating the Active `IndexManifest`
 //!   each time) so large audits complete on short-snapshot backends such as
-//!   FoundationDB when writes are paused.
+//!   FoundationDB when writes are paused. [`SnapshotReader`] also owns each
+//!   mode's retry rule for transient aborts.
 //! - [`verify_tree`] resolves a single Tree Key's `TreeManifest` to its
 //!   `TreeId` and audits its `TreeReverse`, `LeafCounter`s, partition bodies,
 //!   topology, and counts in `O(1)` RAM without scanning unrelated trees or
@@ -43,6 +44,7 @@
 //! truncated pass, so a partial walk cannot invent findings. Verification never
 //! writes, repairs, spills, or samples.
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -65,7 +67,8 @@ use crate::storage::values::{
     VectorRecord, source, validate_maintenance_hint,
 };
 
-use super::reads::open_validated_read;
+use super::lifecycle::RetryPolicy;
+use super::reads::{open_validated_read, retry_read};
 use super::{OperationContext, check_control};
 
 pub(crate) mod records;
@@ -166,14 +169,16 @@ pub(crate) async fn verify<B: Backend>(
     context: &OperationContext<B>,
     manifest: &IndexManifest,
     options: VerifyOptions,
+    retry: RetryPolicy,
 ) -> Result<VerifyReport> {
-    context.checkpoint()?;
-    let mut reader = SnapshotReader::open(context.backend_ref(), manifest, options.mode()).await?;
-
-    let mut cx = Context::new(manifest, &options);
-    check_index_id_allocator(&mut cx, &mut reader).await?;
-    scan_index(&mut cx, context, &mut reader).await?;
-    Ok(cx.finish())
+    retry_read(&context.options, retry, || async {
+        let mut reader = SnapshotReader::new(context, manifest, options.mode(), retry);
+        let mut cx = Context::new(manifest, &options);
+        check_index_id_allocator(&mut cx, &mut reader).await?;
+        scan_index(&mut cx, context, &mut reader).await?;
+        Ok(cx.finish())
+    })
+    .await
 }
 
 /// Runs the bounded read-only audit of a single tree without scanning
@@ -183,28 +188,30 @@ pub(crate) async fn verify_tree<B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     options: VerifyOptions,
+    retry: RetryPolicy,
 ) -> Result<VerifyReport> {
-    context.checkpoint()?;
-    let mut reader = SnapshotReader::open(context.backend_ref(), manifest, options.mode()).await?;
-
-    let mut cx = Context::new(manifest, &options);
-    let (key_high_water, tree_manifest) =
-        read_tree_metadata(&mut cx, reader.raw_mut()?, tree_key).await?;
-    if !cx.truncated()
-        && let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest)
-    {
-        scan_tree(
-            &mut cx,
-            context,
-            &mut reader,
-            tree_key,
-            tree_id,
-            key_high_water,
-            tree_manifest,
-        )
-        .await?;
-    }
-    Ok(cx.finish())
+    retry_read(&context.options, retry, || async {
+        let mut reader = SnapshotReader::new(context, manifest, options.mode(), retry);
+        let mut cx = Context::new(manifest, &options);
+        let (key_high_water, tree_manifest) =
+            read_tree_metadata(&mut cx, &mut reader, tree_key).await?;
+        if !cx.truncated()
+            && let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest)
+        {
+            scan_tree(
+                &mut cx,
+                context,
+                &mut reader,
+                tree_key,
+                tree_id,
+                key_high_water,
+                tree_manifest,
+            )
+            .await?;
+        }
+        Ok(cx.finish())
+    })
+    .await
 }
 
 /// Runs a bounded single-snapshot audit of one partition, including batched
@@ -216,109 +223,176 @@ pub(crate) async fn verify_partition<B: Backend>(
     tree_key: &TreeKey,
     partition: PartitionKey,
     options: VerifyOptions,
+    retry: RetryPolicy,
 ) -> Result<VerifyReport> {
-    context.checkpoint()?;
-    let mut reader =
-        SnapshotReader::open(context.backend_ref(), manifest, VerifyMode::SingleSnapshot).await?;
-
-    let mut cx = Context::new(manifest, &options);
-    let (high_water, tree_manifest) =
-        read_tree_metadata(&mut cx, reader.raw_mut()?, tree_key).await?;
-    if !cx.truncated() {
-        let mut max_observed_id =
-            tree_manifest.map_or(0, |tm| tm.tree_id().get().max(tm.root().get()));
-        if let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest) {
-            let manifest_root = tree_manifest.map(TreeManifest::root);
-            let counter_bytes = read_partition_reverse_and_counter(
-                &mut cx,
-                reader.raw_mut()?,
-                tree_key,
-                tree_id,
-                partition,
-                manifest_root.is_some(),
-            )
-            .await?;
-            if !cx.truncated() {
-                audit_partition(
+    retry_read(&context.options, retry, || async {
+        let mut reader = SnapshotReader::new(context, manifest, VerifyMode::SingleSnapshot, retry);
+        let mut cx = Context::new(manifest, &options);
+        let (high_water, tree_manifest) =
+            read_tree_metadata(&mut cx, &mut reader, tree_key).await?;
+        if !cx.truncated() {
+            let mut max_observed_id =
+                tree_manifest.map_or(0, |tm| tm.tree_id().get().max(tm.root().get()));
+            if let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest) {
+                let manifest_root = tree_manifest.map(TreeManifest::root);
+                let counter_bytes = read_partition_reverse_and_counter(
                     &mut cx,
-                    context,
                     &mut reader,
                     tree_key,
                     tree_id,
-                    manifest_root,
                     partition,
-                    &mut max_observed_id,
-                    counter_bytes,
+                    manifest_root.is_some(),
                 )
                 .await?;
+                if !cx.truncated() {
+                    audit_partition(
+                        &mut cx,
+                        context,
+                        &mut reader,
+                        tree_key,
+                        tree_id,
+                        manifest_root,
+                        partition,
+                        &mut max_observed_id,
+                        counter_bytes,
+                    )
+                    .await?;
+                }
+            }
+            if !cx.truncated() && high_water.is_some_and(|hw| max_observed_id > hw) {
+                cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
             }
         }
-        if !cx.truncated() && high_water.is_some_and(|hw| max_observed_id > hw) {
-            cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
-        }
-    }
-    Ok(cx.finish())
+        Ok(cx.finish())
+    })
+    .await
 }
 
-/// Snapshot reader supporting both strict single-snapshot audits and proactive
-/// page-boundary renewals under [`VerifyMode::Quiescent`].
-struct SnapshotReader<'b, 'm, B: Backend> {
-    backend: &'b B,
-    manifest: &'m IndexManifest,
-    mode: VerifyMode,
-    /// The open snapshot; `None` only after a failed renewal dropped it (the
-    /// audit then ends with that error). The old snapshot is dropped before the
-    /// new one opens so a renewal never holds two backend transactions.
-    raw: Option<B::ReadTxn<'b>>,
+/// One validated read snapshot and the age that makes it due for renewal.
+struct Snapshot<T> {
+    raw: T,
     opened_at: Instant,
-    pages_since_renewal: usize,
+    pages: usize,
 }
 
-impl<'b, 'm, B: Backend> SnapshotReader<'b, 'm, B> {
-    async fn open(backend: &'b B, manifest: &'m IndexManifest, mode: VerifyMode) -> Result<Self> {
-        let txn = open_validated_read(backend, manifest).await?;
-        Ok(Self {
-            backend,
+/// The snapshot source of one audit attempt: opens validated snapshots on
+/// demand and runs every read as a [step](Self::step) whose answer to
+/// `RetryableAbort` follows the audit's snapshot contract:
+///
+/// - [`VerifyMode::SingleSnapshot`] promises one snapshot, so the abort ends the
+///   attempt and the audit's own [`retry_read`] restarts it from empty state.
+/// - [`VerifyMode::Quiescent`] already spans snapshots, so the step alone
+///   repeats on a renewed snapshot and earlier progress stands. The budget
+///   therefore bounds consecutive failures without progress, not the aborts a
+///   long audit meets in total. An exhausted step is `ContentionExhausted`,
+///   which the audit's own [`retry_read`] does not retry again.
+///
+/// Callers absorb a step's result only after it succeeds, so a repeated step
+/// never double-counts, and every returned error ends the attempt.
+struct SnapshotReader<'a, B: Backend> {
+    context: &'a OperationContext<B>,
+    manifest: &'a IndexManifest,
+    mode: VerifyMode,
+    retry: RetryPolicy,
+    snapshot: Option<Snapshot<B::ReadTxn<'a>>>,
+}
+
+impl<'a, B: Backend> SnapshotReader<'a, B> {
+    fn new(
+        context: &'a OperationContext<B>,
+        manifest: &'a IndexManifest,
+        mode: VerifyMode,
+        retry: RetryPolicy,
+    ) -> Self {
+        Self {
+            context,
             manifest,
             mode,
-            raw: Some(txn.into_raw()),
-            opened_at: Instant::now(),
-            pages_since_renewal: 0,
-        })
-    }
-
-    fn raw_mut(&mut self) -> Result<&mut B::ReadTxn<'b>> {
-        self.raw
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))
+            retry,
+            snapshot: None,
+        }
     }
 
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        self.raw_mut()?.get(key).await
+        self.step(|mut raw| {
+            let key = key.clone();
+            async move {
+                let value = raw.get(key).await?;
+                Ok((raw, value))
+            }
+        })
+        .await
     }
 
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.step(|mut raw| {
+            let keys = keys.clone();
+            async move {
+                let values = raw.batch_get(keys).await?;
+                Ok((raw, values))
+            }
+        })
+        .await
+    }
+
+    /// Reads one page, first retiring a [`VerifyMode::Quiescent`] snapshot that
+    /// is due for renewal.
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        if self.mode == VerifyMode::Quiescent
-            && (self.pages_since_renewal >= QUIESCENT_RENEWAL_PAGES
-                || self.opened_at.elapsed() >= QUIESCENT_RENEWAL_INTERVAL)
-        {
-            self.renew().await?;
+        if self.mode == VerifyMode::Quiescent {
+            self.snapshot = self.snapshot.take().filter(|snapshot| {
+                snapshot.pages < QUIESCENT_RENEWAL_PAGES
+                    && snapshot.opened_at.elapsed() < QUIESCENT_RENEWAL_INTERVAL
+            });
         }
-        let page = self.raw_mut()?.scan(range, limits).await?;
-        self.pages_since_renewal = self.pages_since_renewal.saturating_add(1);
+        let page = self
+            .step(|mut raw| async move {
+                let page = raw.scan(range, limits).await?;
+                Ok((raw, page))
+            })
+            .await?;
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.pages = snapshot.pages.saturating_add(1);
+        }
         Ok(page)
     }
 
-    /// Drops the current snapshot, opens a fresh validated read transaction
-    /// (confirming the Active Manifest still matches the opened handle), and
-    /// resets the renewal counters.
-    async fn renew(&mut self) -> Result<()> {
-        let _ = self.raw.take();
-        let txn = open_validated_read(self.backend, self.manifest).await?;
-        self.raw = Some(txn.into_raw());
-        self.opened_at = Instant::now();
-        self.pages_since_renewal = 0;
-        Ok(())
+    /// Runs one read on the open snapshot, or on a fresh one that confirms the
+    /// Active Manifest still matches the opened handle.
+    ///
+    /// `read` owns the transaction and returns it only on success, so a failed
+    /// snapshot is dropped before the retry backs off and an audit never holds
+    /// two backend transactions.
+    async fn step<T, F, Fut>(&mut self, read: F) -> Result<T>
+    where
+        F: Fn(B::ReadTxn<'a>) -> Fut,
+        Fut: Future<Output = Result<(B::ReadTxn<'a>, T)>>,
+    {
+        let (context, manifest, read) = (self.context, self.manifest, &read);
+        let mut open = self.snapshot.take();
+        let mut attempt = || {
+            let open = open.take();
+            async move {
+                let mut snapshot = match open {
+                    Some(snapshot) => snapshot,
+                    None => Snapshot {
+                        raw: open_validated_read(context.backend_ref(), manifest)
+                            .await?
+                            .into_raw(),
+                        opened_at: Instant::now(),
+                        pages: 0,
+                    },
+                };
+                let (raw, value) = read(snapshot.raw).await?;
+                snapshot.raw = raw;
+                Ok((snapshot, value))
+            }
+        };
+        let (snapshot, value) = match self.mode {
+            VerifyMode::SingleSnapshot => attempt().await?,
+            VerifyMode::Quiescent => retry_read(&context.options, self.retry, attempt).await?,
+        };
+        self.snapshot = Some(snapshot);
+        Ok(value)
     }
 }
 
@@ -639,7 +713,7 @@ fn decode_tree_manifest_option(
 /// visited during the keyspace scan.
 async fn check_index_id_allocator<B: Backend>(
     cx: &mut Context<'_>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
 ) -> Result<()> {
     cx.charge_object();
     if cx.truncated() {
@@ -659,16 +733,16 @@ async fn check_index_id_allocator<B: Backend>(
 
 /// Reads the index-wide `KeyAllocator` and one tree's `TreeManifest` in a
 /// single batched snapshot read for [`verify_tree`] and [`verify_partition`].
-async fn read_tree_metadata<T: ReadOps>(
+async fn read_tree_metadata<B: Backend>(
     cx: &mut Context<'_>,
-    raw: &mut T,
+    reader: &mut SnapshotReader<'_, B>,
     tree_key: &TreeKey,
 ) -> Result<(Option<u64>, Option<TreeManifest>)> {
     cx.charge_object();
     if cx.truncated() {
         return Ok((None, None));
     }
-    let values = raw
+    let values = reader
         .batch_get(vec![
             Bytes::from(keys::key_allocator_key(cx.index())),
             Bytes::from(keys::tree_manifest_key(cx.index(), tree_key)),
@@ -699,15 +773,15 @@ fn audit_target(
 
 /// Reads and validates `TreeReverse(tree_id)` and fetches one partition's
 /// `LeafCounter` in one batched snapshot read for [`verify_partition`].
-async fn read_partition_reverse_and_counter<T: ReadOps>(
+async fn read_partition_reverse_and_counter<B: Backend>(
     cx: &mut Context<'_>,
-    raw: &mut T,
+    reader: &mut SnapshotReader<'_, B>,
     tree_key: &TreeKey,
     tree_id: TreeId,
     partition: PartitionKey,
     manifest_present: bool,
 ) -> Result<Option<Bytes>> {
-    let values = raw
+    let values = reader
         .batch_get(vec![
             Bytes::from(keys::tree_reverse_key(cx.index(), tree_id)),
             Bytes::from(keys::leaf_counter_key(cx.index(), tree_id, partition)),
@@ -749,7 +823,7 @@ async fn read_partition_reverse_and_counter<T: ReadOps>(
 async fn scan_index<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
 ) -> Result<()> {
     let mut records = RecordLedger::default();
     let mut topology = TopologyLedger::new();
@@ -791,7 +865,7 @@ async fn scan_index<B: Backend>(
 async fn scan_tree<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
     tree_key: &TreeKey,
     tree_id: TreeId,
     key_high_water: Option<u64>,
@@ -846,7 +920,7 @@ struct ReverseState {
 async fn scan_segments<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
     ledgers: &mut Ledgers<'_>,
     counter_range: Option<&KeyRange>,
     reverse_range: Option<(&KeyRange, bool)>,
@@ -922,7 +996,7 @@ async fn scan_segments<B: Backend>(
 async fn audit_partition<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
     tree_key: &TreeKey,
     tree_id: TreeId,
     manifest_root: Option<PartitionKey>,
@@ -1088,7 +1162,7 @@ async fn audit_partition<B: Backend>(
         verify_leaf_entries(
             cx,
             context,
-            reader.raw_mut()?,
+            reader,
             tree_key,
             tree_id,
             partition,
@@ -1109,10 +1183,10 @@ async fn audit_partition<B: Backend>(
     clippy::too_many_arguments,
     reason = "batched leaf verification carries validated tree and partition context"
 )]
-async fn verify_leaf_entries<B: Backend, T: ReadOps>(
+async fn verify_leaf_entries<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    raw: &mut T,
+    reader: &mut SnapshotReader<'_, B>,
     tree_key: &TreeKey,
     tree_id: TreeId,
     partition: PartitionKey,
@@ -1144,7 +1218,7 @@ async fn verify_leaf_entries<B: Backend, T: ReadOps>(
                 keys::location_key(index, id).map_err(|_| Error::new(ErrorKind::Corruption))?,
             ));
         }
-        let responses = raw.batch_get(batch_keys).await?;
+        let responses = reader.batch_get(batch_keys).await?;
         if responses.len() != chunk.len() * 2 {
             return Err(Error::new(ErrorKind::Backend));
         }
@@ -1533,7 +1607,7 @@ impl RangePageScan {
         &mut self,
         cx: &mut Context<'_>,
         context: &OperationContext<B>,
-        reader: &mut SnapshotReader<'_, '_, B>,
+        reader: &mut SnapshotReader<'_, B>,
     ) -> Result<Option<(ScanPage, u64)>> {
         if cx.truncated() {
             return Ok(None);
@@ -1581,7 +1655,7 @@ impl PagedCursor {
         &mut self,
         cx: &mut Context<'_>,
         context: &OperationContext<B>,
-        reader: &mut SnapshotReader<'_, '_, B>,
+        reader: &mut SnapshotReader<'_, B>,
     ) -> Result<bool> {
         while !cx.truncated() {
             if self
@@ -1608,7 +1682,7 @@ impl PagedCursor {
         &mut self,
         cx: &mut Context<'_>,
         context: &OperationContext<B>,
-        reader: &mut SnapshotReader<'_, '_, B>,
+        reader: &mut SnapshotReader<'_, B>,
         predicate: impl Fn(&Bytes) -> bool,
     ) -> Result<Option<&ScanItem>> {
         if !self.refill(cx, context, reader).await? {
@@ -1643,7 +1717,7 @@ impl PagedCursor {
 async fn advance_counters<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
     ledgers: &mut Ledgers<'_>,
     counters: Option<&mut PagedCursor>,
     mut reverses: Option<&mut ReverseState>,
@@ -1681,7 +1755,7 @@ async fn advance_counters<B: Backend>(
 async fn advance_reverses<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
-    reader: &mut SnapshotReader<'_, '_, B>,
+    reader: &mut SnapshotReader<'_, B>,
     ledgers: &mut Ledgers<'_>,
     reverses: Option<&mut ReverseState>,
     bound: Option<&Bytes>,

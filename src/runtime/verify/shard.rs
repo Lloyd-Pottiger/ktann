@@ -26,7 +26,8 @@ use crate::storage::values::wire::{ChecksummedFrame, Decoder, Encoder};
 use crate::storage::values::{IndexManifest, KeyAllocator};
 
 use super::super::OperationContext;
-use super::super::reads::open_validated_read;
+use super::super::lifecycle::RetryPolicy;
+use super::super::reads::{open_validated_read, retry_read};
 use super::records::{RecordConservation, RecordLedger};
 use super::topology::{ConservationScope, TopologyConservation, TopologyLedger};
 use super::{Context, Ledgers, SnapshotReader, check_index_id_allocator, scan_segments};
@@ -56,110 +57,113 @@ pub(crate) async fn verify_shard<B: Backend>(
     manifest: &IndexManifest,
     range: VerifyShardRange,
     options: VerifyOptions,
+    retry: RetryPolicy,
 ) -> Result<VerifyShardSummary> {
     range.validate()?;
-    context.checkpoint()?;
-    let mut reader = SnapshotReader::open(context.backend_ref(), manifest, options.mode()).await?;
-    let mut cx = Context::new(manifest, &options);
     let digest = manifest_digest(manifest);
+    retry_read(&context.options, retry, || async {
+        let mut reader = SnapshotReader::new(context, manifest, options.mode(), retry);
+        let mut cx = Context::new(manifest, &options);
 
-    let (records_conservation, topology_conservation, key_allocator_high_water) = match &range {
-        VerifyShardRange::Metadata => {
-            check_index_id_allocator(&mut cx, &mut reader).await?;
-            let mut topology = TopologyLedger::new();
-            let segments = keys::verify_metadata_segments(cx.index());
-            let mut ledgers = Ledgers {
-                records: None,
-                topology: Some(&mut topology),
-            };
-            scan_segments(
-                &mut cx,
-                context,
-                &mut reader,
-                &mut ledgers,
-                None,
-                None,
-                &segments,
-            )
-            .await?;
-            let (topo, high_water) = if cx.truncated() {
-                (TopologyConservation::default(), None)
-            } else {
-                topology.finish_metadata_shard(&mut cx)
-            };
-            (RecordConservation::default(), topo, high_water)
-        }
-        VerifyShardRange::Records { start, end } => {
-            let mut records = RecordLedger::default();
-            let segments = [keys::record_group_slice(
-                cx.index(),
-                start.as_ref(),
-                end.as_ref(),
-            )?];
-            let mut ledgers = Ledgers {
-                records: Some(&mut records),
-                topology: None,
-            };
-            scan_segments(
-                &mut cx,
-                context,
-                &mut reader,
-                &mut ledgers,
-                None,
-                None,
-                &segments,
-            )
-            .await?;
-            if !cx.truncated() {
-                records.finalize_groups(&mut cx);
+        let (records_conservation, topology_conservation, key_allocator_high_water) = match &range {
+            VerifyShardRange::Metadata => {
+                check_index_id_allocator(&mut cx, &mut reader).await?;
+                let mut topology = TopologyLedger::new();
+                let segments = keys::verify_metadata_segments(cx.index());
+                let mut ledgers = Ledgers {
+                    records: None,
+                    topology: Some(&mut topology),
+                };
+                scan_segments(
+                    &mut cx,
+                    context,
+                    &mut reader,
+                    &mut ledgers,
+                    None,
+                    None,
+                    &segments,
+                )
+                .await?;
+                let (topo, high_water) = if cx.truncated() {
+                    (TopologyConservation::default(), None)
+                } else {
+                    topology.finish_metadata_shard(&mut cx)
+                };
+                (RecordConservation::default(), topo, high_water)
             }
-            (
-                records.into_conservation(),
-                TopologyConservation::default(),
-                None,
-            )
-        }
-        VerifyShardRange::Partitions { start, end } => {
-            let mut records = RecordLedger::default();
-            let mut topology = TopologyLedger::new();
-            let (part_range, counter_range, reverse_lookup_range) =
-                keys::partition_slice_ranges(cx.index(), *start, *end);
-            let mut ledgers = Ledgers {
-                records: Some(&mut records),
-                topology: Some(&mut topology),
-            };
-            scan_segments(
-                &mut cx,
-                context,
-                &mut reader,
-                &mut ledgers,
-                Some(&counter_range),
-                Some((&reverse_lookup_range, false)),
-                &[part_range],
-            )
-            .await?;
-            let topo = if cx.truncated() {
-                TopologyConservation::default()
-            } else {
-                topology.finish_shard(&mut cx)
-            };
-            (records.into_conservation(), topo, None)
-        }
-    };
+            VerifyShardRange::Records { start, end } => {
+                let mut records = RecordLedger::default();
+                let segments = [keys::record_group_slice(
+                    cx.index(),
+                    start.as_ref(),
+                    end.as_ref(),
+                )?];
+                let mut ledgers = Ledgers {
+                    records: Some(&mut records),
+                    topology: None,
+                };
+                scan_segments(
+                    &mut cx,
+                    context,
+                    &mut reader,
+                    &mut ledgers,
+                    None,
+                    None,
+                    &segments,
+                )
+                .await?;
+                if !cx.truncated() {
+                    records.finalize_groups(&mut cx);
+                }
+                (
+                    records.into_conservation(),
+                    TopologyConservation::default(),
+                    None,
+                )
+            }
+            VerifyShardRange::Partitions { start, end } => {
+                let mut records = RecordLedger::default();
+                let mut topology = TopologyLedger::new();
+                let (part_range, counter_range, reverse_lookup_range) =
+                    keys::partition_slice_ranges(cx.index(), *start, *end);
+                let mut ledgers = Ledgers {
+                    records: Some(&mut records),
+                    topology: Some(&mut topology),
+                };
+                scan_segments(
+                    &mut cx,
+                    context,
+                    &mut reader,
+                    &mut ledgers,
+                    Some(&counter_range),
+                    Some((&reverse_lookup_range, false)),
+                    &[part_range],
+                )
+                .await?;
+                let topo = if cx.truncated() {
+                    TopologyConservation::default()
+                } else {
+                    topology.finish_shard(&mut cx)
+                };
+                (records.into_conservation(), topo, None)
+            }
+        };
 
-    let (complete, issues, objects, topology) = cx.into_parts();
-    Ok(VerifyShardSummary {
-        logical_index_id: manifest.logical_index_id(),
-        manifest_digest: digest,
-        range,
-        complete,
-        issues,
-        objects,
-        topology,
-        records: records_conservation,
-        topology_conservation,
-        key_allocator_high_water,
+        let (complete, issues, objects, topology) = cx.into_parts();
+        Ok(VerifyShardSummary {
+            logical_index_id: manifest.logical_index_id(),
+            manifest_digest: digest,
+            range: range.clone(),
+            complete,
+            issues,
+            objects,
+            topology,
+            records: records_conservation,
+            topology_conservation,
+            key_allocator_high_water,
+        })
     })
+    .await
 }
 
 /// Plans a complete, disjoint, gapless shard schedule covering `Metadata`,
@@ -171,12 +175,13 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
     manifest: &IndexManifest,
     record_splits: &[Bytes],
     partition_shards: usize,
+    retry: RetryPolicy,
 ) -> Result<Vec<VerifyShardRange>> {
     validate_plan_inputs(record_splits, partition_shards)?;
-    context.checkpoint()?;
-
-    let txn = open_validated_read(context.backend_ref(), manifest).await?;
-    let mut raw = txn.into_raw();
+    let boundaries = retry_read(&context.options, retry, || {
+        plan_partition_boundaries(context.backend_ref(), manifest, partition_shards)
+    })
+    .await?;
 
     let mut plan = Vec::with_capacity(1 + record_splits.len() + 2);
     plan.push(VerifyShardRange::Metadata);
@@ -184,35 +189,42 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
         VerifyShardRange::Records { start, end }
     });
 
-    let boundaries = if partition_shards > 1 {
-        let index = manifest.logical_index_id();
-        let alloc_bytes = raw.get(Bytes::from(keys::key_allocator_key(index))).await?;
-        let high_water = alloc_bytes.and_then(|bytes| {
-            KeyAllocator::decode(&bytes)
-                .ok()
-                .map(KeyAllocator::high_water)
-        });
-        match high_water {
-            // Fall back to one unsplit Partition shard when `KeyAllocator` is
-            // missing, corrupt, or has <= 1 allocated ID so callers can still
-            // run verification to diagnose the index.
-            Some(hw) if hw > 1 => {
-                if manifest.is_zero_tree_key() {
-                    split_single_tree(TreeId::INITIAL, hw, partition_shards)
-                } else {
-                    plan_keyed_partition_boundaries(manifest, &mut raw, hw, partition_shards)
-                        .await?
-                }
-            }
-            _ => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
     push_ranges(&mut plan, &boundaries, |start, end| {
         VerifyShardRange::Partitions { start, end }
     });
     Ok(plan)
+}
+
+/// Derives the `Partitions` boundaries from one validated snapshot, empty when
+/// the family stays one unsplit shard.
+async fn plan_partition_boundaries<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    partition_shards: usize,
+) -> Result<Vec<(TreeId, PartitionKey)>> {
+    let mut raw = open_validated_read(backend, manifest).await?.into_raw();
+    if partition_shards == 1 {
+        return Ok(Vec::new());
+    }
+    let key = keys::key_allocator_key(manifest.logical_index_id());
+    let high_water = raw.get(Bytes::from(key)).await?.and_then(|bytes| {
+        KeyAllocator::decode(&bytes)
+            .ok()
+            .map(KeyAllocator::high_water)
+    });
+    match high_water {
+        Some(hw) if hw > 1 => {
+            if manifest.is_zero_tree_key() {
+                Ok(split_single_tree(TreeId::INITIAL, hw, partition_shards))
+            } else {
+                plan_keyed_partition_boundaries(manifest, &mut raw, hw, partition_shards).await
+            }
+        }
+        // Fall back to one unsplit Partition shard when `KeyAllocator` is
+        // missing, corrupt, or has <= 1 allocated ID so callers can still run
+        // verification to diagnose the index.
+        _ => Ok(Vec::new()),
+    }
 }
 
 pub(crate) fn validate_plan_inputs(record_splits: &[Bytes], partition_shards: usize) -> Result<()> {
