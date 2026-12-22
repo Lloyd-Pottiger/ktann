@@ -3,15 +3,15 @@
 use std::thread;
 
 use ktann::api::{Error, ErrorKind, Result};
-use tokio::sync::Semaphore;
 
 /// Process-local resource limits for one RocksDB adapter.
 ///
-/// The blocking resource limit bounds concurrent in-flight native RocksDB calls
+/// The blocking resource limit bounds concurrent in-flight native RocksDB reads
 /// that may block on storage (snapshot point reads and empty-overlay scans not
-/// served inline from the memtable or block cache; write-overlay scans; active
-/// group-commit syncs; and SST ingestions). Neither read nor write transactions
-/// hold a blocking permit or worker thread across `.await` points.
+/// served inline from the memtable or block cache, and write-overlay scans).
+/// Commits run beside them, one group commit or SST ingestion at a time.
+/// Neither read nor write transactions hold a blocking permit or worker thread
+/// across `.await` points.
 ///
 /// # Examples
 ///
@@ -37,19 +37,17 @@ impl Default for RocksDbConfig {
 }
 
 impl RocksDbConfig {
-    /// Sets the maximum number of concurrent in-flight native RocksDB calls
+    /// Sets the maximum number of concurrent in-flight native RocksDB reads
     /// that may block on storage.
     ///
-    /// Such snapshot reads and active group-commit leaders acquire one permit only
-    /// for the duration of the native RocksDB call, without pinning a permit
-    /// or worker thread across `.await` points.
+    /// Such reads acquire one permit only for the duration of the native RocksDB
+    /// call, without pinning a permit or worker thread across `.await` points.
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidArgument`] when `limit` is zero or exceeds
-    /// Tokio's semaphore capacity.
+    /// Returns [`ErrorKind::InvalidArgument`] when `limit` is zero.
     pub fn with_blocking_resource_limit(mut self, limit: usize) -> Result<Self> {
-        if limit == 0 || limit > Semaphore::MAX_PERMITS {
+        if limit == 0 {
             return Err(Error::new(ErrorKind::InvalidArgument));
         }
         self.blocking_resource_limit = limit;
@@ -68,18 +66,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocking_limit_rejects_values_outside_the_semaphore_domain() {
+    fn blocking_limit_rejects_zero() {
         assert_eq!(
             RocksDbConfig::default()
                 .with_blocking_resource_limit(0)
                 .expect_err("zero limit")
-                .kind(),
-            ErrorKind::InvalidArgument,
-        );
-        assert_eq!(
-            RocksDbConfig::default()
-                .with_blocking_resource_limit(Semaphore::MAX_PERMITS + 1)
-                .expect_err("oversized limit")
                 .kind(),
             ErrorKind::InvalidArgument,
         );

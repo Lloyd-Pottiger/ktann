@@ -138,8 +138,13 @@ iterator for remaining ranges). `WriteTxn` stages logical-key mutations in an
 in-memory read-your-writes overlay (or flat blind-run slices under
 `WriteMode::BlindBulk`), validates logical protected keys and ranges against a
 bounded in-process conflict history, and publishes via async leader-follower
-group commit coordinated by a FIFO `tokio::sync::Mutex` baton, prepending the
-physical prefix via a reusable scratch buffer and folding adds into plain puts.
+group commit, prepending the physical prefix via a reusable scratch buffer and
+folding adds into plain puts. The one publishing leader runs beside the
+`BlockingPool` limit, which bounds reads. Group leadership and read permits are
+claimed only inside a poll and never assigned to a queued waiter, so a
+transaction future that its caller keeps alive without polling blocks no other
+operation. A group forms once the previous group's followers have observed their
+outcomes, or after `1 ms`, so concurrent writers share one WAL sync per round.
 `begin_bulk_run` streams sorted KVs into `64 MiB` external SSTs under
 `<db_path>/.ktann-sst-staging/` for solo conflict-validated `ingest_bulk_run`
 commits. `Runtime::shutdown` awaits `BlockingPool::wait_for_idle`. Full database

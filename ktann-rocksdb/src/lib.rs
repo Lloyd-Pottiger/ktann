@@ -13,9 +13,10 @@
 //! immutable native snapshots directly without pinning a worker thread or
 //! blocking permit across `.await`. Point reads of at most 1,024 keys run
 //! inline while the memtable or block cache serves them, up to the first miss;
-//! each native call that may block on storage (point-read fallbacks, scans,
-//! WAL syncs, group commits, and Bulk Build SST ingestion) acquires one
-//! short-lived permit bounded by [`RocksDbConfig::blocking_resource_limit`].
+//! each native read that may block on storage (point-read and scan fallbacks,
+//! and write-overlay scans) acquires one short-lived permit bounded by
+//! [`RocksDbConfig::blocking_resource_limit`]. Group commits and Bulk Build SST
+//! ingestions run beside that limit, one at a time.
 //! Call `Runtime::shutdown` (or [`RocksDbBackend::shutdown`] when driving the
 //! adapter directly) to await in-flight native calls before reopening or
 //! destroying the database.

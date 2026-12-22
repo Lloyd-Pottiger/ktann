@@ -16,13 +16,13 @@ bytes = "1"
 ktann = { version = "0.1.0", path = ".." }
 metrics = "0.24"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 ktann = { version = "0.1.0", path = "..", features = ["test-support"] }
 metrics-util = "0.20"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "time"] }
+tokio = { version = "1", features = ["macros"] }
 
 [lints]
 workspace = true
