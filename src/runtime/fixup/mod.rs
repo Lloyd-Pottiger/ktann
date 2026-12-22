@@ -367,7 +367,8 @@ impl<B: Backend> RuntimeInner<B> {
     }
 
     /// Unregisters a dropped Logical Index from persistent hint recovery and
-    /// evicts its pooled Partition Key, root-hint, and leaf-center caches.
+    /// evicts its pooled Partition Keys and, through
+    /// `PartitionCache::evict_index`, its cached entries outside `Record`.
     pub(crate) fn unregister_index_for_maintenance(&self, index: LogicalIndexId) {
         if let Some(maint) = &self.fixups {
             lock(&maint.control).unregister_index(index);

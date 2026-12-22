@@ -519,7 +519,7 @@ disables all three tiers and `LeafCenter`): 16-shard `Internal` storing
 `(level, Arc<InternalBody>)` directly, 16-shard `Leaf` storing `Arc<LeafBody>`
 directly (zero outer wrapper indirection), and 16-shard `Record` gated by a
 lock-free two-generation Bloom doorkeeper. Three metadata 16-shard Clock tiers
-use independent clamped budgets and are evicted on index drop:
+use independent clamped budgets:
 
 - **Leaf centers**: immutable per-leaf encoding centers
   (`(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`, disabled
@@ -535,6 +535,17 @@ use independent clamped budgets and are evicted on index drop:
   immutable `TreeReverse` values (`(capacity_bytes / 64).clamp(64 KiB, 4 MiB)`,
   keeping its minimum even when `capacity_bytes == 0`), used by maintenance to
   find a tree's root with one `TreeManifest` read.
+
+When a Runtime drops a Logical Index, or its maintenance observes a remote drop,
+it evicts that index from every tier except `Record`; a Runtime without
+maintenance workers does not observe remote drops. `Internal` and `Leaf` bodies
+outrank other global-budget entries, so dead ones could hold capacity that live
+lower-priority entries can never reclaim. Dead `Record` entries only yield
+capacity, so they age out through Clock instead of a drop scanning every cached
+record under shard write locks. An operation still reading a pre-drop snapshot
+may reinstall bodies it visits after the eviction. Each drop can leave at most
+those bodies behind, and they stay until same- or higher-priority pressure
+evicts them.
 
 Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets
 and `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):

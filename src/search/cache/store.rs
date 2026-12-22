@@ -936,9 +936,17 @@ impl PartitionCache {
         }
     }
 
-    /// Evicts cached `LeafCenter`s, root hints, and Tree Key bindings
-    /// belonging to a dropped Logical Index.
+    /// Evicts a dropped Logical Index from every tier except `Record`.
+    ///
+    /// `Internal` and `Leaf` bodies outrank other global-budget entries, so
+    /// dead ones could hold capacity that live lower-priority entries can never
+    /// reclaim. `Record` is the lowest tier: its dead entries yield to any
+    /// install, and scanning its slots, which can number in the millions, would
+    /// stall searches on the shard write locks.
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
+        self.internal.remove_matching(|key| key.index == index);
+        self.leaves.remove_matching(|key| key.index == index);
+        self.sync_cache_bytes_metric();
         self.leaf_centers.remove_matching(|key| key.index == index);
         self.root_hints.remove_matching(|key| key.index == index);
         self.tree_keys.remove_matching(|key| key.index == index);
@@ -1533,6 +1541,7 @@ impl Drop for PartitionCache {
 mod tree_directory_tests {
     use super::*;
     use crate::storage::test_support::{empty_tree_key, i64_tree_key, id, pk, tid};
+    use crate::storage::values::ChildEntry;
 
     #[test]
     fn root_hints_keep_latest_observation_even_when_root_decreases() {
@@ -1663,6 +1672,15 @@ mod tree_directory_tests {
             let cache_b = PartitionCache::new(entry_bytes * 2);
             cache_b.install_admitted_record_batch(vec![make_record(3, b"r3", 1)]);
             assert_eq!(cache_b.total_bytes(), entry_bytes);
+            assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
+
+            // Evicting a dropped index publishes the bytes its bodies freed.
+            let children = [(pk(2), ChildEntry::new(vec![1.0]))];
+            let body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+            let cache_c = PartitionCache::new(1 << 20);
+            cache_c.install_internal(id(1), tid(1), pk(1), 1, 2, Arc::new(body));
+            assert!(gauge_bytes() > (entry_bytes * 2) as f64);
+            cache_c.evict_index(id(1));
             assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
 
             // Dropping caches subtracts only their own published bytes.
