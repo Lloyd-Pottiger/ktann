@@ -319,6 +319,7 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "saturated",
             "settled",
             "stalled",
+            "contended",
             "yielded",
             "retired",
             // Verification completeness.
@@ -356,11 +357,11 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "skipped_stale",
             // Fixup state-machine step results.
             "idle",
-            "began",
             "exposed",
             "drained",
             "completed",
             "stalled",
+            "contended",
             "failed",
         ],
     ),

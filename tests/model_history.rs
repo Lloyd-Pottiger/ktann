@@ -8,12 +8,13 @@
 //! After every step the harness runs the exact-membership audit (every
 //! committed Vector Record has exactly one Record Location and one
 //! corresponding Leaf Entry, exact partition counts, exactly one incoming
-//! Child Entry per non-root partition, walkable topology), checks Partition
-//! Key non-reuse from a fresh partition listing, and keeps the Logical Index
-//! ID history so a recreated index can never reuse an identity. Search steps
-//! validate every hit against the brute-force oracle; when no Search Budget
-//! dimension reports exhaustion the full ordered hit list must equal the
-//! oracle truth exactly.
+//! Child Entry per non-root partition, walkable topology), runs full public
+//! verification (no orphan records, counters, or retired-partition keys),
+//! checks Partition Key non-reuse from a fresh partition listing, and keeps the
+//! Logical Index ID history so a recreated index can never reuse an identity.
+//! Search steps validate every hit against the brute-force oracle; when no
+//! Search Budget dimension reports exhaustion the full ordered hit list must
+//! equal the oracle truth exactly.
 //!
 //! Determinism argument: the script is fully pre-generated from one
 //! `support::Rng` seed before any async work; the driver is a single
@@ -57,7 +58,9 @@ mod support;
 
 use support::oracle::{self, Model, ModelRecord};
 use support::topology_probe::collect_candidates;
-use support::{CommitFault, Durability, MemoryBackend, Rng, TestConfig, audit};
+use support::{
+    CommitFault, Durability, MemoryBackend, Rng, TestConfig, assert_clean, audit, verify,
+};
 
 /// The vector dimension.
 const DIMENSION: usize = 4;
@@ -584,20 +587,24 @@ impl Driver {
         }
     }
 
-    /// The after-every-step invariants: exact membership against the model
-    /// and Partition Key non-reuse from a fresh partition listing.
+    /// The after-every-step invariants: exact membership against the model, a
+    /// clean full verification, and Partition Key non-reuse from a fresh partition listing.
     async fn post_step(&mut self, n: usize) {
         let report = audit::run(&self.backend, self.current_id, &self.model)
             .await
             .unwrap_or_else(|failure| panic!("step {n}: exact-membership audit failed: {failure}"));
-        assert_eq!(
-            report.records,
-            self.model.len(),
-            "step {n}: audit record count disagrees with the model"
-        );
         assert!(
             report.trees <= 1,
             "step {n}: every record carries bucket={TREE_BUCKET}"
+        );
+        // The audit walks modeled IDs and reachable partitions only; full
+        // verification also rejects orphans and retired-partition leftovers.
+        let verified = verify(self.index()).await;
+        assert_clean(&verified);
+        assert_eq!(
+            verified.objects.vector_records,
+            self.model.len() as u64,
+            "step {n}: persisted Vector Record count disagrees with the model"
         );
         self.tracker.check(&self.backend, self.current_id, n).await;
         self.check_maintenance_hints(n).await;

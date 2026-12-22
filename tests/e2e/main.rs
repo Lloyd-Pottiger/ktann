@@ -810,17 +810,17 @@ impl Harness {
         // Cross-check exact record content against the caller model whenever
         // full public verification reports zero issues.
         if report.complete && report.issues.is_empty() {
-            let audit_report =
-                support::audit::run(self.backend(), self.index().logical_index_id(), &self.model)
-                    .await
-                    .unwrap_or_else(|mismatch| {
-                        panic!(
-                            "verify at line {}: model audit mismatch: {mismatch}",
-                            directive.line
-                        )
-                    });
+            support::audit::run(self.backend(), self.index().logical_index_id(), &self.model)
+                .await
+                .unwrap_or_else(|mismatch| {
+                    panic!(
+                        "verify at line {}: model audit mismatch: {mismatch}",
+                        directive.line
+                    )
+                });
             assert_eq!(
-                report.objects.vector_records, audit_report.records as u64,
+                report.objects.vector_records,
+                self.model.len() as u64,
                 "verify record count disagrees with model at line {}",
                 directive.line
             );

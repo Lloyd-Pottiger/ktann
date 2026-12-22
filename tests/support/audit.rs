@@ -9,6 +9,11 @@
 //! form of the focused assertion helpers used by the state-machine suites,
 //! and stays valid for every committed topology state.
 //!
+//! The walk starts from modeled Record IDs and reachable partitions, so it
+//! cannot see unmodeled records without a Leaf Entry or keys of unreachable
+//! partitions. Suites that need those guarantees also run full public
+//! verification (`support::verify`), which scans the whole index keyspace.
+//!
 //! [`render_tree`] renders the reachable topology deterministically so corpus
 //! files can diff structure step by step.
 //!
@@ -46,8 +51,6 @@ type PartitionRef = (TreeId, PartitionKey);
 /// Counts describing one successful audit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuditReport {
-    /// The modeled records verified against storage.
-    pub records: usize,
     /// The trees enumerated from the directory.
     pub trees: usize,
     /// The reachable partitions across all trees.
@@ -406,7 +409,6 @@ pub async fn run<B: Backend>(
     }
 
     Ok(AuditReport {
-        records: model.len(),
         trees: trees.len(),
         partitions: visits.len(),
         max_level,
