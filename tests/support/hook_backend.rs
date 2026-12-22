@@ -23,6 +23,7 @@ use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 
 pub type BoxHookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 type UnitHook = Arc<dyn Fn() -> BoxHookFuture<'static> + Send + Sync>;
+type BeginWriteHook = Arc<dyn Fn(TxnPriority) -> BoxHookFuture<'static> + Send + Sync>;
 type ReadOpHook = Arc<dyn for<'a> Fn(ReadHookEvent<'a>) -> BoxHookFuture<'a> + Send + Sync>;
 type WriteOpHook = Arc<dyn for<'a> Fn(WriteHookEvent<'a>) + Send + Sync>;
 type CommitHook = Arc<dyn for<'a> Fn(&'a [Bytes]) -> BoxHookFuture<'a> + Send + Sync>;
@@ -48,7 +49,7 @@ pub enum WriteHookEvent<'a> {
 #[derive(Default)]
 struct Hooks {
     before_read: Option<UnitHook>,
-    before_write: Option<UnitHook>,
+    before_write: Option<BeginWriteHook>,
     after_write: Option<UnitHook>,
     read_op: Option<ReadOpHook>,
     write_op: Option<WriteOpHook>,
@@ -80,12 +81,15 @@ impl HookBackend {
         self
     }
 
+    /// Runs before every write transaction begins with its requested priority;
+    /// an error fails the begin.
     pub fn on_before_write<F, Fut>(mut self, f: F) -> Self
     where
-        F: Fn() -> Fut + Send + Sync + 'static,
+        F: Fn(TxnPriority) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
-        Arc::make_mut(&mut self.hooks).before_write = Some(Arc::new(move || Box::pin(f())));
+        Arc::make_mut(&mut self.hooks).before_write =
+            Some(Arc::new(move |priority| Box::pin(f(priority))));
         self
     }
 
@@ -335,7 +339,7 @@ impl Backend for HookBackend {
         mode: WriteMode,
     ) -> Result<Self::WriteTxn<'_>> {
         if let Some(hook) = &self.hooks.before_write {
-            hook().await?;
+            hook(priority).await?;
         }
         let inner = self.inner.begin_write_with(priority, mode).await?;
         if let Some(hook) = &self.hooks.after_write {

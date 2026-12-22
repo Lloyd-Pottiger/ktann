@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::{
-    ErrorKind, GetOptions, IndexConfig, Metric, OperationOptions, PartitionKey, Record,
-    RuntimeConfig,
+    DataType, Error, ErrorKind, FieldId, FieldSchema, GetOptions, IndexConfig, LogicalIndexId,
+    Metric, OperationOptions, PartitionKey, Record, RuntimeConfig, Value,
 };
 use ktann::maintenance::fixup::{self, FixupKind, StepDriver};
 use ktann::runtime::{RetryPolicy, Runtime};
+use ktann::storage::backend::TxnPriority;
+use ktann::storage::keys;
 use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitFault, TestConfig, WriteFaultPoint};
 use tokio_util::sync::CancellationToken;
@@ -54,6 +56,25 @@ fn runtime(backend: &MemoryBackend) -> Runtime<MemoryBackend> {
 
 fn record() -> Record {
     Record::new(Bytes::from_static(b"r"), vec![1.0, 2.0], vec![]).unwrap()
+}
+
+/// An index whose every new `tenant` value creates one tree, and so needs a
+/// `TreeId` from the Runtime's key pool.
+fn keyed_config() -> IndexConfig {
+    config()
+        .with_fields(vec![FieldSchema::new("tenant", DataType::I64).unwrap()])
+        .unwrap()
+        .with_tree_key_fields(vec![FieldId(0)])
+        .unwrap()
+}
+
+fn keyed_record(tenant: i64) -> Record {
+    Record::new(
+        Bytes::from(format!("tenant-{tenant}")),
+        vec![1.0, 2.0],
+        vec![Value::I64(tenant)],
+    )
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -311,7 +332,7 @@ async fn cancellation_and_deadline_interrupt_retry_after_commit_abort() {
             Arc::clone(&entered_attempt2),
             Arc::clone(&release_attempt2),
         );
-        let hooked = HookBackend::new(shared.clone()).on_before_write(move || {
+        let hooked = HookBackend::new(shared.clone()).on_before_write(move |_| {
             let (w, entered, release) = (
                 Arc::clone(&w_c),
                 Arc::clone(&entered_c),
@@ -440,4 +461,105 @@ async fn cancellation_and_deadline_interrupt_retry_after_commit_abort() {
             assert_eq!(shared.active_transactions(), 0);
         }
     }
+}
+
+/// A backend that rejects all background-priority writes, as Ratekeeper does
+/// to batch traffic under load, must not fail an insert that creates a tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_id_refill_does_not_depend_on_background_priority() {
+    use crate::support::hook_backend::HookBackend;
+
+    let hooked = HookBackend::new(MemoryBackend::new()).on_before_write(|priority| async move {
+        match priority {
+            TxnPriority::Background => Err(Error::new(ErrorKind::RetryableAbort)),
+            _ => Ok(()),
+        }
+    });
+    let runtime = Runtime::new(hooked, RuntimeConfig::read_only()).unwrap();
+    let index = runtime.create_index("keyed", keyed_config()).await.unwrap();
+    index.insert(keyed_record(1)).await.unwrap();
+    runtime.shutdown().await.unwrap();
+}
+
+/// The operation deadline and cancellation interrupt both the insert that runs
+/// a `TreeId` refill and one that waits for another caller's refill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_and_deadline_interrupt_a_tree_id_refill_and_its_waiters() {
+    use std::sync::Arc;
+
+    use tokio::sync::Semaphore;
+
+    use crate::support::hook_backend::HookBackend;
+
+    let shared = MemoryBackend::new();
+    // Holds every `KeyAllocator` commit until the test releases it.
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (entered_hook, release_hook) = (Arc::clone(&entered), Arc::clone(&release));
+    let allocator = keys::key_allocator_key(LogicalIndexId::new(1).unwrap());
+    let hooked = HookBackend::new(shared.clone()).on_commit(move |protected| {
+        let refill = protected.iter().any(|key| key[..] == allocator[..]);
+        let (entered, release) = (Arc::clone(&entered_hook), Arc::clone(&release_hook));
+        Box::pin(async move {
+            if refill {
+                entered.add_permits(1);
+                release.acquire().await.unwrap().forget();
+            }
+            Ok(())
+        })
+    });
+    let runtime = Runtime::new(hooked, RuntimeConfig::read_only()).unwrap();
+    let index = runtime.create_index("keyed", keyed_config()).await.unwrap();
+    assert_eq!(index.logical_index_id().get(), 1);
+
+    let interrupted = async |tenant: i64, deadline: bool| {
+        let cancel = CancellationToken::new();
+        let options = if deadline {
+            OperationOptions::default()
+                .with_deadline(std::time::Instant::now() + Duration::from_millis(50))
+        } else {
+            OperationOptions::default().with_cancellation(cancel.clone())
+        };
+        let scoped = index.with_operation(options);
+        let insert = scoped.insert(keyed_record(tenant));
+        let trigger = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(insert, trigger)
+        })
+        .await
+        .expect("insert is interrupted promptly");
+        assert_eq!(
+            result.unwrap_err().kind(),
+            if deadline {
+                ErrorKind::DeadlineExceeded
+            } else {
+                ErrorKind::Cancelled
+            }
+        );
+    };
+
+    for deadline in [false, true] {
+        interrupted(1, deadline).await;
+        entered
+            .try_acquire()
+            .expect("insert ran the refill")
+            .forget();
+    }
+    let refiller = {
+        let index = index.clone();
+        tokio::spawn(async move { index.insert(keyed_record(2)).await })
+    };
+    entered.acquire().await.unwrap().forget();
+    for deadline in [false, true] {
+        interrupted(3, deadline).await;
+    }
+    assert_eq!(entered.available_permits(), 0, "waiters started no refill");
+
+    release.add_permits(1);
+    refiller.await.unwrap().unwrap();
+    runtime.shutdown().await.unwrap();
+    assert_eq!(shared.active_transactions(), 0);
 }

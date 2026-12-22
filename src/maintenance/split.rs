@@ -381,7 +381,7 @@ async fn reserve_split_keys<B: Backend>(
     let needed = if is_root { 3 } else { 2 };
     let reservation = writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel()),
+        writes::WriteControl::Reservation(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::SplitFixup,

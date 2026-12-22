@@ -2266,7 +2266,7 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
     let armed = Arc::new(AtomicBool::new(true));
     let (e_c, p_c) = (Arc::clone(&entered), Arc::clone(&proceed));
     let intercept = crate::support::hook_backend::HookBackend::new(raw_backend.clone())
-        .on_before_write(move || {
+        .on_before_write(move |_| {
             let (armed, entered, proceed) =
                 (Arc::clone(&armed), Arc::clone(&e_c), Arc::clone(&p_c));
             async move {
@@ -2413,7 +2413,7 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
     ) -> HookBackend {
         let armed = Arc::new(AtomicBool::new(true));
         HookBackend::new(raw)
-            .on_before_write(move || {
+            .on_before_write(move |_| {
                 let (armed, entered, proceed) = (
                     Arc::clone(&armed),
                     Arc::clone(&entered),

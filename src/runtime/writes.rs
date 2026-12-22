@@ -4,10 +4,13 @@
 //! Active Index Manifest, runs the caller's step, and commits. Definite aborts
 //! replay the whole attempt under bounded [`RetryPolicy`]; exhaustion returns
 //! `ContentionExhausted`. Unknown commit outcomes are returned without retry
-//! (ADR 0012); callers recover through the owning operation's protocol.
+//! (ADR 0012); callers recover through the owning operation's protocol. Only ID
+//! reservations replay them, because an abandoned range is a valid gap
+//! (ADR 0013).
 //!
 //! Foreground attempts honor [`OperationContext`] cancellation and deadlines
-//! and cross the Runtime's native commit boundary. Maintenance commits directly.
+//! and cross the Runtime's native commit boundary. Maintenance and ID
+//! reservations commit directly.
 
 use std::future::Future;
 use std::time::Instant;
@@ -134,23 +137,30 @@ fn observe_commit(operation: Operation, committed: &Result<()>, started: Instant
     );
 }
 
-/// Cancellation and commit-boundary control for [`run_write_attempt`] and
-/// [`run_write_step`].
-///
-/// Foreground operations cross the Runtime's [`OperationContext`] commit
-/// boundary; background maintenance commits directly under an optional
-/// shutdown [`CancellationToken`]. Making the two modes an enum prevents
-/// passing both simultaneously.
+/// The kind of write run by [`run_write_attempt`] and [`run_write_step`], which
+/// decides its cancellation, commit boundary, transaction priority, and
+/// handling of unknown commit outcomes.
 pub(crate) enum WriteControl<'a, B: Backend> {
+    /// The mutation of one foreground operation: crosses the Runtime's
+    /// [`OperationContext`] commit boundary at normal priority.
     Foreground(&'a mut OperationContext<B>),
+    /// A Structure Maintenance transition: commits directly at background
+    /// priority under an optional shutdown token.
     Background(Option<&'a CancellationToken>),
+    /// A `KeyAllocator` advance that writes nothing else (ADR 0013): commits
+    /// directly, so an enclosing foreground commit boundary stays armed for its
+    /// mutation, and at normal priority, because foreground writes wait for it
+    /// even when maintenance started it. An unknown commit outcome is replayed
+    /// like an abort: the replay reads the persisted high-water mark, so the
+    /// uncertain range is at worst a gap and no ID is issued twice.
+    Reservation(Option<&'a CancellationToken>),
 }
 
 impl<B: Backend> WriteControl<'_, B> {
     fn checkpoint(&self) -> Result<()> {
         match self {
             Self::Foreground(context) => context.checkpoint(),
-            Self::Background(cancel) => {
+            Self::Background(cancel) | Self::Reservation(cancel) => {
                 if cancel.is_some_and(CancellationToken::is_cancelled) {
                     Err(Error::new(ErrorKind::Cancelled))
                 } else {
@@ -163,21 +173,30 @@ impl<B: Backend> WriteControl<'_, B> {
     fn cancel_token(&self) -> Option<&CancellationToken> {
         match self {
             Self::Foreground(context) => context.options.cancellation(),
-            Self::Background(cancel) => *cancel,
+            Self::Background(cancel) | Self::Reservation(cancel) => *cancel,
         }
     }
 
     fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Foreground(context) => context.options.deadline(),
-            Self::Background(_) => None,
+            Self::Background(_) | Self::Reservation(_) => None,
         }
     }
 
     fn priority(&self) -> TxnPriority {
         match self {
-            Self::Foreground(_) => TxnPriority::Normal,
+            Self::Foreground(_) | Self::Reservation(_) => TxnPriority::Normal,
             Self::Background(_) => TxnPriority::Background,
+        }
+    }
+
+    /// Whether an attempt that failed with `kind` may be replayed.
+    fn replays(&self, kind: ErrorKind) -> bool {
+        match kind {
+            ErrorKind::RetryableAbort => true,
+            ErrorKind::CommitOutcomeUnknown => matches!(self, Self::Reservation(_)),
+            _ => false,
         }
     }
 }
@@ -187,7 +206,8 @@ impl<B: Backend> WriteControl<'_, B> {
 pub(crate) enum AttemptOutcome<O> {
     /// Committed (or rolled back cleanly on zero-mutation `Commit`/`Noop`).
     Done(O),
-    /// Rolled back due to `StepControl::Retry` or `ErrorKind::RetryableAbort`.
+    /// Rolled back due to `StepControl::Retry` or `ErrorKind::RetryableAbort`,
+    /// or a [`WriteControl::Reservation`] whose commit outcome is unknown.
     Retry,
 }
 
@@ -196,8 +216,8 @@ pub(crate) enum AttemptOutcome<O> {
 /// Commits non-empty mutations, rolls back cleanly on zero-mutation
 /// `Commit`/`Noop`, and returns `Ok(AttemptOutcome::Retry)` on
 /// `StepControl::Retry` or `ErrorKind::RetryableAbort`. Non-retryable errors —
-/// including `ErrorKind::CommitOutcomeUnknown` (ADR 0012) — propagate
-/// immediately without retry.
+/// including `ErrorKind::CommitOutcomeUnknown` (ADR 0012), except for a
+/// [`WriteControl::Reservation`] — propagate immediately without retry.
 pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
     backend: &'b B,
     control: &mut WriteControl<'_, B>,
@@ -256,7 +276,7 @@ async fn run_write_attempt_with_prefetch<'b, 'm, B: Backend, O>(
                             })
                             .await
                     }
-                    WriteControl::Background(cancel) => {
+                    WriteControl::Background(cancel) | WriteControl::Reservation(cancel) => {
                         if cancel.is_some_and(CancellationToken::is_cancelled) {
                             txn.rollback().await;
                             return Err(Error::new(ErrorKind::Cancelled));
@@ -292,9 +312,8 @@ async fn run_write_attempt_with_prefetch<'b, 'm, B: Backend, O>(
     );
     match attempted {
         Ok(outcome) => Ok(AttemptOutcome::Done(outcome)),
-        // The commit boundary is included in the whole-attempt retry;
-        // an unknown outcome is returned, never retried.
-        Err(error) if error.kind() == ErrorKind::RetryableAbort => Ok(AttemptOutcome::Retry),
+        // The commit boundary is included in the whole-attempt retry.
+        Err(error) if control.replays(error.kind()) => Ok(AttemptOutcome::Retry),
         Err(error) => Err(error),
     }
 }
