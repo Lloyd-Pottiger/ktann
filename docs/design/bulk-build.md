@@ -125,7 +125,10 @@ that holds the full sample.
     selection over the sample, avoiding outlier-heavy $D^2$ seeds) and
     fixed-order eight-chain non-FMA `f32` Lloyd passes with exact `f64`
     centroid updates, failing closed to `f64` if magnitudes exceed safe `f32`
-    bounds. When `k > 64`, centers are trained hierarchically per
+    bounds. A heavy tree that retains more samples than its training cap
+    `max(sample_items, 128 * k)` trains on rows evenly spaced over the
+    Record-ID-ordered sample, so training covers the whole ID range. When
+    `k > 64`, centers are trained hierarchically per
     super-bucket (super-centers sample 64 rows per center), then two global
     Lloyd passes refine them across super-buckets: exact over all centers for
     `k <= 512`, and by probing each row's nearest super-buckets for larger `k`.
