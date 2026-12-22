@@ -11,9 +11,10 @@
 //! blocking permit across `.await` points. Point reads of at most 1,024 keys
 //! and empty-overlay range scans (including `batch_get_and_scan`) first run
 //! inline at RocksDB's memory-only `ReadTier::BlockCache` in bounded
-//! cooperative chunks up to the first miss; unresolved misses, non-empty
-//! write-overlay scans, group commits, and SST ingestions acquire a
-//! [`BlockingPermit`] across one short synchronous native call.
+//! cooperative chunks up to the first miss; unresolved misses and non-empty
+//! write-overlay scans acquire a [`BlockingPermit`] across one short synchronous
+//! native call. Commit groups, SST ingestions included, need no permit because
+//! only one publishes at a time.
 //!
 //! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in a
 //! logical-key in-memory read-your-writes overlay (skipping `BTreeMap` staging
@@ -52,7 +53,7 @@ use rocksdb::{
     ReadOptions, ReadTier, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
 
-use crate::blocking::BlockingPool;
+use crate::blocking::{BlockingPool, runtime_flavor};
 use crate::bulk_ingest::{self, BulkIngestContext, RocksDbBulkRun, RocksDbBulkRunWriter};
 use crate::config::RocksDbConfig;
 use crate::conflicts::{
@@ -274,8 +275,8 @@ impl RocksDbBackend {
 
     /// Constructs an adapter with explicit process-local resource limits.
     ///
-    /// The configured blocking limit bounds concurrent in-flight native RocksDB
-    /// calls (snapshot reads, active group-commit syncs, and SST ingestions).
+    /// The configured blocking limit bounds concurrent native RocksDB reads that
+    /// may block on storage; the single active commit group runs beside them.
     /// Neither read nor write transactions hold blocking permits across
     /// `.await` points.
     #[must_use]
@@ -400,9 +401,9 @@ impl StagedMutations {
 ///
 /// Holds an immutable native snapshot plus a logical-key in-memory overlay of
 /// staged mutations and cleared ranges. Point reads and empty-overlay scans
-/// first run inline as memory-only reads; reads that need storage IO,
-/// write-overlay scans, and group commits acquire a blocking permit only across
-/// one synchronous native call.
+/// first run inline as memory-only reads; reads that need storage IO and
+/// write-overlay scans acquire a blocking permit only across one synchronous
+/// native call.
 pub struct RocksDbWriteTxn<'backend> {
     /// Snapshot reads beneath the overlay.
     view: RocksDbReadTxn<'backend>,
@@ -1202,6 +1203,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 
     async fn commit_with(self, start: CommitStart) -> Result<()> {
+        let flavor = runtime_flavor()?;
         let (written, ranges, charged_bytes, payload) = match self.staged {
             StagedMutations::BulkRun(run) => {
                 let range = run.logical_range().clone();
@@ -1266,8 +1268,11 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 charged_bytes,
                 payload,
                 StartGate::Commit(start),
-                || blocking.acquire(),
-                |permit, group| permit.run(|| publish_group(database, default_cf, prefix, group)),
+                |group| {
+                    blocking.run_leader(&flavor, || {
+                        publish_group(database, default_cf, prefix, group)
+                    })
+                },
             )
             .await;
         // Pre-commit cancellation fails `CommitStart::begin` before native
