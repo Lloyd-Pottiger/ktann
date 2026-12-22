@@ -18,6 +18,11 @@
 //!   `1 / sqrt(D - 1)` statistical error more than twofold where 1-bit bounds
 //!   otherwise amplify random `VectorRecord` reads.
 //!
+//! A coordinate with `r_i = 0` takes a positive level whatever the sign of zero
+//! (`B = 2` stores zero planes when all of `r` is zero), so vectors that compare
+//! equal encode to equal bytes. Rotation and raw caller input carry zeros of both
+//! signs, while persisted records and spilled rows store only `+0.0`.
+//!
 //! For a query `q` (and its `i8` quantization `q̂ = s * a`), the RaBitQ
 //! estimator (Gao & Long, SIGMOD 2024/2025) gives
 //! `<q, x> = <q, ĉ> + <ĉ, r> + <q - ĉ, r>`, estimating the last term by
@@ -36,6 +41,8 @@
 //! (`error_unit = 0`) when `r = 0` or every `|r_i|` is equal (`f >= 1`,
 //! including `D = 1`). An entry whose factors lose `f32` precision stores
 //! zeros and `error_unit = +inf`, so search always scores it exactly.
+
+use std::array;
 
 use bytes::Bytes;
 
@@ -108,6 +115,14 @@ const _: () = assert!(MAX_DIMENSION <= MAX_WORDS * 64);
 const _: () = assert!(TWO_BIT_MAX_DIMENSION <= TWO_BIT_MAX_WORDS * 64);
 const _: () = assert!(TWO_BIT_MAX_DIMENSION <= u16::MAX as usize);
 
+/// Returns the residual `r_i = x_i - ĉ_i`, whose sign bit selects the sign of
+/// `g_i`. Adding `+0.0` turns a `-0.0` difference into `+0.0` and changes no
+/// other value.
+#[inline(always)]
+fn residual(component: f32, center: f64) -> f64 {
+    f64::from(component) - center + 0.0
+}
+
 /// Encodes a 1-bit sign code (`g_i ∈ {-1, +1}`) for `D > 256`.
 fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Bytes> {
     let dimension = vector.len();
@@ -119,10 +134,12 @@ fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
     let (vec_blocks, vec_tail) = vector.as_chunks::<64>();
     let (code_blocks, code_tail) = center.codes.as_chunks::<64>();
     for (word_idx, (vb, cb)) in vec_blocks.iter().zip(code_blocks).enumerate() {
+        // Residuals are independent per coordinate, so computing a block of them
+        // first vectorizes; the sums below must keep their sequential order.
+        let centers = cb.map(|code| scale * f64::from(code));
+        let residuals: [f64; 64] = array::from_fn(|i| residual(vb[i], centers[i]));
         let mut word = 0_u64;
-        for bit_idx in 0..64 {
-            let c = scale * f64::from(cb[bit_idx]);
-            let r = f64::from(vb[bit_idx]) - c;
+        for (bit_idx, (c, r)) in centers.into_iter().zip(residuals).enumerate() {
             abs_sum += r.abs();
             norm_sq += r * r;
             center_residual += c * r;
@@ -138,7 +155,7 @@ fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
         let mut word = 0_u64;
         for (bit_idx, (&component, &code)) in vec_tail.iter().zip(code_tail).enumerate() {
             let c = scale * f64::from(code);
-            let r = f64::from(component) - c;
+            let r = residual(component, c);
             abs_sum += r.abs();
             norm_sq += r * r;
             center_residual += c * r;
@@ -188,7 +205,7 @@ fn encode_2bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Byte
     let (mut norm_sq, mut center_residual) = (0.0_f64, 0.0_f64);
     for (i, &component) in vector.iter().enumerate() {
         let c = center.component(i);
-        let r = f64::from(component) - c;
+        let r = residual(component, c);
         residuals[i] = r;
         norm_sq += r * r;
         center_residual += c * r;

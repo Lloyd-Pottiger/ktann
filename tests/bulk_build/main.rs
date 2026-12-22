@@ -8,9 +8,10 @@ mod bulk_driver;
 mod common;
 mod complete;
 mod distributed;
-#[path = "../support/hook_backend.rs"]
-mod hook_backend;
 mod load;
 mod mips;
 mod parity;
 mod routing;
+#[path = "../support/mod.rs"]
+#[allow(dead_code)]
+mod support;

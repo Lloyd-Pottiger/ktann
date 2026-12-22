@@ -204,10 +204,10 @@ fn sign_codes_round_trip_with_exact_signs_and_zero_padding() {
             let view = center.code_ref();
             for (i, &x) in vector.iter().enumerate() {
                 let residual = f64::from(x) - view.component(i);
-                // The MSB plane carries the sign bit for both 1-bit and 2-bit codes.
+                // The MSB plane carries the residual's sign for both 1-bit and 2-bit codes.
                 let msb_word = bits[(planes - 1) * words + i / 64];
                 let bit = msb_word >> (i % 64) & 1 == 1;
-                assert_eq!(bit, !residual.is_sign_negative());
+                assert_eq!(bit, residual >= 0.0);
             }
             let norm: f64 = (0..dimension)
                 .map(|i| (f64::from(vector[i]) - view.component(i)).powi(2))
@@ -239,6 +239,40 @@ fn two_bit_golden_encoding_is_deterministic_and_exact_on_magnitudes() {
     // Re-encoding produces byte-identical persistent output.
     let again = ValidatedRaBitQ::encode(&vector, &center).unwrap();
     assert_eq!(code.as_bytes(), again.as_bytes());
+}
+
+/// Zero has one sign: equal vectors encode to equal bytes whichever zeros they
+/// carry, and a zero residual coordinate takes a positive level.
+#[test]
+fn leaf_codes_ignore_the_sign_of_zero() {
+    // One dimension per bit-width, each spanning a full word and a partial one.
+    for dimension in [70_usize, 300] {
+        let words = dimension.div_ceil(64);
+        // Zero components meet zero center codes at `i % 6 == 0` and nonzero
+        // center codes at `i % 6 == 3`.
+        let center: Vec<f32> = (0..dimension)
+            .map(|i| if i % 6 == 0 { 0.0 } else { 0.5 })
+            .collect();
+        let center = LeafCenter::quantize(&center).unwrap();
+        let encode = |zero: f32| {
+            let vector: Vec<f32> = (0..dimension)
+                .map(|i| match i % 3 {
+                    0 => zero,
+                    1 => 1.0,
+                    _ => -2.0,
+                })
+                .collect();
+            ValidatedRaBitQ::encode(&vector, &center).unwrap()
+        };
+        let code = encode(0.0);
+        assert_eq!(encode(-0.0).as_bytes(), code.as_bytes(), "D = {dimension}");
+
+        let (bits, _) = decode_bits(&code, dimension);
+        let msb_plane = &bits[bits.len() - words..];
+        for i in (0..dimension).step_by(6) {
+            assert_eq!(msb_plane[i / 64] >> (i % 64) & 1, 1, "D = {dimension}");
+        }
+    }
 }
 
 #[test]

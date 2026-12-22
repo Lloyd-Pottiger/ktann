@@ -1,14 +1,15 @@
 //! Sharded Bulk Build parity tests: resident round trips, online codec parity,
 //! canonical key ordering, cross-segment deduplication, and payload residency.
 
+use std::collections::HashSet;
 use std::fs;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildStatus, BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema,
-    GetOptions, IndexConfig, Metric, Mutation, PayloadProjection, Predicate, Record, RuntimeConfig,
-    SearchRequest, Value, VerifyOptions,
+    GetOptions, IndexConfig, Metric, Mutation, PartitionKey, PayloadProjection, Predicate, Record,
+    RuntimeConfig, SearchRequest, Value, VerifyOptions,
 };
 use ktann::maintenance::fixup::{self, FixupKind, StepDriver, StepStatus};
 use ktann::runtime::{RetryPolicy, Runtime};
@@ -22,6 +23,7 @@ use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::TestConfig;
 
 use crate::common::{assert_verified, config, construction_options, record, runtime};
+use crate::support::read_manifest;
 
 async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
     let mut txn = backend.begin_write().await.unwrap();
@@ -34,8 +36,12 @@ async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
     txn.commit().await.unwrap();
 }
 
-/// Returns one record's stored Leaf Entry.
-async fn stored_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64) -> LeafEntry {
+/// Returns one record's leaf and its stored Leaf Entry there.
+async fn stored_leaf(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    id: u64,
+) -> (PartitionKey, LeafEntry) {
     let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), manifest);
     let record_id = record(id).id().clone();
     let loc_raw = txn
@@ -59,7 +65,8 @@ async fn stored_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64)
         .await
         .unwrap()
         .expect("entry");
-    LeafEntry::decode(manifest, &entry_raw).unwrap()
+    let entry = LeafEntry::decode(manifest, &entry_raw).unwrap();
+    (location.leaf(), entry)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -213,15 +220,7 @@ async fn resident_build_round_trips_records_and_matches_online_leaf_values() {
         // Compare Leaf Entry field projections against online inserts sharing
         // rotation_seed; codes differ because Bulk Build centers each leaf on
         // its centroid while an online root leaf centers on its first vector.
-        let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-        let raw_manifest = rtxn
-            .get_raw(Bytes::from(keys::manifest_key(index.logical_index_id())))
-            .await
-            .unwrap()
-            .expect("manifest");
-        let manifest =
-            IndexManifest::decode_for_id(index.logical_index_id(), &raw_manifest).unwrap();
-        drop(rtxn);
+        let manifest = read_manifest(&backend, index.logical_index_id()).await;
         let online = rt.create_index("online", cfg.clone()).await.unwrap();
         let online_manifest = IndexManifest::new(
             IndexLifecycle::Active,
@@ -238,12 +237,95 @@ async fn resident_build_round_trips_records_and_matches_online_leaf_values() {
             .unwrap();
         for id in 0..73 {
             assert_eq!(
-                stored_leaf(&backend, &manifest, id).await.fields(),
-                stored_leaf(&backend, &online_manifest, id).await.fields()
+                stored_leaf(&backend, &manifest, id).await.1.fields(),
+                stored_leaf(&backend, &online_manifest, id).await.1.fields()
             );
         }
         rt.shutdown().await.unwrap();
     }
+}
+
+/// Records whose vectors differ only in the sign of zero get one Leaf Entry code
+/// from online writes and from resident and spilled builds, and `verify_partition`
+/// re-derives it from the persisted record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_signs_never_reach_leaf_codes_on_any_write_path() {
+    const COUNT: u64 = 64;
+    // Every leaf centers on the origin, so a zero residual decides each code bit.
+    // Rotating zeros yields zeros of both signs, mostly in the short trailing WHT
+    // blocks, which this dimension has many of.
+    const DIMENSION: usize = 383;
+    let cfg = IndexConfig::new(DIMENSION, Metric::L2)
+        .and_then(|cfg| cfg.with_leaf_partition_entries(8, 32))
+        .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..COUNT)
+            .map(|id| {
+                let vector: Vec<f32> = (0..DIMENSION as u64)
+                    .map(|i| {
+                        if (i * id).count_ones() % 2 == 0 {
+                            0.0
+                        } else {
+                            -0.0
+                        }
+                    })
+                    .collect();
+                Record::new(record(id).id().clone(), vector, vec![]).unwrap()
+            })
+            .collect(),
+    );
+
+    let backend = MemoryBackend::new();
+    let rt = runtime(backend.clone());
+    let online = rt.create_index("online", cfg.clone()).await.unwrap();
+    online
+        .batch_mutate(records.iter().cloned().map(Mutation::Insert).collect())
+        .await
+        .unwrap();
+    let mut indexes = vec![online];
+    for (name, memory_bytes) in [("resident", 64 << 20), ("spilled", 32 << 10)] {
+        let workspace = tempfile::tempdir().unwrap();
+        let (index, report) = rt
+            .start_bulk_build(name, cfg.clone())
+            .await
+            .unwrap()
+            .complete_with_report(
+                super::common::record_stream(Arc::clone(&records)),
+                construction_options(),
+                BulkWorkerOptions::new()
+                    .with_workspace(workspace.path().to_path_buf())
+                    .and_then(|options| options.with_memory_bytes(memory_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.in_memory_mode, name == "resident");
+        indexes.push(index);
+    }
+
+    let mut codes = HashSet::new();
+    for index in &indexes {
+        let manifest = read_manifest(&backend, index.logical_index_id()).await;
+        let mut leaves = HashSet::new();
+        for id in 0..COUNT {
+            let (leaf, entry) = stored_leaf(&backend, &manifest, id).await;
+            leaves.insert(leaf);
+            codes.insert(entry.rabitq().to_vec());
+        }
+        for leaf in leaves {
+            let report = index
+                .verify_partition(&[], leaf, VerifyOptions::default())
+                .await
+                .unwrap();
+            assert!(
+                report.complete && report.issues.is_empty(),
+                "{:?}",
+                report.issues
+            );
+        }
+    }
+    assert_eq!(codes.len(), 1);
+    rt.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -615,15 +697,7 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
             .await
             .unwrap();
     }
-    let manifest = {
-        let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-        let raw = txn
-            .get_raw(Bytes::from(keys::manifest_key(online.logical_index_id())))
-            .await
-            .unwrap()
-            .unwrap();
-        IndexManifest::decode_for_id(online.logical_index_id(), &raw).unwrap()
-    };
+    let manifest = read_manifest(&backend, online.logical_index_id()).await;
     let tree_id = {
         let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
         let raw = txn
