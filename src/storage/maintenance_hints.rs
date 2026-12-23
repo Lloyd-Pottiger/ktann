@@ -160,27 +160,24 @@ pub(crate) fn stage_transition(
 /// Decodes and validates optional raw `MaintenanceHint` bytes read from one
 /// snapshot, returning whether the hint is present and failing closed on
 /// noncanonical value bytes.
-pub(crate) fn decode_raw_present(
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    raw: Option<Bytes>,
-) -> Result<bool> {
+pub(crate) fn decode_raw_present(raw: Option<Bytes>) -> Result<bool> {
     let Some(raw) = raw else {
         return Ok(false);
     };
-    if !manifest.allows_tree_id(tree_id) {
-        return Err(Error::corruption());
-    }
     validate_maintenance_hint(&raw)?;
     Ok(true)
 }
 
-/// One decoded page of persistent `MaintenanceHint` identities and its
-/// optional `next_start` continuation.
-pub(crate) type HintScanPage = (Vec<(TreeId, PartitionKey)>, Option<Bytes>);
+/// One scanned `MaintenanceHint`: the partition its key names and its raw value.
+pub(crate) type ScannedHint = (TreeId, PartitionKey, Bytes);
 
-/// Decodes one validated raw scan page of persistent `MaintenanceHint` keys
-/// within `raw_range`.
+/// One page of scanned hints and its optional `next_start` continuation.
+pub(crate) type HintScanPage = (Vec<ScannedHint>, Option<Bytes>);
+
+/// Decodes the keys of one validated raw `MaintenanceHint` scan page within
+/// `raw_range`, failing the page on a malformed key, which names no partition
+/// of the index.
+/// [`partition_hinted`] validates each value with its partition.
 pub(crate) fn decode_raw_hint_page(
     manifest: &IndexManifest,
     raw_range: &KeyRange,
@@ -194,8 +191,7 @@ pub(crate) fn decode_raw_hint_page(
         if !manifest.allows_tree_id(tree_id) {
             return Err(Error::corruption());
         }
-        validate_maintenance_hint(&value_bytes)?;
-        hints.push((tree_id, partition));
+        hints.push((tree_id, partition, value_bytes));
     }
     Ok((hints, next_cursor))
 }
@@ -219,40 +215,62 @@ pub(crate) fn needs_counter_fence(view: Option<PartitionHeader>) -> bool {
 }
 
 /// Splits one scanned page of hinted partitions by their views in `txn`'s
-/// snapshot into `(actionable, stale)`: partitions to offer to maintenance,
-/// and absent or non-actionable partitions whose hints only
-/// [`delete_stale_batch`] may clear.
+/// snapshot, read in one batch.
 pub(crate) async fn partition_hinted<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    hinted: Vec<(TreeId, PartitionKey)>,
+    hinted: Vec<ScannedHint>,
 ) -> Result<HintedPartitions> {
     let mut partitioned = HintedPartitions::default();
     if hinted.is_empty() {
         return Ok(partitioned);
     }
-    let views =
-        topology::read_views(txn, manifest.logical_index_id(), hinted.iter().copied()).await?;
-    for ((tree_id, partition), view) in hinted.into_iter().zip(views) {
-        if let Some(view) = view
-            && is_actionable(manifest.config(), view)
-        {
-            partitioned.actionable.push((tree_id, partition, view));
-        } else {
-            partitioned.stale.push((tree_id, partition, view));
-        }
+    let partitions = hinted
+        .iter()
+        .map(|&(tree_id, partition, _)| (tree_id, partition));
+    let views = topology::read_each_view(txn, manifest.logical_index_id(), partitions).await?;
+    for ((tree_id, partition, raw_hint), view) in hinted.into_iter().zip(views) {
+        partitioned.push(manifest.config(), tree_id, partition, view, Some(raw_hint));
     }
     Ok(partitioned)
 }
 
 /// One scanned or confirmed hint batch split by snapshot actionability.
+///
+/// Partitions are independent: one that does not decode never affects the
+/// classification of the others.
 #[derive(Debug, Default)]
 pub(crate) struct HintedPartitions {
     /// Partitions whose snapshot view is actionable, paired with that view.
     pub(crate) actionable: Vec<(TreeId, PartitionKey, PartitionHeader)>,
-    /// Absent or non-actionable partitions with their observed views,
-    /// candidates for hint cleanup.
+    /// Absent or non-actionable partitions with their observed views, whose
+    /// hints only [`delete_stale_batch`] may clear.
     pub(crate) stale: Vec<StaleHint>,
+    /// Partitions whose view or hint does not decode. They are reported and
+    /// otherwise left alone, keeping their hints.
+    pub(crate) corrupt: Vec<(TreeId, PartitionKey)>,
+}
+
+impl HintedPartitions {
+    /// Files one partition by its view and raw hint value from one snapshot. A
+    /// non-actionable partition without a hint needs nothing and is dropped.
+    pub(crate) fn push(
+        &mut self,
+        config: &IndexConfig,
+        tree_id: TreeId,
+        partition: PartitionKey,
+        view: Result<Option<PartitionHeader>>,
+        raw_hint: Option<Bytes>,
+    ) {
+        match (view, decode_raw_present(raw_hint)) {
+            (Err(_), _) | (_, Err(_)) => self.corrupt.push((tree_id, partition)),
+            (Ok(Some(view)), Ok(_)) if is_actionable(config, view) => {
+                self.actionable.push((tree_id, partition, view));
+            }
+            (Ok(view), Ok(true)) => self.stale.push((tree_id, partition, view)),
+            (Ok(_), Ok(false)) => {}
+        }
+    }
 }
 
 /// Outcome of staging stale-hint deletions inside one write transaction.

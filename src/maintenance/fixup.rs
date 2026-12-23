@@ -168,14 +168,14 @@ pub(crate) async fn preflight<'b, 'm, B: Backend>(
     let (authority, raw_hint) =
         reads::open_authority_read_with_hint(backend, manifest, tree_id, partition).await?;
     let Some(authority) = authority else {
-        let hint_present = maintenance_hints::decode_raw_present(manifest, tree_id, raw_hint)?;
+        let hint_present = maintenance_hints::decode_raw_present(raw_hint)?;
         return Ok(Preflight::Stale {
             hint_present,
             view: None,
         });
     };
     let Some(action) = maintenance_hints::classify(manifest.config(), authority.header) else {
-        let hint_present = maintenance_hints::decode_raw_present(manifest, tree_id, raw_hint)?;
+        let hint_present = maintenance_hints::decode_raw_present(raw_hint)?;
         return Ok(Preflight::Stale {
             hint_present,
             view: Some(authority.header),

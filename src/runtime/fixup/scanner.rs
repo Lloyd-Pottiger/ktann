@@ -656,8 +656,9 @@ impl ScannerControl {
     /// Returns `(retry_owned, cooled_down)` where `retry_owned` names in-flight
     /// `DrainingSplit` partitions exempt from remote-progress deferral and
     /// `cooled_down` maps merge-actionable keys whose cooldown has not yet
-    /// elapsed to their wakeup deadlines. Keys that grew into splits or became
-    /// stale clear their cooldown immediately.
+    /// elapsed to their wakeup deadlines. Keys that grew into splits clear
+    /// their cooldown immediately; stale and corrupt keys, which are not
+    /// admitted, clear all their state.
     pub(super) fn take_scan_control(
         &mut self,
         index: LogicalIndexId,
@@ -703,7 +704,8 @@ impl ScannerControl {
                 }
             }
         }
-        for &(tree_id, partition, _) in &page.stale {
+        let stale = page.stale.iter().map(|&(tree_id, pk, _)| (tree_id, pk));
+        for (tree_id, partition) in stale.chain(page.corrupt.iter().copied()) {
             let key = make_key(tree_id, partition);
             self.retry_owned.remove(&key);
             self.merge_cooldown.remove(&key);
@@ -1120,6 +1122,9 @@ async fn run_scanner_work<B: Backend>(
     let now = Instant::now();
     match result {
         Ok((mut hinted, next_cursor)) => {
+            for &partition in &hinted.corrupt {
+                trace::fixup_corruption(index, Some(partition));
+            }
             shuffle_hints(&mut hinted.actionable);
             let ring_update = ring_state.take().map(|mut ring| {
                 let has_more = ring.advance(next_cursor, !hinted.actionable.is_empty());
@@ -1219,6 +1224,9 @@ async fn run_scanner_work<B: Backend>(
             inner.evict_index_caches(index);
         }
         Err(error) => {
+            if error.kind() == ErrorKind::Corruption {
+                trace::fixup_corruption(index, None);
+            }
             let saturated = {
                 let mut control = lock(&maint.control);
                 let closed = control.closed;
@@ -1558,7 +1566,7 @@ mod tests {
         let index = m.logical_index_id();
         let config = RuntimeConfig::default();
         let now = Instant::now();
-        let mut control = ScannerControl::new(4, None);
+        let mut control = ScannerControl::new(5, None);
         control.register_index(Arc::clone(&m), false, now);
         let fail = |control: &mut ScannerControl, p: u64| {
             control.apply_worker_outcome(
@@ -1569,23 +1577,25 @@ mod tests {
                 now,
             );
         };
-        for p in 1..=4_u64 {
+        for p in 1..=5_u64 {
             fail(&mut control, p);
         }
-        assert_eq!(control.retry_owned.len(), 4);
+        assert_eq!(control.retry_owned.len(), 5);
 
         // A later turn of key 1 that does not fail transiently releases it.
         control.apply_worker_outcome(&offer(&m, 1, 1), &outcome(None, true), false, &config, now);
         assert!(!control.retry_owned.contains(&offer(&m, 1, 1).key));
 
         // A page naming key 2 in flight hands its ownership to that page; one
-        // naming key 3 `Ready` or key 4 stale releases them without it.
+        // naming key 3 `Ready`, key 4 stale, or key 5 corrupt releases them
+        // without it.
         let page = HintedPartitions {
             actionable: vec![
                 (tid(1), pk(2), draining(5)),
                 (tid(1), pk(3), header(1, 10, PartitionTransition::Ready)),
             ],
             stale: vec![(tid(1), pk(4), None)],
+            corrupt: vec![(tid(1), pk(5))],
         };
         let (owned, cooled) = control.take_scan_control(index, m.config(), &page, now);
         assert_eq!(owned, HashSet::from([offer(&m, 1, 2).key]));
@@ -1593,8 +1603,8 @@ mod tests {
         assert!(control.retry_owned.is_empty());
 
         // The freed capacity admits new transient failures again.
-        fail(&mut control, 5);
-        assert!(control.retry_owned.contains(&offer(&m, 1, 5).key));
+        fail(&mut control, 6);
+        assert!(control.retry_owned.contains(&offer(&m, 1, 6).key));
     }
 
     #[test]
@@ -1628,7 +1638,7 @@ mod tests {
             .expect("underfull leaf");
         let page = HintedPartitions {
             actionable: vec![(tid(1), pk(7), underfull)],
-            stale: Vec::new(),
+            ..HintedPartitions::default()
         };
         let (_, cooled) = control.take_scan_control(index, m.config(), &page, t0);
         assert_eq!(cooled.get(&off.key), Some(&first_until));
@@ -1644,7 +1654,7 @@ mod tests {
         .expect("oversized leaf");
         let split_page = HintedPartitions {
             actionable: vec![(tid(1), pk(7), oversized)],
-            stale: Vec::new(),
+            ..HintedPartitions::default()
         };
         let (_, cooled) = control.take_scan_control(index, m.config(), &split_page, t0);
         assert!(cooled.is_empty());

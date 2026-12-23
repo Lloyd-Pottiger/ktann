@@ -78,6 +78,21 @@ pub(crate) fn fixup_kind(span: &Span, kind: FixupKind) {
     span.record("kind", kind.as_str());
 }
 
+/// Emits the ERROR event of maintenance work stopped by corruption, matching
+/// foreground [`operation_failed`].
+///
+/// `partition` is the hinted partition that does not decode or whose Fixup hit
+/// the corruption, `None` when a whole hint page or confirmation batch failed.
+pub(crate) fn fixup_corruption(index: LogicalIndexId, partition: Option<(TreeId, PartitionKey)>) {
+    tracing::error!(
+        logical_index_id = index.get(),
+        tree_id = partition.map(|(tree_id, _)| tree_id.get()),
+        partition_key = partition.map(|(_, partition)| partition.get()),
+        error_kind = error_kind(ErrorKind::Corruption),
+        "ktann.fixup failed"
+    );
+}
+
 /// Emits a structured warning when persistent-hint recovery backoff saturates
 /// for an index while continuing capped low-frequency retries.
 pub(crate) fn fixup_recovery_backoff_saturated(

@@ -27,12 +27,10 @@ use crate::api::{
 };
 use crate::storage::backend::{Backend, ReadOps, ScanLimits, TxnPriority};
 use crate::storage::keys::{self, KeyRange};
-use crate::storage::maintenance_hints::{self, HintedPartitions};
-use crate::storage::values::{
-    IndexLifecycle, IndexManifest, LeafCounter, PartitionHeader, StoredHeader,
-};
+use crate::storage::maintenance_hints::{self, HintedPartitions, ScannedHint};
+use crate::storage::values::{IndexLifecycle, IndexManifest, PartitionHeader};
 use crate::storage::{
-    ReadLogicalTxn, RecordGroupRead, decode_record_groups, encode_record_group_keys,
+    ReadLogicalTxn, RecordGroupRead, decode_record_groups, encode_record_group_keys, topology,
 };
 
 use super::lifecycle::RetryPolicy;
@@ -271,27 +269,9 @@ async fn open_authority_read_inner<'b, 'm, B: Backend>(
         None
     };
 
-    let header = decode_partition_view(partition, raw_header, raw_counter)?;
+    let header = topology::compose_header(partition, raw_header, raw_counter)?;
     let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
     Ok((header.map(|header| PartitionRead { txn, header }), raw_hint))
-}
-
-/// Decodes raw `(Header, LeafCounter)` bytes for `partition` into its complete
-/// [`PartitionHeader`] view, failing closed on missing-pair or noncanonical
-/// bytes.
-fn decode_partition_view(
-    partition: PartitionKey,
-    raw_header: Option<Bytes>,
-    raw_counter: Option<Bytes>,
-) -> Result<Option<PartitionHeader>> {
-    let counter = raw_counter.map(LeafCounter::decode).transpose()?;
-    match raw_header {
-        Some(bytes) => Ok(Some(
-            StoredHeader::decode_for_partition(partition, bytes)?.with_counter(counter)?,
-        )),
-        None if counter.is_none() => Ok(None),
-        None => Err(Error::new(ErrorKind::Corruption)),
-    }
 }
 
 /// Opens one validated snapshot and scans one bounded `MaintenanceHint` range
@@ -307,7 +287,7 @@ pub(crate) async fn open_validated_hint_scan_page<'b, 'm, B: Backend>(
     limits: ScanLimits,
 ) -> Result<(
     ReadLogicalTxn<'m, B::ReadTxn<'b>>,
-    Vec<(TreeId, PartitionKey)>,
+    Vec<ScannedHint>,
     Option<Bytes>,
 )> {
     let raw_range = match cursor {
@@ -348,7 +328,8 @@ pub(crate) async fn open_validated_hint_scan_page<'b, 'm, B: Backend>(
 /// [`HintedPartitions::actionable`]; non-actionable or absent partitions enter
 /// [`HintedPartitions::stale`] only when their persistent `MaintenanceHint` is
 /// still present, avoiding redundant cleanup writes when a peer or worker
-/// already cleared the hint.
+/// already cleared the hint. A candidate whose view or hint does not decode
+/// enters [`HintedPartitions::corrupt`] without failing the batch.
 pub(crate) async fn confirm_hint_batch<B: Backend>(
     backend: &B,
     handle_manifest: &IndexManifest,
@@ -383,16 +364,8 @@ pub(crate) async fn confirm_hint_batch<B: Backend>(
         let raw_header = values.next().flatten();
         let raw_counter = values.next().flatten();
         let raw_hint = values.next().flatten();
-        let view = decode_partition_view(partition, raw_header, raw_counter)?;
-        let hint_present =
-            maintenance_hints::decode_raw_present(handle_manifest, tree_id, raw_hint)?;
-        if let Some(view) = view
-            && maintenance_hints::is_actionable(handle_manifest.config(), view)
-        {
-            partitioned.actionable.push((tree_id, partition, view));
-        } else if hint_present {
-            partitioned.stale.push((tree_id, partition, view));
-        }
+        let view = topology::compose_header(partition, raw_header, raw_counter);
+        partitioned.push(handle_manifest.config(), tree_id, partition, view, raw_hint);
     }
     Ok(partitioned)
 }
@@ -422,9 +395,15 @@ pub(crate) fn stored_record(
 mod tests {
     use bytes::Bytes;
 
-    use super::validate_raw_active_manifest;
+    use super::{confirm_hint_batch, open_validated_hint_scan_page, validate_raw_active_manifest};
     use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric};
-    use crate::storage::values::{IndexLifecycle, IndexManifest};
+    use crate::storage::backend::ScanLimits;
+    use crate::storage::keys;
+    use crate::storage::maintenance_hints::partition_hinted;
+    use crate::storage::test_support::{MockBackend, TopologyFixture, pk, tid};
+    use crate::storage::values::{
+        IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
+    };
 
     fn test_manifest(
         lifecycle: IndexLifecycle,
@@ -439,6 +418,84 @@ mod tests {
             seed,
         )
         .expect("valid manifest")
+    }
+
+    /// A hint page and a confirmation batch classify each partition on its own:
+    /// a corrupt `Header`, `LeafCounter`, or hint value sets aside only its
+    /// partition, while a hint key outside the index's trees or a corrupt
+    /// Manifest fails the whole read.
+    #[tokio::test]
+    async fn hint_batches_set_aside_only_corrupt_partitions() {
+        let manifest = test_manifest(IndexLifecycle::Active, 7, 4, [1; 32]);
+        let index = manifest.logical_index_id();
+        let tree = tid(1);
+        let draining = PartitionTransition::DrainingSplit {
+            left: pk(20),
+            right: pk(21),
+        };
+        let actionable =
+            PartitionHeader::new(1, 5, 0, Some(pk(1)), draining).expect("draining leaf");
+        let healthy = PartitionHeader::new(1, 5, 0, None, PartitionTransition::Ready)
+            .expect("healthy root leaf");
+        let [bad_header, bad_counter, bad_hint] = [pk(2), pk(3), pk(4)];
+
+        let mut rows = TopologyFixture::new(&manifest, tree);
+        rows.index_manifest().header(pk(1), healthy).hint(pk(1));
+        for leaf in [bad_header, bad_counter, bad_hint, pk(5)] {
+            rows.header(leaf, actionable).hint(leaf);
+        }
+        rows.insert(keys::header_key(index, tree, bad_header), *b"junk")
+            .insert(keys::leaf_counter_key(index, tree, bad_counter), *b"junk")
+            .insert(keys::maintenance_hint_key(index, tree, bad_hint), *b"junk");
+        let corrupt = [bad_header, bad_counter, bad_hint].map(|pk| (tree, pk));
+
+        let limits = ScanLimits {
+            item_limit: 64,
+            byte_limit: 1 << 16,
+        };
+        let range = keys::maintenance_hint_range(index);
+        let backend = MockBackend::new().with_items(rows.rows());
+        let (mut txn, hints, _) =
+            open_validated_hint_scan_page(&backend, &manifest, &range, None, limits)
+                .await
+                .expect("hint page");
+        let mut page = partition_hinted(&mut txn, &manifest, hints)
+            .await
+            .expect("page classifies");
+        page.corrupt.sort();
+        assert_eq!(page.actionable, [(tree, pk(5), actionable)]);
+        assert_eq!(page.stale, [(tree, pk(1), Some(healthy))]);
+        assert_eq!(page.corrupt, corrupt);
+
+        let candidates = [bad_header, pk(1), bad_counter, bad_hint, pk(5)].map(|pk| (tree, pk));
+        let batch = confirm_hint_batch(&backend, &manifest, &candidates)
+            .await
+            .expect("batch confirms");
+        assert_eq!(batch.actionable, [(tree, pk(5), actionable)]);
+        assert_eq!(batch.stale, [(tree, pk(1), Some(healthy))]);
+        assert_eq!(batch.corrupt, corrupt);
+
+        // An index without Tree Key fields has only Tree ID 1.
+        rows.insert(keys::maintenance_hint_key(index, tid(2), pk(1)), *b"");
+        let backend = MockBackend::new().with_items(rows.rows());
+        assert_eq!(
+            open_validated_hint_scan_page(&backend, &manifest, &range, None, limits)
+                .await
+                .map(|_| ())
+                .expect_err("foreign hint key")
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        rows.insert(keys::manifest_key(index), *b"junk");
+        let backend = MockBackend::new().with_items(rows.rows());
+        assert_eq!(
+            confirm_hint_batch(&backend, &manifest, &candidates)
+                .await
+                .expect_err("corrupt Manifest")
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 
     #[test]

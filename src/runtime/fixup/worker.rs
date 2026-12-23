@@ -101,6 +101,10 @@ pub(super) async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
             };
             let span = trace::fixup_span(offer.key.index, offer.key.partition, offer.key.tree_id);
             let outcome = drive(inner, &offer).instrument(span).await;
+            if outcome.error == Some(ErrorKind::Corruption) {
+                let key = &offer.key;
+                trace::fixup_corruption(key.index, Some((key.tree_id, key.partition)));
+            }
             let execution = outcome.execution;
             running.outcome = Some(outcome);
             execution
