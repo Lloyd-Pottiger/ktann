@@ -49,6 +49,7 @@ pub(crate) mod compute;
 
 pub(crate) mod bulk;
 pub(crate) mod fixup;
+mod index_drops;
 pub(crate) mod key_pool;
 pub(crate) mod lifecycle;
 pub(crate) mod reads;
@@ -171,6 +172,7 @@ impl<B: Backend> Runtime<B> {
                     fixups,
                     maintenance_cancel,
                     key_pool: Arc::new(key_pool::KeyPool::new()),
+                    opened_names: index_drops::OpenedNames::default(),
                     activity: AtomicUsize::new(0),
                     backend: AsyncRwLock::new(Some(Arc::new(backend))),
                     terminal: Notify::new(),
@@ -206,6 +208,13 @@ impl<B: Backend> Runtime<B> {
     #[cfg(feature = "test-support")]
     pub(crate) fn inner(&self) -> &Arc<RuntimeInner<B>> {
         &self.handle.inner
+    }
+
+    /// Bytes this Runtime caches for one Logical Index outside the `Record` tier.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn cached_index_bytes(&self, index: LogicalIndexId) -> u64 {
+        self.handle.inner.partition_cache.index_bytes(index)
     }
 
     /// Creates one Logical Index and returns a cloneable Active handle.
@@ -251,16 +260,21 @@ impl<B: Backend> Runtime<B> {
         let options = self.operation.clone();
         let name = IndexName::new(name)?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
-        let manifest = self
-            .handle
-            .inner
+        let inner = &self.handle.inner;
+        let before = inner.opened_names.get(&name);
+        let manifest = inner
             .run_borrowed_read_inline(
                 Operation::OpenIndex,
                 None,
                 options,
                 async |backend, opts| lifecycle::open_index(backend, opts, &name, retry).await,
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                if error.kind() == ErrorKind::IndexNotFound {
+                    inner.name_unmapped(&name, before);
+                }
+            })?;
         Index::new_with_maintenance_scan(Arc::clone(&self.handle), name, manifest, true)
     }
 
@@ -273,13 +287,19 @@ impl<B: Backend> Runtime<B> {
         let options = self.operation.clone();
         let name = IndexName::new(name)?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
+        let inner = &self.handle.inner;
+        let before = inner.opened_names.get(&name);
+        let target = name.clone();
         let dropped_id = self
             .run_foreground(Operation::DropIndex, None, options, async |context| {
-                lifecycle::drop_index_bound(context, name, retry, None, Operation::DropIndex).await
+                lifecycle::drop_index_bound(context, target, retry, None, Operation::DropIndex)
+                    .await
             })
             .await?;
-        if let Some(id) = dropped_id {
-            self.handle.inner.unregister_index_for_maintenance(id);
+        // Another Runtime may have dropped or rebuilt what this one had opened.
+        inner.name_unmapped(&name, before);
+        if dropped_id != before {
+            inner.name_unmapped(&name, dropped_id);
         }
         Ok(())
     }
@@ -884,6 +904,8 @@ pub(crate) struct RuntimeInner<B: Backend> {
     maintenance_cancel: CancellationToken,
     /// ADR 0013 process-local index-wide `TreeId` / `PartitionKey` reservation pool.
     key_pool: Arc<key_pool::KeyPool>,
+    /// What recently opened Index Names resolved to, to notice remote drops.
+    opened_names: index_drops::OpenedNames,
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
     activity: AtomicUsize,

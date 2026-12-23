@@ -208,20 +208,21 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             && !queue_closed
             && let Some(out) = outcome
         {
-            let eff = lock(&maint.control).apply_worker_outcome(
-                self.offer,
-                &out,
-                batch.saturated > 0,
-                self.inner.config(),
-                Instant::now(),
-            );
-            wake_scanner |= eff.wake_scanner;
-            if eff.evict_index {
-                self.inner.evict_index_caches(self.offer.key.index);
-            }
-            if let Some(sat) = eff.saturated {
-                metrics::fixup_recovery_saturated(sat.error_kind);
-                trace::fixup_recovery_backoff_saturated(sat.index, sat.error_kind, sat.attempt);
+            if out.error == Some(ErrorKind::IndexNotFound) {
+                self.inner.release_dropped_index(self.offer.key.index);
+            } else {
+                let eff = lock(&maint.control).apply_worker_outcome(
+                    self.offer,
+                    &out,
+                    batch.saturated > 0,
+                    self.inner.config(),
+                    Instant::now(),
+                );
+                wake_scanner |= eff.wake_scanner;
+                if let Some(sat) = eff.saturated {
+                    metrics::fixup_recovery_saturated(sat.error_kind);
+                    trace::fixup_recovery_backoff_saturated(sat.index, sat.error_kind, sat.attempt);
+                }
             }
         }
         if wake_scanner {

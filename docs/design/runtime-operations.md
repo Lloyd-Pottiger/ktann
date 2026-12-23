@@ -48,6 +48,30 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   `RuntimeConfig::routing_working_bytes` across retained frontier state and the
   candidate pool ([Search](search.md#internal-bodies-and-childdelta-catch-up)).
 
+### Dropped indexes
+
+A Runtime holds Partition Cache entries, pooled keys, a maintenance
+registration, and pending Fixups for each Logical Index it uses. It releases all
+of them, except cached Records ([Search](search.md#8-partition-cache)), once it
+has proof that the index is gone:
+
+- `drop_index` completed. The index that the Index Name resolved to before is
+  gone too, even if another Runtime dropped it;
+- an operation on an open `Index` handle, or maintenance, found the Index
+  Manifest absent (`IndexNotFound`). Only the first such operation per opened
+  handle and its clones releases, because releasing scans the cache;
+- a handle was created for a newer Logical Index under the same Index Name, or
+  `open_index` found the name unmapped. The Runtime remembers what the `1,024`
+  most recently opened names resolved to. IDs only grow, so concurrent opens
+  that finish out of order cannot release the newer index.
+
+Any other failure, including `IndexBuilding`, releases nothing. This evidence
+comes from reads the caller already makes: there is no polling, and successful
+searches do no extra work. Without maintenance workers, or without a background
+hint sweep, a Runtime therefore does not notice the remote drop of an index that
+it neither uses nor names again, such as one replaced under a different name.
+The dead bodies of such indexes can together fill the cache budget.
+
 ## 2. Shutdown
 
 Shutdown is idempotent:

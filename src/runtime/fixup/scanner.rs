@@ -80,7 +80,6 @@ pub(super) struct SaturatedRecovery {
 #[derive(Default)]
 pub(super) struct WorkerControlEffect {
     pub(super) wake_scanner: bool,
-    pub(super) evict_index: bool,
     pub(super) saturated: Option<SaturatedRecovery>,
 }
 
@@ -527,11 +526,6 @@ impl ScannerControl {
         }
         let index = offer.key.index;
         let part = (offer.key.tree_id, offer.key.partition);
-        if out.error == Some(ErrorKind::IndexNotFound) {
-            self.unregister_index(index);
-            eff.evict_index = true;
-            return eff;
-        }
         // Only a transient failure (re-inserted below) keeps the key exempt
         // from remote-progress deferral.
         self.retry_owned.remove(&offer.key);
@@ -1219,9 +1213,8 @@ async fn run_scanner_work<B: Backend>(
             }
         }
         Err(error) if error.kind() == ErrorKind::IndexNotFound => {
-            lock(&maint.control).unregister_index(index);
             probes.last_seen.retain(|k, _| k.index != index);
-            inner.evict_index_caches(index);
+            inner.release_dropped_index(index);
         }
         Err(error) => {
             if error.kind() == ErrorKind::Corruption {

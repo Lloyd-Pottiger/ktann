@@ -578,6 +578,18 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
         total_freed
     }
 
+    /// Accounted bytes of every entry whose key satisfies `pred`.
+    #[cfg(feature = "test-support")]
+    pub(super) fn matching_bytes(&self, pred: impl Fn(&K) -> bool) -> u64 {
+        (0..N)
+            .map(|s| {
+                let shard = self.read_shard(s);
+                let matching = shard.slots.iter().filter(|slot| pred(&slot.key));
+                matching.map(|slot| slot.bytes).sum::<u64>()
+            })
+            .sum()
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         (0..N).map(|s| self.read_shard(s).slots.len()).sum()
