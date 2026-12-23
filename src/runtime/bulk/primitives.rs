@@ -76,8 +76,13 @@ where
         CommitSizing::new(options, env.budget).lanes_within(options.memory_bytes as u64 / 2);
     let (pipeline, sender) = ChunkCommitPipeline::new(env, lanes);
     let unit_sender = sender.for_unit(unit, attempt);
+    let body = env
+        .admission
+        .run(sender.stop().control(), move |ctrl| {
+            emit(ctrl, &unit_sender)
+        })
+        .await;
     drop(sender);
-    let body = env.spawn_cpu(move |ctrl| emit(ctrl, &unit_sender)).await;
     let output = pipeline.finish(body).await?;
     Ok((attempt, output))
 }

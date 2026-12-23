@@ -12,10 +12,10 @@
 //! any parallelism.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
@@ -46,6 +46,7 @@ use super::{
     BulkContext, BulkWriteCommit, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit,
     check_in_flight_fence, effective_budget, read_build_pair, retry_write_loop,
 };
+use crate::runtime::{check_control, lock_mutex, wait_for_cancellation, wait_for_deadline};
 
 /// Maximum internal nodes encoded together in one upper-tree batch.
 const UPPER_NODE_BATCH: usize = 64;
@@ -164,7 +165,7 @@ impl<B: Backend> StageEnv<B> {
             manifest: manifest.clone(),
             fence,
             budget,
-            retry: bulk.retry(),
+            retry: RetryPolicy::for_build_units(),
         })
     }
 
@@ -177,37 +178,53 @@ impl<B: Backend> StageEnv<B> {
 
     /// Opens an index-bound write transaction, warms and protects `(Manifest, BuildState,
     /// UnitAttempt(unit))`, verifies `self.fence`, and returns `(txn, current_attempt)`.
+    ///
+    /// Cancellation and the deadline interrupt it, because FoundationDB may queue a
+    /// batch-priority transaction for as long as the cluster is overloaded. Nothing has been
+    /// sent to commit yet, so abandoning it is safe.
     async fn open_unit_txn(
         &self,
         unit: u32,
         write_mode: WriteMode,
     ) -> Result<(WriteLogicalTxn<'_, B::WriteTxn<'_>>, Option<UnitAttempt>)> {
-        let id = self.manifest.logical_index_id();
-        let raw = self
-            .backend
-            .begin_write_with(TxnPriority::Background, write_mode)
-            .await?;
-        let mut txn = WriteLogicalTxn::for_index(
-            raw,
-            &self.manifest,
-            self.backend.hard_limits(),
-            self.budget,
-        );
-        let [m, s, attempt_raw]: [Option<Bytes>; 3] = txn
-            .batch_get_raw_for_update(vec![
-                Bytes::from(keys::manifest_key(id)),
-                Bytes::from(keys::build_state_key(id)),
-                Bytes::from(keys::unit_attempt_key(id, unit)),
-            ])
-            .await?
-            .try_into()
-            .map_err(|_| Error::new(ErrorKind::Backend))?;
-        check_in_flight_fence(m.as_deref(), s.as_deref(), &self.manifest, self.fence)?;
-        let current = attempt_raw
-            .as_deref()
-            .map(UnitAttempt::decode)
-            .transpose()?;
-        Ok((txn, current))
+        let open = async {
+            let id = self.manifest.logical_index_id();
+            let raw = self
+                .backend
+                .begin_write_with(TxnPriority::Background, write_mode)
+                .await?;
+            let mut txn = WriteLogicalTxn::for_index(
+                raw,
+                &self.manifest,
+                self.backend.hard_limits(),
+                self.budget,
+            );
+            let [m, s, attempt_raw]: [Option<Bytes>; 3] = txn
+                .batch_get_raw_for_update(vec![
+                    Bytes::from(keys::manifest_key(id)),
+                    Bytes::from(keys::build_state_key(id)),
+                    Bytes::from(keys::unit_attempt_key(id, unit)),
+                ])
+                .await?
+                .try_into()
+                .map_err(|_| Error::new(ErrorKind::Backend))?;
+            check_in_flight_fence(m.as_deref(), s.as_deref(), &self.manifest, self.fence)?;
+            let current = attempt_raw
+                .as_deref()
+                .map(UnitAttempt::decode)
+                .transpose()?;
+            Ok((txn, current))
+        };
+        tokio::select! {
+            biased;
+            () = wait_for_cancellation(self.control.cancellation()) => {
+                Err(Error::new(ErrorKind::Cancelled))
+            }
+            () = wait_for_deadline(self.control.deadline()) => {
+                Err(Error::new(ErrorKind::DeadlineExceeded))
+            }
+            opened = open => opened,
+        }
     }
 
     /// Executes one write-transaction closure fenced on `(Manifest, BuildState, UnitAttempt)`
@@ -563,7 +580,7 @@ pub(crate) struct ChunkCommitSender<B: Backend> {
     tx: tokio::sync::mpsc::Sender<CommitItem<B::BulkRun>>,
     backend: Arc<B>,
     budget: AdmissionBudget,
-    failed: Arc<AtomicBool>,
+    stop: Arc<PipelineStop>,
 }
 
 impl<B: Backend> Clone for ChunkCommitSender<B> {
@@ -572,7 +589,7 @@ impl<B: Backend> Clone for ChunkCommitSender<B> {
             tx: self.tx.clone(),
             backend: Arc::clone(&self.backend),
             budget: self.budget,
-            failed: Arc::clone(&self.failed),
+            stop: Arc::clone(&self.stop),
         }
     }
 }
@@ -594,10 +611,43 @@ impl<B: Backend> Clone for UnitChunkSender<B> {
     }
 }
 
-/// Stand-in error a producer returns once a commit lane failed; the lane's own error
-/// always exists then, and [`ChunkCommitPipeline::finish`] reports it instead.
-fn lane_failed() -> Error {
-    Error::new(ErrorKind::Other)
+/// The stop scope shared by a pipeline's lanes and the units feeding it: the first failure of
+/// any of them interrupts all the others, wherever they wait or compute.
+pub(crate) struct PipelineStop {
+    /// The caller's control under a child cancellation that the first failure triggers.
+    control: OperationOptions,
+    interrupt: CancellationToken,
+    first_error: Mutex<Option<Error>>,
+}
+
+impl PipelineStop {
+    pub(crate) fn new(control: &OperationOptions) -> Self {
+        let interrupt = control
+            .cancellation()
+            .map_or_else(CancellationToken::new, CancellationToken::child_token);
+        Self {
+            control: control.clone().with_cancellation(interrupt.clone()),
+            interrupt,
+            first_error: Mutex::new(None),
+        }
+    }
+
+    /// Control that everything in this scope runs under.
+    pub(crate) fn control(&self) -> &OperationOptions {
+        &self.control
+    }
+
+    /// Records `error` if it is the first failure, before interrupting everyone else, whose
+    /// resulting `Cancelled` errors therefore never replace it.
+    pub(crate) fn fail(&self, error: Error) {
+        lock_mutex(&self.first_error).get_or_insert(error);
+        self.interrupt.cancel();
+    }
+
+    /// Takes the first failure, if any.
+    pub(crate) fn take_error(&self) -> Option<Error> {
+        lock_mutex(&self.first_error).take()
+    }
 }
 
 impl<B: Backend> ChunkCommitSender<B> {
@@ -610,14 +660,10 @@ impl<B: Backend> ChunkCommitSender<B> {
         }
     }
 
-    /// Fails with a stand-in error once a commit lane has failed, so producers stop
-    /// computing output that can no longer commit. Unit bodies fold this into their
-    /// cancellation `check`.
-    pub(crate) fn ensure_open(&self) -> Result<()> {
-        if self.failed.load(Ordering::Acquire) {
-            return Err(lane_failed());
-        }
-        Ok(())
+    /// This pipeline's stop scope. Units run under it, so that a failed lane or sibling unit
+    /// interrupts them.
+    pub(crate) fn stop(&self) -> &Arc<PipelineStop> {
+        &self.stop
     }
 }
 
@@ -632,15 +678,10 @@ impl<B: Backend> UnitChunkSender<B> {
         self.sender.budget
     }
 
-    /// Fails with a stand-in error once a commit lane has failed.
-    fn ensure_open(&self) -> Result<()> {
-        self.sender.ensure_open()
-    }
-
     /// Queues one pre-sized strictly ascending chunk or staged bulk run for
     /// commit under `(unit, attempt)`.
     fn send_batch_blocking(&self, batch: EmittedBatch<B::BulkRun>) -> Result<()> {
-        self.ensure_open()?;
+        check_control(self.sender.stop.control())?;
         let is_empty = match &batch {
             EmittedBatch::Chunk(kvs) => kvs.is_empty(),
             EmittedBatch::BulkRun(run) => run.is_empty(),
@@ -648,8 +689,8 @@ impl<B: Backend> UnitChunkSender<B> {
         if is_empty {
             return Ok(());
         }
-        // The receiver closes only after a lane failed (or every lane died), so
-        // `finish` has the real error to report.
+        // The receiver closes only after a lane failed or every lane died, which `finish`
+        // reports.
         self.sender
             .tx
             .blocking_send(CommitItem {
@@ -657,7 +698,7 @@ impl<B: Backend> UnitChunkSender<B> {
                 attempt: self.attempt,
                 payload: batch,
             })
-            .map_err(|_| lane_failed())
+            .map_err(|_| Error::new(ErrorKind::Other))
     }
 }
 
@@ -668,8 +709,8 @@ impl<B: Backend> UnitChunkSender<B> {
 ///
 /// The lanes stop once every [`ChunkCommitSender`] is dropped and the queue drains.
 pub(crate) struct ChunkCommitPipeline {
-    failed: Arc<AtomicBool>,
-    workers: tokio::task::JoinSet<Result<()>>,
+    stop: Arc<PipelineStop>,
+    workers: tokio::task::JoinSet<()>,
 }
 
 impl ChunkCommitPipeline {
@@ -678,70 +719,52 @@ impl ChunkCommitPipeline {
         let (tx, rx) =
             tokio::sync::mpsc::channel::<CommitItem<B::BulkRun>>(COMMIT_QUEUE_CHUNKS as usize);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
-        let failed = Arc::new(AtomicBool::new(false));
-        let mut workers = tokio::task::JoinSet::<Result<()>>::new();
+        let stop = Arc::new(PipelineStop::new(&env.control));
+        let mut lane_env = env.clone();
+        lane_env.control = stop.control.clone();
+        let mut workers = tokio::task::JoinSet::new();
         for _ in 0..lanes {
-            let (rx_c, env_c, failed_c) = (Arc::clone(&rx), env.clone(), Arc::clone(&failed));
+            let (rx_c, env_c, stop_c) = (Arc::clone(&rx), lane_env.clone(), Arc::clone(&stop));
             workers.spawn(async move {
-                while !failed_c.load(Ordering::Acquire) {
-                    let res = async {
-                        crate::runtime::check_control(&env_c.control)?;
+                let drained: Result<()> = async {
+                    loop {
+                        check_control(&env_c.control)?;
                         let Some(item) = rx_c.lock().await.recv().await else {
-                            return Ok(false);
+                            return Ok(());
                         };
                         env_c.commit_item(item).await?;
-                        Ok(true)
-                    }
-                    .await;
-                    match res {
-                        Ok(true) => {}
-                        Ok(false) => return Ok(()),
-                        Err(e) => {
-                            failed_c.store(true, Ordering::Release);
-                            rx_c.lock().await.close();
-                            return Err(e);
-                        }
                     }
                 }
-                Ok(())
+                .await;
+                if let Err(error) = drained {
+                    stop_c.fail(error);
+                    // Unblocks a producer waiting to send.
+                    rx_c.lock().await.close();
+                }
             });
         }
         let sender = ChunkCommitSender {
             tx,
             backend: Arc::clone(&env.backend),
             budget: env.budget,
-            failed: Arc::clone(&failed),
+            stop: Arc::clone(&stop),
         };
-        (Self { failed, workers }, sender)
+        (Self { stop, workers }, sender)
     }
 
     /// Drains every lane once the producers finished with `body`, first stopping the lanes
-    /// when `body` failed, and returns the first failure, preferring the lane error when a
-    /// lane had already failed before `body` finished (`body` may then hold the stand-in
-    /// error that stopped it or a failure of its own), otherwise `body`'s error.
+    /// when `body` failed, and returns the first failure of the pipeline's stop scope, if any.
     pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
-        let lane_failed_first = self.failed.load(Ordering::Acquire);
-        if body.is_err() {
-            self.failed.store(true, Ordering::Release);
-        }
-        let mut first_err: Option<Error> = None;
-        while let Some(res) = self.workers.join_next().await {
-            if let Err(e) = res
-                .map_err(|e| Error::with_source(ErrorKind::Other, e))
-                .and_then(|r| r)
-                && first_err.is_none()
-            {
-                first_err = Some(e);
+        let output = body.map_err(|error| self.stop.fail(error));
+        while let Some(lane) = self.workers.join_next().await {
+            if let Err(panic) = lane {
+                self.stop.fail(Error::with_source(ErrorKind::Other, panic));
             }
         }
-        match (body, first_err) {
-            (Err(body_err), Some(lane_err)) => Err(if lane_failed_first {
-                lane_err
-            } else {
-                body_err
-            }),
-            (Err(error), None) | (Ok(_), Some(error)) => Err(error),
-            (Ok(value), None) => Ok(value),
+        match (self.stop.take_error(), output) {
+            (None, Ok(output)) => Ok(output),
+            // A failed `body` recorded an error above, so the default is never used.
+            (error, _) => Err(error.unwrap_or_else(|| Error::new(ErrorKind::Other))),
         }
     }
 }
@@ -1036,8 +1059,8 @@ impl UnitContext<'_> {
     /// returns the unsealed [`UnitTally`], per-bucket locations, and optional `ShardUpper`
     /// entries after flushing tails.
     ///
-    /// `check` also fails once a commit lane of `sender` failed, so the body stops computing
-    /// promptly; [`ChunkCommitPipeline::finish`] then reports the lane's error.
+    /// `check` must observe [`PipelineStop::control`], so that the body stops computing
+    /// once a commit lane failed.
     pub(crate) fn emit_shard<B: Backend>(
         &self,
         prepared: PreparedShard,
@@ -1045,10 +1068,6 @@ impl UnitContext<'_> {
         check: Check<'_>,
     ) -> Result<ShardEmitOutput> {
         let PreparedShard { shard, role, built } = prepared;
-        let check: Check<'_> = &|| {
-            check()?;
-            sender.ensure_open()
-        };
         check()?;
         let mut leaf_locs = Vec::with_capacity(built.leaves.len());
         let mut flush = |batch| sender.send_batch_blocking(batch);
@@ -1206,10 +1225,6 @@ impl UnitContext<'_> {
         sender: &UnitChunkSender<B>,
         check: Check<'_>,
     ) -> Result<UnitTally> {
-        let check: Check<'_> = &|| {
-            check()?;
-            sender.ensure_open()
-        };
         check()?;
         let (tree_key, tree_id) = self.heavy_tree(prepared.tree)?;
         let mut flush = |batch| sender.send_batch_blocking(batch);
@@ -1291,8 +1306,8 @@ pub(crate) enum SortedRecordSource<'a> {
 /// or a vector, field, or payload whose record fingerprint differs from the routed row's)
 /// mean the caller's source changed since Scatter and fail before that record's KVs are
 /// sent, with `InvalidArgument` in both record forms; spilled frames are a copy of that
-/// source, so only undecodable spill bytes are `Corruption`. Like [`UnitContext::emit_shard`],
-/// `check` also fails once a commit lane of `sender` failed.
+/// source, so only undecodable spill bytes are `Corruption`. `check` is that of
+/// [`UnitContext::emit_shard`].
 pub(crate) fn emit_records_verified<B: Backend>(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
@@ -1301,11 +1316,6 @@ pub(crate) fn emit_records_verified<B: Backend>(
     sender: &UnitChunkSender<B>,
     check: Check<'_>,
 ) -> Result<UnitTally> {
-    let check: Check<'_> = &|| {
-        check()?;
-        sender.ensure_open()
-    };
-
     let mut flush = |batch| sender.send_batch_blocking(batch);
     let mut emitter = RecordBatchEmitter::new(
         manifest,
@@ -1368,7 +1378,7 @@ mod tests {
 
     use super::*;
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
-    use crate::storage::test_support::{FailingBackend, test_manifest};
+    use crate::storage::test_support::{FailingBackend, MockBackend, test_manifest};
 
     /// Lanes grow with memory up to parallelism, never charge more than they were given, and
     /// one lane remains however little that is.
@@ -1398,13 +1408,11 @@ mod tests {
         assert_eq!(sizing.lanes_within(4_096 * MIB), MAX_WRITER_LANES);
     }
 
-    /// Once a commit lane fails, a producer's next `check` or send fails with the
-    /// stand-in error, so units stop computing output that can no longer commit, and
-    /// `finish` reports the lane's own error instead of the stand-in.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_lane_stops_producers_and_finish_reports_its_error() {
-        let env = StageEnv {
-            backend: Arc::new(FailingBackend),
+    /// Environment of a fenced unit over `backend`.
+    fn env<B: Backend>(backend: B) -> StageEnv<B> {
+        let budget = backend.admission_budget();
+        StageEnv {
+            backend: Arc::new(backend),
             control: OperationOptions::default(),
             admission: CpuAdmission(None, std::marker::PhantomData),
             manifest: test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]),
@@ -1413,9 +1421,16 @@ mod tests {
                 map_epoch: 1,
                 shard_map: [0; 32],
             },
-            budget: FailingBackend.admission_budget(),
-            retry: RetryPolicy::from_config(&RuntimeConfig::default()),
-        };
+            budget,
+            retry: RetryPolicy::for_build_units(),
+        }
+    }
+
+    /// Once a commit lane fails, a producer's next check or send fails, so units stop
+    /// computing output that can no longer commit, and `finish` reports the lane's error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_lane_stops_producers_and_finish_reports_its_error() {
+        let env = env(FailingBackend);
         let (pipeline, sender) = ChunkCommitPipeline::new(&env, 2);
         let unit_sender = sender.for_unit(0, UnitAttempt::FIRST);
         drop(sender);
@@ -1427,26 +1442,17 @@ mod tests {
             )]))?;
             // A unit keeps computing while its check passes; the lane failure stops it.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while unit_sender.ensure_open().is_ok() {
+            while check_control(unit_sender.sender.stop.control()).is_ok() {
                 assert!(
                     Instant::now() < deadline,
                     "lane failure never reached the producer"
                 );
                 std::thread::yield_now();
             }
-            let stopped = unit_sender.ensure_open().unwrap_err();
-            assert_eq!(stopped.kind(), lane_failed().kind());
-            assert_eq!(
-                unit_sender
-                    .send_batch_blocking(EmittedBatch::Chunk(vec![(
-                        Bytes::from_static(b"k2"),
-                        Bytes::new()
-                    )]))
-                    .unwrap_err()
-                    .kind(),
-                stopped.kind()
-            );
-            Err(stopped)
+            unit_sender.send_batch_blocking(EmittedBatch::Chunk(vec![(
+                Bytes::from_static(b"k2"),
+                Bytes::new(),
+            )]))
         })
         .await
         .unwrap();
@@ -1454,6 +1460,38 @@ mod tests {
             pipeline.finish(body).await.unwrap_err().kind(),
             ErrorKind::Backend
         );
+    }
+
+    /// A unit's failure reaches a sibling that is blocked on the full queue because the
+    /// backend does not open the lanes' transactions, and `finish` reports it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_unit_unblocks_a_sibling_behind_waiting_lanes() {
+        let env = env(MockBackend::new().with_closed_gate());
+        let (pipeline, sender) = ChunkCommitPipeline::new(&env, 1);
+        let sibling = sender.for_unit(0, UnitAttempt::FIRST);
+        let (sent, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        let blocked = tokio::task::spawn_blocking(move || {
+            loop {
+                sibling.send_batch_blocking(EmittedBatch::Chunk(vec![(
+                    Bytes::from_static(b"k"),
+                    Bytes::from_static(b"v"),
+                )]))?;
+                sent.send(()).unwrap();
+            }
+        });
+        // One chunk is in the lane and one in the queue, so the next send blocks.
+        for _ in 0..2 {
+            sends.recv().await.unwrap();
+        }
+        sender.stop().fail(Error::corruption());
+        drop(sender);
+        let stopped = tokio::time::timeout(Duration::from_secs(20), async {
+            let sibling: Result<()> = blocked.await.unwrap();
+            pipeline.finish(sibling).await
+        })
+        .await
+        .expect("a failed unit must not wait for the lanes to commit");
+        assert_eq!(stopped.unwrap_err().kind(), ErrorKind::Corruption);
     }
 
     #[test]

@@ -3,12 +3,12 @@
 //! receipt and artifact sets that must fail before the index becomes Active.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, GetOptions,
+    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, Error, ErrorKind, GetOptions,
     LogicalIndexId, Metric, PartitionKey, PayloadProjection, Record, RuntimeConfig, SampledSource,
     TreeId,
 };
@@ -805,6 +805,80 @@ async fn stalled_commits_bound_emitted_bytes_by_worker_memory() {
     receipts.push(receipt.unwrap());
     let index = job.publish(receipts).await.unwrap();
     assert_verified(&index, Some(2_000)).await;
+    runtime.shutdown().await.unwrap();
+}
+
+/// A unit whose record stream fails while its commit lanes wait for a throttled backend
+/// reports that failure without waiting out the throttle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unit_failure_interrupts_throttled_commit_lanes() {
+    let throttling = Arc::new(AtomicBool::new(false));
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let (throttling_c, rejected_c) = (Arc::clone(&throttling), Arc::clone(&rejected));
+    let backend = HookBackend::new(MemoryBackend::new()).on_before_write(move |_| {
+        let reject = throttling_c.load(Ordering::SeqCst);
+        if reject {
+            rejected_c.fetch_add(1, Ordering::SeqCst);
+        }
+        async move {
+            if reject {
+                return Err(Error::new(ErrorKind::RetryableAbort));
+            }
+            Ok(())
+        }
+    });
+    let runtime = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
+    let job = runtime
+        .start_bulk_build("bulk", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let engine = Engine {
+        workers: vec![job.clone()],
+        records: Arc::new((0..64).map(record).collect()),
+        build_options: construction_options(),
+        options: vec![BulkWorkerOptions::new()],
+    };
+    let (prepared, grant, _) = engine.load(Faults::default()).await.unwrap();
+    let map = &prepared.map;
+    let (unit, bucket) = map
+        .units()
+        .iter()
+        .find_map(|u| match u.kind {
+            UnitKind::EmitRecords { bucket } => Some((u.id, bucket)),
+            _ => None,
+        })
+        .unwrap();
+    let mut records = Engine::<HookBackend>::bucket_records(&engine.records, map, bucket);
+    records.truncate(8);
+
+    // The stream starts the throttle once the unit owns its attempt, and fails only after a
+    // lane has met it.
+    let failure = std::iter::once_with(move || {
+        while rejected.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(Error::new(ErrorKind::Corruption))
+    });
+    let source = records
+        .into_iter()
+        .map(move |record| {
+            throttling.store(true, Ordering::SeqCst);
+            Ok(record)
+        })
+        .chain(failure);
+    let options = BulkWorkerOptions::new()
+        .with_parallelism(16)
+        .and_then(|options| options.with_txn_limits(7, 2_048))
+        .unwrap();
+    let locations = prepared.store.locations_for(map, unit).into_iter().map(Ok);
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        job.emit_records(&grant, map, unit, locations, source, &options),
+    )
+    .await
+    .expect("a failed unit must not wait out the throttle")
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Corruption);
     runtime.shutdown().await.unwrap();
 }
 
