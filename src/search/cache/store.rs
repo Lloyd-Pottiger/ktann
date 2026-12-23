@@ -6,7 +6,8 @@
 //! - **Internal tier** (`N = 16`): `(level, Arc<InternalBody>)` routing bodies
 //!   without outer wrapper indirection, enforcing global `capacity_bytes`
 //!   across shards and returning older cached epochs on `StaleMiss` for
-//!   `ChildDelta` catch-up.
+//!   `ChildDelta` catch-up. Bodies left unread while the lower tiers turn over
+//!   age out, so dead ones cannot hold capacity.
 //! - **Leaf tier** (`N = 16`): `Arc<LeafBody>` entries with any-epoch peeks
 //!   (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup warm-wave
 //!   reuse (`resolve_leaf_batch_with_peeked`).
@@ -55,6 +56,18 @@ use super::leaf::LeafBody;
 
 /// Number of cache-line-aligned shards across all cache tiers.
 pub(super) const NUM_SHARDS: usize = 16;
+
+/// `Leaf` and `Record` turnover between two aging passes over the `Internal`
+/// tier: `capacity_bytes * INTERNAL_AGING_CAPACITIES`, but at least
+/// `INTERNAL_AGING_MIN_BYTES`.
+///
+/// An evicted live body was unread for at least one interval and costs one
+/// reload. `Internal` never exceeds `capacity_bytes`, so the multiple bounds
+/// those reloads to `1 / 16` of the bytes the lower tiers already reload. The
+/// minimum keeps an interval at a hundred or so searches: one search alone can
+/// turn over about 10 MiB of leaves, several times a small cache.
+const INTERNAL_AGING_CAPACITIES: u64 = 16;
+const INTERNAL_AGING_MIN_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Bounded immutable `LeafCenter` cache limits derived from `capacity_bytes`
 /// (`0` disables caching; otherwise `capacity_bytes / 16` clamped to
@@ -630,6 +643,9 @@ pub(crate) struct PartitionCache {
     internal: ShardedClock<BodyKey, (u32, Arc<InternalBody>), NUM_SHARDS>,
     leaves: ShardedClock<BodyKey, Arc<LeafBody>, NUM_SHARDS>,
     records: ShardedClock<RecordKey, CachedRecord, NUM_SHARDS>,
+    /// `Leaf` and `Record` bytes evicted or refused since the last `Internal`
+    /// aging pass (see [`Self::note_turnover`]).
+    turnover_bytes: AtomicU64,
     /// Last byte total published to the process-global `ktann.cache.bytes`
     /// additive gauge; synchronized on install/evict and subtracted on drop so
     /// multiple `Runtime` instances in one process compose without overwriting.
@@ -667,6 +683,7 @@ impl PartitionCache {
             internal: ShardedClock::new(),
             leaves: ShardedClock::new(),
             records: ShardedClock::new(),
+            turnover_bytes: AtomicU64::new(0),
             published_bytes: Mutex::new(0),
             leaf_center_capacity_bytes,
             leaf_centers: ShardedClock::new(),
@@ -699,17 +716,20 @@ impl PartitionCache {
         let mut evicted_records = Vec::new();
         let mut evicted_leaves = Vec::new();
         let mut evicted_internal = Vec::new();
+        let mut turnover = 0_u64;
         for &tier in order {
             if total() <= target_bytes {
                 break;
             }
             match tier {
                 GlobalTier::Record => {
-                    self.records
-                        .trim_excess(target_bytes, &total, &mut evicted_records);
+                    turnover +=
+                        self.records
+                            .trim_excess(target_bytes, &total, &mut evicted_records);
                 }
                 GlobalTier::Leaf => {
-                    self.leaves
+                    turnover += self
+                        .leaves
                         .trim_excess(target_bytes, &total, &mut evicted_leaves);
                 }
                 GlobalTier::Internal => {
@@ -721,6 +741,34 @@ impl PartitionCache {
         drop(evicted_records);
         drop(evicted_leaves);
         drop(evicted_internal);
+        self.note_turnover(turnover);
+    }
+
+    /// Charges `bytes` of `Leaf` or `Record` entries that capacity pressure
+    /// evicted or refused, and ages the `Internal` tier once per
+    /// [`INTERNAL_AGING_CAPACITIES`] interval of them.
+    ///
+    /// `Internal` outranks both lower tiers, so a body nobody reads again (a
+    /// retired partition, or a dropped index) would otherwise hold capacity
+    /// until restart. Aging evicts such bodies while every body read between
+    /// passes keeps strict priority. Measuring idleness in turnover needs no
+    /// clock and no work on a hit, and stops when nothing presses on capacity.
+    fn note_turnover(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let interval = self
+            .capacity_bytes
+            .saturating_mul(INTERNAL_AGING_CAPACITIES)
+            .max(INTERNAL_AGING_MIN_BYTES);
+        let before = self.turnover_bytes.fetch_add(bytes, Ordering::Relaxed);
+        // Only the caller that crosses the interval runs the pass.
+        if before < interval && before.saturating_add(bytes) >= interval {
+            self.turnover_bytes.store(0, Ordering::Relaxed);
+            if self.internal.evict_idle() > 0 {
+                self.sync_cache_bytes_metric();
+            }
+        }
     }
 
     /// Installs `slots` into one global-budgeted `tier`, pre-evicting along
@@ -938,9 +986,9 @@ impl PartitionCache {
 
     /// Evicts a dropped Logical Index from every tier except `Record`.
     ///
-    /// `Internal` and `Leaf` bodies outrank other global-budget entries, so
-    /// dead ones could hold capacity that live lower-priority entries can never
-    /// reclaim. `Record` is the lowest tier: its dead entries yield to any
+    /// This frees the bytes at once. Dead `Internal` bodies would otherwise wait
+    /// for aging, and dead `Leaf` bodies would keep outranking live `Record`
+    /// entries. `Record` is the lowest tier: its dead entries yield to any
     /// install, and scanning its slots, which can number in the millions, would
     /// stall searches on the shard write locks.
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
@@ -1358,7 +1406,8 @@ impl PartitionCache {
     ///
     /// Rejects immediately when `Internal` and `Leaf` leave no residual
     /// capacity; otherwise admits on 1st touch while free space remains and
-    /// requires a 2nd doorkeeper touch once full.
+    /// requires a 2nd doorkeeper touch once full. Callers sum the bytes it
+    /// refuses for [`Self::install_admitted_record_batch`].
     #[inline]
     pub(crate) fn should_admit_record(
         &self,
@@ -1382,8 +1431,14 @@ impl PartitionCache {
     }
 
     /// Publishes a batch of `Record` entries already admitted through
-    /// [`Self::should_admit_record`], evicting strictly within `Record`.
-    pub(crate) fn install_admitted_record_batch(&self, items: Vec<CachedRecordInstall>) {
+    /// [`Self::should_admit_record`], evicting strictly within `Record`, and
+    /// charges the `refused_bytes` of the batch's other misses as turnover.
+    pub(crate) fn install_admitted_record_batch(
+        &self,
+        items: Vec<CachedRecordInstall>,
+        refused_bytes: u64,
+    ) {
+        self.note_turnover(refused_bytes);
         if items.is_empty() {
             return;
         }
@@ -1473,8 +1528,13 @@ impl PartitionCache {
             );
         }
         if !admitted.is_empty() {
-            self.install_admitted_record_batch(admitted);
+            self.install_admitted_record_batch(admitted, 0);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turnover_bytes(&self) -> u64 {
+        self.turnover_bytes.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1654,23 +1714,23 @@ mod tree_directory_tests {
             // Budget fits two entries: pre-eviction frees one entry even if the
             // incoming slot is `SkippedStale` (`installed == 0`).
             let cache_a = PartitionCache::new(entry_bytes * 2);
-            cache_a.install_admitted_record_batch(vec![
-                make_record(1, b"r1", 5),
-                make_record(2, b"r2", 5),
-            ]);
+            cache_a.install_admitted_record_batch(
+                vec![make_record(1, b"r1", 5), make_record(2, b"r2", 5)],
+                0,
+            );
             assert_eq!(cache_a.total_bytes(), entry_bytes * 2);
             assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
 
             // Installing a stale epoch for `r1` alongside a full cache triggers
             // pre-eviction (freeing one slot), then `install_slots` skips `r1`
             // as stale (`installed == 0`): the gauge must drop to actual bytes.
-            cache_a.install_admitted_record_batch(vec![make_record(1, b"r1", 1)]);
+            cache_a.install_admitted_record_batch(vec![make_record(1, b"r1", 1)], 0);
             assert_eq!(cache_a.total_bytes(), entry_bytes);
             assert_eq!(gauge_bytes(), entry_bytes as f64);
 
             // A second `PartitionCache` adds its own bytes instead of overwriting.
             let cache_b = PartitionCache::new(entry_bytes * 2);
-            cache_b.install_admitted_record_batch(vec![make_record(3, b"r3", 1)]);
+            cache_b.install_admitted_record_batch(vec![make_record(3, b"r3", 1)], 0);
             assert_eq!(cache_b.total_bytes(), entry_bytes);
             assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
 
@@ -1681,6 +1741,18 @@ mod tree_directory_tests {
             cache_c.install_internal(id(1), tid(1), pk(1), 1, 2, Arc::new(body));
             assert!(gauge_bytes() > (entry_bytes * 2) as f64);
             cache_c.evict_index(id(1));
+            assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
+
+            // Refused records install nothing, yet the bodies they age out
+            // leave the gauge: a fresh body lasts one pass, not two.
+            let children = [(pk(2), ChildEntry::new(vec![1.0]))];
+            let body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+            let body_bytes = internal_entry_bytes(&body);
+            let cache_d = PartitionCache::new(1 << 20);
+            cache_d.install_internal(id(1), tid(1), pk(1), 1, 2, Arc::new(body));
+            cache_d.install_admitted_record_batch(Vec::new(), INTERNAL_AGING_MIN_BYTES);
+            assert_eq!(gauge_bytes(), (entry_bytes * 2 + body_bytes) as f64);
+            cache_d.install_admitted_record_batch(Vec::new(), INTERNAL_AGING_MIN_BYTES);
             assert_eq!(gauge_bytes(), (entry_bytes * 2) as f64);
 
             // Dropping caches subtracts only their own published bytes.

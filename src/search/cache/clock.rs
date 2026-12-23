@@ -271,11 +271,17 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
         freed
     }
 
-    fn remove_matching(&mut self, pred: &impl Fn(&K) -> bool, evicted: &mut Vec<V>) -> u64 {
+    /// Removes every slot satisfying `pred`, visiting each slot exactly once,
+    /// and returns the bytes freed.
+    fn remove_matching(
+        &mut self,
+        pred: &impl Fn(&mut ClockSlot<K, V>) -> bool,
+        evicted: &mut Vec<V>,
+    ) -> u64 {
         let mut freed = 0_u64;
         let mut idx = 0_usize;
         while idx < self.slots.len() {
-            if pred(&self.slots[idx].key) {
+            if pred(&mut self.slots[idx]) {
                 let (removed_bytes, val) = self.remove_at(idx);
                 evicted.push(val);
                 freed = freed.saturating_add(removed_bytes);
@@ -505,16 +511,18 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
     }
 
     /// Trims entries round-robin across shards without holding more than one
-    /// shard lock until `total_bytes() <= target_bytes` or this tier is empty.
+    /// shard lock until `total_bytes() <= target_bytes` or this tier is empty,
+    /// returning the accounted bytes freed.
     pub(super) fn trim_excess(
         &self,
         target_bytes: u64,
         total_bytes: &impl Fn() -> u64,
         evicted: &mut Vec<V>,
-    ) {
+    ) -> u64 {
         if total_bytes() <= target_bytes || self.used_bytes() == 0 {
-            return;
+            return 0;
         }
+        let mut total_freed = 0_u64;
         let mut shard_idx = if N == 1 {
             0
         } else {
@@ -549,17 +557,39 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             let freed = shard.evict_bytes(target, max_demotions, evicted);
             if freed > 0 {
                 self.used_bytes.fetch_sub(freed, Ordering::AcqRel);
+                total_freed = total_freed.saturating_add(freed);
             }
         }
         if N > 1 && visited > 1 {
             self.evict_cursor.fetch_add(visited - 1, Ordering::Relaxed);
         }
+        total_freed
+    }
+
+    /// Runs one aging pass: evicts every entry whose Clock frequency is already
+    /// zero and decrements the rest, returning the accounted bytes freed.
+    ///
+    /// Unlike [`Self::trim_excess`], the pass visits each entry exactly once
+    /// regardless of byte pressure, so only entries that are not read between
+    /// passes are ever evicted.
+    pub(super) fn evict_idle(&self) -> u64 {
+        self.remove_where(|slot| {
+            let frequency = slot.frequency.get_mut();
+            let idle = *frequency == 0;
+            *frequency = frequency.saturating_sub(1);
+            idle
+        })
     }
 
     /// Removes every entry whose key satisfies `pred`, returning the total
     /// accounted bytes freed while dropping evicted payloads outside every
     /// shard lock.
     pub(super) fn remove_matching(&self, pred: impl Fn(&K) -> bool) -> u64 {
+        self.remove_where(|slot| pred(&slot.key))
+    }
+
+    /// Removes every slot satisfying `pred`, holding one shard lock at a time.
+    fn remove_where(&self, pred: impl Fn(&mut ClockSlot<K, V>) -> bool) -> u64 {
         if self.used_bytes() == 0 {
             return 0;
         }

@@ -188,6 +188,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             let mut uncharged = 0_usize;
             let mut to_install = Vec::new();
             let mut pending_install_bytes = 0_u64;
+            let mut refused_bytes = 0_u64;
             let mut slot = 0_usize;
             while slot < batch_len {
                 let cand_idx = batch_start + slot;
@@ -273,9 +274,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     let tree_id = trees[ready.tree as usize];
                     let entry_bytes = record_entry_bytes(id_bytes.len(), vector_bytes);
                     let key = (index, tree_id, ready.partition, id_bytes);
-                    cache
-                        .should_admit_record(key, entry_bytes, pending_install_bytes)
-                        .then_some((tree_id, ready, entry_bytes))
+                    if cache.should_admit_record(key, entry_bytes, pending_install_bytes) {
+                        Some((tree_id, ready, entry_bytes))
+                    } else {
+                        refused_bytes = refused_bytes.saturating_add(entry_bytes);
+                        None
+                    }
                 } else {
                     None
                 };
@@ -312,9 +316,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             if uncharged > 0 {
                 coop.consume(uncharged * record_work, check).await?;
             }
-            if !to_install.is_empty() {
-                cache.install_admitted_record_batch(to_install);
-            }
+            cache.install_admitted_record_batch(to_install, refused_bytes);
             if stopped {
                 break;
             }
@@ -518,7 +520,7 @@ mod tests {
     use crate::storage::values::{IndexManifest, RecordLocation, VectorRecord};
 
     use super::super::CoopBudget;
-    use super::super::cache::PartitionCache;
+    use super::super::cache::{PartitionCache, record_entry_bytes};
     use super::super::candidates::{LeafRef, SelectedCandidates};
     use super::super::numeric::MetricKernel;
     use super::super::test_support::exact_query;
@@ -1405,6 +1407,33 @@ mod tests {
             .expect("zero-capacity rerank");
             assert_eq!(txn.into_raw().batch_sizes, vec![records.len()]);
         }
+    }
+
+    #[tokio::test]
+    async fn refused_records_count_as_cache_turnover() {
+        let records = fixture_records(4);
+        let manifest = manifest(Metric::L2);
+        let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
+        let vector_bytes = DIMENSION * size_of::<f32>();
+        let entry_bytes = record_entry_bytes(records[0].id.len(), vector_bytes);
+
+        // Room for one record: the doorkeeper refuses the other three.
+        let cache = PartitionCache::new(entry_bytes);
+        let mut txn =
+            ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records)), &manifest);
+        exact_rerank_validated(
+            &mut txn,
+            &cache,
+            &[tree_id(0)],
+            exact_query(kernel, &QUERY),
+            ready_candidates(&records, 1, 5),
+            4,
+            &mut CoopBudget::new(),
+            &|| Ok(()),
+        )
+        .await
+        .expect("rerank");
+        assert_eq!(cache.turnover_bytes(), 3 * entry_bytes);
     }
 
     #[tokio::test]

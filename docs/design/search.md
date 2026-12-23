@@ -540,15 +540,28 @@ use independent clamped budgets:
   find a tree's root with one `TreeManifest` read.
 
 When a Runtime drops a Logical Index, or its maintenance observes a remote drop,
-it evicts that index from every tier except `Record`; a Runtime without
-maintenance workers does not observe remote drops. `Internal` and `Leaf` bodies
-outrank other global-budget entries, so dead ones could hold capacity that live
-lower-priority entries can never reclaim. Dead `Record` entries only yield
+it evicts that index from every tier except `Record`, freeing the bytes at once
+even when nothing presses on capacity. Dead `Record` entries only yield
 capacity, so they age out through Clock instead of a drop scanning every cached
-record under shard write locks. An operation still reading a pre-drop snapshot
-may reinstall bodies it visits after the eviction. Each drop can leave at most
-those bodies behind, and they stay until same- or higher-priority pressure
-evicts them.
+record under shard write locks.
+
+Other bodies die without such an event: a split or merge retires a partition,
+an operation still reading a pre-drop snapshot reinstalls bodies after the
+eviction, and a Runtime without maintenance workers observes no remote drop.
+Dead `Internal` bodies age out whatever killed them. Every
+`max(16 * capacity_bytes, 1 GiB)` of `Leaf` and `Record` bytes that capacity
+pressure evicts or refuses, one aging pass evicts each `Internal` body whose
+Clock frequency is zero and decrements the others, so a body leaves two to four
+passes after its last read. Bodies read between passes are never aged out. A
+live body of a rarely searched index may be, at the cost of one reload; since
+`Internal` never exceeds `capacity_bytes`, such reloads add at most 1/16 to the
+bytes the lower tiers already reload. The 1 GiB minimum spans a hundred or so
+searches in caches that a single search turns over. A hit does no extra work,
+and without capacity pressure nothing ages.
+
+Dead `Leaf` bodies do not age: they yield to other leaves through Clock, but
+hold capacity against `Record` entries until leaf installs or an observed drop
+evict them.
 
 Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets
 and `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
@@ -560,7 +573,8 @@ and `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
 | `Record` | `"record"` | Validated `CachedRecord` (`Arc<[u8]>` canonical little-endian vector bytes for the index's `VectorPrecision` plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
-`Record` -> `Leaf` -> `Internal` via one unified table-driven budget trim:
+`Record` -> `Leaf` -> `Internal`, idle `Internal` bodies aside, via one unified
+table-driven budget trim:
 installs pre-evict lower/eligible tiers to `capacity_bytes - batch_bytes`,
 insert fresh or upgraded slots at `frequency = 1`, and run one post-trim pass
 to enforce `capacity_bytes` globally across all 16 shards (allowing single

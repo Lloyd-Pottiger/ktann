@@ -1442,6 +1442,91 @@ fn tier_eviction_preserves_strict_priority_internal_leaf_record() {
     after_drop.assert_invariants();
 }
 
+/// Bodies of a retired partition, of an index whose drop raced a search, and of
+/// an index dropped by another Runtime are all just never read again. Each kind
+/// of lower-tier pressure must reclaim them without costing a read body.
+#[test]
+fn idle_internal_bodies_age_out_under_pressure_while_read_ones_stay() {
+    const MIB: u64 = 1024 * 1024;
+    let tree = tree_id();
+    // Large shared payloads turn over gigabytes of accounted bytes in few steps.
+    let vector: Arc<[u8]> = vec![0_u8; MIB as usize].into();
+    let rec_bytes = record_entry_bytes(8, vector.len());
+    let long_id = vec![b'a'; MIB as usize];
+    let leaf = test_leaf_body(&[&long_id]);
+    let leaf_bytes = leaf_entry_bytes(&leaf);
+    let internal = test_internal_body(&[10, 11, 12, 13]);
+    let internal_bytes = internal_entry_bytes(&internal);
+    let (raced_drop, remote_drop) = (id(98), id(99));
+
+    let churn_leaves = |cache: &PartitionCache, step: u64| {
+        cache.install_leaf(index(), tree, pk(1_000 + step), 1, Arc::clone(&leaf));
+    };
+    let churn_records = |cache: &PartitionCache, step: u64| {
+        cache.install_admitted_record_batch(
+            vec![record_install(tree, 1, &step.to_be_bytes(), 1, &vector)],
+            0,
+        );
+    };
+    let refuse_records = |cache: &PartitionCache, step: u64| {
+        let record_id = step.to_be_bytes();
+        assert!(!cache.should_admit_record((index(), tree, pk(1), &record_id), rec_bytes, 0));
+        cache.install_admitted_record_batch(Vec::new(), rec_bytes);
+    };
+    type Pressure<'a> = &'a dyn Fn(&PartitionCache, u64);
+    let cases: [(&str, u64, Pressure<'_>); 3] = [
+        // Room for one lower-tier entry beside all four bodies.
+        (
+            "leaf eviction",
+            internal_bytes * 4 + leaf_bytes,
+            &churn_leaves,
+        ),
+        (
+            "record eviction",
+            internal_bytes * 4 + rec_bytes,
+            &churn_records,
+        ),
+        // Even one body leaves too little room for a record.
+        (
+            "record refusal",
+            internal_bytes + rec_bytes - 1,
+            &refuse_records,
+        ),
+    ];
+    for (name, capacity, press) in cases {
+        let cache = PartitionCache::new(capacity);
+        let install = |index, partition| {
+            cache.install_internal(index, tree, pk(partition), 1, 2, Arc::clone(&internal));
+        };
+        install(index(), 1);
+        install(index(), 2);
+        install(raced_drop, 1);
+        cache.evict_index(raced_drop);
+        install(raced_drop, 1);
+        install(remote_drop, 1);
+        assert_eq!(cache.len(), 4, "{name}");
+
+        // Reading without pressure ages nothing.
+        for _ in 0..1_000 {
+            assert!(lookup_internal(&cache, 1, 1).is_some(), "{name}");
+        }
+        assert_eq!(cache.len(), 4, "{name}");
+
+        // Turn over 128 GiB, several aging intervals, reading one body per GiB.
+        for step in 0..128 * 1024 {
+            press(&cache, step);
+            if step % 1024 == 0 {
+                assert!(lookup_internal(&cache, 1, 1).is_some(), "{name}");
+                cache.assert_invariants();
+            }
+        }
+        for (index, partition) in [(index(), 2), (raced_drop, 1), (remote_drop, 1)] {
+            let dead = cache.lookup_internal_batch(1, |_| (index, tree, pk(partition), 1));
+            assert!(dead[0].is_none(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_evicts_by_index() {
     let tree = tree_id();

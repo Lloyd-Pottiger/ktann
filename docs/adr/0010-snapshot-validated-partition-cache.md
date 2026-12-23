@@ -3,12 +3,18 @@
 Each `Runtime` owns a byte-bounded `PartitionCache` organized as independent
 typed Clock tiers: `Internal`, `Leaf`, and `Record` share one global
 `capacity_bytes` budget under strict `Internal > Leaf > Record` eviction
-priority so high-fanout routing bodies are never displaced by leaf or record
-churn, while immutable `LeafCenter`s use an independent clamped metadata
+priority so high-fanout routing bodies in use are never displaced by leaf or
+record churn, while immutable `LeafCenter`s use an independent clamped metadata
 budget (disabled when `capacity_bytes == 0`) to avoid cross-tier eviction
 cascades. Every partition view carries a checked monotonic `cache_epoch`
 advanced on every membership or body change; consumers read snapshot headers
 first and reuse cached entries only on exact kind and epoch match.
+
+Strict priority alone would let an `Internal` body that nobody reads again hold
+capacity until restart. Bodies die through splits, merges, and drops, which other
+Runtimes commit too, so no local event covers them all. `Internal` bodies
+therefore age by the bytes the lower tiers turn over, which needs no clock,
+configuration, or work on a hit.
 
 Lookups take only shard read locks: older cached epochs report lazy `StaleMiss`
 without lock upgrades, while newer epochs remain `Miss` so historical snapshots
