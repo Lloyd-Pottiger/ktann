@@ -413,24 +413,6 @@ fn pack_u4_quantized(vector: &[f32], step: f64, out: &mut Vec<u8>) {
     }
 }
 
-/// Visits every `(offset, nibble)` in the trailing `< 128`-dimension
-/// sequential-pair tail of a canonical `U4` code.
-#[inline(always)]
-pub(super) fn for_each_u4_tail_nibble(packed: &[u8], rem: usize, mut visit: impl FnMut(usize, u8)) {
-    let mut d = 0_usize;
-    let mut b = 0_usize;
-    while d + 2 <= rem {
-        let byte = packed[b];
-        visit(d, byte & 0x0f);
-        visit(d + 1, byte >> 4);
-        d += 2;
-        b += 1;
-    }
-    if d < rem {
-        visit(d, packed[b] & 0x0f);
-    }
-}
-
 /// Visits every `(coordinate, nibble)` of a canonical block-128 +
 /// sequential-pair `U4` code (`packed.len() == dimension.div_ceil(2)`).
 #[inline(always)]
@@ -450,7 +432,15 @@ pub(super) fn for_each_u4_nibble(
         d += 128;
         b += 64;
     }
-    for_each_u4_tail_nibble(&packed[b..], dimension - d, |off, u| visit(d + off, u));
+    while d + 2 <= dimension {
+        visit(d, packed[b] & 0x0f);
+        visit(d + 1, packed[b] >> 4);
+        d += 2;
+        b += 1;
+    }
+    if d < dimension {
+        visit(d, packed[b] & 0x0f);
+    }
 }
 
 /// Unpacks one nibble `u_i ∈ 0..=15` at logical coordinate `i < dimension` from
