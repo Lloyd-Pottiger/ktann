@@ -539,16 +539,17 @@ use independent clamped budgets:
   keeping its minimum even when `capacity_bytes == 0`), used by maintenance to
   find a tree's root with one `TreeManifest` read.
 
-When a Runtime drops a Logical Index, or its maintenance observes a remote drop,
-it evicts that index from every tier except `Record`; a Runtime without
-maintenance workers does not observe remote drops. `Internal` and `Leaf` bodies
+When a Runtime drops a Logical Index or
+[learns that another one did](runtime-operations.md#dropped-indexes), it evicts
+that index from every tier except `Record`. `Internal` and `Leaf` bodies
 outrank other global-budget entries, so dead ones could hold capacity that live
 lower-priority entries can never reclaim. Dead `Record` entries only yield
 capacity, so they age out through Clock instead of a drop scanning every cached
 record under shard write locks. An operation still reading a pre-drop snapshot
-may reinstall bodies it visits after the eviction. Each drop can leave at most
-those bodies behind, and they stay until same- or higher-priority pressure
-evicts them.
+may reinstall bodies it visits after the eviction. Those bodies, and all bodies
+of an index whose remote drop goes unnoticed, stay until same- or
+higher-priority pressure evicts them: live leaf loads reclaim dead leaves, but
+live records cannot.
 
 Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets
 and `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):

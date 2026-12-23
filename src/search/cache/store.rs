@@ -952,6 +952,16 @@ impl PartitionCache {
         self.tree_keys.remove_matching(|key| key.index == index);
     }
 
+    /// Bytes held by `index` in every tier that [`evict_index`](Self::evict_index) clears.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn index_bytes(&self, index: LogicalIndexId) -> u64 {
+        self.internal.matching_bytes(|key| key.index == index)
+            + self.leaves.matching_bytes(|key| key.index == index)
+            + self.leaf_centers.matching_bytes(|key| key.index == index)
+            + self.root_hints.matching_bytes(|key| key.index == index)
+            + self.tree_keys.matching_bytes(|key| key.index == index)
+    }
+
     /// Returns the hinted `(TreeId, root)` of `(index, tree_key)`.
     ///
     /// An uncached zero-Tree-Key tree returns its unsplit identity; an

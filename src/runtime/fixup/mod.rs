@@ -143,7 +143,7 @@ struct FixupQueue {
     stats: FixupStats,
     closed: bool,
     /// Set by `HintScanner` when due scans pause on a full queue; cleared and
-    /// reported by [`Self::finish`] once capacity reopens.
+    /// reported by [`Self::slot_reopened`] once capacity reopens.
     scanner_waiting_for_slot: bool,
 }
 
@@ -267,6 +267,27 @@ impl FixupQueue {
         self.admitted.remove(key);
         self.running.remove(key);
         self.rerun.remove(key);
+        self.slot_reopened()
+    }
+
+    /// Removes the pending work of a dropped Logical Index, which could only
+    /// fail turn by turn; returns whether that reopened a slot for
+    /// `HintScanner`. A running turn ends on its own.
+    fn remove_index(&mut self, index: LogicalIndexId) -> bool {
+        let admitted = &mut self.admitted;
+        self.pending.retain(|offer| {
+            let keep = offer.key.index != index;
+            if !keep {
+                admitted.remove(&offer.key);
+            }
+            keep
+        });
+        self.slot_reopened()
+    }
+
+    /// Consumes the slot-freed wakeup armed by [`Self::take_scan_budget`] once
+    /// the queue has room again.
+    fn slot_reopened(&mut self) -> bool {
         if self.scanner_waiting_for_slot && !self.closed && self.backlog() < self.capacity {
             self.scanner_waiting_for_slot = false;
             return true;
@@ -346,12 +367,9 @@ impl<B: Backend> Drop for WorkerGuard<B> {
 }
 
 impl<B: Backend> RuntimeInner<B> {
-    /// Registers an Active Logical Index for bounded persistent-hint recovery.
-    ///
-    /// Pass `scan_now = false` for freshly created empty indexes and freshly
-    /// published Bulk Build indexes (which hold zero hints), and `scan_now =
-    /// true` for `open_index` and idempotent create reopens.
-    pub(crate) fn register_index_for_maintenance(
+    /// Registers an Active Logical Index for bounded persistent-hint recovery,
+    /// starting with an immediate scan when `scan_now` is set.
+    pub(super) fn register_index_for_maintenance(
         &self,
         manifest: &Arc<IndexManifest>,
         scan_now: bool,
@@ -366,19 +384,23 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
-    /// Unregisters a dropped Logical Index from persistent hint recovery and
-    /// evicts its pooled Partition Keys and, through
-    /// `PartitionCache::evict_index`, its cached entries outside `Record`.
-    pub(crate) fn unregister_index_for_maintenance(&self, index: LogicalIndexId) {
-        if let Some(maint) = &self.fixups {
-            lock(&maint.control).unregister_index(index);
+    /// Removes a dropped Logical Index from persistent hint recovery and its
+    /// pending Fixups from the queue.
+    pub(super) fn unregister_index_for_maintenance(&self, index: LogicalIndexId) {
+        let Some(maint) = &self.fixups else {
+            return;
+        };
+        lock(&maint.control).unregister_index(index);
+        let (delta, wake_scanner) = {
+            let mut queue = lock(&maint.queue);
+            let before = queue.backlog();
+            let wake_scanner = queue.remove_index(index);
+            (backlog_delta(before, queue.backlog()), wake_scanner)
+        };
+        metrics::fixup_backlog_delta(delta);
+        if wake_scanner {
+            maint.scanner_notify.notify_one();
         }
-        self.evict_index_caches(index);
-    }
-
-    fn evict_index_caches(&self, index: LogicalIndexId) {
-        self.key_pool.evict_index(index);
-        self.partition_cache.evict_index(index);
     }
 
     /// Offers one batch of discovered partitions to the bounded Fixup queue.
@@ -538,6 +560,25 @@ mod tests {
             ),
             (3, 3, 1)
         );
+    }
+
+    #[test]
+    fn removing_an_index_frees_only_its_pending_slots() {
+        let (dropped, live) = (manifest(1), manifest(2));
+        let mut queue = FixupQueue::new(3);
+        queue.offer(key(&dropped, 1, 1), &dropped);
+        queue.offer(key(&dropped, 1, 2), &dropped);
+        queue.offer(key(&live, 1, 1), &live);
+        let running = queue.pop().expect("pending");
+        assert_eq!(queue.take_scan_budget(8), 0);
+
+        assert!(queue.remove_index(dropped.logical_index_id()));
+        assert_eq!(queue.backlog(), 2);
+        assert_eq!(queue.pop().expect("live offer").key, key(&live, 1, 1));
+        assert!(queue.pop().is_none());
+        // The scanner was told once; the running turn still frees its own slot.
+        assert!(!queue.finish(&running.key));
+        assert_eq!(queue.backlog(), 1);
     }
 
     #[test]

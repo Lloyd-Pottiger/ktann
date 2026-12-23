@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 
@@ -31,6 +32,9 @@ pub struct Index<B: Backend> {
     runtime: Arc<RuntimeHandle<B>>,
     name: IndexName,
     manifest: Arc<IndexManifest>,
+    /// Set by the first operation, on this handle or a clone, that found the
+    /// index dropped, so that only that one releases the Runtime's resources.
+    dropped: Arc<AtomicBool>,
     /// Deadline and cancellation applied to every operation on this handle.
     operation: OperationOptions,
 }
@@ -55,13 +59,12 @@ impl<B: Backend> Index<B> {
             IndexLifecycle::Building => return Err(Error::new(ErrorKind::IndexBuilding)),
         }
         let manifest = Arc::new(manifest);
-        runtime
-            .inner
-            .register_index_for_maintenance(&manifest, scan_now);
+        runtime.inner.index_opened(&name, &manifest, scan_now);
         Ok(Self {
             runtime,
             name,
             manifest,
+            dropped: Arc::default(),
             operation: OperationOptions::default(),
         })
     }
@@ -250,6 +253,7 @@ impl<B: Backend> Index<B> {
                 work,
             )
             .await
+            .inspect_err(|error| self.release_if_dropped(error))
     }
 
     /// Executes a non-offloading read-only operation under this handle's
@@ -269,6 +273,17 @@ impl<B: Backend> Index<B> {
                 work,
             )
             .await
+            .inspect_err(|error| self.release_if_dropped(error))
+    }
+
+    /// Releases what the Runtime holds for this index once an operation finds
+    /// its Index Manifest absent, which proves that it was dropped.
+    fn release_if_dropped(&self, error: &Error) {
+        if error.kind() == ErrorKind::IndexNotFound && !self.dropped.swap(true, Ordering::Relaxed) {
+            self.runtime
+                .inner
+                .release_dropped_index(self.manifest.logical_index_id());
+        }
     }
 
     /// Runs one bounded, read-only verification of this index.
@@ -528,6 +543,7 @@ impl<B: Backend> Index<B> {
             )
             .await
             .inspect_err(|error| {
+                self.release_if_dropped(error);
                 if error.kind() == ErrorKind::CommitOutcomeUnknown {
                     self.runtime
                         .inner
@@ -604,6 +620,7 @@ impl<B: Backend> Clone for Index<B> {
             runtime: Arc::clone(&self.runtime),
             name: self.name.clone(),
             manifest: Arc::clone(&self.manifest),
+            dropped: Arc::clone(&self.dropped),
             operation: self.operation.clone(),
         }
     }
