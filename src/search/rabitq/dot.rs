@@ -941,6 +941,13 @@ impl CodeDot {
         }
     }
 
+    /// Returns the kernel for `U4` codes of `dim` dimensions. The SIMD kernels
+    /// need one full block per row, which every persistent code (`D > 256`) has.
+    #[inline(always)]
+    const fn u4_isa(self, dim: usize) -> CodeIsa {
+        if dim < 128 { CodeIsa::Portable } else { self.0 }
+    }
+
     /// Returns the exact integer dot `sum(left_i * g_i)` against one canonical
     /// `U4` packed centroid (`g_i = 2 u_i - 15`, or all-zero when
     /// `right_code_norm_squared == 0`).
@@ -960,21 +967,25 @@ impl CodeDot {
         if right_code_norm_squared == 0 {
             return 0;
         }
-        let raw = match self.0 {
+        let raw = match self.u4_isa(left.len()) {
             CodeIsa::Portable => dot_u4_raw_scalar(left, right_packed),
             // SAFETY: `detect` or `supported` confirmed AVX2 and
             // `right_packed.len() == left.len().div_ceil(2)` is asserted above.
             #[cfg(target_arch = "x86_64")]
-            CodeIsa::Avx2 => unsafe { code_x86::dot_u4_raw_avx2(left, right_packed) },
+            CodeIsa::Avx2 => unsafe {
+                code_x86::dot_u4_raw_avx2(&U4Query::new(left), right_packed)
+            },
             // SAFETY: `detect` or `supported` confirmed AVX-512F/BW/VNNI and
             // `right_packed.len() == left.len().div_ceil(2)` is asserted above.
             #[cfg(target_arch = "x86_64")]
-            CodeIsa::Avx512Vnni => unsafe { code_x86::dot_u4_raw_avx512_vnni(left, right_packed) },
+            CodeIsa::Avx512Vnni => unsafe {
+                code_x86::dot_u4_raw_avx512_vnni(&U4Query::new(left), right_packed)
+            },
             // SAFETY: `detect` or `supported` confirmed ARM64 `dotprod` and
             // `right_packed.len() == left.len().div_ceil(2)` is asserted above.
             #[cfg(target_arch = "aarch64")]
             CodeIsa::NeonDotprod => unsafe {
-                code_aarch64::dot_u4_raw_neon_dotprod(left, right_packed)
+                code_aarch64::dot_u4_raw_neon_dotprod(&U4Query::new(left), right_packed)
             },
         };
         finish_u4_dot(raw, left_sum, right_code_norm_squared)
@@ -1008,7 +1019,7 @@ impl CodeDot {
         let out = &mut out[..n];
         let rights_packed = &rights_packed[..n * row_bytes];
         let code_norms = &code_norms[..n];
-        match self.0 {
+        match self.u4_isa(dim) {
             CodeIsa::Portable => {
                 dot_batch_u4_scalar(left, left_sum, rights_packed, code_norms, out);
             }
@@ -1069,16 +1080,63 @@ fn dot_batch_indexed_scalar(left: &[i8], rights: &[i8], indices: &[u32], out: &m
     }
 }
 
-/// Exact `sum(left_i * u_i)` over the trailing `< 128` dimensions of a
-/// canonical block-128 + sequential-pair `U4` code.
-#[inline(always)]
-fn dot_u4_tail_scalar(left: &[i8], packed: &[u8]) -> i32 {
-    debug_assert!(left.len() < 128);
-    let mut sum = 0_i32;
-    super::codec::for_each_u4_tail_nibble(packed, left.len(), |off, u| {
-        sum += i32::from(left[off]) * i32::from(u);
-    });
-    sum
+/// Query dimensions scored against one 64-byte block of a packed `U4` row: the
+/// first half meets the low nibbles, the second half the high nibbles.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+type U4QueryBlock = [i8; 128];
+
+/// An `i8` query arranged for the SIMD `U4` kernels, prepared once per call.
+///
+/// A row stores its trailing `dim % 128` dimensions as sequential pairs. The
+/// kernels score them as one more block over the *last* 64 bytes of the row,
+/// so every load stays inside the row without masking. That block overlaps the
+/// preceding one, whose dimensions `tail` cancels with zeros.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct U4Query<'a> {
+    blocks: &'a [U4QueryBlock],
+    tail: Option<U4QueryBlock>,
+    /// Packed bytes per row, at least 64.
+    row_bytes: usize,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl<'a> U4Query<'a> {
+    /// Requires `left.len() >= 128`, so that a row holds a whole block.
+    #[inline(always)]
+    fn new(left: &'a [i8]) -> Self {
+        let (blocks, rest) = left.as_chunks();
+        assert!(!blocks.is_empty(), "SIMD U4 kernels need one full block");
+        let tail = (!rest.is_empty()).then(|| {
+            // Right-align the pairs to the row end; an odd dimension leaves a
+            // zero against the padding nibble.
+            let mut pairs = [[0_i8; 2]; 64];
+            let start = 128 - rest.len().next_multiple_of(2);
+            pairs.as_flattened_mut()[start..][..rest.len()].copy_from_slice(rest);
+            let mut tail = [0_i8; 128];
+            let (low, high) = tail.split_at_mut(64);
+            for ((low, high), pair) in low.iter_mut().zip(high).zip(pairs) {
+                [*low, *high] = pair;
+            }
+            tail
+        });
+        Self {
+            blocks,
+            tail,
+            row_bytes: left.len().div_ceil(2),
+        }
+    }
+
+    /// Calls `step` with every query block and the offset of its 64 packed
+    /// bytes, which end at or before `row_bytes`.
+    #[inline(always)]
+    fn for_each_block(&self, mut step: impl FnMut(&U4QueryBlock, usize)) {
+        for (index, block) in self.blocks.iter().enumerate() {
+            step(block, index * 64);
+        }
+        if let Some(tail) = &self.tail {
+            step(tail, self.row_bytes - 64);
+        }
+    }
 }
 
 /// Exact `sum(left_i * u_i)` over a complete canonical `U4` code.
@@ -1181,8 +1239,8 @@ macro_rules! tile4_i8 {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! tile4_u4 {
     ($left:expr, $left_sum:expr, $rights_packed:expr, $code_norms:expr, $out:expr, $dot4_raw:path, $dot1_raw:path) => {{
-        let dim = $left.len();
-        let row_bytes = dim.div_ceil(2);
+        let query = super::U4Query::new($left);
+        let row_bytes = query.row_bytes;
         let n = $out.len();
         debug_assert!($rights_packed.len() >= n * row_bytes);
         debug_assert!($code_norms.len() >= n);
@@ -1191,7 +1249,7 @@ macro_rules! tile4_u4 {
             // SAFETY: caller guarantees target features and `rights_packed.len() >= n * row_bytes`.
             let raw = unsafe {
                 $dot4_raw(
-                    $left,
+                    &query,
                     &$rights_packed[i * row_bytes..(i + 1) * row_bytes],
                     &$rights_packed[(i + 1) * row_bytes..(i + 2) * row_bytes],
                     &$rights_packed[(i + 2) * row_bytes..(i + 3) * row_bytes],
@@ -1211,7 +1269,7 @@ macro_rules! tile4_u4 {
             } else {
                 // SAFETY: caller guarantees target features and `rights_packed.len() >= n * row_bytes`.
                 let raw = unsafe {
-                    $dot1_raw($left, &$rights_packed[i * row_bytes..(i + 1) * row_bytes])
+                    $dot1_raw(&query, &$rights_packed[i * row_bytes..(i + 1) * row_bytes])
                 };
                 super::finish_u4_dot(raw, $left_sum, norm)
             };
@@ -1224,6 +1282,7 @@ macro_rules! tile4_u4 {
 /// (callers must check) and reads only within the caller's slices.
 #[cfg(target_arch = "x86_64")]
 mod code_x86 {
+    use super::U4Query;
     use std::arch::x86_64::{
         __m256i, __m512i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_abs_epi8,
         _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
@@ -1546,25 +1605,23 @@ mod code_x86 {
     ///
     /// # Safety
     ///
-    /// The CPU must support AVX2, and `packed.len() >= left.len().div_ceil(2)`.
+    /// The CPU must support AVX2, and `packed.len() >= query.row_bytes`.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn dot_u4_raw_avx2(left: &[i8], packed: &[u8]) -> i32 {
-        let dim = left.len();
+    pub(super) unsafe fn dot_u4_raw_avx2(query: &U4Query<'_>, packed: &[u8]) -> i32 {
+        debug_assert!(packed.len() >= query.row_bytes);
         let mask0f = _mm256_set1_epi8(0x0f);
         let ones = _mm256_set1_epi16(1);
-        let lp = left.as_ptr();
         let rp = packed.as_ptr();
         let mut acc = _mm256_setzero_si256();
-        let mut d_off = 0_usize;
-        let mut b_off = 0_usize;
-        while d_off + 128 <= dim {
-            // SAFETY: `d_off + 128 <= dim` and `b_off + 64 <= dim.div_ceil(2) <= packed.len()`.
+        query.for_each_block(|left, b_off| {
+            let lp = left.as_ptr();
+            // SAFETY: `left` holds 128 bytes and `b_off + 64 <= row_bytes <= packed.len()`.
             let (l0, l1, l2, l3, ra, rb) = unsafe {
                 (
-                    _mm256_loadu_si256(lp.add(d_off).cast::<__m256i>()),
-                    _mm256_loadu_si256(lp.add(d_off + 32).cast::<__m256i>()),
-                    _mm256_loadu_si256(lp.add(d_off + 64).cast::<__m256i>()),
-                    _mm256_loadu_si256(lp.add(d_off + 96).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(32).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(64).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(96).cast::<__m256i>()),
                     _mm256_loadu_si256(rp.add(b_off).cast::<__m256i>()),
                     _mm256_loadu_si256(rp.add(b_off + 32).cast::<__m256i>()),
                 )
@@ -1578,10 +1635,8 @@ mod code_x86 {
                 _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16::<4>(rb), mask0f), l3),
             );
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_add_epi16(s_lo, s_hi), ones));
-            d_off += 128;
-            b_off += 64;
-        }
-        hsum256_i32(acc) + super::dot_u4_tail_scalar(&left[d_off..], &packed[b_off..])
+        });
+        hsum256_i32(acc)
     }
 
     /// Computes four exact `sum(left_i * u_i)` sums over canonical `U4` codes
@@ -1590,12 +1645,17 @@ mod code_x86 {
     /// # Safety
     ///
     /// The CPU must support AVX2, and every `r0..=r3` must have length
-    /// `>= left.len().div_ceil(2)`.
+    /// `>= query.row_bytes`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn dot4_u4_avx2(left: &[i8], r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8]) -> [i32; 4] {
-        let dim = left.len();
-        let row_bytes = dim.div_ceil(2);
+    unsafe fn dot4_u4_avx2(
+        query: &U4Query<'_>,
+        r0: &[u8],
+        r1: &[u8],
+        r2: &[u8],
+        r3: &[u8],
+    ) -> [i32; 4] {
+        let row_bytes = query.row_bytes;
         debug_assert!(
             r0.len() >= row_bytes
                 && r1.len() >= row_bytes
@@ -1604,31 +1664,25 @@ mod code_x86 {
         );
         let mask0f = _mm256_set1_epi8(0x0f);
         let ones = _mm256_set1_epi16(1);
-        let (lp, p0, p1, p2, p3) = (
-            left.as_ptr(),
-            r0.as_ptr(),
-            r1.as_ptr(),
-            r2.as_ptr(),
-            r3.as_ptr(),
-        );
+        let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
         let mut a0 = _mm256_setzero_si256();
         let mut a1 = _mm256_setzero_si256();
         let mut a2 = _mm256_setzero_si256();
         let mut a3 = _mm256_setzero_si256();
-        let mut d_off = 0_usize;
-        let mut b_off = 0_usize;
-        while d_off + 128 <= dim {
-            // SAFETY: `d_off + 128 <= dim` keeps all query and packed loads in bounds.
+        query.for_each_block(|left, b_off| {
+            let lp = left.as_ptr();
+            // SAFETY: `left` holds 128 bytes.
             let (l0, l1, l2, l3) = unsafe {
                 (
-                    _mm256_loadu_si256(lp.add(d_off).cast::<__m256i>()),
-                    _mm256_loadu_si256(lp.add(d_off + 32).cast::<__m256i>()),
-                    _mm256_loadu_si256(lp.add(d_off + 64).cast::<__m256i>()),
-                    _mm256_loadu_si256(lp.add(d_off + 96).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(32).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(64).cast::<__m256i>()),
+                    _mm256_loadu_si256(lp.add(96).cast::<__m256i>()),
                 )
             };
             macro_rules! step_row {
                 ($acc:ident, $ptr:expr) => {{
+                    // SAFETY: `b_off + 64 <= row_bytes`, the least length of every row.
                     let (ra, rb) = unsafe {
                         (
                             _mm256_loadu_si256($ptr.add(b_off).cast::<__m256i>()),
@@ -1659,22 +1713,13 @@ mod code_x86 {
             step_row!(a1, p1);
             step_row!(a2, p2);
             step_row!(a3, p3);
-            d_off += 128;
-            b_off += 64;
-        }
-        let tail_l = &left[d_off..dim];
-        let mut out = [
+        });
+        [
             hsum256_i32(a0),
             hsum256_i32(a1),
             hsum256_i32(a2),
             hsum256_i32(a3),
-        ];
-        if !tail_l.is_empty() {
-            for (slot, row) in out.iter_mut().zip([r0, r1, r2, r3]) {
-                *slot += super::dot_u4_tail_scalar(tail_l, &row[b_off..row_bytes]);
-            }
-        }
-        out
+        ]
     }
 
     /// 4-way tiled AVX2 batch dot over packed canonical `U4` centroids.
@@ -1708,22 +1753,20 @@ mod code_x86 {
     /// # Safety
     ///
     /// The CPU must support AVX-512F, AVX-512BW, and AVX-512 VNNI, and
-    /// `packed.len() >= left.len().div_ceil(2)`.
+    /// `packed.len() >= query.row_bytes`.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    pub(super) unsafe fn dot_u4_raw_avx512_vnni(left: &[i8], packed: &[u8]) -> i32 {
-        let dim = left.len();
+    pub(super) unsafe fn dot_u4_raw_avx512_vnni(query: &U4Query<'_>, packed: &[u8]) -> i32 {
+        debug_assert!(packed.len() >= query.row_bytes);
         let mask0f = _mm512_set1_epi8(0x0f);
-        let lp = left.as_ptr();
         let rp = packed.as_ptr();
         let mut acc = _mm512_setzero_si512();
-        let mut d_off = 0_usize;
-        let mut b_off = 0_usize;
-        while d_off + 128 <= dim {
-            // SAFETY: `d_off + 128 <= dim` and `b_off + 64 <= dim.div_ceil(2) <= packed.len()`.
+        query.for_each_block(|left, b_off| {
+            let lp = left.as_ptr();
+            // SAFETY: `left` holds 128 bytes and `b_off + 64 <= row_bytes <= packed.len()`.
             let (l_lo, l_hi, r) = unsafe {
                 (
-                    _mm512_loadu_si512(lp.add(d_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(lp.add(d_off + 64).cast::<__m512i>()),
+                    _mm512_loadu_si512(lp.cast::<__m512i>()),
+                    _mm512_loadu_si512(lp.add(64).cast::<__m512i>()),
                     _mm512_loadu_si512(rp.add(b_off).cast::<__m512i>()),
                 )
             };
@@ -1733,10 +1776,8 @@ mod code_x86 {
                 _mm512_and_si512(_mm512_srli_epi16::<4>(r), mask0f),
                 l_hi,
             );
-            d_off += 128;
-            b_off += 64;
-        }
-        _mm512_reduce_add_epi32(acc) + super::dot_u4_tail_scalar(&left[d_off..], &packed[b_off..])
+        });
+        _mm512_reduce_add_epi32(acc)
     }
 
     /// Computes four exact `sum(left_i * u_i)` sums over canonical `U4` codes
@@ -1745,18 +1786,17 @@ mod code_x86 {
     /// # Safety
     ///
     /// The CPU must support AVX-512F, AVX-512BW, and AVX-512 VNNI, and every
-    /// `r0..=r3` must have length `>= left.len().div_ceil(2)`.
+    /// `r0..=r3` must have length `>= query.row_bytes`.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     unsafe fn dot4_u4_avx512_vnni(
-        left: &[i8],
+        query: &U4Query<'_>,
         r0: &[u8],
         r1: &[u8],
         r2: &[u8],
         r3: &[u8],
     ) -> [i32; 4] {
-        let dim = left.len();
-        let row_bytes = dim.div_ceil(2);
+        let row_bytes = query.row_bytes;
         debug_assert!(
             r0.len() >= row_bytes
                 && r1.len() >= row_bytes
@@ -1764,25 +1804,19 @@ mod code_x86 {
                 && r3.len() >= row_bytes
         );
         let mask0f = _mm512_set1_epi8(0x0f);
-        let (lp, p0, p1, p2, p3) = (
-            left.as_ptr(),
-            r0.as_ptr(),
-            r1.as_ptr(),
-            r2.as_ptr(),
-            r3.as_ptr(),
-        );
+        let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
         let mut a0 = _mm512_setzero_si512();
         let mut a1 = _mm512_setzero_si512();
         let mut a2 = _mm512_setzero_si512();
         let mut a3 = _mm512_setzero_si512();
-        let mut d_off = 0_usize;
-        let mut b_off = 0_usize;
-        while d_off + 128 <= dim {
-            // SAFETY: `d_off + 128 <= dim` keeps all query and packed loads in bounds.
+        query.for_each_block(|left, b_off| {
+            let lp = left.as_ptr();
+            // SAFETY: `left` holds 128 bytes and `b_off + 64 <= row_bytes`, the
+            // least length of every row.
             let (l_lo, l_hi, v0, v1, v2, v3) = unsafe {
                 (
-                    _mm512_loadu_si512(lp.add(d_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(lp.add(d_off + 64).cast::<__m512i>()),
+                    _mm512_loadu_si512(lp.cast::<__m512i>()),
+                    _mm512_loadu_si512(lp.add(64).cast::<__m512i>()),
                     _mm512_loadu_si512(p0.add(b_off).cast::<__m512i>()),
                     _mm512_loadu_si512(p1.add(b_off).cast::<__m512i>()),
                     _mm512_loadu_si512(p2.add(b_off).cast::<__m512i>()),
@@ -1813,22 +1847,13 @@ mod code_x86 {
                 _mm512_and_si512(_mm512_srli_epi16::<4>(v3), mask0f),
                 l_hi,
             );
-            d_off += 128;
-            b_off += 64;
-        }
-        let tail_l = &left[d_off..dim];
-        let mut out = [
+        });
+        [
             _mm512_reduce_add_epi32(a0),
             _mm512_reduce_add_epi32(a1),
             _mm512_reduce_add_epi32(a2),
             _mm512_reduce_add_epi32(a3),
-        ];
-        if !tail_l.is_empty() {
-            for (slot, row) in out.iter_mut().zip([r0, r1, r2, r3]) {
-                *slot += super::dot_u4_tail_scalar(tail_l, &row[b_off..row_bytes]);
-            }
-        }
-        out
+        ]
     }
 
     /// 4-way tiled AVX-512 VNNI batch dot over packed canonical `U4` centroids.
@@ -1862,6 +1887,7 @@ mod code_x86 {
 /// `dotprod` at runtime (callers must check) and reads only within caller slices.
 #[cfg(target_arch = "aarch64")]
 mod code_aarch64 {
+    use super::U4Query;
     use std::arch::aarch64::{
         vaddvq_s32, vandq_u8, vdotq_s32, vdupq_n_s32, vdupq_n_u8, vld1q_s8, vld1q_u8,
         vreinterpretq_s8_u8, vshrq_n_u8,
@@ -1998,33 +2024,29 @@ mod code_aarch64 {
     ///
     /// # Safety
     ///
-    /// The CPU must support ARM64 `dotprod`, and `packed.len() >= left.len().div_ceil(2)`.
+    /// The CPU must support ARM64 `dotprod`, and `packed.len() >= query.row_bytes`.
     #[target_feature(enable = "dotprod")]
-    pub(super) unsafe fn dot_u4_raw_neon_dotprod(left: &[i8], packed: &[u8]) -> i32 {
-        let dim = left.len();
+    pub(super) unsafe fn dot_u4_raw_neon_dotprod(query: &U4Query<'_>, packed: &[u8]) -> i32 {
+        debug_assert!(packed.len() >= query.row_bytes);
         let mask0f = vdupq_n_u8(0x0f);
-        let lp = left.as_ptr();
         let rp = packed.as_ptr();
         let mut acc = vdupq_n_s32(0);
-        let mut d_off = 0_usize;
-        let mut b_off = 0_usize;
-        while d_off + 128 <= dim {
+        query.for_each_block(|left, b_off| {
+            let lp = left.as_ptr();
             for k in 0..4 {
-                // SAFETY: `d_off + 128 <= dim` and `b_off + 64 <= packed.len()`.
+                // SAFETY: `left` holds 128 bytes and `b_off + 64 <= row_bytes <= packed.len()`.
                 let (l_lo, l_hi, r) = unsafe {
                     (
-                        vld1q_s8(lp.add(d_off + k * 16)),
-                        vld1q_s8(lp.add(d_off + 64 + k * 16)),
+                        vld1q_s8(lp.add(k * 16)),
+                        vld1q_s8(lp.add(64 + k * 16)),
                         vld1q_u8(rp.add(b_off + k * 16)),
                     )
                 };
                 acc = vdotq_s32(acc, l_lo, vreinterpretq_s8_u8(vandq_u8(r, mask0f)));
                 acc = vdotq_s32(acc, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(r)));
             }
-            d_off += 128;
-            b_off += 64;
-        }
-        vaddvq_s32(acc) + super::dot_u4_tail_scalar(&left[d_off..], &packed[b_off..])
+        });
+        vaddvq_s32(acc)
     }
 
     /// Computes four exact `sum(left_i * u_i)` sums over canonical `U4` codes
@@ -2033,18 +2055,17 @@ mod code_aarch64 {
     /// # Safety
     ///
     /// The CPU must support ARM64 `dotprod`, and every `r0..=r3` must have
-    /// length `>= left.len().div_ceil(2)`.
+    /// length `>= query.row_bytes`.
     #[inline]
     #[target_feature(enable = "dotprod")]
     unsafe fn dot4_u4_neon_dotprod(
-        left: &[i8],
+        query: &U4Query<'_>,
         r0: &[u8],
         r1: &[u8],
         r2: &[u8],
         r3: &[u8],
     ) -> [i32; 4] {
-        let dim = left.len();
-        let row_bytes = dim.div_ceil(2);
+        let row_bytes = query.row_bytes;
         debug_assert!(
             r0.len() >= row_bytes
                 && r1.len() >= row_bytes
@@ -2052,26 +2073,20 @@ mod code_aarch64 {
                 && r3.len() >= row_bytes
         );
         let mask0f = vdupq_n_u8(0x0f);
-        let (lp, p0, p1, p2, p3) = (
-            left.as_ptr(),
-            r0.as_ptr(),
-            r1.as_ptr(),
-            r2.as_ptr(),
-            r3.as_ptr(),
-        );
+        let (p0, p1, p2, p3) = (r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr());
         let mut a0 = vdupq_n_s32(0);
         let mut a1 = vdupq_n_s32(0);
         let mut a2 = vdupq_n_s32(0);
         let mut a3 = vdupq_n_s32(0);
-        let mut d_off = 0_usize;
-        let mut b_off = 0_usize;
-        while d_off + 128 <= dim {
+        query.for_each_block(|left, b_off| {
+            let lp = left.as_ptr();
             for k in 0..4 {
-                // SAFETY: `d_off + 128 <= dim` keeps all loads in bounds.
+                // SAFETY: `left` holds 128 bytes and `b_off + 64 <= row_bytes`,
+                // the least length of every row.
                 let (l_lo, l_hi, v0, v1, v2, v3) = unsafe {
                     (
-                        vld1q_s8(lp.add(d_off + k * 16)),
-                        vld1q_s8(lp.add(d_off + 64 + k * 16)),
+                        vld1q_s8(lp.add(k * 16)),
+                        vld1q_s8(lp.add(64 + k * 16)),
                         vld1q_u8(p0.add(b_off + k * 16)),
                         vld1q_u8(p1.add(b_off + k * 16)),
                         vld1q_u8(p2.add(b_off + k * 16)),
@@ -2087,22 +2102,13 @@ mod code_aarch64 {
                 a3 = vdotq_s32(a3, l_lo, vreinterpretq_s8_u8(vandq_u8(v3, mask0f)));
                 a3 = vdotq_s32(a3, l_hi, vreinterpretq_s8_u8(vshrq_n_u8::<4>(v3)));
             }
-            d_off += 128;
-            b_off += 64;
-        }
-        let tail_l = &left[d_off..dim];
-        let mut out = [
+        });
+        [
             vaddvq_s32(a0),
             vaddvq_s32(a1),
             vaddvq_s32(a2),
             vaddvq_s32(a3),
-        ];
-        if !tail_l.is_empty() {
-            for (slot, row) in out.iter_mut().zip([r0, r1, r2, r3]) {
-                *slot += super::dot_u4_tail_scalar(tail_l, &row[b_off..row_bytes]);
-            }
-        }
-        out
+        ]
     }
 
     /// 4-way tiled ARM64 NEON `sdot` batch dot over packed canonical `U4` centroids.
@@ -2142,5 +2148,65 @@ mod tests {
         let left = vec![1_i8; 256];
         let short_packed = vec![0x11_u8; 64];
         let _ = CodeDot::detect().dot_u4_with_left_sum(&left, 256, &short_packed, 1);
+    }
+
+    /// The SIMD kernels' packed loads are in bounds exactly when every block
+    /// offset leaves 64 bytes in the row.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn u4_query_blocks_stay_inside_the_row() {
+        for dim in (128..=512).chain([crate::api::MAX_DIMENSION]) {
+            let mut blocks = 0;
+            super::U4Query::new(&vec![1_i8; dim]).for_each_block(|_, b_off| {
+                assert!(b_off + 64 <= dim.div_ceil(2), "dim={dim} b_off={b_off}");
+                blocks += 1;
+            });
+            assert_eq!(blocks, dim.div_ceil(128), "dim={dim}");
+        }
+    }
+
+    /// Every kernel matches the portable one for every tail length, on both
+    /// the tiled and the single-row path. Random neighboring rows expose a
+    /// tail that picks up bytes of another block or row.
+    #[test]
+    fn every_u4_kernel_matches_portable_for_every_tail_length() {
+        const ROWS: usize = 5;
+        let portable = CodeDot(super::CodeIsa::Portable);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for dim in 1..=512_usize {
+            let row_bytes = dim.div_ceil(2);
+            let mut packed: Vec<u8> = (0..ROWS * row_bytes).map(|_| random() as u8).collect();
+            packed[..row_bytes].fill(0xff);
+            if dim % 2 == 1 {
+                for row in packed.chunks_exact_mut(row_bytes) {
+                    row[row_bytes - 1] &= 0x0f;
+                }
+            }
+            let mixed = (0..dim).map(|_| (random() % 255) as i16 - 127);
+            for left in [
+                mixed.map(|a| a as i8).collect(),
+                vec![127_i8; dim],
+                vec![-127_i8; dim],
+            ] {
+                let left_sum = left.iter().map(|&a| i32::from(a)).sum();
+                let mut want = [0; ROWS];
+                portable.dot_batch_u4(&left, left_sum, &packed, &[1; ROWS], &mut want);
+                for kernel in CodeDot::supported() {
+                    let mut got = [0; ROWS];
+                    kernel.dot_batch_u4(&left, left_sum, &packed, &[1; ROWS], &mut got);
+                    assert_eq!(got, want, "{kernel:?} dim={dim} batch");
+                    for (row, want) in packed.chunks_exact(row_bytes).zip(want) {
+                        let got = kernel.dot_u4_with_left_sum(&left, left_sum, row, 1);
+                        assert_eq!(got, want, "{kernel:?} dim={dim} single");
+                    }
+                }
+            }
+        }
     }
 }
