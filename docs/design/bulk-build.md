@@ -380,7 +380,25 @@ retries the same blind puts (idempotent under its fixed attempt), whereas an
 unknown commit outcome on `ingest_bulk_run` surfaces `CommitOutcomeUnknown` so
 a unit retry bumps `UnitAttempt` and clears rather than reusing a moved SST; an
 unknown outcome on `begin_unit_attempt` retries safely by bumping to the next
-attempt and clearing the unit's slice. Blocking CPU/disk work (including SST
+attempt and clearing the unit's slice.
+
+Unit transactions run at `TxnPriority::Background`, which FoundationDB rejects
+at once (`1051`) for as long as its storage queues exceed the batch-priority
+target. A bulk load can fill those queues by itself, and they drain at disk
+speed. Unit transactions therefore ignore `RuntimeConfig`'s foreground attempts
+and retry a transient failure up to `600` attempts with full-jittered backoff
+from `10 ms` to `1 s`. `ContentionExhausted` therefore takes about five minutes
+of immediate rejections, and longer when attempts fail slowly. While
+FoundationDB still admits some batch work, it queues a transaction's opening
+instead, which counts as no failed attempt; only the caller's deadline bounds
+that wait. Waiting lanes stop taking chunks, which blocks encoding and holds
+memory at its budget. The longer policy does not delay reporting a real
+conflict: a chunk commit protects only its fence keys, so the next attempt reads
+what superseded it. The lanes and units of one pipeline share one stop scope:
+its first failure, cancellation, or the caller's deadline interrupts every other
+wait except a started commit.
+
+Blocking CPU/disk work (including SST
 file construction) runs off the async executor under cooperative cancellation
 and retains runtime admission until exit.
 
@@ -684,6 +702,7 @@ cross-attempt byte determinism to avoid partial-attempt orphans.
 | Driver crash | Re-run pure stages or reuse stored artifacts; re-claim the same Shard Map to fence old writers while reusing completed units (`map_epoch` preserved) and run only missing units, or claim a different Shard Map to start fresh |
 | Input/integrity unit failure (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Returned to the driver without a receipt (and before bumping `UnitAttempt` for input-validation failures); build stays `Building` until aborted |
 | Worker resource or environment failure in a unit (`LimitExceeded` from that worker's transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
+| Overloaded or briefly unavailable backend | Unit transactions wait it out ([§2.3](#23-transaction-sizing-and-fenced-pipelining)); after `ContentionExhausted` an engine re-runs the unit, while `complete` rebuilds from its source |
 | Failure in a pure stage | Returned to the driver, not persisted; the driver retries or aborts |
 
 ### 3.7 Local driver and `ShuffleStore`

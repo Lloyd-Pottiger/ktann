@@ -79,7 +79,9 @@ not an unbounded internal retry.
 
 `RetryableAbort` from transaction opening, Manifest validation, operation reads
 or writes, or commit restarts the complete logical attempt against a fresh
-snapshot under the configured bounded retry/backoff policy. Each failed
+snapshot under the configured bounded retry/backoff policy, or for Build Units
+under [their own longer one](bulk-build.md#23-transaction-sizing-and-fenced-pipelining).
+Each failed
 transaction is discarded before retry; foreground cancellation and deadlines
 still apply. `CommitOutcomeUnknown` is surfaced unless a lifecycle operation has
 an idempotent persistent-state recovery rule, or the transaction only reserves
@@ -116,7 +118,8 @@ Native errors map by whether the commit has started. During an operation
 `RetryableAbort`, because nothing has been sent to commit. This includes
 `1039 cluster_version_changed`, with which the multi-version client aborts
 pending reads when it first connects and when the cluster's protocol version
-changes. The exception is `1007 transaction_too_old` (5s native window), which
+changes, and `1051 batch_transaction_throttled`, with which it rejects opening a
+`Background` transaction while Ratekeeper admits no batch-priority work. The exception is `1007 transaction_too_old` (5s native window), which
 surfaces as `Backend` because a replay of a read that outlived the window would
 typically expire again; this includes read expiry caused by cluster recovery.
 At commit, `1007` is a definite not-committed `RetryableAbort`, because it also

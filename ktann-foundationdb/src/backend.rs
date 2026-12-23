@@ -804,6 +804,8 @@ mod tests {
                 ErrorKind::RetryableAbort,
                 ErrorKind::CommitOutcomeUnknown,
             ),
+            // batch_transaction_throttled
+            (1051, ErrorKind::RetryableAbort, ErrorKind::RetryableAbort),
             // transaction_too_large
             (
                 2101,

@@ -1,16 +1,18 @@
 //! Transaction fencing, chunk budget bounds, cancellation, and recovery tests for Bulk Build workers.
 
 use std::fs;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, Error, ErrorKind, Metric, OperationOptions,
     Record, RuntimeConfig, VerifyOptions,
 };
 use ktann::runtime::Runtime;
-use ktann::storage::backend::Backend;
+use ktann::storage::backend::{Backend, TxnPriority};
+use ktann::storage::keys::{VerifyKey, decode_for_verify};
 use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
 use tokio::sync::Notify;
@@ -319,5 +321,168 @@ async fn gate_pause_does_not_lose_immediate_notify_waiters_wakeup() {
             .await
             .expect("notify_waiters must not lose wakeup after gate.wait()")
             .unwrap();
+    }
+}
+
+/// How a [`throttled_runtime`] answers the opening of one Background write transaction.
+#[derive(Clone, Copy, Debug)]
+enum Admission {
+    Admit,
+    /// Rejects it at once, as FoundationDB does while it admits no batch-priority work.
+    Reject,
+    /// Never answers, as FoundationDB's queue of throttled batch-priority transactions.
+    Queue,
+}
+
+/// Decides every Background write transaction by its 0-based sequence number.
+fn throttled_runtime(
+    admission: impl Fn(usize) -> Admission + Send + Sync + 'static,
+) -> Runtime<HookBackend> {
+    let opened = AtomicUsize::new(0);
+    let backend = HookBackend::new(MemoryBackend::new()).on_before_write(move |priority| {
+        let answer = match priority {
+            TxnPriority::Normal => Admission::Admit,
+            TxnPriority::Background => admission(opened.fetch_add(1, Ordering::SeqCst)),
+        };
+        async move {
+            match answer {
+                Admission::Admit => Ok(()),
+                Admission::Reject => Err(Error::new(ErrorKind::RetryableAbort)),
+                Admission::Queue => std::future::pending().await,
+            }
+        }
+    });
+    Runtime::new(backend, RuntimeConfig::read_only()).unwrap()
+}
+
+/// Regression: a throttle outlasting the foreground retry budget failed the whole build with
+/// `ContentionExhausted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throttled_backend_delays_a_build_without_failing_it() {
+    let budget = RuntimeConfig::read_only().foreground_attempts() as usize;
+    // One spell while a unit claims its attempt, and one while its first chunk commits.
+    let rt = throttled_runtime(move |open| {
+        if open != budget && open <= 2 * budget {
+            Admission::Reject
+        } else {
+            Admission::Admit
+        }
+    });
+    let (job, records) = reservation(&rt, 19).await;
+    let options = BulkWorkerOptions::new().with_parallelism(1).unwrap();
+    let index = job
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            options,
+        )
+        .await
+        .unwrap();
+    assert_verified(&index, Some(19)).await;
+    rt.shutdown().await.unwrap();
+}
+
+/// Cancellation and the deadline end the wait for a throttled backend, whether it rejects or
+/// queues transactions, in a unit's claim (no transaction admitted) and in its commit lanes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_and_deadline_interrupt_a_throttled_build() {
+    for throttle in [Admission::Reject, Admission::Queue] {
+        for admitted in [0, 1] {
+            for expected in [ErrorKind::Cancelled, ErrorKind::DeadlineExceeded] {
+                let cancel = CancellationToken::new();
+                let options = OperationOptions::default().with_cancellation(cancel.clone());
+                let options = if expected == ErrorKind::DeadlineExceeded {
+                    options.with_deadline(Instant::now() + Duration::from_millis(500))
+                } else {
+                    options
+                };
+                let rt = throttled_runtime(move |open| {
+                    if open < admitted {
+                        return Admission::Admit;
+                    }
+                    if expected == ErrorKind::Cancelled {
+                        cancel.cancel();
+                    }
+                    throttle
+                });
+                let (job, records) = reservation(&rt, 19).await;
+                let error = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    job.with_operation(options).complete(
+                        super::common::record_stream(records),
+                        construction_options(),
+                        BulkWorkerOptions::new().with_parallelism(2).unwrap(),
+                    ),
+                )
+                .await
+                .expect("an interrupted build must not wait out the throttle")
+                .unwrap_err();
+                assert_eq!(error.kind(), expected, "{throttle:?} after {admitted}");
+                rt.shutdown().await.unwrap();
+            }
+        }
+    }
+}
+
+/// The failure of one unit, in its claim or in a commit lane, ends a sibling unit's wait for a
+/// throttled backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_unit_interrupts_a_throttled_sibling() {
+    for fail_claim in [true, false] {
+        // The first unit to claim fails there or at its first chunk, but only once the other
+        // unit's claim has been rejected for about a second. The first unit has then sent all
+        // its chunks, so only the failed lane itself can interrupt the other claim.
+        let first = Arc::new(Mutex::new(None::<Bytes>));
+        let (reject, rejected) = tokio::sync::watch::channel(0_u32);
+        let backend = HookBackend::new(MemoryBackend::new()).on_commit(move |protected| {
+            // Every unit transaction protects its unit's attempt counter.
+            let attempt = protected.iter().find(|key| {
+                matches!(
+                    decode_for_verify(&[], key),
+                    Ok(VerifyKey::UnitAttempt { .. })
+                )
+            });
+            let attempt = attempt.cloned();
+            let (first, reject, mut rejected) =
+                (Arc::clone(&first), reject.clone(), rejected.clone());
+            Box::pin(async move {
+                let Some(attempt) = attempt else {
+                    return Ok(());
+                };
+                let claims_first = {
+                    let mut first = first.lock().unwrap();
+                    if first.as_ref().is_some_and(|first| *first != attempt) {
+                        reject.send_modify(|rejections| *rejections += 1);
+                        return Err(Error::new(ErrorKind::RetryableAbort));
+                    }
+                    first.replace(attempt).is_none()
+                };
+                if claims_first && !fail_claim {
+                    return Ok(());
+                }
+                rejected
+                    .wait_for(|&rejections| rejections >= 8)
+                    .await
+                    .unwrap();
+                Err(Error::new(ErrorKind::Backend))
+            })
+        });
+        let rt = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
+        // More rows than one Coarse Shard targets, so that Wave 0 runs two units at once,
+        // and enough lanes to take every chunk of the first.
+        let (job, records) = reservation(&rt, 17_000).await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(60),
+            job.complete(
+                super::common::record_stream(records),
+                construction_options(),
+                BulkWorkerOptions::new().with_parallelism(16).unwrap(),
+            ),
+        )
+        .await
+        .expect("a failed build must not wait out the throttle")
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Backend);
+        rt.shutdown().await.unwrap();
     }
 }

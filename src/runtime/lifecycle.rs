@@ -34,6 +34,14 @@ use super::reads::retry_read;
 const ROTATION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_b101;
 const ROTATION_SEED_SECOND_DOMAIN: u64 = 0x4b54_414e_4e01_b102;
 
+/// Attempts and backoff range of one fenced Build Unit transaction: about five minutes of
+/// full-jittered waiting when the backend rejects every attempt at once, as FoundationDB does
+/// with batch-priority transactions while its storage queues drain, and longer when attempts
+/// fail slowly. The cap keeps the waiting lanes' load on the backend negligible.
+const BUILD_UNIT_ATTEMPTS: u32 = 600;
+const BUILD_UNIT_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+const BUILD_UNIT_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Process-local retry-jitter sequence; timing is not persistent protocol.
 static RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -119,6 +127,19 @@ impl RetryPolicy {
             attempts: config.fixup_attempts(),
             initial_backoff: config.retry_initial_backoff(),
             max_backoff: config.retry_max_backoff(),
+        }
+    }
+
+    /// Builds the retry policy of fenced Build Unit transactions, which wait out an
+    /// overloaded backend instead of failing the build.
+    ///
+    /// Waiting never hides a real conflict: a chunk commit protects only its fence, so the
+    /// next attempt reads what superseded it and fails with that.
+    pub(crate) const fn for_build_units() -> Self {
+        Self {
+            attempts: BUILD_UNIT_ATTEMPTS,
+            initial_backoff: BUILD_UNIT_INITIAL_BACKOFF,
+            max_backoff: BUILD_UNIT_MAX_BACKOFF,
         }
     }
 

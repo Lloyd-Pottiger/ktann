@@ -587,6 +587,11 @@ impl<B: Backend> BulkBuildJob<B> {
     /// (such as [`SampledSource`]) skip Pass 1's full scan. A retry after an unknown commit
     /// or a publication by another caller returns the `Active` index without reading
     /// `source`; otherwise it rebuilds in a new epoch.
+    ///
+    /// An overloaded backend slows the build down instead of failing it at once. The build
+    /// fails with [`ErrorKind::ContentionExhausted`](super::ErrorKind::ContentionExhausted)
+    /// after about five minutes of rejecting one unit transaction. Only a deadline or
+    /// cancellation set with [`with_operation`](Self::with_operation) bounds the total time.
     pub async fn complete<S>(
         &self,
         source: S,

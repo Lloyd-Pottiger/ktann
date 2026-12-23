@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio_util::sync::CancellationToken;
-
 use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkSource, BulkWorkerOptions, Error, ErrorKind,
     IndexConfig, OperationOptions, Record, Result, Value,
@@ -37,8 +35,8 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, UnitAttempt};
 
 use super::units::{
-    ChunkCommitPipeline, ChunkCommitSender, CommitSizing, SortedRecordSource, StageEnv,
-    UnitChunkSender, UnitContext, emit_records_verified,
+    ChunkCommitPipeline, ChunkCommitSender, CommitSizing, PipelineStop, SortedRecordSource,
+    StageEnv, UnitChunkSender, UnitContext, emit_records_verified,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, effective_budget};
 use crate::bulk::receipt::UnitTally;
@@ -813,32 +811,29 @@ impl<B: Backend> EmitContext<B> {
         let emit = Arc::clone(self);
         let env = env.clone();
         let sender = sender.clone();
+        let stop = Arc::clone(sender.stop());
         drive_local_stage(
-            &self.ctx.control,
+            &stop,
             items.len() as u32,
             concurrency,
             move |i, stage_control| {
                 let emit = Arc::clone(&emit);
-                let env = env.clone();
+                let mut env = env.clone();
+                env.control = stage_control.clone();
                 let sender = sender.clone();
                 let prepare = Arc::clone(&prepare);
                 let emit_fn = Arc::clone(&emit_fn);
                 let (unit, item) = items[i as usize].clone();
                 async move {
                     let emit_c = Arc::clone(&emit);
-                    let sender_check = sender.clone();
                     let prepared = emit
                         .ctx
                         .spawn_cpu_with(&stage_control, move |ctrl| {
-                            let check = || {
-                                crate::runtime::check_control(ctrl)?;
-                                sender_check.ensure_open()
-                            };
+                            let check = || crate::runtime::check_control(ctrl);
                             prepare(&emit_c, item, &check)
                         })
                         .await?;
                     crate::runtime::check_control(&stage_control)?;
-                    sender.ensure_open()?;
                     let attempt = env
                         .begin_unit_attempt(&emit.map, &emit.heavy_trees, unit)
                         .await?;
@@ -1721,8 +1716,11 @@ where
 // Stage Executor
 // ============================================================================
 
+/// Runs units `0..unit_count` over `concurrency` tasks under `stop`, which keeps the first
+/// failure and returns a stand-in for it. A failure interrupts the other units and the commit
+/// lanes before this joins the units, because one may be blocked on the full commit queue.
 async fn drive_local_stage<T, F, Fut>(
-    control: &OperationOptions,
+    stop: &Arc<PipelineStop>,
     unit_count: u32,
     concurrency: usize,
     work: F,
@@ -1732,65 +1730,48 @@ where
     F: Fn(u32, OperationOptions) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<T>> + Send + 'static,
 {
-    let stage_token = match control.cancellation() {
-        Some(parent) => parent.child_token(),
-        None => CancellationToken::new(),
-    };
-    let _stage_drop = stage_token.clone().drop_guard();
-    let stage_control = control.clone().with_cancellation(stage_token.clone());
-    let first_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
     let work = Arc::new(work);
     let next_unit = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let mut tasks = tokio::task::JoinSet::<Result<Vec<(u32, T)>>>::new();
+    let mut tasks = tokio::task::JoinSet::<Option<Vec<(u32, T)>>>::new();
     for _ in 0..concurrency.max(1).min(unit_count as usize) {
-        let (counter, stage_control, stage_token, first_err, work) = (
-            Arc::clone(&next_unit),
-            stage_control.clone(),
-            stage_token.clone(),
-            Arc::clone(&first_err),
-            Arc::clone(&work),
-        );
+        let (counter, stop, work) = (Arc::clone(&next_unit), Arc::clone(stop), Arc::clone(&work));
         tasks.spawn(async move {
             let mut local_done = Vec::new();
             let res: Result<()> = async {
                 loop {
-                    crate::runtime::check_control(&stage_control)?;
+                    crate::runtime::check_control(stop.control())?;
                     let u = counter.fetch_add(1, Ordering::Relaxed);
                     if u >= unit_count {
                         return Ok(());
                     }
-                    local_done.push((u, work(u, stage_control.clone()).await?));
+                    local_done.push((u, work(u, stop.control().clone()).await?));
                 }
             }
             .await;
             match res {
-                Ok(()) => Ok(local_done),
-                Err(err) => {
-                    let mut slot = lock_mutex(&first_err);
-                    if slot.is_none() {
-                        *slot = Some(err);
-                    }
-                    stage_token.cancel();
-                    Err(Error::new(ErrorKind::Cancelled))
+                Ok(()) => Some(local_done),
+                Err(error) => {
+                    stop.fail(error);
+                    None
                 }
             }
         });
     }
     let mut results = Vec::with_capacity(unit_count as usize);
-    while let Some(res) = tasks.join_next().await {
-        match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
-            Ok(Ok(done)) => results.extend(done),
-            Ok(Err(err)) | Err(err) => {
-                let mut slot = lock_mutex(&first_err);
-                if slot.is_none() {
-                    *slot = Some(err);
-                }
-                stage_token.cancel();
+    let mut failed = false;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Some(done)) => results.extend(done),
+            Ok(None) => failed = true,
+            Err(panic) => {
+                stop.fail(Error::with_source(ErrorKind::Other, panic));
+                failed = true;
             }
         }
     }
-    if let Some(err) = lock_mutex(&first_err).take() {
-        return Err(err);
+    if failed {
+        // Stands in for the first failure, which `stop` holds.
+        return Err(Error::new(ErrorKind::Cancelled));
     }
     results.sort_unstable_by_key(|(u, _)| *u);
     Ok(results.into_iter().map(|(_, out)| out).collect())
@@ -2006,7 +1987,8 @@ mod tests {
         let started_c = Arc::clone(&sibling_started);
         let exited_c = Arc::clone(&sibling_exited);
 
-        let err = drive_local_stage(&OperationOptions::default(), 4, 2, move |u, ctrl| {
+        let stop = Arc::new(PipelineStop::new(&OperationOptions::default()));
+        let stage = drive_local_stage(&stop, 4, 2, move |u, ctrl| {
             let started = Arc::clone(&started_c);
             let exited = Arc::clone(&exited_c);
             async move {
@@ -2029,10 +2011,13 @@ mod tests {
                 }
             }
         })
-        .await
-        .expect_err("unit 1 fails stage");
+        .await;
 
-        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        assert!(stage.is_err(), "unit 1 fails stage");
+        assert_eq!(
+            stop.take_error().unwrap().kind(),
+            ErrorKind::InvalidArgument
+        );
         assert!(
             sibling_exited.load(Ordering::SeqCst),
             "sibling blocking task must be joined before drive_local_stage returns"
