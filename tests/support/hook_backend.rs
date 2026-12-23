@@ -11,15 +11,18 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ktann::api::Result;
+use ktann::api::{Error, ErrorKind, OperationOptions, Result};
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
     ScanPage, TxnPriority, WriteMode, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
+use ktann_memory::test_support::CommitOutcome;
 use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
+use tokio_util::sync::CancellationToken;
 
 pub type BoxHookFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 type UnitHook = Arc<dyn Fn() -> BoxHookFuture<'static> + Send + Sync>;
@@ -46,6 +49,26 @@ pub enum WriteHookEvent<'a> {
     Protect(&'a [Bytes]),
 }
 
+/// What stops an operation from resolving its own unknown commit outcome.
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveryStop {
+    /// The caller cancels while the first recovery transaction is opening.
+    Cancel,
+    /// The caller's deadline passes while the first recovery transaction is opening.
+    Deadline,
+    /// Every recovery transaction fails to open with this error.
+    Fail(ErrorKind),
+}
+
+impl RecoveryStop {
+    pub const ALL: [Self; 4] = [
+        Self::Cancel,
+        Self::Deadline,
+        Self::Fail(ErrorKind::RetryableAbort),
+        Self::Fail(ErrorKind::Backend),
+    ];
+}
+
 #[derive(Default)]
 struct Hooks {
     before_read: Option<UnitHook>,
@@ -70,6 +93,47 @@ impl HookBackend {
             inner,
             hooks: Arc::new(Hooks::default()),
         }
+    }
+
+    /// Wraps `memory` so that no transaction opens once one of its commits has
+    /// an unknown outcome, and returns the operation control that `stop` acts
+    /// on. Run only the operation under test with that control, right away.
+    pub fn stopping_recovery(
+        memory: MemoryBackend,
+        stop: RecoveryStop,
+    ) -> (Self, OperationOptions) {
+        let cancel = CancellationToken::new();
+        let options = match stop {
+            RecoveryStop::Cancel => OperationOptions::default().with_cancellation(cancel.clone()),
+            RecoveryStop::Deadline => OperationOptions::default()
+                .with_deadline(Instant::now() + Duration::from_millis(250)),
+            RecoveryStop::Fail(_) => OperationOptions::default(),
+        };
+        let history = memory.clone();
+        let open = move || {
+            let unknown = history.history().iter().any(|entry| {
+                matches!(
+                    entry.outcome,
+                    CommitOutcome::UnknownApplied | CommitOutcome::UnknownNotApplied
+                )
+            });
+            let cancel = cancel.clone();
+            async move {
+                if !unknown {
+                    return Ok(());
+                }
+                match stop {
+                    RecoveryStop::Cancel => cancel.cancel(),
+                    RecoveryStop::Deadline => {}
+                    RecoveryStop::Fail(kind) => return Err(Error::new(kind)),
+                }
+                std::future::pending().await
+            }
+        };
+        let backend = Self::new(memory)
+            .on_before_read(open.clone())
+            .on_before_write(move |_| open());
+        (backend, options)
     }
 
     pub fn on_before_read<F, Fut>(mut self, f: F) -> Self

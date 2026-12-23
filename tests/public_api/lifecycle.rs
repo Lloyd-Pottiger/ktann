@@ -921,53 +921,63 @@ async fn drop_unknown_outcome_shares_attempt_budget_and_honors_backoff_control()
     use ktann::api::OperationOptions;
     use tokio_util::sync::CancellationToken;
 
-    // 1. Alternating `Abort` and `UnknownNotApplied` share one bounded attempt
-    //    budget (`foreground_attempts = 2`), executing 2 write attempts instead
-    //    of up to `2 * attempts - 1 = 3`.
-    let shared = backend(durable_config());
-    seed_named_index(
-        &shared,
-        &name("docs"),
-        id(7),
-        IndexLifecycle::Active,
-        config(),
-    )
-    .await;
-    shared
-        .set_fault_plan(vec![
+    // 1. `Abort` and `UnknownNotApplied` share one bounded attempt budget
+    //    (`foreground_attempts = 2`), executing 2 write attempts instead of up
+    //    to `2 * attempts - 1 = 3`. In either order the exhausted drop reports
+    //    the unknown outcome: a later abort does not settle an earlier commit.
+    for faults in [
+        vec![
             CommitFault::Abort,
             CommitFault::UnknownNotApplied,
             CommitFault::Abort,
-        ])
-        .expect("fault plan");
-    shared.reset_operation_counts();
-    let runtime = ktann::runtime::Runtime::new(
-        shared.clone(),
-        RuntimeConfig::read_only()
-            .with_attempts(2, 2)
-            .expect("attempts")
-            .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
-            .expect("backoff"),
-    )
-    .expect("runtime");
+        ],
+        vec![
+            CommitFault::UnknownNotApplied,
+            CommitFault::Abort,
+            CommitFault::Abort,
+        ],
+    ] {
+        let shared = backend(durable_config());
+        seed_named_index(
+            &shared,
+            &name("docs"),
+            id(7),
+            IndexLifecycle::Active,
+            config(),
+        )
+        .await;
+        shared.set_fault_plan(faults.clone()).expect("fault plan");
+        shared.reset_operation_counts();
+        let runtime = ktann::runtime::Runtime::new(
+            shared.clone(),
+            RuntimeConfig::read_only()
+                .with_attempts(2, 2)
+                .expect("attempts")
+                .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+                .expect("backoff"),
+        )
+        .expect("runtime");
 
-    assert_eq!(
-        runtime
-            .drop_index("docs")
-            .await
-            .expect_err("exhausted unknown drop")
-            .kind(),
-        ErrorKind::CommitOutcomeUnknown
-    );
-    assert_eq!(
-        shared.operation_counts().begin_write,
-        2,
-        "Abort + UnknownNotApplied must share one total attempt counter"
-    );
-    runtime.shutdown().await.expect("shutdown");
+        assert_eq!(
+            runtime
+                .drop_index("docs")
+                .await
+                .expect_err("exhausted unknown drop")
+                .kind(),
+            ErrorKind::CommitOutcomeUnknown,
+            "{faults:?}"
+        );
+        assert_eq!(
+            shared.operation_counts().begin_write,
+            2,
+            "{faults:?} must share one total attempt counter"
+        );
+        runtime.shutdown().await.expect("shutdown");
+    }
 
-    // 2. Retry backoff after `CommitFault::UnknownNotApplied` honors both
-    //    `CancellationToken` and `deadline`.
+    // 2. `CancellationToken` and `deadline` end the retry backoff after
+    //    `CommitFault::UnknownNotApplied` promptly, but the drop has started a
+    //    commit whose outcome stays unknown.
     for deadline in [false, true] {
         let shared = backend(durable_config());
         seed_named_index(
@@ -1012,15 +1022,163 @@ async fn drop_unknown_outcome_shares_attempt_budget_and_honors_backoff_control()
         })
         .await
         .expect("unknown-drop backoff interrupted promptly");
-        assert_eq!(
-            result.unwrap_err().kind(),
-            if deadline {
-                ErrorKind::DeadlineExceeded
-            } else {
-                ErrorKind::Cancelled
-            }
-        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
         runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Recovery of an unknown reservation reports a name that another index took,
+/// but never adopts another caller's matching reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_reservation_recovery_classifies_a_replaced_name() {
+    use crate::support::hook_backend::HookBackend;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Replacement {
+        Active,
+        OtherConfig,
+        SameConfig,
+    }
+
+    for (replacement, expected) in [
+        (Replacement::Active, ErrorKind::IndexAlreadyExists),
+        (Replacement::OtherConfig, ErrorKind::IndexAlreadyExists),
+        (Replacement::SameConfig, ErrorKind::CommitOutcomeUnknown),
+    ] {
+        let shared = backend(durable_config());
+        shared
+            .set_fault_plan(vec![CommitFault::UnknownApplied])
+            .expect("fault plan");
+        let other = make_runtime(shared.clone());
+        let replacer = other.clone();
+        // The recovery read is the operation's only read transaction.
+        let hooked = HookBackend::new(shared.clone()).on_before_read(move || {
+            let other = replacer.clone();
+            async move {
+                other.open_bulk_build("bulk").await?.abort().await?;
+                match replacement {
+                    Replacement::Active => other.create_index("bulk", config()).await.map(drop),
+                    Replacement::OtherConfig => other
+                        .start_bulk_build("bulk", config_with_dimension(8))
+                        .await
+                        .map(drop),
+                    Replacement::SameConfig => {
+                        other.start_bulk_build("bulk", config()).await.map(drop)
+                    }
+                }
+            }
+        });
+        let runtime =
+            ktann::runtime::Runtime::new(hooked, RuntimeConfig::read_only()).expect("runtime");
+        assert_eq!(
+            runtime
+                .start_bulk_build("bulk", config())
+                .await
+                .expect_err("replaced reservation")
+                .kind(),
+            expected,
+            "{replacement:?}"
+        );
+        assert_eq!(read_allocator(&shared).await, 2, "{replacement:?}");
+        runtime.shutdown().await.expect("shutdown");
+        other.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Whatever stops the recovery of an unknown commit, the operation reports the
+/// unknown outcome promptly and a repeated call converges on the same identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_recovery_reports_the_unknown_commit() {
+    use std::time::Duration;
+
+    use crate::support::hook_backend::{HookBackend, RecoveryStop};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Lifecycle {
+        Create,
+        StartBulkBuild,
+        Drop,
+        AbortBulkBuild,
+    }
+
+    for operation in [
+        Lifecycle::Create,
+        Lifecycle::StartBulkBuild,
+        Lifecycle::Drop,
+        Lifecycle::AbortBulkBuild,
+    ] {
+        for fault in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
+            for stop in RecoveryStop::ALL {
+                let case = format!("{operation:?} {fault:?} {stop:?}");
+                let shared = backend(durable_config());
+                let plain = make_runtime(shared.clone());
+                match operation {
+                    Lifecycle::Create | Lifecycle::StartBulkBuild => {}
+                    Lifecycle::Drop => {
+                        plain.create_index("docs", config()).await.expect("create");
+                    }
+                    Lifecycle::AbortBulkBuild => {
+                        plain
+                            .start_bulk_build("docs", config())
+                            .await
+                            .expect("start");
+                    }
+                }
+                shared.set_fault_plan(vec![fault]).expect("fault plan");
+                let (hooked, options) = HookBackend::stopping_recovery(shared.clone(), stop);
+                let runtime = ktann::runtime::Runtime::new(
+                    hooked,
+                    RuntimeConfig::read_only()
+                        .with_attempts(3, 3)
+                        .expect("attempts")
+                        .with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
+                        .expect("backoff"),
+                )
+                .expect("runtime");
+                let scoped = runtime.with_operation(options.clone());
+                let result = tokio::time::timeout(Duration::from_secs(5), async {
+                    match operation {
+                        Lifecycle::Create => scoped.create_index("docs", config()).await.map(drop),
+                        Lifecycle::StartBulkBuild => {
+                            scoped.start_bulk_build("docs", config()).await.map(drop)
+                        }
+                        Lifecycle::Drop => scoped.drop_index("docs").await,
+                        Lifecycle::AbortBulkBuild => {
+                            let job = runtime.open_bulk_build("docs").await?;
+                            job.with_operation(options).abort().await
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{case}: recovery stops promptly"));
+                assert_eq!(
+                    result.expect_err(&case).kind(),
+                    ErrorKind::CommitOutcomeUnknown,
+                    "{case}"
+                );
+                runtime.shutdown().await.expect("shutdown");
+
+                match operation {
+                    Lifecycle::Create => {
+                        let index = plain.create_index("docs", config()).await.expect("repeat");
+                        assert_eq!(index.logical_index_id(), id(1), "{case}");
+                    }
+                    Lifecycle::StartBulkBuild => {
+                        let job = plain
+                            .start_bulk_build("docs", config())
+                            .await
+                            .expect("repeat");
+                        assert_eq!(job.logical_index_id(), id(1), "{case}");
+                    }
+                    Lifecycle::Drop | Lifecycle::AbortBulkBuild => {
+                        plain.drop_index("docs").await.expect("repeat");
+                        assert_drop_complete(&shared, &name("docs")).await;
+                    }
+                }
+                assert_eq!(read_allocator(&shared).await, 1, "{case}");
+                plain.shutdown().await.expect("shutdown");
+            }
+        }
     }
 }
 

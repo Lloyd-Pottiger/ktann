@@ -3,6 +3,7 @@
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::{
@@ -18,7 +19,7 @@ use crate::common::{
     assert_verified, config, construction_options, record, runtime, with_contents,
 };
 use crate::load::{Gate, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
-use crate::support::hook_backend::{HookBackend, ReadHookEvent, WriteHookEvent};
+use crate::support::hook_backend::{HookBackend, ReadHookEvent, RecoveryStop, WriteHookEvent};
 
 fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
     let root = dir.path().join("work");
@@ -195,6 +196,74 @@ async fn unknown_outcomes_at_publication_are_idempotent() {
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Published);
         rt.shutdown().await.unwrap();
     }
+}
+
+/// Whatever stops the recovery of an unknown publication, `publish` reports the
+/// unknown outcome promptly and a repeated call publishes the same index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_recovery_reports_the_unknown_publication() {
+    for fault in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
+        for stop in RecoveryStop::ALL {
+            let case = format!("{fault:?} {stop:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let memory = MemoryBackend::with_test_config(TestConfig::default());
+            let plain = runtime(memory.clone());
+            let (job, records) = reservation(&plain, 19).await;
+            let receipts = load(&job, records, construction_options(), &worker_options(&dir))
+                .await
+                .unwrap();
+            memory.set_fault_plan(vec![fault]).unwrap();
+            let (hooked, options) = HookBackend::stopping_recovery(memory.clone(), stop);
+            let rt = Runtime::new(hooked, RuntimeConfig::read_only()).unwrap();
+            let stopped = rt.open_bulk_build("bulk").await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                stopped.with_operation(options).publish(receipts.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: recovery stops promptly"));
+            assert_eq!(
+                result.expect_err(&case).kind(),
+                ErrorKind::CommitOutcomeUnknown,
+                "{case}"
+            );
+            rt.shutdown().await.unwrap();
+
+            let index = job.publish(receipts).await.unwrap();
+            assert_eq!(index.logical_index_id(), job.logical_index_id());
+            assert_verified(&index, Some(19)).await;
+            plain.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// The local driver looks for a concurrent publication after its claim ended
+/// with an unknown outcome; cancelling that read does not hide the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_complete_reports_an_unknown_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = MemoryBackend::with_test_config(TestConfig::default());
+    let plain = runtime(memory.clone());
+    let (_job, records) = reservation(&plain, 19).await;
+    memory
+        .set_fault_plan(vec![CommitFault::UnknownNotApplied])
+        .unwrap();
+    let (hooked, options) = HookBackend::stopping_recovery(memory, RecoveryStop::Cancel);
+    let rt = Runtime::new(hooked, RuntimeConfig::read_only()).unwrap();
+    let job = rt.open_bulk_build("bulk").await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        job.with_operation(options).complete(
+            super::common::record_stream(records),
+            construction_options(),
+            worker_options(&dir),
+        ),
+    )
+    .await
+    .expect("cancellation ends the read promptly");
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
+    rt.shutdown().await.unwrap();
+    plain.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
