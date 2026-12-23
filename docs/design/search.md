@@ -231,17 +231,30 @@ Keys come from per-Runtime `KeyPool` chunks and are not ordered across
 Runtimes, so no ordering rule can reject stale observations; a hint regressed
 by an older snapshot costs one fallback before the next observation repairs it.
 
-When planning yields multi-key `ExactKeys`, startup coalesces `Manifest`
-validation with the first `TreeManifest` `batch_get` chunk (always validating
-`Manifest` first before decoding any directory key); otherwise startup
-coalesces `Manifest` validation with the first directory scan wave
-([Filtering](filtering.md#4-conservative-tree-key-planning)) via
-`batch_get_and_scan`, continuing remaining pages with `scan_raw_validated` or
-`batch_scan_raw_validated` waves, capturing each tree's authoritative
-`(TreeId, root)` and counting every decoded key against one global
-`scanned_tree_keys` budget. Non-mixed filters share one `TreePredicates::Shared`
-residual without per-tree AST cloning while mixed filters specialize per tree.
-Enumeration finishes before partition traversal.
+Every other plan reads the directory in bounded sequential round trips. The
+first also reads `Manifest`, which is validated before any directory key is
+decoded:
+
+- **Multi-key `ExactKeys`**: `TreeManifest` `batch_get` chunks of the remaining
+  budget, clamped to `EXACT_KEY_BATCH = 16..=256` keys. The minimum doubles after
+  each chunk without a present key.
+- **Directory ranges**: waves that read the next page of several unfinished
+  ranges together, sharing `DIRECTORY_WAVE_LIMITS` (8,192 rows and 16 MiB)
+  evenly. The first wave starts 32 ranges; later ones start as many as should use
+  up the remaining budget at the row density seen so far
+  (`DIRECTORY_WAVE_LEGS = 32..=256`, in blocks of 32). A single range therefore
+  pages up to 8,192 rows at once, many sparse ranges take few waves, and dense
+  ranges beyond the budget are not read ahead. Ranges longer than their share
+  continue together. Rows are accepted strictly in range order; rows of later
+  ranges are held meanwhile. Once they exceed 16 MiB, waves shrink to the first
+  unfinished ranges, so at most 32 MiB stay held. Ranges still unread when the
+  budget is spent count as exhaustion.
+
+Enumeration captures each tree's authoritative `(TreeId, root)` and counts every
+key it decodes against one global `scanned_tree_keys` budget. Non-mixed filters
+share one `TreePredicates::Shared` residual without per-tree AST cloning while
+mixed filters specialize per tree. Enumeration finishes before partition
+traversal.
 
 ## 5. Filter integration
 

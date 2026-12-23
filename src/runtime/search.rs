@@ -53,7 +53,7 @@ use crate::search::predicate::CompiledFilter;
 use crate::search::rerank::{exact_rerank_validated, record_load_batch};
 use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
-use crate::storage::backend::{Backend, ReadOps, ScanLimits};
+use crate::storage::backend::{Backend, ReadOps};
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::tree_manifest;
 use crate::storage::values::{
@@ -63,16 +63,6 @@ use crate::storage::values::{
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
 use super::reads::{retry_read, stored_record, validate_raw_active_manifest};
-
-/// The page bounds for Tree Manifest directory enumeration.
-///
-/// The scanned Tree Key budget bounds the whole enumeration; these bounds
-/// only keep one directory page small. Manifest keys and values are fixed
-/// small records, so a 1 MiB page never truncates a legal item.
-const DIRECTORY_SCAN_LIMITS: ScanLimits = ScanLimits {
-    item_limit: 256,
-    byte_limit: 1_024 * 1_024,
-};
 
 /// Observation hooks for untimed search diagnostics, compiled only under the
 /// `benchmark` feature so default production builds include zero observer code.
@@ -236,7 +226,6 @@ async fn search_attempt<B: Backend>(
                 plan,
                 &prepared.filter,
                 prepared.budgets.scanned_tree_keys(),
-                DIRECTORY_SCAN_LIMITS,
                 &|| context.checkpoint(),
             )
             .await?;

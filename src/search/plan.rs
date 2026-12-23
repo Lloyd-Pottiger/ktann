@@ -9,17 +9,18 @@
 //! fragmentation) and remain enforced exactly during key acceptance.
 //!
 //! When every DNF branch resolves to a complete exact Tree Key, planning emits
-//! [`TreeKeyPlan::ExactKeys`] and enumeration uses point `get` or bounded
-//! `batch_get`. Otherwise planning emits ordered disjoint directory ranges and
-//! enumeration reads first pages in bounded `batch_scan_raw_validated` waves
-//! and continues each range with `scan_raw_validated`. Non-mixed filters reuse
-//! a single `TreePredicates::Shared` residual without per-tree AST cloning.
+//! [`TreeKeyPlan::ExactKeys`] and enumeration uses bounded `batch_get`
+//! chunks. Otherwise planning emits ordered disjoint directory ranges and
+//! enumeration pages them together in bounded waves ([`DirectoryScan`]).
+//! Non-mixed filters reuse a single `TreePredicates::Shared` residual without
+//! per-tree AST cloning.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU8;
-use std::ops::Bound;
+use std::ops::{Bound, RangeInclusive};
 
 use bytes::Bytes;
 
@@ -42,12 +43,24 @@ use super::predicate::{
 /// collapse via bounding-box hull without altering filter exactness.
 const MAX_TREE_KEY_SCAN_RANGES: u32 = 1_024;
 
-/// Maximum disjoint ranges coalesced into one `batch_scan_raw_validated` wave.
-const DIRECTORY_BATCH_SCAN: usize = 32;
+/// Fewest and most directory ranges one wave aims to read together
+/// ([`DirectoryScan::next_wave`]).
+const DIRECTORY_WAVE_LEGS: RangeInclusive<usize> = 32..=256;
 
-/// Minimum `batch_get` chunk for multi-key `ExactKeys` when remaining budget is
-/// small, avoiding 1-key serial RPC loops when leading keys are absent.
-const SPARSE_EXACT_MIN_BATCH: usize = 16;
+/// Rows and bytes one directory wave reads, shared evenly by its ranges.
+///
+/// The scanned Tree Key budget bounds the whole enumeration; these limits bound
+/// memory and the rows read beyond that budget.
+const DIRECTORY_WAVE_LIMITS: ScanLimits = ScanLimits {
+    item_limit: 8_192,
+    byte_limit: 16 * 1_024 * 1_024,
+};
+
+/// Fewest and most exact Tree Keys read in one `batch_get`. The minimum avoids
+/// 1-key serial RPC loops when the remaining budget is small and leading keys
+/// are absent; larger batches than the maximum save round trips but cost
+/// concurrent searches throughput on RocksDB.
+const EXACT_KEY_BATCH: RangeInclusive<usize> = 16..=256;
 
 /// Residual per-leaf filter(s) after specializing the query filter for every
 /// enumerated Tree Key.
@@ -411,7 +424,22 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
     plan: &TreeKeyPlan,
     filter: &'a CompiledFilter,
     budget: u32,
-    page_limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<(ReadLogicalTxn<'m, B::ReadTxn<'b>>, TreeKeyEnumeration<'a>)> {
+    let limits = DIRECTORY_WAVE_LIMITS;
+    open_coalesced_enumeration_with_limits(backend, manifest, plan, filter, budget, limits, check)
+        .await
+}
+
+/// Internal enumeration parameterized by `wave_limits` so unit tests can
+/// exercise paging with small directories.
+async fn open_coalesced_enumeration_with_limits<'b, 'm, 'a, B: Backend>(
+    backend: &'b B,
+    manifest: &'m IndexManifest,
+    plan: &TreeKeyPlan,
+    filter: &'a CompiledFilter,
+    budget: u32,
+    wave_limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<(ReadLogicalTxn<'m, B::ReadTxn<'b>>, TreeKeyEnumeration<'a>)> {
     if matches!(plan, TreeKeyPlan::Empty) || matches!(filter, CompiledFilter::Unsatisfiable) {
@@ -440,11 +468,9 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
         TreeKeyPlan::ExactKeys(keys) => {
             check()?;
             let index = manifest.logical_index_id();
-            let batch_cap = page_limits.item_limit.max(1);
-            let mut sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
+            let mut sparse_floor = *EXACT_KEY_BATCH.start();
             let first_len = (budget as usize)
-                .max(sparse_floor)
-                .min(batch_cap)
+                .clamp(sparse_floor, *EXACT_KEY_BATCH.end())
                 .min(keys.len());
             let mut batch_keys = Vec::with_capacity(1 + first_len);
             batch_keys.push(manifest.manifest_key());
@@ -465,20 +491,13 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
             let decoded = values
                 .into_iter()
                 .map(|raw| raw.map(|b| TreeManifest::decode(manifest, b)).transpose());
-            if accept_exact_chunk(
-                &keys[..first_len],
-                decoded,
-                &mut acc,
-                &mut sparse_floor,
-                batch_cap,
-            )? {
+            if accept_exact_chunk(&keys[..first_len], decoded, &mut acc, &mut sparse_floor)? {
                 enumerate_exact_keys_rest(
                     &mut txn,
                     manifest,
                     &keys[first_len..],
                     &mut acc,
                     sparse_floor,
-                    page_limits,
                     check,
                 )
                 .await?;
@@ -487,46 +506,31 @@ pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
         }
         TreeKeyPlan::Ranges(ranges) => {
             check()?;
-            let wave = &ranges[..ranges.len().min(DIRECTORY_BATCH_SCAN)];
-            let first_limits = ScanLimits {
-                item_limit: page_limits.item_limit.min(budget as usize),
-                byte_limit: page_limits.byte_limit,
-            };
+            let mut scan = DirectoryScan::new(ranges, wave_limits);
+            let wave = scan.next_wave(budget);
+            let first = &ranges[..wave.len()];
 
             let mut raw = backend.begin_read().await?;
             let (mut manifest_values, raw_pages) = raw
-                .batch_get_and_scan(vec![manifest.manifest_key()], wave, first_limits)
+                .batch_get_and_scan(
+                    vec![manifest.manifest_key()],
+                    first,
+                    scan.leg_limits(budget, wave.len()),
+                )
                 .await?;
-            if manifest_values.len() != 1 || raw_pages.len() != wave.len() {
+            if manifest_values.len() != 1 || raw_pages.len() != first.len() {
                 return Err(Error::new(ErrorKind::Backend));
             }
             validate_raw_active_manifest(manifest_values.remove(0), manifest)?;
             let mut txn = ReadLogicalTxn::for_index(raw, manifest);
 
-            let validated_pages = wave
+            let pages = first
                 .iter()
                 .zip(raw_pages)
-                .map(|(raw_range, page)| validate_raw_scan_page(raw_range, page))
+                .map(|(range, page)| validate_raw_scan_page(range, page))
                 .collect::<Result<Vec<_>>>()?;
-            if consume_range_wave(
-                &mut txn,
-                &mut acc,
-                wave,
-                validated_pages,
-                page_limits,
-                check,
-            )
-            .await?
-            {
-                enumerate_ranges_rest(
-                    &mut txn,
-                    &ranges[wave.len()..],
-                    &mut acc,
-                    page_limits,
-                    check,
-                )
-                .await?;
-            }
+            scan.accept_wave(&wave, pages, &mut acc, check).await?;
+            scan.finish(&mut txn, &mut acc, check).await?;
             Ok((txn, acc.finish()))
         }
     }
@@ -539,11 +543,9 @@ async fn enumerate_exact_keys_rest<T: ReadOps>(
     keys: &[TreeKey],
     acc: &mut EnumeratedTrees<'_, '_>,
     mut sparse_floor: usize,
-    page_limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let index = manifest.logical_index_id();
-    let batch_cap = page_limits.item_limit.max(1);
     let mut cursor = 0_usize;
 
     while cursor < keys.len() {
@@ -555,8 +557,7 @@ async fn enumerate_exact_keys_rest<T: ReadOps>(
 
         let left = keys.len() - cursor;
         let chunk_len = (acc.remaining as usize)
-            .max(sparse_floor)
-            .min(batch_cap)
+            .clamp(sparse_floor, *EXACT_KEY_BATCH.end())
             .min(left);
         let chunk = &keys[cursor..cursor + chunk_len];
         cursor += chunk_len;
@@ -569,7 +570,7 @@ async fn enumerate_exact_keys_rest<T: ReadOps>(
         let decoded = values
             .into_iter()
             .map(|raw| raw.map(|b| TreeManifest::decode(manifest, b)).transpose());
-        if !accept_exact_chunk(chunk, decoded, acc, &mut sparse_floor, batch_cap)? {
+        if !accept_exact_chunk(chunk, decoded, acc, &mut sparse_floor)? {
             break;
         }
     }
@@ -584,7 +585,6 @@ fn accept_exact_chunk(
     values: impl IntoIterator<Item = Result<Option<TreeManifest>>>,
     acc: &mut EnumeratedTrees<'_, '_>,
     sparse_floor: &mut usize,
-    batch_cap: usize,
 ) -> Result<bool> {
     let mut present_in_chunk = 0_usize;
     for (tree_key, value) in chunk.iter().zip(values) {
@@ -600,85 +600,211 @@ fn accept_exact_chunk(
         return Ok(false);
     }
     if present_in_chunk == 0 {
-        *sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
+        *sparse_floor = (*sparse_floor * 2).min(*EXACT_KEY_BATCH.end());
     }
     Ok(true)
 }
 
-/// Scans remaining disjoint Tree Manifest directory ranges in bounded waves.
-async fn enumerate_ranges_rest<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    ranges: &[KeyRange],
-    acc: &mut EnumeratedTrees<'_, '_>,
-    page_limits: ScanLimits,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<()> {
-    for wave in ranges.chunks(DIRECTORY_BATCH_SCAN) {
-        if acc.remaining == 0 {
-            acc.exhausted = true;
-            break;
-        }
-        super::cooperate(check).await?;
-
-        let legs: Vec<(&KeyRange, Option<&Bytes>)> =
-            wave.iter().map(|range| (range, None)).collect();
-        let pages = txn
-            .batch_scan_raw(
-                &legs,
-                ScanLimits {
-                    item_limit: page_limits.item_limit.min(acc.remaining as usize),
-                    byte_limit: page_limits.byte_limit,
-                },
-            )
-            .await?;
-
-        if !consume_range_wave(txn, acc, wave, pages, page_limits, check).await? {
-            break;
-        }
-    }
-    Ok(())
+/// One started directory range with its rows not yet accepted.
+struct DirectoryLeg<'r> {
+    range: &'r KeyRange,
+    rows: Vec<(Bytes, Bytes)>,
+    /// Where the next page starts; `None` before the first page.
+    cursor: Option<Bytes>,
+    complete: bool,
 }
 
-/// Processes one fetched directory-range wave and any continuation pages,
-/// returning `false` when the budget or accumulator stops further waves.
-async fn consume_range_wave<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    acc: &mut EnumeratedTrees<'_, '_>,
-    ranges: &[KeyRange],
-    pages: Vec<RawScanPage>,
-    page_limits: ScanLimits,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<bool> {
-    for (range_idx, (range, (items, mut next_cursor))) in ranges.iter().zip(pages).enumerate() {
-        if range_idx > 0 {
+/// Ordered enumeration of disjoint directory ranges in lockstep waves.
+///
+/// Each wave reads the next page of several unfinished ranges in one round
+/// trip, so ranges longer than their share of a wave continue together instead
+/// of one after another. Rows are accepted strictly in range order; rows of
+/// later ranges are held in their leg until every earlier range is finished.
+struct DirectoryScan<'r> {
+    /// Started ranges, from the first one not fully accepted.
+    legs: VecDeque<DirectoryLeg<'r>>,
+    /// Ranges not started yet. A block is always started as a whole, so ranges
+    /// stay unread after the budget is spent only behind a full block.
+    planned: std::slice::Chunks<'r, KeyRange>,
+    /// Ranges started and rows read so far: the row density of the directory.
+    started: usize,
+    rows_read: usize,
+    /// Key and value bytes of all rows held in `legs`.
+    held_bytes: usize,
+    /// Rows and bytes one wave reads, shared evenly by its legs.
+    limits: ScanLimits,
+}
+
+impl<'r> DirectoryScan<'r> {
+    fn new(ranges: &'r [KeyRange], limits: ScanLimits) -> Self {
+        Self {
+            legs: VecDeque::new(),
+            planned: ranges.chunks(*DIRECTORY_WAVE_LEGS.start()),
+            started: 0,
+            rows_read: 0,
+            held_bytes: 0,
+            limits,
+        }
+    }
+
+    /// Returns how many ranges the next wave should read: enough to use the
+    /// remaining budget at the row density seen so far, while leaving each
+    /// twice that many rows as its share of the wave.
+    fn target_legs(&self, remaining: u32) -> usize {
+        let wanted_rows = (remaining as usize).min(self.limits.item_limit / 2);
+        let (min, max) = (*DIRECTORY_WAVE_LEGS.start(), *DIRECTORY_WAVE_LEGS.end());
+        match (self.started, self.rows_read) {
+            (0, _) => min,
+            (_, 0) => max,
+            (started, rows) => (wanted_rows * started / rows).clamp(min, max),
+        }
+    }
+
+    /// Returns the bytes one leg of a minimum-sized wave reads.
+    fn min_wave_leg_bytes(&self) -> usize {
+        (self.limits.byte_limit / *DIRECTORY_WAVE_LEGS.start()).max(1)
+    }
+
+    /// Returns the bytes the next wave may read so that at most two waves'
+    /// bytes are held, but always one leg's.
+    fn wave_bytes(&self) -> usize {
+        (2 * self.limits.byte_limit)
+            .saturating_sub(self.held_bytes)
+            .clamp(self.min_wave_leg_bytes(), self.limits.byte_limit)
+    }
+
+    /// Selects the unfinished legs to read next, starting planned ranges as
+    /// needed. A leg behind more held rows than the budget can still accept is
+    /// skipped. Once held rows exceed one wave's bytes, only the first
+    /// unfinished legs that fit the rest are read, because finishing them
+    /// releases held rows. The first leg never holds rows, so every wave makes
+    /// progress.
+    fn next_wave(&mut self, remaining: u32) -> Vec<usize> {
+        let (target, max_legs) = if self.held_bytes > self.limits.byte_limit {
+            (0, self.wave_bytes() / self.min_wave_leg_bytes())
+        } else {
+            (self.target_legs(remaining), usize::MAX)
+        };
+        let mut wave = Vec::new();
+        let mut held_rows = 0;
+        for index in 0.. {
+            if wave.len() == max_legs || held_rows > remaining as usize {
+                break;
+            }
+            if index == self.legs.len() {
+                if wave.len() >= target {
+                    break;
+                }
+                let Some(block) = self.planned.next() else {
+                    break;
+                };
+                self.started += block.len();
+                self.legs.extend(block.iter().map(|range| DirectoryLeg {
+                    range,
+                    rows: Vec::new(),
+                    cursor: None,
+                    complete: false,
+                }));
+            }
+            let leg = &self.legs[index];
+            held_rows += leg.rows.len();
+            if !leg.complete {
+                wave.push(index);
+            }
+        }
+        wave
+    }
+
+    /// Page limits of each of `legs` ranges read in one wave: an even share of
+    /// the wave, and never more rows than the budget can still accept. A lone
+    /// leg is the first one, whose rows are accepted at once instead of held.
+    fn leg_limits(&self, remaining: u32, legs: usize) -> ScanLimits {
+        let bytes = if legs == 1 {
+            self.limits.byte_limit
+        } else {
+            self.wave_bytes() / legs
+        };
+        ScanLimits {
+            item_limit: (self.limits.item_limit / legs).clamp(1, remaining as usize),
+            byte_limit: bytes.max(1),
+        }
+    }
+
+    /// Stores one page per `wave` leg, then accepts rows in range order up to
+    /// the first unfinished range or the end of the budget.
+    async fn accept_wave(
+        &mut self,
+        wave: &[usize],
+        pages: Vec<RawScanPage>,
+        acc: &mut EnumeratedTrees<'_, '_>,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        const ROWS_PER_YIELD: usize = 256;
+
+        for (&index, (rows, cursor)) in wave.iter().zip(pages) {
+            let leg = &mut self.legs[index];
+            self.rows_read += rows.len();
+            self.held_bytes += row_bytes(&rows);
+            leg.rows.extend(rows);
+            leg.complete = cursor.is_none();
+            leg.cursor = cursor;
+        }
+        let mut accepted = 0;
+        while let Some(leg) = self.legs.front_mut() {
+            self.held_bytes -= row_bytes(&leg.rows);
+            for (key, value) in std::mem::take(&mut leg.rows) {
+                if !acc.try_accept_raw(key, value)? {
+                    return Ok(());
+                }
+                accepted += 1;
+                if accepted % ROWS_PER_YIELD == 0 {
+                    super::cooperate(check).await?;
+                }
+            }
+            if !leg.complete {
+                break;
+            }
+            self.legs.pop_front();
+        }
+        debug_assert!(self.held_bytes <= 2 * self.limits.byte_limit);
+        Ok(())
+    }
+
+    /// Reads waves until every range is accepted or the budget stops
+    /// enumeration. Ranges still unread when the budget is spent count as
+    /// exhaustion.
+    async fn finish<T: ReadOps>(
+        mut self,
+        txn: &mut ReadLogicalTxn<'_, T>,
+        acc: &mut EnumeratedTrees<'_, '_>,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        loop {
             super::cooperate(check).await?;
-        }
-        if !acc.accept_raw_page_bounded(items)? {
-            return Ok(false);
-        }
-        while let Some(cursor) = next_cursor {
+            if self.legs.is_empty() && self.planned.len() == 0 {
+                return Ok(());
+            }
             if acc.remaining == 0 {
                 acc.exhausted = true;
-                return Ok(false);
+                return Ok(());
             }
-            super::cooperate(check).await?;
-            let (cont_items, cont_cursor) = txn
-                .scan_raw(
-                    range,
-                    Some(&cursor),
-                    ScanLimits {
-                        item_limit: page_limits.item_limit.min(acc.remaining as usize),
-                        byte_limit: page_limits.byte_limit,
-                    },
-                )
-                .await?;
-            if !acc.accept_raw_page_bounded(cont_items)? {
-                return Ok(false);
-            }
-            next_cursor = cont_cursor;
+            let wave = self.next_wave(acc.remaining);
+            let legs: Vec<_> = wave
+                .iter()
+                .map(|&index| (self.legs[index].range, self.legs[index].cursor.as_ref()))
+                .collect();
+            let limits = self.leg_limits(acc.remaining, legs.len());
+            let pages = txn.batch_scan_raw(&legs, limits).await?;
+            self.accept_wave(&wave, pages, acc, check).await?;
         }
     }
-    Ok(true)
+}
+
+/// Returns the key and value bytes of `rows`.
+fn row_bytes(rows: &[(Bytes, Bytes)]) -> usize {
+    rows.iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum()
 }
 
 /// Decodes and validates one raw `TreeManifest` key/value pair fail-closed.
@@ -828,18 +954,16 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
         Ok(true)
     }
 
-    fn accept_raw_page_bounded(&mut self, items: Vec<(Bytes, Bytes)>) -> Result<bool> {
-        for (raw_key, raw_value) in items {
-            if self.remaining == 0 {
-                self.exhausted = true;
-                return Ok(false);
-            }
-            let (tree_key, tree_id, root) =
-                decode_raw_tree_manifest(self.manifest, self.tree_types(), raw_key, raw_value)?;
-            self.remaining -= 1;
-            self.accept(&tree_key, tree_id, root)?;
+    /// Decodes and accepts one directory row, returning `false` without
+    /// decoding it when the budget is spent.
+    fn try_accept_raw(&mut self, raw_key: Bytes, raw_value: Bytes) -> Result<bool> {
+        if self.remaining == 0 {
+            self.exhausted = true;
+            return Ok(false);
         }
-        Ok(true)
+        let (tree_key, tree_id, root) =
+            decode_raw_tree_manifest(self.manifest, self.tree_types(), raw_key, raw_value)?;
+        self.try_accept(&tree_key, tree_id, root)
     }
 }
 
@@ -1823,7 +1947,7 @@ mod tests {
         plan: &TreeKeyPlan,
         filter: &'a CompiledFilter,
         budget: u32,
-        item_limit: usize,
+        limits: ScanLimits,
         data: Vec<(Vec<u8>, Vec<u8>)>,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<(MockReadTxn, TreeKeyEnumeration<'a>)> {
@@ -1832,13 +1956,10 @@ mod tests {
             manifest.encode().expect("canonical manifest"),
         );
         let backend = MockBackend::new().with_items(data.into_iter().chain([manifest_row]));
-        let limits = ScanLimits {
-            item_limit,
-            byte_limit: 1 << 20,
-        };
-        let (txn, enumeration) =
-            open_coalesced_enumeration(&backend, manifest, plan, filter, budget, limits, check)
-                .await?;
+        let (txn, enumeration) = open_coalesced_enumeration_with_limits(
+            &backend, manifest, plan, filter, budget, limits, check,
+        )
+        .await?;
         Ok((txn.into_raw(), enumeration))
     }
 
@@ -1849,9 +1970,17 @@ mod tests {
         budget: u32,
         data: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> (MockReadTxn, TreeKeyEnumeration<'a>) {
-        enumerate_checked(manifest, plan, filter, budget, 1_024, data, &|| Ok(()))
-            .await
-            .expect("enumerate")
+        enumerate_checked(
+            manifest,
+            plan,
+            filter,
+            budget,
+            DIRECTORY_WAVE_LIMITS,
+            data,
+            &|| Ok(()),
+        )
+        .await
+        .expect("enumerate")
     }
 
     fn tree_ids(types: &[DataType], rows: Vec<Vec<Value>>) -> Vec<TreeId> {
@@ -1972,6 +2101,217 @@ mod tests {
         );
     }
 
+    /// A `(tenant, region)` directory with `regions(tenant)` trees for each of
+    /// `tenants` tenants, an `IN` plan over all of them, and the trees in Tree
+    /// Key order. Tenants are not adjacent, so every tenant is its own range.
+    #[expect(clippy::type_complexity, reason = "one-off fixture tuple")]
+    fn tenant_region_fixture(
+        tenants: i64,
+        regions: impl Fn(i64) -> i64,
+    ) -> (
+        IndexManifest,
+        TreeKeyPlan,
+        CompiledFilter,
+        Vec<(Vec<u8>, Vec<u8>)>,
+        Vec<TreeId>,
+    ) {
+        let manifest = test_manifest(
+            vec![i64_field("tenant"), i64_field("region")],
+            vec![FieldId(0), FieldId(1)],
+        );
+        let types = [DataType::I64, DataType::I64];
+        let rows: Vec<Vec<Value>> = (0..tenants)
+            .flat_map(|tenant| {
+                (0..regions(tenant))
+                    .map(move |region| vec![i64_value(tenant * 2), i64_value(region)])
+            })
+            .collect();
+        let data = rows
+            .iter()
+            .map(|row| directory_item(&manifest, &types, row))
+            .collect();
+        let predicate = Predicate::In {
+            field: FieldId(0),
+            values: (0..tenants).map(|tenant| i64_value(tenant * 2)).collect(),
+        };
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        assert_eq!(plan.ranges().len(), tenants as usize);
+        let trees = tree_ids(&types, rows);
+        (manifest, plan, filter, data, trees)
+    }
+
+    #[tokio::test]
+    async fn wide_plans_enumerate_in_few_round_trips() {
+        const BUDGET: u32 = 4_096;
+
+        let manifest = test_manifest(vec![i64_field("tenant")], vec![FieldId(0)]);
+        let types = [DataType::I64];
+
+        // 1,000 exact Tree Keys: four batches, the first with the Active Manifest.
+        let predicate = Predicate::In {
+            field: FieldId(0),
+            values: (0..1_000).map(i64_value).collect(),
+        };
+        let (plan, filter) =
+            plan_for(&manifest, Some(&predicate), MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let (raw, _) = enumerate(&manifest, &plan, &filter, BUDGET, Vec::new()).await;
+        assert_eq!(raw.batch_sizes, [257, 256, 256, 232]);
+        assert_eq!(raw.scans, 0);
+
+        // The whole directory: one scan with the Active Manifest.
+        let rows: Vec<_> = (0..4_096).map(|value| vec![i64_value(value)]).collect();
+        let data = rows
+            .iter()
+            .map(|row| directory_item(&manifest, &types, row))
+            .collect();
+        let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, BUDGET, data).await;
+        assert_eq!((raw.batch_sizes.as_slice(), raw.scans), (&[1][..], 1));
+        assert_eq!(enumeration.trees(), tree_ids(&types, rows));
+        assert!(!enumeration.scanned_tree_key_budget_exhausted());
+
+        // 1,000 directory ranges: the first wave also reads the Active Manifest
+        // and shows how few trees a range holds.
+        let (manifest, plan, filter, data, trees) = tenant_region_fixture(1_000, |_| 4);
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, BUDGET, data).await;
+        assert_eq!(raw.batch_sizes, [1]);
+        assert_eq!(raw.batch_scan_sizes, [32, 256, 256, 256, 200]);
+        assert_eq!(enumeration.trees(), trees);
+        assert!(!enumeration.scanned_tree_key_budget_exhausted());
+    }
+
+    #[tokio::test]
+    async fn dense_ranges_read_only_what_the_budget_can_accept() {
+        // Ranges the budget cannot reach are not read ahead: at most two waves,
+        // each within its row allowance.
+        for (regions, waves) in [(200, 1), (100, 2), (60, 2)] {
+            let (manifest, plan, filter, data, trees) = tenant_region_fixture(300, |_| regions);
+            let row_bytes = data[0].0.len() + data[0].1.len();
+            let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 4_096, data).await;
+            assert_eq!(raw.batch_scan_sizes.len(), waves, "{regions} per range");
+            assert!(
+                raw.batch_scan_bytes
+                    .iter()
+                    .all(|&bytes| bytes <= DIRECTORY_WAVE_LIMITS.item_limit * row_bytes)
+            );
+            assert_eq!(enumeration.trees(), &trees[..4_096]);
+            assert!(enumeration.scanned_tree_key_budget_exhausted());
+        }
+
+        // A small budget starts one block of ranges.
+        let (manifest, plan, filter, data, trees) = tenant_region_fixture(300, |_| 5);
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 2, data).await;
+        assert_eq!(raw.batch_scan_sizes, [32]);
+        assert_eq!(enumeration.trees(), &trees[..2]);
+        assert!(enumeration.scanned_tree_key_budget_exhausted());
+    }
+
+    #[tokio::test]
+    async fn ranges_longer_than_their_wave_share_continue_together() {
+        // Each of 30 ranges holds 100 trees and pages 60 of them per wave.
+        let (manifest, plan, filter, data, trees) = tenant_region_fixture(30, |_| 100);
+        let limits = ScanLimits {
+            item_limit: 30 * 60,
+            ..DIRECTORY_WAVE_LIMITS
+        };
+        let (raw, enumeration) =
+            enumerate_checked(&manifest, &plan, &filter, 4_096, limits, data, &|| Ok(()))
+                .await
+                .expect("enumerate");
+        assert_eq!(raw.batch_scan_sizes, [30, 30]);
+        assert_eq!(enumeration.trees(), trees);
+
+        // Rows so wide that bytes limit each wave to 85 rows per range, as with
+        // 6 KiB Tree Keys: held rows stay within two waves' bytes (asserted by
+        // `DirectoryScan`), and waves keep reading several ranges.
+        for (ranges, first, others) in [(200, 100, 100), (100, 200, 200), (32, 3_000, 300)] {
+            let regions = |tenant| if tenant == 0 { first } else { others };
+            let (manifest, plan, filter, data, trees) = tenant_region_fixture(ranges, regions);
+            let limits = ScanLimits {
+                byte_limit: 32 * 85 * (data[0].0.len() + data[0].1.len()),
+                ..DIRECTORY_WAVE_LIMITS
+            };
+            let (raw, enumeration) =
+                enumerate_checked(&manifest, &plan, &filter, 65_536, limits, data, &|| Ok(()))
+                    .await
+                    .expect("enumerate");
+            assert!(
+                raw.batch_scan_bytes
+                    .iter()
+                    .all(|&bytes| bytes <= limits.byte_limit)
+            );
+            // `scans` counts every range read; those outside a batch ran alone.
+            let lone = raw.scans - raw.batch_scan_sizes.iter().sum::<usize>();
+            let waves = raw.batch_scan_sizes.len() + lone;
+            assert!(waves <= 16, "{waves} waves for {ranges} ranges");
+            assert_eq!(enumeration.trees(), trees);
+        }
+
+        // A long first range does not hide that the others are sparse.
+        let regions = |tenant| if tenant == 0 { 3_000 } else { 1 };
+        let (manifest, plan, filter, data, trees) = tenant_region_fixture(1_000, regions);
+        let (raw, enumeration) = enumerate(&manifest, &plan, &filter, 4_096, data).await;
+        assert!(
+            raw.batch_scan_sizes.len() <= 8,
+            "{:?}",
+            raw.batch_scan_sizes
+        );
+        assert_eq!(enumeration.trees(), trees);
+    }
+
+    #[tokio::test]
+    async fn every_budget_enumerates_the_same_ordered_prefix() {
+        // Empty, short, and long ranges, so budgets end inside a page, inside a
+        // later page of a long range, and between ranges.
+        let regions = |tenant: i64| [0, 1, 3, 0, 40, 2, 7][tenant as usize % 7];
+        let (manifest, plan, filter, data, trees) = tenant_region_fixture(70, regions);
+        let small_wave = ScanLimits {
+            item_limit: 256,
+            ..DIRECTORY_WAVE_LIMITS
+        };
+        let total = trees.len();
+        for limits in [small_wave, DIRECTORY_WAVE_LIMITS] {
+            for budget in (1..total).step_by(3).chain([total - 1, total, total + 1]) {
+                let (_, enumeration) = enumerate_checked(
+                    &manifest,
+                    &plan,
+                    &filter,
+                    budget as u32,
+                    limits,
+                    data.clone(),
+                    &|| Ok(()),
+                )
+                .await
+                .expect("enumerate");
+                let scanned = budget.min(total);
+                assert_eq!(enumeration.trees(), &trees[..scanned], "budget {budget}");
+                assert_eq!(enumeration.scanned_tree_keys() as usize, scanned);
+                assert_eq!(
+                    enumeration.scanned_tree_key_budget_exhausted(),
+                    budget < total,
+                    "budget {budget}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_spent_before_empty_ranges_is_exhausted_only_if_some_stay_unread() {
+        // All trees sit in one range; the budget accepts exactly all of them.
+        for (ranges, occupied, exhausted) in [(300, 290, false), (30, 0, false), (40, 0, true)] {
+            let regions = |tenant| if tenant == occupied { 73 } else { 0 };
+            let (manifest, plan, filter, data, trees) = tenant_region_fixture(ranges, regions);
+            let (_, enumeration) = enumerate(&manifest, &plan, &filter, 73, data).await;
+            assert_eq!(enumeration.trees(), trees);
+            assert_eq!(
+                enumeration.scanned_tree_key_budget_exhausted(),
+                exhausted,
+                "{ranges} ranges"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn exclusive_bounds_do_not_scan_boundary_trees() {
         let i64_manifest = test_manifest(vec![i64_field("a")], vec![FieldId(0)]);
@@ -2058,10 +2398,14 @@ mod tests {
         };
 
         // Multi-page cancellation on a single range.
+        let one_row = ScanLimits {
+            item_limit: 1,
+            ..DIRECTORY_WAVE_LIMITS
+        };
         let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         let check = fail_after_first(ErrorKind::Cancelled);
         let Err(error) =
-            enumerate_checked(&manifest, &plan, &filter, 10, 1, data.clone(), &check).await
+            enumerate_checked(&manifest, &plan, &filter, 10, one_row, data.clone(), &check).await
         else {
             panic!("cancelled between pages");
         };
@@ -2084,7 +2428,7 @@ mod tests {
             &disjoint,
             &disjoint_filter,
             10,
-            1_024,
+            DIRECTORY_WAVE_LIMITS,
             data,
             &check,
         )
@@ -2191,9 +2535,16 @@ mod tests {
         let value = TreeManifest::new(TreeId::INITIAL, pk(1)).encode();
         let (plan, filter) = plan_for(&manifest, None, MAX_TREE_KEY_SCAN_RANGES).expect("plan");
         for row in [(key, vec![0x00, 0x00]), (bad_key, value)] {
-            let Err(error) =
-                enumerate_checked(&manifest, &plan, &filter, 10, 1_024, vec![row], &|| Ok(()))
-                    .await
+            let Err(error) = enumerate_checked(
+                &manifest,
+                &plan,
+                &filter,
+                10,
+                DIRECTORY_WAVE_LIMITS,
+                vec![row],
+                &|| Ok(()),
+            )
+            .await
             else {
                 panic!("malformed directory row must fail closed");
             };
