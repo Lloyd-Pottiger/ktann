@@ -1384,6 +1384,20 @@ impl ShuffleStore {
         matches!(*read_rwlock(&self.backend), ShuffleBackend::InMemory { .. })
     }
 
+    /// Bytes that Scatter counted against `max_resident_vec_bytes` (Wave 0) and
+    /// `max_resident_rec_bytes` (Wave 1); zero once spilled or without a [`SpillFallback`].
+    pub(crate) fn counted_resident_bytes(&self) -> [u64; 2] {
+        match &*read_rwlock(&self.backend) {
+            ShuffleBackend::InMemory {
+                resident_vec_bytes,
+                resident_rec_bytes,
+                ..
+            } => [resident_vec_bytes, resident_rec_bytes]
+                .map(|bytes| bytes.load(AtomicOrdering::Relaxed)),
+            ShuffleBackend::Spilled { .. } => [0; 2],
+        }
+    }
+
     pub(crate) fn scratch_stats(&self) -> (u64, u64) {
         match &*read_rwlock(&self.backend) {
             ShuffleBackend::InMemory { .. } => (0, 0),

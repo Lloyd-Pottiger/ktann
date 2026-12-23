@@ -365,14 +365,16 @@ impl BulkWorkerOptions {
         Ok(self)
     }
 
-    /// Sets per-worker CPU and backend-write concurrency (`1..=256`).
+    /// Sets per-worker CPU and backend-write concurrency (`1..=256`). Concurrent writes are
+    /// further bounded by [`memory_bytes`](Self::memory_bytes).
     pub fn with_parallelism(mut self, parallelism: usize) -> Result<Self> {
         self.parallelism = parallelism;
         self.validate_bounds()?;
         Ok(self)
     }
 
-    /// Sets the per-worker memory budget in bytes for sharded construction and refinement.
+    /// Sets the per-worker memory budget in bytes for sharded construction, refinement, and
+    /// encoded KVs awaiting commit.
     pub fn with_memory_bytes(mut self, memory_bytes: usize) -> Result<Self> {
         self.memory_bytes = memory_bytes;
         self.validate_bounds()?;

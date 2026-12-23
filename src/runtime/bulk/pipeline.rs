@@ -37,8 +37,8 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, UnitAttempt};
 
 use super::units::{
-    ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitChunkSender,
-    UnitContext, emit_records_verified,
+    ChunkCommitPipeline, ChunkCommitSender, CommitSizing, SortedRecordSource, StageEnv,
+    UnitChunkSender, UnitContext, emit_records_verified,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, effective_budget};
 use crate::bulk::receipt::UnitTally;
@@ -98,6 +98,21 @@ fn bounded_source(
 // Resident vs. Spill Mode Selection & Concurrency Sizing
 // ============================================================================
 
+/// Concurrency of one Wave 0 or Wave 1 stage: its Build Units and the lanes of the commit
+/// pipeline they share, which together fit the memory budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WaveSize {
+    units: usize,
+    lanes: usize,
+}
+
+/// Fixed and per-record resident bytes of one resident wave, excluding its commit pipeline.
+#[derive(Clone, Copy)]
+struct ResidentWave {
+    fixed: u64,
+    per_row: u64,
+}
+
 /// Inputs shared by the local driver's mode selection and memory-bounded concurrency
 /// formulas.
 #[derive(Clone, Copy)]
@@ -110,9 +125,8 @@ struct ConcurrencyLimits {
     record_fixed_bytes: u64,
     min_leaf: u32,
     refinement_rounds: u8,
-    /// Resident bytes of one full transaction-sized streaming KV chunk (key/value bytes
-    /// plus `Vec<(Bytes, Bytes)>` slot overhead).
-    chunk_buffer_bytes: u64,
+    /// Sizes each producer's streaming KV chunk buffers and the wave's commit pipeline.
+    commit: CommitSizing,
     effective_mem: usize,
     parallelism: usize,
     /// Whether the build runs in `InMemory` mode; see [`Self::fits_in_memory`].
@@ -136,12 +150,6 @@ impl ConcurrencyLimits {
         options: &BulkWorkerOptions,
         budget: AdmissionBudget,
     ) -> Self {
-        let slot_bytes = (budget.max_mutations as u64)
-            .saturating_mul(size_of::<(bytes::Bytes, bytes::Bytes)>() as u64);
-        let chunk_buffer_bytes = (budget
-            .max_mutation_bytes
-            .min(crate::storage::MAX_TXN_AFFECTED_BYTES) as u64)
-            .saturating_add(slot_bytes);
         let mut limits = Self {
             dim: config.dimension(),
             mean_id_bytes: footprint.mean_id_bytes,
@@ -150,7 +158,7 @@ impl ConcurrencyLimits {
             record_fixed_bytes: record_fixed_bytes(config),
             min_leaf: config.min_leaf_partition_entries(),
             refinement_rounds: build_options.refinement_rounds,
-            chunk_buffer_bytes,
+            commit: CommitSizing::new(options, budget),
             effective_mem: options.memory_bytes,
             parallelism: options.parallelism.max(1),
             in_memory: false,
@@ -163,6 +171,76 @@ impl ConcurrencyLimits {
             shard.est_shard_map_footprint_bytes(),
         );
         limits
+    }
+
+    /// Lanes every wave keeps before its units or resident records claim memory: those an
+    /// eighth of the budget holds.
+    fn reserved_lanes(self) -> usize {
+        self.commit.lanes_within(self.effective_mem as u64 / 8)
+    }
+
+    /// Splits what `fixed` bytes leave of the budget between up to `max_units` concurrent
+    /// spilled units of `unit_bytes` each and their commit pipeline: units fit beside the
+    /// reserved lanes, then lanes grow into what the units leave. One unit and one lane
+    /// always run, even over budget.
+    fn spilled_wave(self, fixed: usize, unit_bytes: u64, max_units: usize) -> WaveSize {
+        let avail = self.effective_mem.saturating_sub(fixed) as u64;
+        let reserved = self.commit.pipeline_bytes(self.reserved_lanes());
+        let unit_bytes = unit_bytes.max(1);
+        let units = usize::try_from(avail.saturating_sub(reserved) / unit_bytes)
+            .unwrap_or(usize::MAX)
+            .clamp(1, max_units);
+        let left = avail.saturating_sub(unit_bytes.saturating_mul(units as u64));
+        WaveSize {
+            units,
+            lanes: self.commit.lanes_within(left),
+        }
+    }
+
+    /// Bytes the rows of resident Wave 0 and the records of resident Wave 1 may fill beside
+    /// `fixed` bytes and the reserved lanes.
+    ///
+    /// Wave 0 keeps its rows until a shard is emitted, so the whole pipeline adds to them,
+    /// while Wave 1 frees each record as it encodes it, so only the staged copies do. Either
+    /// way the pipeline never holds more copies of a wave's KVs than that, each about the
+    /// size of the wave, which bounds what small builds reserve.
+    fn resident_wave_bytes(self, fixed: [u64; 2]) -> [u64; 2] {
+        let lanes = self.reserved_lanes();
+        let [wave0, wave1] = fixed.map(|fixed| (self.effective_mem as u64).saturating_sub(fixed));
+        [
+            wave0
+                .saturating_sub(self.commit.pipeline_bytes(lanes))
+                .max(wave0 / 3),
+            wave1
+                .saturating_sub(self.commit.staged_bytes(lanes))
+                .max(wave1 / 2),
+        ]
+    }
+
+    /// Sizes both waves of a resident build of `total_items` records once its plan is
+    /// dropped: lanes grow into what each wave leaves. `counted` holds the bytes Scatter
+    /// measured per wave, which exceed the estimate when a caller's sample understated it.
+    fn resident_sizes(
+        self,
+        total_items: u64,
+        counted: [u64; 2],
+        total_shards: u32,
+        max_leaf: u32,
+        map_footprint: usize,
+    ) -> [WaveSize; 2] {
+        let [wave0, wave1] = self.resident_waves(total_shards, max_leaf, 0, map_footprint);
+        let left = |wave: ResidentWave, counted: u64| {
+            let rows = wave.per_row.saturating_mul(total_items).max(counted);
+            (self.effective_mem as u64).saturating_sub(wave.fixed.saturating_add(rows))
+        };
+        [
+            self.commit.lanes_within(left(wave0, counted[0])),
+            self.commit.lanes_staged_within(left(wave1, counted[1])),
+        ]
+        .map(|lanes| WaveSize {
+            units: self.parallelism.clamp(1, 8),
+            lanes,
+        })
     }
 
     /// Whether the resident peak of Wave 0 or Wave 1 over `total_items` records fits
@@ -188,6 +266,19 @@ impl ConcurrencyLimits {
         plan_footprint: usize,
         est_map_footprint: usize,
     ) -> u64 {
+        let waves = self.resident_waves(total_shards, max_leaf, plan_footprint, est_map_footprint);
+        let bytes = self.resident_wave_bytes(waves.map(|wave| wave.fixed));
+        (bytes[0] / waves[0].per_row).min(bytes[1] / waves[1].per_row)
+    }
+
+    /// Resident footprints of Wave 0 and Wave 1.
+    fn resident_waves(
+        self,
+        total_shards: u32,
+        max_leaf: u32,
+        plan_footprint: usize,
+        est_map_footprint: usize,
+    ) -> [ResidentWave; 2] {
         let dim = self.dim as u64;
         let total_shards = u64::from(total_shards).max(1);
         let min_leaf = u64::from(self.min_leaf).max(1);
@@ -243,10 +334,16 @@ impl ConcurrencyLimits {
             .saturating_add(upper_per_row)
             .max(1);
 
-        let mem = self.effective_mem as u64;
-        let max_wave0 = mem.saturating_sub(wave0_fixed) / wave0_per_row;
-        let max_wave1 = mem.saturating_sub(wave1_fixed) / wave1_per_row;
-        max_wave0.min(max_wave1)
+        [
+            ResidentWave {
+                fixed: wave0_fixed,
+                per_row: wave0_per_row,
+            },
+            ResidentWave {
+                fixed: wave1_fixed,
+                per_row: wave1_per_row,
+            },
+        ]
     }
 
     /// Returns `(scatter_workers, rows_per_chunk)` bounded by `effective_mem` and `plan_footprint`.
@@ -273,17 +370,14 @@ impl ConcurrencyLimits {
         (conc, chunk_rows.max(1))
     }
 
-    /// Concurrent Wave 0 `EmitShard` units (`<= 8` so `vec` readers + `loc` writers stay `<= 256` FDs).
+    /// Spilled Wave 0 `EmitShard` units (`<= 8` so `vec` readers + `loc` writers stay
+    /// `<= 256` FDs) and their commit lanes.
     fn emit_shards(
         self,
         max_shard_rows: u64,
         non_empty_shards: usize,
         map_footprint: usize,
-    ) -> usize {
-        let cap = self.parallelism.clamp(1, 8).min(non_empty_shards.max(1));
-        if self.in_memory || max_shard_rows == 0 {
-            return cap;
-        }
+    ) -> WaveSize {
         let vec_bytes = (self.dim as u64).saturating_mul(4);
         let refine_per_row = if self.refinement_rounds > 0 {
             64_u64
@@ -302,7 +396,7 @@ impl ConcurrencyLimits {
             .saturating_add(refine_per_row);
         let kv_buffer_bytes = max_shard_rows
             .saturating_mul(kv_per_row)
-            .min(self.chunk_buffer_bytes.saturating_mul(4));
+            .min(self.commit.chunk_bytes.saturating_mul(4));
         let est_leaves = max_shard_rows
             .div_ceil(u64::from(self.min_leaf).max(1))
             .max(1);
@@ -310,21 +404,19 @@ impl ConcurrencyLimits {
         let shard_bytes = max_shard_rows
             .saturating_mul(per_row)
             .saturating_add(leaf_bytes)
-            .saturating_add(kv_buffer_bytes)
-            .max(1);
-        let avail = self.effective_mem.saturating_sub(map_footprint).max(1) as u64;
-        usize::try_from(avail / shard_bytes)
-            .unwrap_or(usize::MAX)
-            .clamp(1, cap)
+            .saturating_add(kv_buffer_bytes);
+        let max_units = self.parallelism.clamp(1, 8).min(non_empty_shards.max(1));
+        self.spilled_wave(map_footprint, shard_bytes, max_units)
     }
 
-    /// Concurrent Wave 1 `EmitRecords` units sized to actual maximum ID-bucket working bytes
-    /// plus each worker's streaming transaction `ChunkBuffer`.
-    fn records_emit(self, max_bucket_ids: u64, map_footprint: usize) -> usize {
-        let cap = self.parallelism.clamp(1, 8);
-        if self.in_memory || max_bucket_ids == 0 {
-            return cap;
-        }
+    /// Bytes the spilled record slabs of all concurrent `EmitRecords` units share.
+    fn record_slab_bytes(self) -> usize {
+        self.effective_mem / 4
+    }
+
+    /// Spilled Wave 1 `EmitRecords` units, sized to actual maximum ID-bucket working bytes
+    /// plus each worker's streaming transaction `ChunkBuffer`, and their commit lanes.
+    fn records_emit(self, max_bucket_ids: u64, map_footprint: usize) -> WaveSize {
         let entry_bytes = self
             .mean_id_bytes
             .saturating_mul(4)
@@ -332,12 +424,12 @@ impl ConcurrencyLimits {
         let locs_bytes = max_bucket_ids.saturating_mul(entry_bytes);
         let per_worker = locs_bytes
             .saturating_mul(2)
-            .max(locs_bytes.saturating_add(self.chunk_buffer_bytes))
-            .max(1);
-        let avail_total = self.effective_mem.saturating_sub(map_footprint).max(1) as u64;
-        usize::try_from(avail_total / per_worker)
-            .unwrap_or(usize::MAX)
-            .clamp(1, cap)
+            .max(locs_bytes.saturating_add(self.commit.chunk_bytes));
+        self.spilled_wave(
+            map_footprint.saturating_add(self.record_slab_bytes()),
+            per_worker,
+            self.parallelism.clamp(1, 8),
+        )
     }
 }
 
@@ -666,13 +758,17 @@ impl<B: Backend> EmitContext<B> {
         }
     }
 
-    /// Runs one commit-pipelined wave and turns its `(unit, attempt, tally)` outputs into receipts.
-    async fn run_wave_pipeline<F, Fut>(env: &StageEnv<B>, body: F) -> Result<Vec<UnitReceipt>>
+    /// Runs one wave over `lanes` commit lanes and turns its `(unit, attempt, tally)` outputs into receipts.
+    async fn run_wave_pipeline<F, Fut>(
+        env: &StageEnv<B>,
+        lanes: usize,
+        body: F,
+    ) -> Result<Vec<UnitReceipt>>
     where
         F: FnOnce(ChunkCommitSender<B>) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<(u32, UnitAttempt, UnitTally)>>>,
     {
-        let (pipeline, sender) = ChunkCommitPipeline::new(env);
+        let (pipeline, sender) = ChunkCommitPipeline::new(env, lanes);
         let res = body(sender).await;
         let outputs = pipeline.finish(res).await?;
         Ok(outputs
@@ -768,7 +864,7 @@ impl<B: Backend> EmitContext<B> {
     async fn run_emit_shards(
         self: &Arc<Self>,
         env: &StageEnv<B>,
-        shard_conc: usize,
+        size: WaveSize,
     ) -> Result<Vec<UnitReceipt>> {
         let shard_units = self
             .map
@@ -788,9 +884,9 @@ impl<B: Backend> EmitContext<B> {
                 })
                 .await?,
         ));
-        let eff_conc = shard_conc.min(shard_units).max(1);
+        let eff_conc = size.units.min(shard_units).max(1);
         let intra_shard_parallelism = (self.ctx.limits.parallelism / eff_conc).max(1);
-        let receipts = Self::run_wave_pipeline(env, |sender| async move {
+        let receipts = Self::run_wave_pipeline(env, size.lanes, |sender| async move {
             let mut all_tallies = Vec::with_capacity(shard_units);
             loop {
                 let (cursor_c, ctx_c) = (Arc::clone(&cursor), Arc::clone(&self.ctx));
@@ -863,7 +959,11 @@ impl<B: Backend> EmitContext<B> {
 
     /// Wave 1a: emits `TreeManifest`, `ROOT`, and upper internal levels for every
     /// multi-shard heavy tree through one shared commit pipeline.
-    async fn run_tree_tops(self: &Arc<Self>, env: &StageEnv<B>) -> Result<Vec<UnitReceipt>> {
+    async fn run_tree_tops(
+        self: &Arc<Self>,
+        env: &StageEnv<B>,
+        lanes: usize,
+    ) -> Result<Vec<UnitReceipt>> {
         let items: Vec<(u32, u32)> = self
             .map
             .units()
@@ -877,7 +977,7 @@ impl<B: Backend> EmitContext<B> {
             return Ok(Vec::new());
         }
         let parallelism = self.ctx.limits.parallelism;
-        Self::run_wave_pipeline(env, |sender| async move {
+        Self::run_wave_pipeline(env, lanes, |sender| async move {
             self.run_unit_wave_batch(
                 env,
                 items,
@@ -911,7 +1011,7 @@ impl<B: Backend> EmitContext<B> {
         env: &StageEnv<B>,
         source: Arc<S>,
         total_items: u64,
-        records_conc: usize,
+        size: WaveSize,
     ) -> Result<Vec<UnitReceipt>> {
         let record_units = self
             .map
@@ -1106,9 +1206,9 @@ impl<B: Backend> EmitContext<B> {
                 })
                 .await?,
         ));
-        let eff_conc = records_conc.min(record_units).max(1);
-        let slab_budget = self.ctx.limits.effective_mem / (4 * eff_conc);
-        Self::run_wave_pipeline(env, |sender| async move {
+        let eff_conc = size.units.min(record_units).max(1);
+        let slab_budget = limits.record_slab_bytes() / eff_conc;
+        Self::run_wave_pipeline(env, size.lanes, |sender| async move {
             let mut all_tallies = Vec::with_capacity(record_units);
             loop {
                 let cursor_c = Arc::clone(&cursor);
@@ -1410,24 +1510,26 @@ where
         budget,
     );
     let (scratch, spill_fallback) = if limits.in_memory {
-        let fallback = exact_items.is_none().then(|| SpillFallback {
-            workspace: options.workspace.clone(),
-            index_id: index.logical_index_id(),
-            scratch_bytes: options.scratch_bytes,
-            max_resident_rows: limits.max_resident_items(
-                shard.total_shards,
-                index.config().max_leaf_partition_entries(),
-                plan_footprint,
-                est_map_footprint,
-            ),
-            max_resident_vec_bytes: (options.memory_bytes as u64)
-                .saturating_sub(plan_footprint as u64)
-                .saturating_sub(est_map_footprint as u64)
-                .saturating_sub(4096),
-            max_resident_rec_bytes: (options.memory_bytes as u64)
-                .saturating_sub(est_map_footprint as u64)
-                .saturating_sub(4096),
-            record_overhead_per_row: limits.record_fixed_bytes.saturating_add(LOCATION_ROW_BYTES),
+        let fallback = exact_items.is_none().then(|| {
+            let wave1_fixed = est_map_footprint as u64 + 4096;
+            let [max_resident_vec_bytes, max_resident_rec_bytes] =
+                limits.resident_wave_bytes([wave1_fixed + plan_footprint as u64, wave1_fixed]);
+            SpillFallback {
+                workspace: options.workspace.clone(),
+                index_id: index.logical_index_id(),
+                scratch_bytes: options.scratch_bytes,
+                max_resident_rows: limits.max_resident_items(
+                    shard.total_shards,
+                    index.config().max_leaf_partition_entries(),
+                    plan_footprint,
+                    est_map_footprint,
+                ),
+                max_resident_vec_bytes,
+                max_resident_rec_bytes,
+                record_overhead_per_row: limits
+                    .record_fixed_bytes
+                    .saturating_add(LOCATION_ROW_BYTES),
+            }
         });
         (None, fallback)
     } else {
@@ -1559,8 +1661,20 @@ where
     let max_shard_rows = map.shard_rows().iter().copied().max().unwrap_or(0);
     let max_bucket_ids = map.bucket_ids().iter().copied().max().unwrap_or(0);
     let map_footprint = map.memory_footprint_bytes();
-    let shard_conc = limits.emit_shards(max_shard_rows, non_empty_shards, map_footprint);
-    let records_conc = limits.records_emit(max_bucket_ids, map_footprint);
+    let [shard_wave, records_wave] = if limits.in_memory {
+        limits.resident_sizes(
+            total_items,
+            ctx.store.counted_resident_bytes(),
+            map.shard_rows().len() as u32,
+            index.config().max_leaf_partition_entries(),
+            map_footprint,
+        )
+    } else {
+        [
+            limits.emit_shards(max_shard_rows, non_empty_shards, map_footprint),
+            limits.records_emit(max_bucket_ids, map_footprint),
+        ]
+    };
 
     let fence = bulk
         .run_commit_step(async |bulk| claim_epoch(bulk, index, &map).await)
@@ -1574,13 +1688,13 @@ where
 
     let mut receipts = Vec::with_capacity(map.units().len());
     let construct_start = Instant::now();
-    receipts.extend(emit.run_emit_shards(&env, shard_conc).await?);
+    receipts.extend(emit.run_emit_shards(&env, shard_wave).await?);
     report.construct = construct_start.elapsed();
 
     let emit_start = Instant::now();
-    receipts.extend(emit.run_tree_tops(&env).await?);
+    receipts.extend(emit.run_tree_tops(&env, shard_wave.lanes).await?);
     receipts.extend(
-        emit.run_records(&env, source, total_items, records_conc)
+        emit.run_records(&env, source, total_items, records_wave)
             .await?,
     );
     ctx.store.finish_units();
@@ -1743,10 +1857,12 @@ mod tests {
         assert_eq!(bounded_source(unbounded, None).count(), 5);
     }
 
-    #[test]
-    fn spill_stage_concurrencies_scale_with_actual_shard_bucket_and_metadata_bytes() {
-        let mib = 1024 * 1024;
-        let tight = ConcurrencyLimits {
+    const MIB: usize = 1 << 20;
+
+    /// Local-driver limits for `768`-dimensional spilled builds at `parallelism` 8 with the
+    /// default transaction limits.
+    fn limits(effective_mem: usize) -> ConcurrencyLimits {
+        ConcurrencyLimits {
             dim: 768,
             mean_id_bytes: 16,
             mean_meta_bytes: 32,
@@ -1754,59 +1870,130 @@ mod tests {
             record_fixed_bytes: 160,
             min_leaf: 64,
             refinement_rounds: 4,
-            chunk_buffer_bytes: 4 * mib as u64 + 5_000 * 64,
-            effective_mem: 512 * mib,
+            commit: CommitSizing {
+                chunk_bytes: 4 * MIB as u64 + 5_000 * 64,
+                max_lanes: 8,
+            },
+            effective_mem,
             parallelism: 8,
             in_memory: false,
-        };
-        assert_eq!(tight.emit_shards(152_588, 4_096, 0), 1);
-        assert!(tight.records_emit(600_000, 0) <= 2);
-        // Streaming KV buffers are capped at `4 * chunk_buffer_bytes` instead of scaling
-        // linearly with `max_shard_rows`: at 300k wide-metadata rows (`~338 MiB` rows +
-        // `~326 MiB` total encoded KVs), a `4 MiB` chunk budget fits two concurrent shards in
-        // `768 MiB` (`~354 MiB`/shard), whereas a `64 MiB` budget (or linear KV buffering) fits one.
+        }
+    }
+
+    #[test]
+    fn spill_stage_concurrencies_scale_with_actual_shard_bucket_and_metadata_bytes() {
+        let tight = limits(512 * MIB);
+        assert_eq!(tight.emit_shards(152_588, 4_096, 0).units, 1);
+        assert_eq!(tight.records_emit(600_000, 0).units, 1);
+        // Streaming KV buffers are capped at four chunks instead of scaling linearly with
+        // `max_shard_rows`: at 300k wide-metadata rows (`~338 MiB` rows + `~326 MiB` total
+        // encoded KVs), a `4 MiB` chunk budget fits two concurrent shards (`~354 MiB` each)
+        // and a one-lane commit pipeline in `768 MiB`, whereas a `64 MiB` budget (or linear
+        // KV buffering) fits one.
         let wide_chunk = ConcurrencyLimits {
             dim: 4,
             mean_meta_bytes: 1_024,
             refinement_rounds: 0,
-            chunk_buffer_bytes: 64 * mib as u64,
-            effective_mem: 768 * mib,
-            ..tight
+            commit: CommitSizing {
+                chunk_bytes: 64 * MIB as u64,
+                max_lanes: 1,
+            },
+            ..limits(768 * MIB)
         };
         let narrow_chunk = ConcurrencyLimits {
-            chunk_buffer_bytes: 4 * mib as u64,
+            commit: CommitSizing {
+                chunk_bytes: 4 * MIB as u64,
+                max_lanes: 1,
+            },
             ..wide_chunk
         };
-        assert_eq!(wide_chunk.emit_shards(300_000, 4_096, 0), 1);
-        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096, 0), 2);
+        assert_eq!(wide_chunk.emit_shards(300_000, 4_096, 0).units, 1);
+        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096, 0).units, 2);
         // Subtracting a large resident `ShardMap` footprint throttles shard concurrency.
-        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096, 256 * mib), 1);
+        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096, 256 * MIB).units, 1);
 
-        let ample = ConcurrencyLimits {
-            effective_mem: 16 * 1024 * mib,
-            ..tight
-        };
-        assert_eq!(ample.emit_shards(16_384, 4_096, 0), 8);
-        assert_eq!(ample.records_emit(16_384, 0), 8);
+        let ample = limits(16 * 1024 * MIB);
+        let full = WaveSize { units: 8, lanes: 8 };
+        assert_eq!(ample.emit_shards(16_384, 4_096, 0), full);
+        assert_eq!(ample.records_emit(16_384, 0), full);
 
-        let (conc, chunk) = tight.scatter_chunking(64 * mib);
+        let (conc, chunk) = tight.scatter_chunking(64 * MIB);
         assert!((1..=8).contains(&conc));
         assert!((256..=SCATTER_CHUNK_ROWS).contains(&chunk));
+    }
 
-        // `max_resident_items` is the exact upper boundary of `fits_in_memory`.
+    /// Units and commit lanes of one wave fit the budget together: units leave the reserved
+    /// lanes, and lanes fill what the units leave. A budget too small for one of each still
+    /// runs one of each.
+    #[test]
+    fn spilled_units_and_commit_lanes_share_the_budget() {
+        for mem in [64 * MIB, 512 * MIB, 4_096 * MIB] {
+            for unit_mib in [1, 20, 200] {
+                let limits = ConcurrencyLimits {
+                    commit: CommitSizing {
+                        max_lanes: 32,
+                        ..limits(mem).commit
+                    },
+                    ..limits(mem)
+                };
+                let unit_bytes = (unit_mib * MIB) as u64;
+                let WaveSize { units, lanes } = limits.spilled_wave(0, unit_bytes, 8);
+                let used = |units: usize, lanes: usize| {
+                    unit_bytes * units as u64 + limits.commit.pipeline_bytes(lanes)
+                };
+                let mem = mem as u64;
+                assert!(used(units, lanes) <= mem || (units, lanes) == (1, 1));
+                assert!(units == 8 || used(units + 1, limits.reserved_lanes()) > mem);
+                assert!(lanes == 32 || used(units, lanes + 1) > mem);
+            }
+        }
+        assert_eq!(
+            limits(MIB).emit_shards(16_384, 4_096, 0),
+            WaveSize { units: 1, lanes: 1 }
+        );
+    }
+
+    /// `max_resident_items` is the exact upper boundary of `fits_in_memory`, and at that
+    /// boundary each resident wave still fits beside what its lanes hold: the whole pipeline
+    /// in Wave 0, only the staged copies in Wave 1.
+    #[test]
+    fn resident_waves_fit_beside_their_commit_lanes() {
         for (mem, plan_fp, map_fp) in [
             (256 * 1024, 4096, 1024),
-            (64 * mib, 1024 * 1024, 64 * 1024),
+            (64 * MIB, 1024 * 1024, 64 * 1024),
+            (512 * MIB, 1024 * 1024, 64 * 1024),
             (4096, 8192, 1024),
         ] {
-            let limits = ConcurrencyLimits {
-                effective_mem: mem,
-                ..tight
-            };
+            let limits = limits(mem);
             let max_n = limits.max_resident_items(64, 512, plan_fp, map_fp);
             assert!(limits.fits_in_memory(max_n, 64, 512, plan_fp, map_fp));
             assert!(!limits.fits_in_memory(max_n + 1, 64, 512, plan_fp, map_fp));
+
+            let sizes = limits.resident_sizes(max_n, [0; 2], 64, 512, map_fp);
+            let waves = limits.resident_waves(64, 512, 0, map_fp);
+            let held = [
+                limits.commit.pipeline_bytes(sizes[0].lanes),
+                limits.commit.staged_bytes(sizes[1].lanes),
+            ];
+            for (i, copies) in [(0, 2), (1, 1)] {
+                assert!(sizes[i].lanes >= limits.reserved_lanes());
+                let rows = waves[i].per_row * max_n;
+                let held = held[i].min(copies * rows);
+                assert!(rows == 0 || waves[i].fixed + rows + held <= mem as u64);
+            }
         }
+
+        // A build far below the budget runs every lane, unless Scatter counted more bytes
+        // than its sample predicted.
+        let limits = limits(512 * MIB);
+        let lanes = |counted| {
+            limits
+                .resident_sizes(1_000, counted, 64, 512, 0)
+                .map(|size| size.lanes)
+        };
+        assert_eq!(lanes([0; 2]), [8, 8]);
+        let near_full = 500 * MIB as u64;
+        assert_eq!(lanes([near_full, near_full]), [1, 2]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

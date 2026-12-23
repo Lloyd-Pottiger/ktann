@@ -3,6 +3,8 @@
 //! receipt and artifact sets that must fail before the index becomes Active.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::{
@@ -23,6 +25,7 @@ use crate::common::{
     assert_verified, config, construction_options, record, runtime, with_contents,
 };
 use crate::load::Gate;
+use crate::support::hook_backend::HookBackend;
 
 /// One reservation shared by several worker Runtimes over one backend.
 struct Cluster {
@@ -706,6 +709,103 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     receipts.push(refreshed.receipt);
     assert_verified(&job.publish(receipts).await.unwrap(), Some(1_500)).await;
     cluster.shutdown().await;
+}
+
+/// While the backend stalls every chunk commit, `emit_records` stops reading its records
+/// once the commit pipeline fills its half of `memory_bytes`, at any parallelism, and
+/// finishes the unit when commits resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_commits_bound_emitted_bytes_by_worker_memory() {
+    const PAYLOAD: usize = 1_024;
+    const MEMORY: usize = 1 << 20;
+    const TXN_BYTES: usize = 32 * 1024;
+
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let (resume, resumed) = tokio::sync::watch::channel(false);
+    // Commits stall once the records unit has started encoding.
+    let pulled_c = Arc::clone(&pulled);
+    let backend = HookBackend::new(MemoryBackend::new()).on_commit(move |_| {
+        let stall = pulled_c.load(Ordering::SeqCst) > 0;
+        let mut resumed = resumed.clone();
+        Box::pin(async move {
+            if stall {
+                resumed.wait_for(|&go| go).await.unwrap();
+            }
+            Ok(())
+        })
+    });
+    let runtime = Runtime::new(backend, RuntimeConfig::read_only()).unwrap();
+    let job = runtime
+        .start_bulk_build("bulk", config(Metric::L2, false))
+        .await
+        .unwrap();
+    let engine = Engine {
+        workers: vec![job.clone()],
+        records: Arc::new(
+            (0..2_000)
+                .map(|id| {
+                    record(id)
+                        .with_payload(Bytes::from(vec![7; PAYLOAD]))
+                        .unwrap()
+                })
+                .collect(),
+        ),
+        build_options: construction_options(),
+        options: vec![BulkWorkerOptions::new()],
+    };
+    let (prepared, grant, mut receipts) = engine.load(Faults::default()).await.unwrap();
+    let map = &prepared.map;
+    let (unit, bucket) = map
+        .units()
+        .iter()
+        .find_map(|u| match u.kind {
+            UnitKind::EmitRecords { bucket } => Some((u.id, bucket)),
+            _ => None,
+        })
+        .unwrap();
+    let records = Engine::<HookBackend>::bucket_records(&engine.records, map, bucket);
+    assert!(records.len() * PAYLOAD > MEMORY);
+
+    let options = BulkWorkerOptions::new()
+        .with_parallelism(16)
+        .and_then(|options| options.with_memory_bytes(MEMORY))
+        .and_then(|options| options.with_txn_limits(64, TXN_BYTES))
+        .unwrap();
+    let source = {
+        let pulled = Arc::clone(&pulled);
+        records.into_iter().map(move |record| {
+            pulled.fetch_add(1, Ordering::SeqCst);
+            Ok(record)
+        })
+    };
+    let locations = prepared.store.locations_for(map, unit).into_iter().map(Ok);
+    let emit = job.emit_records(&grant, map, unit, locations, source, &options);
+    let observe = async {
+        // The encoder blocks once the pipeline is full: wait until it reads no more records.
+        let mut last = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = pulled.load(Ordering::SeqCst);
+            if now > 0 && now == last {
+                break;
+            }
+            last = now;
+        }
+        resume.send(true).unwrap();
+        last
+    };
+    let (receipt, stalled_at) = tokio::join!(emit, observe);
+    // Transactions stage a second copy of the lanes' chunks, and the encoder holds one more.
+    let held = stalled_at * PAYLOAD;
+    assert!(
+        held <= MEMORY / 4 + TXN_BYTES,
+        "{held} payload bytes left the source while no chunk could commit"
+    );
+
+    receipts.push(receipt.unwrap());
+    let index = job.publish(receipts).await.unwrap();
+    assert_verified(&index, Some(2_000)).await;
+    runtime.shutdown().await.unwrap();
 }
 
 /// 4D multi-tenant config and tight worker options that keep `target_shard_rows` small so

@@ -336,8 +336,22 @@ cut into primitives, artifacts, and units.
 
 Serving writes respect `BulkWorkerOptions` transaction limits, an `8 MiB`
 estimated FoundationDB affected-bytes cap, and the adapter's `AdmissionBudget`.
-Within one call, CPU encoding overlaps backend commits across
-`parallelism.clamp(1, 64)` pipelined commit lanes. Every emitted family starts
+Within one call, CPU encoding overlaps backend commits across up to
+`parallelism.clamp(1, 64)` pipelined commit lanes fed by a one-chunk queue. A
+committing lane holds its chunk twice: the encoded KVs, kept to retry the commit,
+and the mutations its transaction staged from them. With `chunk` a full chunk's
+key and value bytes plus its KV slots, `lanes` lanes therefore charge the
+worker's memory budget
+
+```text
+pipeline_bytes(lanes) = (2 * lanes + 1) * chunk
+```
+
+and memory that cannot hold every lane runs fewer. A unit primitive's pipeline
+takes at most half of `memory_bytes`, because the plan sizes its shard or
+Record-ID bucket for a quarter; the local driver divides the budget per wave
+([§3.7](#37-local-driver-and-shufflestore)). One lane always runs, even over
+budget, so small budgets still progress. Every emitted family starts
 in an inline `ChunkBuffer` packed to one transaction budget so small shards and
 trailing families (`LeafCounter`, `TreeManifest`, `TreeReverse`) coalesce into
 one `WriteLogicalTxn::apply_sorted_blind_puts` commit. When a family in
@@ -722,8 +736,8 @@ filter fields and `OpaquePayload`):
 - **Resident** (`in_memory_mode = true`): selected when the larger of Wave 0
   (`vec + loc + upper + refinement scratch + BuildPlan/ShardPlan + ShardMap`)
   and Wave 1 (`rec + loc + upper + ShardMap`, after `vec` and `BuildPlan` are
-  freed) fits `memory_bytes`. All shuffles stay in memory as typed collections
-  with zero filesystem I/O. When Pass 1 used a caller-supplied sample, Pass 2
+  freed) fits `memory_bytes` beside its reserved commit lanes. All shuffles
+  stay in memory as typed collections with zero filesystem I/O. When Pass 1 used a caller-supplied sample, Pass 2
   enforces the resident row, `vec`-byte, and Wave 1 `rec`/payload-byte bounds
   per chunk: if the actual source exceeds them, `ShuffleStore` flushes
   already-buffered `vec` shards in bounded frames into a newly created
@@ -761,6 +775,18 @@ filter fields and `OpaquePayload`):
   them; and `ScratchDir` removes the directory when the attempt ends, including
   on error or cancellation (only a process crash leaves one behind).
 
+Each wave shares `memory_bytes` between its data and its commit pipeline (§2.3).
+Units and resident records are admitted beside the lanes that fit
+`memory_bytes / 8`:
+
+- In `Spilled` mode, as many concurrent units (`<= 8`) run as fit beside the
+  `ShardMap`, those lanes, and, in Wave 1b, the `memory_bytes / 4` record slabs.
+  Lanes are then resized to what the units leave. One unit always runs.
+- In `InMemory` mode, Wave 0 charges `pipeline_bytes(lanes)`, at most two copies of
+  its own size. Wave 1 frees each record as it encodes it, so it charges only the
+  staged copies, `lanes * chunk`, at most one copy of its own size. Lanes then
+  grow into what each wave leaves.
+
 ## 4. Abort and failure
 
 `BulkBuildJob::abort` atomically range-clears an unpublished `Building` index
@@ -795,6 +821,7 @@ metadata:
 | `EmitShard` | One shard's rows, leaves, refinement scratch (`~12 MiB` per `~152k`-row shard), local level-2 nodes, and bounded transaction-sized KV chunk buffers |
 | `EmitTreeTop` | One heavy tree's `ShardUpper` centroids (at most `<= 16,384` leaves for 2-level, or `~65,536` level-2 centroids at `10^10`) |
 | `EmitRecords` | One Record-ID bucket's `ShardLocations` (`<= memory_bytes / 4` in expectation) plus one transaction-budget streaming KV chunk buffer (`<= min(max_mutation_bytes, 8 MiB)`) |
+| Commit pipeline of each `Emit*` call or local-driver wave | `pipeline_bytes(lanes)` (§2.3) on top of the unit rows above: one queued chunk plus two copies of one chunk per lane, `<= memory_bytes / 2` per primitive call unless a single lane exceeds it |
 | `publish` | One O(1)-size receipt per unit (`O(units)` RAM, independent of tree count) |
 
 The Build Plan holds up to `65,536` quantized `i8` coarse centers (about
