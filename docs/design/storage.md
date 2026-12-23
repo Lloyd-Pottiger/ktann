@@ -147,19 +147,19 @@ via `WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an
 immutable native snapshot without pinning a worker thread or blocking permit
 across `.await`. Point reads of at most `1,024` keys and empty-overlay range
 scans (`scan`, `batch_scan`, and `batch_get_and_scan`) first probe inline at
-`ReadTier::BlockCache` in bounded cooperative chunks (`<= 256` point keys or
-`<= 16` ranges / `<= 64 KiB` of scan bytes, yielding between chunks and stopping
-at the first storage-IO miss); unresolved misses (or larger point batches and
-write-overlay scans) fall back under a single short-lived `BlockingPermit`
-(`get` for one key, else `MultiGet` chunks of `<= 1,024` keys, and one raw
-iterator for remaining ranges). `WriteTxn` stages logical-key mutations in an
-in-memory read-your-writes overlay (or flat blind-run slices under
-`WriteMode::BlindBulk`), validates logical protected keys and ranges against a
-bounded in-process conflict history, and publishes via async leader-follower
-group commit, prepending the physical prefix via a reusable scratch buffer and
-folding adds into plain puts. The one publishing leader runs beside the
-`BlockingPool` limit, which bounds reads. Group leadership and read permits are
-claimed only inside a poll and never assigned to a queued waiter, so a
+`ReadTier::BlockCache` in bounded cooperative chunks (`<= 256` point keys, or
+`<= 16` ranges ending with the one whose page brings the chunk to `64 KiB`,
+yielding between chunks and stopping at the first storage-IO miss); unresolved
+misses (or larger point batches and write-overlay scans) fall back under a single
+short-lived `BlockingPermit` (`get` for one key, else `MultiGet` chunks of
+`<= 1,024` keys, and one raw iterator for remaining ranges). `WriteTxn` stages
+logical-key mutations in an in-memory read-your-writes overlay (or flat blind-run
+slices under `WriteMode::BlindBulk`), validates logical protected keys and ranges
+against a bounded in-process conflict history, and publishes via async
+leader-follower group commit, prepending the physical prefix via a reusable
+scratch buffer and folding adds into plain puts. The one publishing leader runs
+beside the `BlockingPool` limit, which bounds reads. Group leadership and read
+permits are claimed only inside a poll and never assigned to a queued waiter, so a
 transaction future that its caller keeps alive without polling blocks no other
 operation. A group forms once the previous group's followers have observed their
 outcomes, or after `1 ms`, so concurrent writers share one WAL sync per round.

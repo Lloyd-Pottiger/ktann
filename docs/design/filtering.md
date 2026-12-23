@@ -97,12 +97,9 @@ derivation (avoiding `O(N)` range fragmentation) and remain enforced exactly
 during key acceptance and specialization.
 
 When every DNF branch resolves to a complete exact Tree Key, planning emits
-`TreeKeyPlan::ExactKeys` and enumeration uses point `get` or bounded `batch_get`
-(with a `SPARSE_EXACT_MIN_BATCH = 16` minimum chunk to avoid 1-key serial RPC
-loops when leading keys are absent). Otherwise planning emits ordered disjoint
-directory ranges derived from leading prefix equality and representable range
-bounds, and enumeration uses `scan_raw_validated` or bounded
-`batch_scan_raw_validated` waves (`DIRECTORY_BATCH_SCAN = 32`). When disjoint
+`TreeKeyPlan::ExactKeys`; otherwise it emits ordered disjoint directory ranges
+derived from leading prefix equality and representable range bounds.
+[Search](search.md#4-tree-key-enumeration) enumerates either plan. When disjoint
 expansion exceeds `MAX_TREE_KEY_SCAN_RANGES`, planning widens conservatively via
 a bounding-box hull instead of dropping alternatives.
 
